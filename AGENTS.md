@@ -1,29 +1,24 @@
-# AGENTS.md — DeepSale-OSS Multi-Agent Engineering Rules
+# AGENTS.md — DeepSale-OSS Governance & Collaboration Rules
 
-This repository is a **public open-source repository** (`deepsale-oss`). Every AI agent (Antigravity, DeepSeek Harness / DSH, Codex, Claude Code, etc.) working here MUST obey these rules strictly.
+This is a **public open-source repository** (`deepsale-oss`). All agents working here MUST obey these non-negotiable rules.
 
-## 1. Public Open-Source Safety Red Lines (Zero Tolerance)
+## 1. Single Point of Accountability (Role Ownership)
 
-1. **NO personal paths**: Never commit machine-specific absolute paths (e.g., Windows drive paths, personal usernames, or private workspace paths). All paths must be resolved dynamically via environment variables, `Path.home()`, `sys.executable`, or `shutil.which()`.
-2. **NO secrets or live identifiers**: Never commit API keys, tokens, cookies, WeCom/Feishu/Slack webhooks, Corp IDs, Chat IDs, Agent IDs, Tencent Docs/SmartSheet file or sheet IDs, or private customer data.
-3. **NO real private databases or scraped PII**: Never commit `.db`, `.sqlite`, run logs, exports, or real user/lead records. Tests must use anonymized synthetic fixtures only.
-4. **Never modify external reference repos**: When porting battle-tested modules from any private reference checkout, treat the source strictly as **read-only**.
+- **Sole Technical Lead & Verifier — Codex**: Owns architecture, simplification, decomposition, task delegation, code review, automated verification, and merge readiness. Codex decides *how* to structure code, *what* to reuse vs rewrite, and *whether* to spawn Orca worktrees.
+- **Primary Builder & DSH Verifier — DeepSeek Harness (DSH)**: Executes scoped implementation, sanitization, refactoring, test writing, and real-host DSH plugin/preset verification under Codex's specs.
+- **Optional External Reviewer / Fallback — Antigravity**: Dormant during routine engineering. Invoked only for major UX/docs polish before public release or emergency fallback.
+- **Product Owner (Human)**: Sets product goals, approves boundaries/DONE criteria, and verifies tangible black-box outcomes (running UI, CLI, and deliverables)—never required to micromanage internal code diffs or manually juggle worktrees.
 
-## 2. Architecture & Product Non-Negotiables
+## 2. Non-Negotiable Invariants (Must Be Enforced by Automated Tests)
 
-Read [EXECUTION_PLAN.md](EXECUTION_PLAN.md) and [PROJECT_STATE.md](PROJECT_STATE.md) before starting work.
+1. **Zero Privacy Leaks**: Never commit personal paths, usernames, API keys, tokens, cookies, WeCom/Feishu/Slack IDs or webhooks, Tencent Docs/SmartSheet IDs, private DBs, logs, or real scraped PII.
+2. **Read-Only Reference Discipline**: Any private reference repository is strictly read-only. Never modify it and never leak its paths or identifiers into this repository.
+3. **Human-in-the-Loop External Delivery**: Agents must never push execution cards to external IM channels without explicit human approval.
+4. **Strict Multi-Client Isolation**: In `agency` (managed multi-client) mode, one client's DB, credentials, packs, schedules, and sinks can never bleed into another client's workspace.
+5. **Read-Only Discovery & Paid-Source Gate**: Discovery flows never perform write actions (like/comment/DM); paid data drivers (e.g., TikHub) require explicit opt-in gates.
 
-1. **Dual Entry Points**: Keep the DSH Sidebar UI (`@deepsale/dsh-plugin`) and the DSH Preset conversational mode backed by a single shared API client (`ops.js`) and local engine (`serve_8520.py`).
-2. **Human-in-the-Loop Delivery**: Agents must never push external IM cards directly without explicit human confirmation.
-3. **Dual Operating Modes**:
-   - `self-hosted` (default single workspace under `~/.deepsale/workspaces/default/`): hide multi-client complexity in UI.
-   - `agency` (FDE multi-client managed mode under `~/.deepsale/workspaces/clients/<client_id>/`): strict physical isolation of SQLite DB, `secrets.env`, packs, and sinks per `workspace_id`.
-4. **Multi-Platform Native**: All core models, storage, verifier, deduplication, and sinks operate on platform-agnostic `LeadSignal` objects—never hardcode single-platform fields into core tables.
-5. **Dynamic Industry Packs**: Industry packs (`pack.yaml` + optional `rules.py` + `golden_cases.json`) must be discovered dynamically from the engine API, never hardcoded as static enums in the UI/plugin layer.
+## 3. Engineering Ethos
 
-## 3. Collaboration Workflow
-
-- **Coordinator / Architect (Antigravity)**: Owns architecture contracts, task scoping, privacy review, diff review, and public docs.
-- **Primary Builder & DSH Verifier (DSH)**: Owns module extraction/sanitization, feature implementation, tests, and real-host DSH plugin/preset verification.
-- **Pre-Release Security Auditor (Codex)**: Invoked selectively before public milestones for strict security, privacy, and cross-platform install audits.
-- Update [PROJECT_STATE.md](PROJECT_STATE.md) at the end of every completed milestone.
+- Prefer **radical simplicity**: cut redundant legacy dual-paths and dead code when porting from any reference baseline; keep the codebase lean and testable.
+- Turn every known bug and invariant into an automated regression or property test.
+- Keep [PROJECT_STATE.md](PROJECT_STATE.md) up to date on every milestone commit so any agent can seamlessly resume with zero context loss.
