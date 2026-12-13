@@ -337,16 +337,16 @@ def test_hardlinked_database_is_shared_storage(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
-def test_sqlite_sidecars_are_refused(tmp_path: Path, suffix: str) -> None:
+def test_plain_sqlite_sidecars_are_accepted_for_concurrent_writers(tmp_path: Path, suffix: str) -> None:
     root = tmp_path / ("sidecar" + suffix.strip("-"))
     ctx = W.WorkspaceContext.open(root, mode=SELF)
     sidecar = ctx.db_path.parent / (ctx.db_path.name + suffix)
     sidecar.write_bytes(b"B1SIDECAR")
-    with pytest.raises(W.SharedStorage) as refused:
-        W.WorkspaceContext.open(root, mode=SELF)
+    reopened = W.WorkspaceContext.open(root, mode=SELF)
+    assert reopened.db_path == ctx.db_path
     H.record(
         "sidecar" + suffix,
-        {"present": sidecar.is_file(), "code": refused.value.code, "reason": refused.value.reason},
+        {"present": sidecar.is_file(), "accepted": True, "db_name": reopened.db_path.name},
     )
 
 

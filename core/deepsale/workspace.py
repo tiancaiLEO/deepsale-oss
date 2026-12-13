@@ -221,8 +221,18 @@ def _require_database(path: Path) -> None:
         kind = _link_kind(sidecar)
         if kind is not None:
             raise UnsafePath("sidecar_is_a_link", kind)
-        if sidecar.exists():
-            raise SharedStorage("sqlite_sidecar_present", sidecar.name)
+        if not sidecar.exists():
+            continue
+        try:
+            info = os.lstat(sidecar)
+        except FileNotFoundError:
+            # A concurrent SQLite writer may have checkpointed the sidecar away
+            # between the existence check and lstat; that is not a refusal.
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise UnsafePath("sidecar_not_regular", sidecar.name)
+        if info.st_nlink != 1:
+            raise SharedStorage("sidecar_is_shared", sidecar.name)
     if not path.exists():
         return
     info = os.lstat(path)
