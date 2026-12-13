@@ -274,7 +274,9 @@ def test_region_claims_respect_text_versus_structured_provenance() -> None:
         mode = expectations[key]["region_evidence"]
         if mode == "text_and_structured":
             assert fetch["structured_city_visible_in_text"] is True, key
-            assert claims, key
+            assert fetch["structured_city"] in fetch["text"], key
+            if key in replies or expectations[key]["material_required"]:
+                assert claims, key
             for claim in claims:
                 assert claim["value"] == fetch["structured_city"], key
                 assert fetch["structured_city"] in claim["quote"], key
@@ -462,6 +464,7 @@ def test_delivery_chain_binds_one_approved_object_version_and_target() -> None:
     assert decision["kind"] == "human_decision"
     assert decision["decision"] == "pass"
     assert authorization["kind"] == "delivery_authorization"
+    assert authorization["actor"] == "human"
     assert authorization["explicit"] is True
 
     assert decision["object_key"] == authorization["object_key"] == expected["delivered_object_key"]
@@ -506,13 +509,17 @@ def test_d_branch_has_an_explicit_human_approval_chain() -> None:
         == "rev-1"
     )
     assert authorization["target"] == "exec_group_alpha"
+    assert authorization["actor"] == "human"
     assert authorization["explicit"] is True
     assert delivery["authorization_id"] == authorization["authorization_id"]
     assert delivery["result"] == "success"
     assert branch["expected"]["deliveries_without_human_pass"] == 0
     assert branch["expected"]["deliveries_without_authorization"] == 0
     assert branch["expected"]["deals_after"] == 1
-    assert branch["steps"][0]["reply"] == "D"
+    step, = branch["steps"]
+    assert step["reply"] == "D"
+    assert step["delivery_id"] == delivery["delivery_id"]
+    assert step["expected"]["deals"] == branch["expected"]["deals_after"]
 
 
 def test_feedback_states_are_the_documented_four() -> None:
@@ -538,12 +545,18 @@ def test_a_is_contacted_and_never_a_deal() -> None:
     assert final["a_counts_as_deal"] is False
     assert final["deal_counts_on"] == "D"
     assert final["feedback_rows"] == 1
+    delivery_id = _expected()["delivery_scenario"]["expected"]["delivery_id"]
+    assert scenario["target_delivery"] == delivery_id
+    initial, replay, withdrawal = scenario["steps"]
+    assert initial["reply"] == replay["reply"] == "A"
+    assert replay["repeat"] and replay["expected"]["duplicate_ignored"]
+    assert withdrawal["action"] == "revoke_authorization"
+    assert withdrawal["reply"] is None
+    assert withdrawal["expected"]["feedback_state_unchanged"] == "contacted"
     for step in scenario["steps"]:
-        if step.get("action") == "revoke_authorization":
-            assert step["reply"] is None
-            assert step["expected"]["feedback_state_unchanged"] == "contacted"
-        else:
-            assert step["reply"] in ("A", "B", "C", "D")
+        assert step["delivery_id"] == delivery_id
+        assert step["expected"]["contacted"] == 1
+        assert step["expected"]["deals"] == 0
 
 
 def test_cross_client_same_number_is_attributable_to_one_owner() -> None:

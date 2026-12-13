@@ -272,12 +272,12 @@ _RULES: tuple[Rule, ...] = (
     Rule(
         "cookie_request_header",
         "key_or_token",
-        re.compile(r"(?i)\bcookie\s*:\s*[^\r\n]{8,}"),
+        re.compile(_NAME_LEAD + r"cookie\s*:\s*[^\r\n]{8,}", re.IGNORECASE),
     ),
     Rule(
         "authorization_header",
         "key_or_token",
-        re.compile(r"(?i)\bauthorization\s*:\s*(?:bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{12,}"),
+        re.compile(_NAME_LEAD + r"authorization\s*:\s*(?:bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{12,}", re.IGNORECASE),
     ),
     Rule(
         "assigned_secret",
@@ -298,7 +298,7 @@ _RULES: tuple[Rule, ...] = (
             _NAME_LEAD
             + _SECRET_NAME_ALT
             + _NAME_TAIL
-            + r"\s*=\s*(?P<v>[A-Za-z0-9+/_.-]{16,})(?![A-Za-z0-9+/_.-])",
+            + r"\s*[:=]\s*(?P<v>[A-Za-z0-9+/_.-]{12,})(?![A-Za-z0-9+/_.-])",
             re.IGNORECASE,
         ),
         _skip_placeholder_secret,
@@ -350,7 +350,7 @@ _RULES: tuple[Rule, ...] = (
         "im_or_sheet_id",
         re.compile(
             _NAME_LEAD
-            + r"(?:sheet|spreadsheet|sheet[_-]?id|sheetid|smartsheet|table[_-]?id"
+            + r"(?:(?:spread|smart)?sheet(?:[_-]?id)?|table[_-]?id"
             r"|book[_-]?id|doc[_-]?id|docid)"
             + _NAME_TAIL
             + r"['\"]?\s*[:=]\s*['\"]?(?P<v>[A-Za-z0-9_-]{10,})",
@@ -495,28 +495,6 @@ def scan_text(rel_path: str, text: str) -> list[Violation]:
     return found
 
 
-def _decode_bytes(data: bytes) -> str:
-    """Decode text, decoding UTF-16 before a NUL byte can hide it."""
-    if data.startswith(b"\xff\xfe"):
-        return data[2:].decode("utf-16-le", "replace")
-    if data.startswith(b"\xfe\xff"):
-        return data[2:].decode("utf-16-be", "replace")
-    if b"\0" in data:
-        size = len(data)
-        if size >= 4 and size % 2 == 0:
-            odd = sum(1 for index in range(1, size, 2) if data[index] == 0)
-            even = sum(1 for index in range(0, size, 2) if data[index] == 0)
-            if odd > size // 4:
-                return data.decode("utf-16-le", "replace")
-            if even > size // 4:
-                return data.decode("utf-16-be", "replace")
-        # Scan remaining bytes for visible strings even when they include NULs.
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        return data.decode("latin-1")
-
-
 def _scan_bytes(rel_path: str, data: bytes) -> tuple[list[Violation], bool]:
     """Scan raw bytes. Returns findings and whether the payload was text."""
     if data.startswith(_SQLITE_HEADER):
@@ -526,7 +504,17 @@ def _scan_bytes(rel_path: str, data: bytes) -> tuple[list[Violation], bool]:
             [Violation("artifact", "sqlite_header", _mask_path(rel_path), 0, _digest(rel_path))],
             False,
         )
-    return scan_text(rel_path, _decode_bytes(data)), True
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        text = data.decode("latin-1")
+    found = scan_text(rel_path, text)
+    # Mixed-language UTF-16 may contain very few zero bytes. Check both
+    # byte orders without losing ordinary text containing an embedded NUL.
+    if b"\0" in data:
+        for encoding in ("utf-16-le", "utf-16-be"):
+            found.extend(scan_text(rel_path, data.decode(encoding, "replace")))
+    return found, True
 
 
 # --------------------------------------------------------------------------
@@ -755,6 +743,16 @@ def _markers() -> list[tuple[str, str, str]]:
         ),
         (
             "im_or_sheet_id",
+            "smartsheet_env",
+            _lit("TENCENT_", "SMARTSHEET_", "ID=") + "Z" * 16,
+        ),
+        (
+            "key_or_token",
+            "unquoted_yaml",
+            _lit("api_", "key", ": ") + "Z" * 16,
+        ),
+        (
+            "im_or_sheet_id",
             "provider_prefixed_slack_env",
             _lit("SL", "ACK_", "CHANNEL_", "ID") + "=" + _lit("C0", "1234", "ABCDE"),
         ),
@@ -934,6 +932,8 @@ def test_path_findings_are_masked() -> None:
 def test_utf16_credential_is_not_hidden_by_nul_bytes() -> None:
     marker = _lit("Author", "ization") + ": " + _lit("Bear", "er", " ") + _lit("B" * 24)
     for payload in (
+        ("汉" * 64 + marker).encode("utf-16-le"),
+        ("汉" * 64 + marker).encode("utf-16-be"),
         b"\xff\xfe" + marker.encode("utf-16-le"),
         marker.encode("utf-16-le"),
         b"\xfe\xff" + marker.encode("utf-16-be"),
