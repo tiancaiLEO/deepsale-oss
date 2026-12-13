@@ -1,5 +1,5 @@
 {
-  "schema": "deepsale.sample.expected/2",
+  "schema": "deepsale.sample.expected/3",
   "sample_id": "exec5.2-xhs-design",
   "clock_id": "clock-sample-v1",
   "derivation": {
@@ -15,7 +15,7 @@
   },
   "inference_notes": [
     "Whether a rejected or failed object also receives a candidate number is a 1B decision. Only review-queue objects carry a sample lead label here.",
-    "Which stage rejects an ad or a job (prefilter or judge) is a 1C decision. This sample only requires an explicit, queryable reason.",
+    "Whether an ad is rejected by the prefilter or by the judge is a 1C decision. This sample only requires an explicit, queryable reason, and it never requires a judge call for a rejected object.",
     "Rendering of extended fields in an export is a 1D check with a different selection; it is not asserted by this sample.",
     "The D branch and the cross-client branch are independent fixtures, not a continuation of the main timeline. Each declares its own prerequisites."
   ],
@@ -71,6 +71,8 @@
       "batch_ids": ["batch-alpha-0001", "batch-alpha-0002"],
       "observations": ["obs-post-driver-a", "obs-post-driver-b", "obs2-post-repeat"],
       "disposition": "pending_review",
+      "material_required": true,
+      "expected_transport": "ok",
       "rationale": "Brand owner states an owned project and is still choosing a packaging design team; the task city is stated in the post text.",
       "evidence_quotes": [
         "Our new cold-brew tea brand",
@@ -90,6 +92,8 @@
       "batch_ids": ["batch-alpha-0001"],
       "observations": ["obs-comment-a"],
       "disposition": "pending_review",
+      "material_required": true,
+      "expected_transport": "ok",
       "rationale": "A second buyer under the shared parent post describes its own outsourcing need.",
       "evidence_quotes": ["We are also looking for packaging design", "for pet snacks"],
       "unknowns": ["budget_range", "delivery_deadline", "region"],
@@ -105,7 +109,9 @@
       "batch_ids": ["batch-alpha-0001", "batch-alpha-0002"],
       "observations": ["obs-comment-b", "obs2-comment-b-repeat"],
       "disposition": "pending_review",
-      "rationale": "Third buyer states it is outsourcing packaging design now and asks for a price reference.",
+      "material_required": true,
+      "expected_transport": "ok",
+      "rationale": "Third buyer states it is outsourcing packaging design now and asks for a price reference. No reviewer touches it in this sample.",
       "evidence_quotes": ["outsourcing packaging design right now", "take a price reference"],
       "unknowns": ["region"],
       "preserved_extended": {},
@@ -119,6 +125,9 @@
       "batch_ids": ["batch-alpha-0001", "batch-alpha-0002"],
       "observations": ["obs-advertisement", "obs2-ad-repeat"],
       "disposition": "rejected",
+      "material_required": false,
+      "expected_transport": null,
+      "decision_source_candidates": ["prefilter", "judge"],
       "rationale": "The author is selling design services, so this is peer advertising rather than buyer demand.",
       "evidence_quotes": ["taking new orders", "message us for a quote"],
       "unknowns": ["region"],
@@ -128,8 +137,8 @@
       "reject_reason": {
         "code": "advertising",
         "source": "pipeline_exclusion",
-        "stage": "unspecified",
-        "needs_verification": "1C decides whether prefilter or judge rejects it; this sample only requires an explicit reason.",
+        "stage": "prefilter_or_judge",
+        "needs_verification": "1C decides the rejecting stage. The task excludes seller self-promotion, so a prefilter may reject this object without any judge call; this sample requires only an explicit, queryable reason.",
         "text": "Design studio advertising its own service."
       }
     },
@@ -139,6 +148,9 @@
       "batch_ids": ["batch-alpha-0001"],
       "observations": ["obs-job"],
       "disposition": "rejected",
+      "material_required": false,
+      "expected_transport": null,
+      "decision_source_candidates": ["prefilter", "judge"],
       "rationale": "A full-time on-site staff role does not show an outsourced design purchase intent.",
       "evidence_quotes": ["Full-time office role", "on-site attendance every day"],
       "unknowns": [],
@@ -148,7 +160,7 @@
       "reject_reason": {
         "code": "fulltime_onsite_position",
         "source": "pipeline_exclusion",
-        "stage": "unspecified",
+        "stage": "prefilter_or_judge",
         "needs_verification": "1C decides the rejecting stage; the task condition excludes on-site employment signals.",
         "text": "On-site full-time position, not an outsourcing purchase."
       }
@@ -159,6 +171,8 @@
       "batch_ids": ["batch-alpha-0001"],
       "observations": ["obs-judge-timeout"],
       "disposition": "needs_rejudge",
+      "material_required": true,
+      "expected_transport": "timeout",
       "rationale": "The judge never produced verifiable material, so no quality judgement is recorded either way.",
       "evidence_quotes": [],
       "unknowns": ["budget_range", "delivery_deadline", "region"],
@@ -188,6 +202,8 @@
       "batch_ids": ["batch-alpha-0002"],
       "observations": ["obs2-new-post"],
       "disposition": "pending_review",
+      "material_required": true,
+      "expected_transport": "ok",
       "rationale": "Newly discovered in the second run: a retail owner explicitly wants an outside packaging design team.",
       "evidence_quotes": ["need a full packaging design system", "We have no in-house designer"],
       "unknowns": ["budget_range", "delivery_deadline"],
@@ -199,20 +215,20 @@
   "review_scenario": {
     "scenario_id": "review-5.2-row2",
     "applies_after": ["ingest-batch-1"],
-    "basis": "EXECUTION_PLAN.md#sample row 2: pass the post, reject one comment, leave the other untouched.",
+    "basis": "EXECUTION_PLAN.md#sample row 2: pass the post, reject one comment, leave the other comment untouched.",
     "human_decisions": [
       {"decision_id": "act-pass-post", "object_key": "xiaohongshu|post|SRC-POST-0001", "batch_id": "batch-alpha-0001", "content_revision": "rev-1", "decision": "pass", "scope": "review_only", "actor": "human"},
-      {"decision_id": "act-reject-comment-a", "object_key": "xiaohongshu|comment|SRC-CMT-0001", "batch_id": "batch-alpha-0001", "content_revision": "rev-1", "decision": "reject", "scope": "review_only", "actor": "human", "reason_code": "human_not_actionable", "reason_text": "Comment reads as a request for a recommendation thread rather than an owned project.", "reason_source": "human"},
-      {"decision_id": "act-hold-comment-b", "object_key": "xiaohongshu|comment|SRC-CMT-0002", "batch_id": "batch-alpha-0001", "content_revision": "rev-1", "decision": "hold", "scope": "review_only", "actor": "human"}
+      {"decision_id": "act-reject-comment-a", "object_key": "xiaohongshu|comment|SRC-CMT-0001", "batch_id": "batch-alpha-0001", "content_revision": "rev-1", "decision": "reject", "scope": "review_only", "actor": "human", "reason_code": "human_not_actionable", "reason_text": "Comment reads as a request for a recommendation thread rather than an owned project.", "reason_source": "human"}
     ],
+    "untouched_objects": ["xiaohongshu|comment|SRC-CMT-0002"],
     "expected": {
       "pending_review": 1,
       "passed_not_pushed": 1,
       "rejected_total": 3,
       "needs_rejudge": 1,
-      "held_still_pending": ["xiaohongshu|comment|SRC-CMT-0002"],
+      "still_pending_without_decision": ["xiaohongshu|comment|SRC-CMT-0002"],
       "decisions_recorded": 2,
-      "hold_is_a_decision": false,
+      "untouched_object_has_any_decision": false,
       "outbound_tasks": 0,
       "execution_cards": 0,
       "customer_table_rows": 0,
@@ -268,12 +284,12 @@
     "applies_after": ["table-5.2-row2"],
     "basis": "EXECUTION_PLAN.md#sample row 3: one explicit authorization to one execution group, then a double click.",
     "prerequisites": [
-      {"order": 1, "kind": "human_decision", "decision_id": "act-pass-post", "object_key": "xiaohongshu|post|SRC-POST-0001", "content_revision": "rev-1"},
+      {"order": 1, "kind": "human_decision", "decision_id": "act-pass-post", "object_key": "xiaohongshu|post|SRC-POST-0001", "content_revision": "rev-1", "decision": "pass"},
       {"order": 2, "kind": "delivery_authorization", "authorization_id": "auth-1", "object_key": "xiaohongshu|post|SRC-POST-0001", "target": "exec_group_alpha", "content_revision": "rev-1", "actor": "human", "explicit": true}
     ],
     "operator_actions": [
-      {"action_id": "send-click-1", "kind": "click_send", "at_ms": 0},
-      {"action_id": "send-click-2", "kind": "click_send", "at_ms": 120, "duplicate_of": "send-click-1"}
+      {"action_id": "send-click-1", "kind": "click_send", "at_ms": 0, "authorization_id": "auth-1", "object_key": "xiaohongshu|post|SRC-POST-0001", "content_revision": "rev-1", "target": "exec_group_alpha"},
+      {"action_id": "send-click-2", "kind": "click_send", "at_ms": 120, "duplicate_of": "send-click-1", "authorization_id": "auth-1", "object_key": "xiaohongshu|post|SRC-POST-0001", "content_revision": "rev-1", "target": "exec_group_alpha"}
     ],
     "expected": {
       "operator_actions": 2,
@@ -281,6 +297,10 @@
       "successful_deliveries": 1,
       "suppressed_duplicates": 1,
       "delivery_id": "delivery-1",
+      "delivered_object_key": "xiaohongshu|post|SRC-POST-0001",
+      "delivered_content_revision": "rev-1",
+      "delivered_target": "exec_group_alpha",
+      "delivered_authorization_id": "auth-1",
       "pending_push_after": 0,
       "execution_cards": 1,
       "delivered_content_equals_authorized_revision": true,
@@ -328,7 +348,7 @@
     "prerequisites": [
       {"order": 1, "kind": "human_decision", "decision_id": "act-pass-comment-b", "object_key": "xiaohongshu|comment|SRC-CMT-0002", "batch_id": "batch-alpha-0001", "content_revision": "rev-1", "decision": "pass", "scope": "review_only", "actor": "human"},
       {"order": 2, "kind": "delivery_authorization", "authorization_id": "auth-2", "object_key": "xiaohongshu|comment|SRC-CMT-0002", "target": "exec_group_alpha", "content_revision": "rev-1", "actor": "human", "explicit": true},
-      {"order": 3, "kind": "delivery", "delivery_id": "delivery-2", "object_key": "xiaohongshu|comment|SRC-CMT-0002", "authorization_id": "auth-2", "result": "success", "outbound_dispatches": 1}
+      {"order": 3, "kind": "delivery", "delivery_id": "delivery-2", "object_key": "xiaohongshu|comment|SRC-CMT-0002", "authorization_id": "auth-2", "content_revision": "rev-1", "result": "success", "outbound_dispatches": 1}
     ],
     "steps": [
       {"step_id": "d-reply", "delivery_id": "delivery-2", "reply": "D", "expected": {"deals": 1, "contacted": 0, "not_contacted": 0, "not_interested": 0}}
@@ -360,15 +380,19 @@
       "objects_total_in_batch": 4,
       "objects_unchanged": 3,
       "new_objects": 1,
+      "reused_existing_judgments": 2,
+      "new_judgments": 1,
+      "prefilter_only_without_judgment": 1,
+      "total_model_calls": 1,
+      "extra_calls_for_cached_objects": 0,
+      "reuse_means": "a stored verdict from the first batch is reused for the same effective input; it is not a new model call and not a new charge",
+      "prefilter_only_means": "the object was screened out before any judge call in both batches, so there is no verdict to reuse and no call to make",
       "pending_review": 2,
       "passed_not_pushed": 0,
       "delivered": 1,
       "rejected_total": 3,
       "needs_rejudge": 1,
       "state_total": 7,
-      "judge_calls_made": 1,
-      "cache_hits": 3,
-      "extra_calls_for_cached_objects": 0,
       "batches_recorded_for_repeated_objects": 2,
       "duplicate_deliveries": 0,
       "new_delivery_for_reobserved_delivered_object": false
@@ -381,7 +405,7 @@
       {"check_id": "rr-number-reuse-post", "object_key": "xiaohongshu|post|SRC-POST-0001", "expected": {"lead_ref_after": "lead-ref-1", "number_reissued": false}},
       {"check_id": "rr-number-reuse-comment", "object_key": "xiaohongshu|comment|SRC-CMT-0002", "expected": {"lead_ref_after": "lead-ref-3", "number_reissued": false}},
       {"check_id": "rr-human-decision-preserved", "object_key": "xiaohongshu|post|SRC-POST-0001", "expected": {"decision": "pass", "overwritten_by_rerun": false}},
-      {"check_id": "rr-hold-preserved", "object_key": "xiaohongshu|comment|SRC-CMT-0002", "expected": {"decision": "hold", "returned_to_queue_as_new": false}},
+      {"check_id": "rr-untouched-preserved", "object_key": "xiaohongshu|comment|SRC-CMT-0002", "expected": {"decision": null, "still_pending_after_rerun": true, "decision_created_by_rerun": false}},
       {"check_id": "rr-reject-preserved", "object_key": "xiaohongshu|post|SRC-POST-0003", "expected": {"disposition": "rejected", "reject_record_reused": true, "duplicate_reject_rows": 0}},
       {"check_id": "rr-delivery-preserved", "object_key": "xiaohongshu|post|SRC-POST-0001", "expected": {"prior_delivery_shown": true, "silent_resend": false, "pending_review_again": false}},
       {"check_id": "rr-new-object-gets-new-identity", "object_key": "xiaohongshu|post|SRC-POST-0005", "expected": {"lead_ref": "lead-ref-7", "reuses_existing_lead_ref": false}},
@@ -394,20 +418,38 @@
     "shares_counters_with": [],
     "basis": "EXECUTION_PLAN.md#sample row 4: beta holds a lead with the same number; alpha's late callback must update alpha only.",
     "clients": ["client_alpha", "client_beta"],
-    "same_lead_number": {
-      "value": "SAME-0001",
-      "by_construction": true,
-      "reason": "Both clients hold a lead numbered the same on purpose. It is a fixture value, not allocator output."
-    },
     "records": {
-      "client_alpha": {"object_key": "xiaohongshu|post|SRC-POST-0005", "batch_id": "batch-alpha-0002", "content_revision": "rev-1"},
-      "client_beta": {"object_key": "xiaohongshu|post|SAMPLE-BETA-0001", "batch_id": "batch-beta-0001", "content_revision": "rev-1"}
+      "client_alpha": {
+        "lead_number": "SAME-0001",
+        "workspace": "alpha",
+        "client_id": "client_alpha",
+        "object_key": "xiaohongshu|post|SRC-POST-0005",
+        "batch_id": "batch-alpha-0002",
+        "content_revision": "rev-1"
+      },
+      "client_beta": {
+        "lead_number": "SAME-0001",
+        "workspace": "beta",
+        "client_id": "client_beta",
+        "object_key": "xiaohongshu|post|SAMPLE-BETA-0001",
+        "batch_id": "batch-beta-0001",
+        "content_revision": "rev-1"
+      }
+    },
+    "ownership": {
+      "same_number_is_real": true,
+      "why_the_number_collides": "A lead number is only unique inside one workspace, so two clients can legitimately hold the same number. It is a fixture value, not allocator output.",
+      "resolvable_by": ["lead_number", "workspace"],
+      "number_alone_is_not_a_recipient": true,
+      "attributable_fields": ["workspace", "client_id", "object_key", "batch_id", "content_revision"]
     },
     "original_message": {
       "message_id": "MSG-ALPHA-0001",
       "channel": "sim_exec_group",
       "workspace": "alpha",
+      "client_id": "client_alpha",
       "target": "exec_group_alpha",
+      "lead_number": "SAME-0001",
       "object_key": "xiaohongshu|post|SRC-POST-0005",
       "batch_id": "batch-alpha-0002",
       "content_revision": "rev-1",
@@ -431,6 +473,7 @@
       "beta_changed_fields": [],
       "beta_unchanged_resources": ["database", "credentials", "schedules", "reports", "egress_log"],
       "cross_client_write_attempts": 0,
+      "reply_resolved_into_beta": false,
       "ambiguous_reply_guessed_from_selected_client": false,
       "resolution_keys": ["workspace", "original_message", "batch", "content_revision"],
       "ambiguity_policy": "A reply that cannot be tied to one workspace and message is returned for re-selection instead of being guessed from the latest batch or the currently selected client."

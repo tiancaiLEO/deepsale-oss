@@ -1,86 +1,76 @@
 # 1A 迁移对照表 · 附录 1B–1E 选中的 34 个来源
 
-**用途**　把已审施工文档里的取舍落成一张可核对的表：旧函数或断言 → 保留或修正的含义 → 负责包 → 新实现 → 新用例 → 实测结果。
+**用途**　从[施工清单](../PHASE1_TASKS.md#inventory)追溯到负责包、计划实现、验证用例和结果。
 
-**范围**　1A 只做基准。本文件不含任何生产代码，也不含任何实测结论。第 4–6 栏是施工计划，不是已完成事实。
+**范围**　1A 只核对取舍和预期。后续每包通过复验时，再写入实际实现、测试路径和结果。
 
 ## 证据等级
 
 | 标记 | 含义 |
 |---|---|
-| `[结构]` | 主控只读核实过该符号存在。仅此而已。 |
+| `[静态]` | 主控只读核对了旧源码。行号对应盘点时的版本，目标行为须由后续包验证。 |
+| `[结构]` | 该符号存在。仅此而已。 |
 | `[文档]` | 附录或 `EXECUTION_PLAN.md` §5.2 明确写了该行为。 |
 | `[待核实]` | 附录未载该符号的确切语义。本表不替它编造断言，留给负责包先核实再实现。 |
-
-**后三栏状态**　`新实现` 与 `新用例` 一律以 `计划：` 开头；`实测结果` 一律为 `待验`。改表时不得把计划写成结果。
 
 ## 对照表
 
 | 旧函数或断言 | 保留或修正含义 | 负责包 | 新实现 | 新用例 | 实测结果 |
 |---|---|---|---|---|---|
-| `config:sheet_for` | 修正：只读本工作区显式配置的表信息，去掉全局目录、凭据搜索和按进程名清理。[结构][待核实] | 1B | 计划：`core/deepsale/workspace.py` | 计划：`tests/test_workspace_isolation.py` | 待验 |
-| `credentials:get_credential` | 修正：仅从显式指定处取凭据，不回退搜索；保留脱敏规则。[结构][待核实] | 1B | 计划：`core/deepsale/workspace.py` | 计划：`tests/test_workspace_isolation.py` | 待验 |
-| `runtime:SingleInstance` | 保留：单实例与进程归属判断；身份按工作区而不是按端口。[结构][文档] | 1B | 计划：`core/deepsale/runtime.py` | 计划：`tests/test_workspace_isolation.py` | 待验 |
-| `run_lock:single_writer` | 保留：单写者锁，阻止两个进程同写一个工作区。[结构][文档] | 1B | 计划：`core/deepsale/runtime.py` | 计划：`tests/test_lead_codes.py` | 待验 |
-| `contracts:SourceLocator` | 保留：证据定位由平台、对象类型与稳定来源标识共同确定。[结构][文档] | 1B | 计划：`core/deepsale/models.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `providers.base:SourceItem` | 保留：只读驱动返回的原始项，不含判定结论。[结构][文档] | 1B | 计划：`core/deepsale/drivers/base.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `adapters.xiaohongshu:XiaohongshuAdapter` | 修正：输出通用对象与扩展字段，不在主键里写平台专属字段。[结构][文档] | 1B | 计划：`core/deepsale/adapters/xiaohongshu.py` | 计划：`tests/test_platform_agnostic.py` | 待验 |
-| `db:_stable_identity_keys` | 保留：区分评论与帖子。修正：内容哈希不得单独作为合并依据。[结构][文档] | 1B | 计划：`core/deepsale/store.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `m4_ingest:card_to_row` | 修正：入库前先规范对象类型，不再把一切都写成帖子。[结构][文档] | 1B | 计划：`core/deepsale/store.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `codes:issue` | 保留：工作区内事务发号；重跑沿用原编号。[结构][文档] | 1B | 计划：`core/deepsale/codes.py` | 计划：`tests/test_lead_codes.py` | 待验 |
-| `bsk_xhs_chain:prefilter_list_item` | 保留：廉价预筛只看任务规则，不调用判官。[结构][文档] | 1C | 计划：`core/deepsale/prefilter.py` | 计划：`tests/test_prefilter.py` | 待验 |
-| `recall_filter:filter_items` | 修正：召回过滤并入预筛职责，不另建一条并行流程。[结构][待核实] | 1C | 计划：`core/deepsale/prefilter.py` | 计划：`tests/test_prefilter.py` | 待验 |
-| `borderline:worth_promoting` | 待核实：附录只把该模块列入判定与重判，边界语义须在 1C 动手前核实。[结构][待核实] | 1C | 计划：`core/deepsale/judge.py` | 计划：`tests/test_judge_contract.py` | 待验 |
-| `admission:content_hash` | 修正：哈希只作辅助证据；不同来源的相同文案不得据此合并。[结构][文档] | 1C | 计划：`core/deepsale/admission.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `rejudge:queue` | 保留：技术失败进入重判队列，回写同一对象；已有人工结论受保护。[结构][文档] | 1C | 计划：`core/deepsale/rejudge.py` | 计划：`tests/test_rejudge.py` | 待验 |
-| `claims:enforce_voice_in_source` | 保留：引用必须能回指原文，删掉原文即不合格。[结构][文档] | 1C | 计划：`core/deepsale/claims.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `evidence_packet:build_evidence_packet` | 保留：证据包校验，缺失信息标未知。[结构][文档] | 1C | 计划：`core/deepsale/evidence.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `timeval:compute` | 保留：时效计算。[结构][待核实] 单位与边界条件待核实。 | 1C | 计划：`core/deepsale/timeval.py` | 计划：`tests/test_judge_contract.py` | 待验 |
-| `discovery:extract_task_spec` | 保留：任务条件固定进批次快照，供预筛与判定共用。[结构][文档] | 1C | 计划：`core/deepsale/tasks.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `packs.base:IndustryPack` | 保留：行业包与版本。[结构][文档] | 1C | 计划：`core/deepsale/packs/base.py` | 计划：`tests/test_pack_selection.py` | 待验 |
-| `packs.rule_registry:active_rules` | 修正：按工作区与任务加载，去掉进程全局的当前行业。[结构][文档] | 1C | 计划：`core/deepsale/packs/registry.py` | 计划：`tests/test_pack_selection.py` | 待验 |
-| `egress_gate:check` | 保留：外发前校验，默认关闭。[结构][文档] | 1C | 计划：`core/deepsale/gates.py` | 计划：`tests/test_risk_and_egress.py` | 待验 |
-| `risk_guard:can_start_round` | 保留：停批判断放在实际调用前。[结构][文档] | 1C | 计划：`core/deepsale/gates.py` | 计划：`tests/test_risk_and_egress.py` | 待验 |
-| `run_guard:on_failure` | 保留：失败冷却。[结构][文档] | 1C | 计划：`core/deepsale/gates.py` | 计划：`tests/test_risk_and_egress.py` | 待验 |
-| `note_ledger:should_skip` | 保留：已读跳过，复用前复核时效。[结构][文档] | 1C | 计划：`core/deepsale/ledger.py` | 计划：`tests/test_risk_and_egress.py` | 待验 |
-| `review_apply:_queue_action` | 修正：保存“仅审核”意图；重放不得沿用允许发卡的默认值。[结构][文档] | 1D | 计划：`core/deepsale/review.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `push_confirm:claim` | 保留：每个目标同一任务只被一个发送者领取。[结构][文档] | 1D | 计划：`core/deepsale/delivery.py` | 计划：`tests/test_delivery.py` | 待验 |
-| `execution:start` | 待核实：执行入口与本实例归属的关系须在 1D 动手前核实。[结构][待核实] | 1D | 计划：`core/deepsale/delivery.py` | 计划：`tests/test_delivery.py` | 待验 |
-| `tencent_outbox:enqueue` | 保留：写表出口入队；补表只补表，不触发发卡。[结构][文档] | 1D | 计划：`core/deepsale/sinks/table.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `stage_b_feedback:parse_feedback` | 修正：A 已联系、B 未联系、C 不感兴趣、D 已成单；撤销授权是独立动作，不是 B。[结构][文档] | 1D | 计划：`core/deepsale/feedback.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `export:_safe_cell` | 保留：CSV 单元格清洗；只导出已通过项。[结构][文档] | 1D | 计划：`core/deepsale/export.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `cli:cmd_review` | 保留：CLI 人审走同一业务入口，不另写一套判断。[结构][文档] | 1D | 计划：`core/deepsale/cli.py` | 计划：`tests/test_cli_review.py` | 待验 |
-| `serve:do_POST` | 修正：只沿用起批、查询、审核语义；去掉固定端口与外部服务探测。[结构][文档] | 1E | 计划：`core/deepsale/service.py` | 计划：`tests/test_host_isolation.py` | 待验 |
-| `api_v1:funnel` | 修正：漏斗按 A 已联系、D 已成单统计，不再用 A 计成单。[结构][文档] | 1E | 计划：`core/deepsale/stats.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
+| `config:sheet_for` | 旧版查行业表映射，空包回落固定行业，未知包或未绑定表会报错。改为按工作区和任务显式选表，缺配置只阻止写表，本地仍可运行。[静态] 33–41 | 1B | 计划：`core/deepsale/workspace.py` | 计划：`tests/test_workspace_isolation.py` | 待验 |
+| `credentials:get_credential` | 旧版先读环境再查默认文件，找不到就返回空值。改为只读本工作区指定的凭据，缺失时禁用相应出口。[静态] 57–70 | 1B | 计划：`core/deepsale/workspace.py` | 计划：`tests/test_workspace_isolation.py` | 待验 |
+| `runtime:SingleInstance` | 保留实例锁及进程归属核验，按工作区区分实例。端口相同不能证明进程归属。[文档] | 1B | 计划：`core/deepsale/runtime.py` | 计划：`tests/test_workspace_isolation.py` | 待验 |
+| `run_lock:single_writer` | 保留：单写者锁，阻止两个进程同写一个工作区。[文档] | 1B | 计划：`core/deepsale/runtime.py` | 计划：`tests/test_lead_codes.py` | 待验 |
+| `contracts:SourceLocator` | 保留：证据定位由平台、对象类型与稳定来源标识共同确定。[文档] | 1B | 计划：`core/deepsale/models.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
+| `providers.base:SourceItem` | 保留：只读驱动返回的原始项，不含判定结论。[文档] | 1B | 计划：`core/deepsale/drivers/base.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
+| `adapters.xiaohongshu:XiaohongshuAdapter` | 修正：输出通用对象与扩展字段，不在主键里写平台专属字段。[文档] | 1B | 计划：`core/deepsale/adapters/xiaohongshu.py` | 计划：`tests/test_platform_agnostic.py` | 待验 |
+| `db:_stable_identity_keys` | 旧版评论用自身标识或来源定位，帖子还可按规范链接匹配。新主键按平台、对象类型及稳定来源标识区分，评论不能按父帖合并。[静态] 395–427 | 1B | 计划：`core/deepsale/store.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
+| `m4_ingest:card_to_row` | 修正固定写入帖子类型的行为。沿用同模块 `_upsert_one` 对已有人审结论的保护，重跑保留原编号和批次关联。[静态] 122、218–241 | 1B | 计划：`core/deepsale/store.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
+| `codes:issue` | 保留：工作区内事务发号；重跑沿用原编号。[文档] | 1B | 计划：`core/deepsale/codes.py` | 计划：`tests/test_lead_codes.py` | 待验 |
+| `bsk_xhs_chain:prefilter_list_item` | 保留：廉价预筛只看任务规则，不调用判官。[文档] | 1C | 计划：`core/deepsale/prefilter.py` | 计划：`tests/test_prefilter.py` | 待验 |
+| `recall_filter:filter_items` | 旧版按标题排噪，返回保留项和过滤数。并入任务所选行业包的预筛，保留过滤计数。[静态] 66–74 | 1C | 计划：`core/deepsale/prefilter.py` | 计划：`tests/test_prefilter.py` | 待验 |
+| `borderline:worth_promoting` | 仅因软性理由被拒且有买方求助时允许复核。明确反证、招聘或卖方信号均阻止提升。复核仍须过证据检查和人审。[静态] 65–85 | 1C | 计划：`core/deepsale/judge.py` | 计划：`tests/test_judge_contract.py` | 待验 |
+| `admission:content_hash` | 旧版对标题和正文生成摘要。新缓存还要区分工作区、任务条件、规则和判官版本，使用前复核时效。摘要不决定对象身份。[静态] 42–43 [文档] | 1C | 计划：`core/deepsale/admission.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
+| `rejudge:queue` | 旧版从拒绝中挑技术失败，`_apply` 按帖子更新。改为单列技术失败，按工作区、对象及版本回写，写前再查人审决定与交付记录。[静态] 78–93、156–195 | 1C | 计划：`core/deepsale/rejudge.py` | 计划：`tests/test_rejudge.py` | 待验 |
+| `claims:enforce_voice_in_source` | 保留：引用必须能回指原文，删掉原文即不合格。[文档] | 1C | 计划：`core/deepsale/claims.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
+| `evidence_packet:build_evidence_packet` | 保留：证据包校验，缺失信息标未知。[文档] | 1C | 计划：`core/deepsale/evidence.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
+| `timeval:compute` | 按任务指定的当地时区和发布日期解释相对时间，日期无法确定时标未知。超过需求截止判过期，超过最晚销售行动时间但尚未过期时标紧急。时间规则随行业包加载。[静态] 336–447 | 1C | 计划：`core/deepsale/timeval.py` | 计划：`tests/test_judge_contract.py` | 待验 |
+| `discovery:extract_task_spec` | 保留：任务条件固定进批次快照，供预筛与判定共用。[文档] | 1C | 计划：`core/deepsale/tasks.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
+| `packs.base:IndustryPack` | 保留：行业包与版本。[文档] | 1C | 计划：`core/deepsale/packs/base.py` | 计划：`tests/test_pack_selection.py` | 待验 |
+| `packs.rule_registry:active_rules` | 修正：按工作区与任务加载，去掉进程全局的当前行业。[文档] | 1C | 计划：`core/deepsale/packs/registry.py` | 计划：`tests/test_pack_selection.py` | 待验 |
+| `egress_gate:check` | 保留：外发前校验，默认关闭。[文档] | 1C | 计划：`core/deepsale/gates.py` | 计划：`tests/test_risk_and_egress.py` | 待验 |
+| `risk_guard:can_start_round` | 保留：停批判断放在实际调用前。[文档] | 1C | 计划：`core/deepsale/gates.py` | 计划：`tests/test_risk_and_egress.py` | 待验 |
+| `run_guard:on_failure` | 环境异常另行处理。同一错误连续出现时暂停并上报，连续失败达到重试上限时停止。[静态] 103–140 | 1C | 计划：`core/deepsale/gates.py` | 计划：`tests/test_risk_and_egress.py` | 待验 |
+| `note_ledger:should_skip` | 已读记录在有效期内跳过，失败记录在冷却期内跳过，失效来源停止重开。按工作区保存，独立于判定缓存。[静态] 113–131 | 1C | 计划：`core/deepsale/ledger.py` | 计划：`tests/test_risk_and_egress.py` | 待验 |
+| `review_apply:_queue_action` | 修正：保存“仅审核”意图；重放不得沿用允许发卡的默认值。[文档] | 1D | 计划：`core/deepsale/review.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
+| `push_confirm:claim` | 保留：每个目标同一任务只被一个发送者领取。[文档] | 1D | 计划：`core/deepsale/delivery.py` | 计划：`tests/test_delivery.py` | 待验 |
+| `execution:start` | 旧版优先读表，缺记录时查本地，会按编号猜行业并使用默认接收人。保留未批和已交付拦截，改由本地记录及针对目标、版本的明确授权决定交付。[静态] 288–436 | 1D | 计划：`core/deepsale/delivery.py` | 计划：`tests/test_delivery.py` | 待验 |
+| `tencent_outbox:enqueue` | 保留：写表出口入队；补表只补表，不触发发卡。[文档] | 1D | 计划：`core/deepsale/sinks/table.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
+| `stage_b_feedback:parse_feedback` | 沿用 A 已联系、B 未联系、C 不感兴趣、D 已成单。撤销授权单独处理，保留已交付事实。[静态] 10–26 [文档] | 1D | 计划：`core/deepsale/feedback.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
+| `export:_safe_cell` | 保留：CSV 单元格清洗；只导出已通过项。[文档] | 1D | 计划：`core/deepsale/export.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
+| `cli:cmd_review` | 保留：CLI 人审走同一业务入口，不另写一套判断。[文档] | 1D | 计划：`core/deepsale/cli.py` | 计划：`tests/test_cli_review.py` | 待验 |
+| `serve:do_POST` | 修正：只沿用起批、查询、审核语义；去掉固定端口与外部服务探测。[文档] | 1E | 计划：`core/deepsale/service.py` | 计划：`tests/test_host_isolation.py` | 待验 |
+| `api_v1:funnel` | 修正：漏斗按 A 已联系、D 已成单统计，不再用 A 计成单。[文档] | 1E | 计划：`core/deepsale/stats.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
 
 ## 刻意修正的旧行为
 
 | 旧行为 | 新口径 | 依据 |
 |---|---|---|
 | `m4_ingest.card_to_row` 把对象类型固定写成帖子 | 入库前按来源规范对象类型 | 附录 1B；`EXECUTION_PLAN.md` §5.2 |
-| 旧漏斗用 A 计成单 | A 只表示已联系，成单看 D | 附录 1D；1A 验收行 |
+| 旧漏斗用 A 计成单 | A 只表示已联系，成单看 D | `api_v1.funnel` 和 `stage_b_feedback` |
 | `review_apply._queue_action` 不保存仅审核意图 | 每个出口单独授权，重放不改授权范围 | 附录 1D；§5.2 审核与交付 |
 | `rule_registry` 假定一进程一个行业 | 按工作区与任务加载包与版本 | 附录 1C；§5.2 行业由任务选择 |
-| 内容哈希可直接当作合并依据 | 哈希不作唯一合并键，按平台、对象类型、稳定来源标识去重 | §5.2；附录 1C |
+| 旧判定使用标题与正文摘要 | 判定缓存加入工作区和规则等条件，对象去重另用稳定标识 | `admission.content_hash`、`db._stable_identity_keys` 和 §5.2 |
+| 超时被记作拒绝再重判 | 超时单列待重判，只从质量拒绝率剔除 | 附录 1C |
+| 空行业包回落固定行业，未绑定表时报错 | 任务明确选包，无表仍可在本地运行 | `config.sheet_for` 和 §5.2 |
 
 ## 推迟与不迁
 
-数量与分流直接引用附录，不在此重复取舍依据。
+数量与分流直接引用附录，本表只做指引，不重复取舍依据。34 行与附录 1B–1E 的模块归属由测试逐条比对，不在此手抄计数。
 
-| 去向 | 数量 | 引用 |
-|---|---|---|
-| 本期 1B–1E | 34 | 本表，见上方 34 行 |
-| 推迟 P2 | 18 | 附录“P2 · 真实采集与行业校准”“P2 · 真实排期与词表迭代” |
-| 推迟 P3 | 10 | 附录“P3 · 正式交付、诊断与话术” |
-| 不迁 | 43 | 附录“不迁 · 平行流程与旧协议”“不迁 · 额外来源与专属依赖”“不迁 · 旁路与额外能力” |
-
-<!-- inventory-check: 34 + 18 + 10 + 43 = 105 -->
-
-## 本包自查
-
-- 只动 `.gitignore` 与 `tests/`。未写生产代码，未改主控文档。
-- 34 行覆盖 1B–1E。`[待核实]` 只出现在附录未载具体语义处，未补写断言，数量见下方核对行。
-- 样例输入与人工预期分目录存放：`tests/fixtures/` 与 `tests/expected/`。
-- 隐私检查覆盖跟踪文件与候选新文件，路径与内容同查。
-
-<!-- evidence-gaps: 6 rows marked 待核实 -->
+| 去向 | 引用 |
+|---|---|
+| 本期 1B–1E | 本表上方 34 行 |
+| 推迟 P2 | 附录“P2 · 真实采集与行业校准”“P2 · 真实排期与词表迭代” |
+| 推迟 P3 | 附录“P3 · 正式交付、诊断与话术” |
+| 不迁 | 附录“不迁 · 平行流程与旧协议”“不迁 · 额外来源与专属依赖”“不迁 · 旁路与额外能力” |

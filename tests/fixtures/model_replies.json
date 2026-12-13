@@ -1,5 +1,5 @@
 {
-  "schema": "deepsale.sample.model-replies/2",
+  "schema": "deepsale.sample.model-replies/3",
   "sample_id": "exec5.2-xhs-design",
   "clock_id": "clock-sample-v1",
   "synthetic": true,
@@ -26,6 +26,17 @@
     ],
     "note": "The business state is decided by the pipeline from this material, never copied from it. A claim may only restate text the judge could read; a feed field such as structured_city is not text evidence."
   },
+  "call_semantics": {
+    "note": "This file records only material that was actually produced. It carries no cache counts and no reuse expectations: whether a repeat observation reuses a stored verdict or is rejected by prefilter before any judge call is a pipeline outcome, and it lives in tests/expected/expectations.json.",
+    "a_reply_here_means": "one judge call produced this material",
+    "an_object_absent_here_means": "no material was produced for it; a prefilter may decide it, or its transport failed and is recorded below"
+  },
+  "not_applicable": [
+    {
+      "object_key": "xiaohongshu|post|SRC-POST-0003",
+      "reason": "The task excludes seller self-promotion, so the prefilter may reject this object before any judge call. Requiring a call or a cache hit here would fabricate an outcome."
+    }
+  ],
   "replies": [
     {
       "reply_id": "rep-post",
@@ -74,24 +85,11 @@
       }
     },
     {
-      "reply_id": "rep-advertisement",
-      "batch_id": "batch-alpha-0001",
-      "target_object_key": "xiaohongshu|post|SRC-POST-0003",
-      "captured_at": "2026-12-13T08:57:40+08:00",
-      "transport": {"outcome": "ok", "attempts": 1, "elapsed_ms": 520, "error_code": null},
-      "material": {
-        "claims": [
-          {"claim_id": "c-ad-1", "kind": "seller_self_promotion", "value": true, "quote": "taking new orders", "evidence_basis": "text"},
-          {"claim_id": "c-ad-2", "kind": "commercial_offer", "value": true, "quote": "message us for a quote", "evidence_basis": "text"}
-        ],
-        "unknowns": ["region"]
-      }
-    },
-    {
       "reply_id": "rep-job",
       "batch_id": "batch-alpha-0001",
       "target_object_key": "generic_jobs|job|SRC-JOB-0001",
-      "captured_at": "2026-12-13T08:57:50+08:00",
+      "captured_at": "2026-12-13T08:57:40+08:00",
+      "optional": true,
       "transport": {"outcome": "ok", "attempts": 1, "elapsed_ms": 700, "error_code": null},
       "material": {
         "claims": [
@@ -107,7 +105,7 @@
       "reply_id": "rep-judge-timeout",
       "batch_id": "batch-alpha-0001",
       "target_object_key": "xiaohongshu|post|SRC-POST-0004",
-      "captured_at": "2026-12-13T08:58:40+08:00",
+      "captured_at": "2026-12-13T08:57:55+08:00",
       "transport": {"outcome": "timeout", "attempts": 3, "elapsed_ms": 30000, "error_code": "JUDGE_TIMEOUT"},
       "material": null,
       "failure_accounting": {
@@ -132,20 +130,5 @@
         "unknowns": ["budget_range", "delivery_deadline"]
       }
     }
-  ],
-  "reuse": {
-    "scope_keys": ["workspace", "task", "pack_version", "judge_version", "content_hash", "effective_conditions"],
-    "batch_alpha_0002": {
-      "reused_object_keys": [
-        "xiaohongshu|post|SRC-POST-0001",
-        "xiaohongshu|comment|SRC-CMT-0002",
-        "xiaohongshu|post|SRC-POST-0003"
-      ],
-      "fresh_object_keys": ["xiaohongshu|post|SRC-POST-0005"],
-      "judge_calls_made": 1,
-      "cache_hits": 3,
-      "extra_calls_for_cached_objects": 0,
-      "note": "A repeat observation reuses the stored verdict for the same effective input. Only the new object costs a call."
-    }
-  }
+  ]
 }
