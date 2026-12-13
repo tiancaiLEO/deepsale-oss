@@ -1,0 +1,288 @@
+{
+  "schema": "deepsale.sample.inbox/2",
+  "sample_id": "exec5.2-xhs-design",
+  "derivation": "EXECUTION_PLAN.md#sample row 1 (7 observations -> 6 source objects) plus a second run of the same task",
+  "synthetic": true,
+  "contains_real_data": false,
+  "network_used": false,
+  "notes": [
+    "Every identifier, handle, city, price and quote below is invented for this sample.",
+    "URLs use the reserved .invalid TLD so no host can resolve.",
+    "This file holds raw input only. Expected outcomes live in tests/expected/expectations.json.",
+    "context_sources are read for linking only and are never ingested as candidate objects.",
+    "structured_city is a feed field. Whether the source text itself states a location is a separate fact, recorded by structured_city_visible_in_text."
+  ],
+  "clock": {
+    "clock_id": "clock-sample-v1",
+    "frozen_now": "2026-12-13T09:00:00+08:00",
+    "note": "All collection timestamps are earlier than frozen_now; no wall clock is read at test time."
+  },
+  "task": {
+    "task_id": "task-alpha-design",
+    "workspace_id": "alpha",
+    "client_id": "client_alpha",
+    "goal": "Find owners of their own brand who are currently outsourcing packaging design.",
+    "platforms": ["xiaohongshu", "generic_jobs"],
+    "pack": {"name": "design", "version": "0.1.0"},
+    "city": "SAMPLE-CITY-A",
+    "time_window_days": 30,
+    "exclude_signals": ["seller_self_promotion", "full_time_onsite_employment"],
+    "review_required": true,
+    "lexicon": {
+      "direct_demand": ["packaging design", "design team"],
+      "indirect_intent": ["brand", "store"],
+      "exclude": ["hiring", "full-time", "taking new orders"],
+      "city_terms": ["SAMPLE-CITY-A"],
+      "note": "Lower-case substring tokens used by the sample to prove pack rules drive screening. Not a production lexicon."
+    }
+  },
+  "drivers": [
+    {"driver_id": "sim-xhs-a", "platform": "xiaohongshu", "read_only": true, "synthetic": true},
+    {"driver_id": "sim-xhs-b", "platform": "xiaohongshu", "read_only": true, "synthetic": true},
+    {"driver_id": "sim-jobs-a", "platform": "generic_jobs", "read_only": true, "synthetic": true}
+  ],
+  "context_sources": [
+    {
+      "platform": "xiaohongshu",
+      "object_type": "post",
+      "stable_source_id": "SRC-POST-0002",
+      "canonical_url": "https://example.invalid/xhs/post/SRC-POST-0002",
+      "author_handle": "sample_author_context",
+      "text": "Sample parent post: we want to change our shop packaging, any suggestions?",
+      "role": "parent_context_only"
+    }
+  ],
+  "batches": [
+    {
+      "batch_id": "batch-alpha-0001",
+      "run_at": "2026-12-13T08:50:00+08:00",
+      "trigger": "manual_run",
+      "task_snapshot": {"pack": "design@0.1.0", "city": "SAMPLE-CITY-A", "time_window_days": 30},
+      "observations": [
+        {
+          "observation_id": "obs-post-driver-a",
+          "driver_id": "sim-xhs-a",
+          "collected_at": "2026-12-13T08:51:00+08:00",
+          "fetch": {
+            "platform": "xiaohongshu",
+            "object_type": "post",
+            "stable_source_id": "SRC-POST-0001",
+            "parent_stable_source_id": null,
+            "canonical_url": "https://example.invalid/xhs/post/SRC-POST-0001",
+            "author_handle": "sample_brand_owner_a",
+            "author_display": "SAMPLE BRAND OWNER A",
+            "published_at": "2026-12-10T10:15:00+08:00",
+            "structured_city": "SAMPLE-CITY-A",
+            "structured_city_visible_in_text": true,
+            "text": "Our new cold-brew tea brand launches next month and the packaging design is still up in the air. Looking for a design team that has done beverage packaging. Ideally we can talk in person once. Located in SAMPLE-CITY-A.",
+            "extended": {}
+          }
+        },
+        {
+          "observation_id": "obs-post-driver-b",
+          "driver_id": "sim-xhs-b",
+          "collected_at": "2026-12-13T08:52:30+08:00",
+          "fetch": {
+            "platform": "xiaohongshu",
+            "object_type": "post",
+            "stable_source_id": "SRC-POST-0001",
+            "parent_stable_source_id": null,
+            "canonical_url": "https://example.invalid/xhs/post/SRC-POST-0001",
+            "author_handle": "sample_brand_owner_a",
+            "author_display": "SAMPLE BRAND OWNER A",
+            "published_at": "2026-12-10T10:15:00+08:00",
+            "structured_city": "SAMPLE-CITY-A",
+            "structured_city_visible_in_text": true,
+            "text": "Our new cold-brew tea brand launches next month and the packaging design is still up in the air. Looking for a design team that has done beverage packaging. Ideally we can talk in person once. Located in SAMPLE-CITY-A.",
+            "extended": {}
+          }
+        },
+        {
+          "observation_id": "obs-comment-a",
+          "driver_id": "sim-xhs-a",
+          "collected_at": "2026-12-13T08:53:00+08:00",
+          "fetch": {
+            "platform": "xiaohongshu",
+            "object_type": "comment",
+            "stable_source_id": "SRC-CMT-0001",
+            "parent_stable_source_id": "SRC-POST-0002",
+            "canonical_url": "https://example.invalid/xhs/comment/SRC-CMT-0001",
+            "author_handle": "sample_buyer_cmt_a",
+            "author_display": "SAMPLE BUYER COMMENT A",
+            "published_at": "2026-12-11T14:20:00+08:00",
+            "structured_city": "SAMPLE-CITY-A",
+            "structured_city_visible_in_text": false,
+            "text": "Same question here. We are also looking for packaging design, for pet snacks, and would like a reliable team recommendation.",
+            "extended": {}
+          }
+        },
+        {
+          "observation_id": "obs-comment-b",
+          "driver_id": "sim-xhs-a",
+          "collected_at": "2026-12-13T08:53:10+08:00",
+          "fetch": {
+            "platform": "xiaohongshu",
+            "object_type": "comment",
+            "stable_source_id": "SRC-CMT-0002",
+            "parent_stable_source_id": "SRC-POST-0002",
+            "canonical_url": "https://example.invalid/xhs/comment/SRC-CMT-0002",
+            "author_handle": "sample_buyer_cmt_b",
+            "author_display": "SAMPLE BUYER COMMENT B",
+            "published_at": "2026-12-11T16:05:00+08:00",
+            "structured_city": "SAMPLE-CITY-A",
+            "structured_city_visible_in_text": false,
+            "text": "Bookmarking this. We roast coffee beans and are also outsourcing packaging design right now, so we would take a price reference.",
+            "extended": {}
+          }
+        },
+        {
+          "observation_id": "obs-advertisement",
+          "driver_id": "sim-xhs-a",
+          "collected_at": "2026-12-13T08:54:00+08:00",
+          "fetch": {
+            "platform": "xiaohongshu",
+            "object_type": "post",
+            "stable_source_id": "SRC-POST-0003",
+            "parent_stable_source_id": null,
+            "canonical_url": "https://example.invalid/xhs/post/SRC-POST-0003",
+            "author_handle": "sample_design_studio",
+            "author_display": "SAMPLE DESIGN STUDIO",
+            "published_at": "2026-12-12T09:30:00+08:00",
+            "structured_city": "SAMPLE-CITY-A",
+            "structured_city_visible_in_text": false,
+            "text": "Professional packaging design studio taking new orders. Ten years of experience, friendly pricing, message us for a quote.",
+            "extended": {}
+          }
+        },
+        {
+          "observation_id": "obs-job",
+          "driver_id": "sim-jobs-a",
+          "collected_at": "2026-12-13T08:55:00+08:00",
+          "fetch": {
+            "platform": "generic_jobs",
+            "object_type": "job",
+            "stable_source_id": "SRC-JOB-0001",
+            "parent_stable_source_id": null,
+            "canonical_url": "https://example.invalid/jobs/SRC-JOB-0001",
+            "author_handle": "sample_employer",
+            "author_display": "SAMPLE EMPLOYER",
+            "published_at": "2026-12-09T11:00:00+08:00",
+            "structured_city": "SAMPLE-CITY-A",
+            "structured_city_visible_in_text": true,
+            "text": "Hiring a packaging designer. Full-time office role, on-site attendance every day, monthly salary 20-30K, workplace SAMPLE-CITY-A.",
+            "extended": {
+              "employment_type": "full_time_onsite",
+              "city": "SAMPLE-CITY-A",
+              "salary": "20-30K"
+            }
+          }
+        },
+        {
+          "observation_id": "obs-judge-timeout",
+          "driver_id": "sim-xhs-a",
+          "collected_at": "2026-12-13T08:56:00+08:00",
+          "fetch": {
+            "platform": "xiaohongshu",
+            "object_type": "post",
+            "stable_source_id": "SRC-POST-0004",
+            "parent_stable_source_id": null,
+            "canonical_url": "https://example.invalid/xhs/post/SRC-POST-0004",
+            "author_handle": "sample_bakery_owner",
+            "author_display": "SAMPLE BAKERY OWNER",
+            "published_at": "2026-12-12T15:40:00+08:00",
+            "structured_city": "SAMPLE-CITY-A",
+            "structured_city_visible_in_text": false,
+            "text": "We want a packaging design set for our bakery and have no idea who to ask, so asking here first.",
+            "extended": {}
+          }
+        }
+      ]
+    },
+    {
+      "batch_id": "batch-alpha-0002",
+      "run_at": "2026-12-13T08:58:00+08:00",
+      "trigger": "manual_rerun",
+      "same_task": "task-alpha-design",
+      "task_snapshot": {"pack": "design@0.1.0", "city": "SAMPLE-CITY-A", "time_window_days": 30},
+      "note": "Second run of the same task. It re-discovers three known objects and adds one new one.",
+      "observations": [
+        {
+          "observation_id": "obs2-post-repeat",
+          "driver_id": "sim-xhs-b",
+          "collected_at": "2026-12-13T08:58:10+08:00",
+          "fetch": {
+            "platform": "xiaohongshu",
+            "object_type": "post",
+            "stable_source_id": "SRC-POST-0001",
+            "parent_stable_source_id": null,
+            "canonical_url": "https://example.invalid/xhs/post/SRC-POST-0001",
+            "author_handle": "sample_brand_owner_a",
+            "author_display": "SAMPLE BRAND OWNER A",
+            "published_at": "2026-12-10T10:15:00+08:00",
+            "structured_city": "SAMPLE-CITY-A",
+            "structured_city_visible_in_text": true,
+            "text": "Our new cold-brew tea brand launches next month and the packaging design is still up in the air. Looking for a design team that has done beverage packaging. Ideally we can talk in person once. Located in SAMPLE-CITY-A.",
+            "extended": {}
+          }
+        },
+        {
+          "observation_id": "obs2-comment-b-repeat",
+          "driver_id": "sim-xhs-a",
+          "collected_at": "2026-12-13T08:58:20+08:00",
+          "fetch": {
+            "platform": "xiaohongshu",
+            "object_type": "comment",
+            "stable_source_id": "SRC-CMT-0002",
+            "parent_stable_source_id": "SRC-POST-0002",
+            "canonical_url": "https://example.invalid/xhs/comment/SRC-CMT-0002",
+            "author_handle": "sample_buyer_cmt_b",
+            "author_display": "SAMPLE BUYER COMMENT B",
+            "published_at": "2026-12-11T16:05:00+08:00",
+            "structured_city": "SAMPLE-CITY-A",
+            "structured_city_visible_in_text": false,
+            "text": "Bookmarking this. We roast coffee beans and are also outsourcing packaging design right now, so we would take a price reference.",
+            "extended": {}
+          }
+        },
+        {
+          "observation_id": "obs2-ad-repeat",
+          "driver_id": "sim-xhs-a",
+          "collected_at": "2026-12-13T08:58:30+08:00",
+          "fetch": {
+            "platform": "xiaohongshu",
+            "object_type": "post",
+            "stable_source_id": "SRC-POST-0003",
+            "parent_stable_source_id": null,
+            "canonical_url": "https://example.invalid/xhs/post/SRC-POST-0003",
+            "author_handle": "sample_design_studio",
+            "author_display": "SAMPLE DESIGN STUDIO",
+            "published_at": "2026-12-12T09:30:00+08:00",
+            "structured_city": "SAMPLE-CITY-A",
+            "structured_city_visible_in_text": false,
+            "text": "Professional packaging design studio taking new orders. Ten years of experience, friendly pricing, message us for a quote.",
+            "extended": {}
+          }
+        },
+        {
+          "observation_id": "obs2-new-post",
+          "driver_id": "sim-xhs-a",
+          "collected_at": "2026-12-13T08:58:40+08:00",
+          "fetch": {
+            "platform": "xiaohongshu",
+            "object_type": "post",
+            "stable_source_id": "SRC-POST-0005",
+            "parent_stable_source_id": null,
+            "canonical_url": "https://example.invalid/xhs/post/SRC-POST-0005",
+            "author_handle": "sample_retail_owner",
+            "author_display": "SAMPLE RETAIL OWNER",
+            "published_at": "2026-12-13T07:20:00+08:00",
+            "structured_city": "SAMPLE-CITY-A",
+            "structured_city_visible_in_text": true,
+            "text": "Opening a second store in SAMPLE-CITY-A next quarter and we need a full packaging design system. We have no in-house designer, so we want to hand it to an outside team.",
+            "extended": {}
+          }
+        }
+      ]
+    }
+  ]
+}

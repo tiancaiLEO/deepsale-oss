@@ -8,6 +8,10 @@ secrets.env
 *.pem
 *credentials*
 *secret*
+# Exception: the ignore rules above target credential files, not the public
+# privacy gate. This re-includes that one path only; every other *secret* or
+# *credentials* match stays ignored.
+!tests/test_no_secrets.py
 config.local.yaml
 global.yaml
 workspace.yaml

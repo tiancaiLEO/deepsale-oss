@@ -1,0 +1,151 @@
+{
+  "schema": "deepsale.sample.model-replies/2",
+  "sample_id": "exec5.2-xhs-design",
+  "clock_id": "clock-sample-v1",
+  "synthetic": true,
+  "judge": {
+    "name": "simulated-judge",
+    "version": "sim-1",
+    "deterministic": true,
+    "note": "Offline replay of a judge. It returns observations about the source text only; it never returns an ingest status."
+  },
+  "contract": {
+    "material_only": true,
+    "claims_must_cite_text": true,
+    "forbidden_material_keys": [
+      "status",
+      "verdict",
+      "disposition",
+      "decision",
+      "approved",
+      "rejected",
+      "pending_review",
+      "needs_rejudge",
+      "final_state",
+      "ingest_status"
+    ],
+    "note": "The business state is decided by the pipeline from this material, never copied from it. A claim may only restate text the judge could read; a feed field such as structured_city is not text evidence."
+  },
+  "replies": [
+    {
+      "reply_id": "rep-post",
+      "batch_id": "batch-alpha-0001",
+      "target_object_key": "xiaohongshu|post|SRC-POST-0001",
+      "captured_at": "2026-12-13T08:57:10+08:00",
+      "transport": {"outcome": "ok", "attempts": 1, "elapsed_ms": 840, "error_code": null},
+      "material": {
+        "claims": [
+          {"claim_id": "c-post-1", "kind": "buyer_identity", "value": "self_brand_owner", "quote": "Our new cold-brew tea brand", "evidence_basis": "text"},
+          {"claim_id": "c-post-2", "kind": "need_evidence", "value": "packaging_design_outsource", "quote": "packaging design is still up in the air", "evidence_basis": "text"},
+          {"claim_id": "c-post-3", "kind": "task_match", "value": "design_packaging", "quote": "design team that has done beverage packaging", "evidence_basis": "text"},
+          {"claim_id": "c-post-4", "kind": "region", "value": "SAMPLE-CITY-A", "quote": "Located in SAMPLE-CITY-A", "evidence_basis": "text"}
+        ],
+        "unknowns": ["budget_range", "delivery_deadline"]
+      }
+    },
+    {
+      "reply_id": "rep-comment-a",
+      "batch_id": "batch-alpha-0001",
+      "target_object_key": "xiaohongshu|comment|SRC-CMT-0001",
+      "captured_at": "2026-12-13T08:57:20+08:00",
+      "transport": {"outcome": "ok", "attempts": 1, "elapsed_ms": 610, "error_code": null},
+      "material": {
+        "claims": [
+          {"claim_id": "c-cmt-a-1", "kind": "buyer_identity", "value": "third_party_buyer", "quote": "We are also looking for packaging design", "evidence_basis": "text"},
+          {"claim_id": "c-cmt-a-2", "kind": "need_evidence", "value": "supplier_search", "quote": "reliable team recommendation", "evidence_basis": "text"},
+          {"claim_id": "c-cmt-a-3", "kind": "task_match", "value": "design_packaging", "quote": "for pet snacks", "evidence_basis": "text"}
+        ],
+        "unknowns": ["budget_range", "delivery_deadline", "region"]
+      }
+    },
+    {
+      "reply_id": "rep-comment-b",
+      "batch_id": "batch-alpha-0001",
+      "target_object_key": "xiaohongshu|comment|SRC-CMT-0002",
+      "captured_at": "2026-12-13T08:57:30+08:00",
+      "transport": {"outcome": "ok", "attempts": 1, "elapsed_ms": 655, "error_code": null},
+      "material": {
+        "claims": [
+          {"claim_id": "c-cmt-b-1", "kind": "need_evidence", "value": "packaging_design_outsource", "quote": "outsourcing packaging design right now", "evidence_basis": "text"},
+          {"claim_id": "c-cmt-b-2", "kind": "buyer_identity", "value": "third_party_buyer", "quote": "We roast coffee beans", "evidence_basis": "text"},
+          {"claim_id": "c-cmt-b-3", "kind": "intent", "value": "price_reference_requested", "quote": "take a price reference", "evidence_basis": "text"}
+        ],
+        "unknowns": ["region"]
+      }
+    },
+    {
+      "reply_id": "rep-advertisement",
+      "batch_id": "batch-alpha-0001",
+      "target_object_key": "xiaohongshu|post|SRC-POST-0003",
+      "captured_at": "2026-12-13T08:57:40+08:00",
+      "transport": {"outcome": "ok", "attempts": 1, "elapsed_ms": 520, "error_code": null},
+      "material": {
+        "claims": [
+          {"claim_id": "c-ad-1", "kind": "seller_self_promotion", "value": true, "quote": "taking new orders", "evidence_basis": "text"},
+          {"claim_id": "c-ad-2", "kind": "commercial_offer", "value": true, "quote": "message us for a quote", "evidence_basis": "text"}
+        ],
+        "unknowns": ["region"]
+      }
+    },
+    {
+      "reply_id": "rep-job",
+      "batch_id": "batch-alpha-0001",
+      "target_object_key": "generic_jobs|job|SRC-JOB-0001",
+      "captured_at": "2026-12-13T08:57:50+08:00",
+      "transport": {"outcome": "ok", "attempts": 1, "elapsed_ms": 700, "error_code": null},
+      "material": {
+        "claims": [
+          {"claim_id": "c-job-1", "kind": "employment_type", "value": "full_time_onsite", "quote": "Full-time office role", "evidence_basis": "text"},
+          {"claim_id": "c-job-2", "kind": "attendance_required", "value": true, "quote": "on-site attendance every day", "evidence_basis": "text"},
+          {"claim_id": "c-job-3", "kind": "compensation", "value": "20-30K", "quote": "monthly salary 20-30K", "evidence_basis": "text"},
+          {"claim_id": "c-job-4", "kind": "region", "value": "SAMPLE-CITY-A", "quote": "workplace SAMPLE-CITY-A", "evidence_basis": "text"}
+        ],
+        "unknowns": []
+      }
+    },
+    {
+      "reply_id": "rep-judge-timeout",
+      "batch_id": "batch-alpha-0001",
+      "target_object_key": "xiaohongshu|post|SRC-POST-0004",
+      "captured_at": "2026-12-13T08:58:40+08:00",
+      "transport": {"outcome": "timeout", "attempts": 3, "elapsed_ms": 30000, "error_code": "JUDGE_TIMEOUT"},
+      "material": null,
+      "failure_accounting": {
+        "counted_in": ["technical_failure_count", "needs_rejudge_total"],
+        "excluded_from": ["buyer_quality_rejection_rate"],
+        "note": "The failure stays queryable and keeps its own count. It is not a quality rejection and it is not a silent skip."
+      }
+    },
+    {
+      "reply_id": "rep-new-post",
+      "batch_id": "batch-alpha-0002",
+      "target_object_key": "xiaohongshu|post|SRC-POST-0005",
+      "captured_at": "2026-12-13T08:59:10+08:00",
+      "transport": {"outcome": "ok", "attempts": 1, "elapsed_ms": 790, "error_code": null},
+      "material": {
+        "claims": [
+          {"claim_id": "c-new-1", "kind": "buyer_identity", "value": "self_brand_owner", "quote": "We have no in-house designer", "evidence_basis": "text"},
+          {"claim_id": "c-new-2", "kind": "need_evidence", "value": "packaging_design_outsource", "quote": "need a full packaging design system", "evidence_basis": "text"},
+          {"claim_id": "c-new-3", "kind": "task_match", "value": "design_packaging", "quote": "hand it to an outside team", "evidence_basis": "text"},
+          {"claim_id": "c-new-4", "kind": "region", "value": "SAMPLE-CITY-A", "quote": "Opening a second store in SAMPLE-CITY-A", "evidence_basis": "text"}
+        ],
+        "unknowns": ["budget_range", "delivery_deadline"]
+      }
+    }
+  ],
+  "reuse": {
+    "scope_keys": ["workspace", "task", "pack_version", "judge_version", "content_hash", "effective_conditions"],
+    "batch_alpha_0002": {
+      "reused_object_keys": [
+        "xiaohongshu|post|SRC-POST-0001",
+        "xiaohongshu|comment|SRC-CMT-0002",
+        "xiaohongshu|post|SRC-POST-0003"
+      ],
+      "fresh_object_keys": ["xiaohongshu|post|SRC-POST-0005"],
+      "judge_calls_made": 1,
+      "cache_hits": 3,
+      "extra_calls_for_cached_objects": 0,
+      "note": "A repeat observation reuses the stored verdict for the same effective input. Only the new object costs a call."
+    }
+  }
+}
