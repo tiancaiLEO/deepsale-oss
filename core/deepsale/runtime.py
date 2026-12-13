@@ -562,7 +562,6 @@ def start_instance(
         record = _await_ready(context, process, identity, timeout)
         bound = replace(identity, pid=process.pid)
         instance = LocalInstance(context, bound, credential, process, int(record["port"]))
-        instance.client().identity()
         instance.client().handshake()
         return instance
     except BaseException as error:

@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -75,6 +76,115 @@ def test_require_owned_is_scoped_to_the_client(tmp_path: Path) -> None:
             "reparse_code": reparse.value.code,
             "reparse_reason": reparse.value.reason,
             "inside_owned": inside.is_relative_to(acme.base_dir) and inside.parents[0] == acme.base_dir / "config",
+        },
+    )
+
+
+def test_require_owned_rejects_lexically_before_foreign_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "lexical"
+    clients = ("acme", "globex")
+    acme = W.WorkspaceContext.open(root, mode=AGENCY, clients=clients, client="acme")
+    globex = W.WorkspaceContext.open(root, mode=AGENCY, clients=clients, client="globex")
+    globex.db_path.write_bytes(b"B1FIXTURE")
+    foreign = os.path.normcase(str(globex.db_path))
+    seen: list[str] = []
+
+    def spy(label: str, original):
+        def wrapper(path, *args, **kwargs):
+            try:
+                text = os.fspath(path)
+            except TypeError:
+                text = str(path)
+            if isinstance(text, str) and os.path.normcase(text) == foreign:
+                seen.append(label)
+            return original(path, *args, **kwargs)
+
+        return wrapper
+
+    for name in ("stat", "lstat"):
+        monkeypatch.setattr(os, name, spy(name, getattr(os, name)))
+    monkeypatch.setattr(os.path, "realpath", spy("realpath", os.path.realpath))
+
+    with pytest.raises(W.UnsafePath) as refused:
+        acme.require_owned(globex.db_path)
+    assert seen == []
+    assert refused.value.reason == "outside_client_base"
+
+    cases = [
+        (Path("//server/share/instance/private.db"), "unc_or_device_path"),
+        (acme.base_dir / "aux", "device_name_in_path"),
+        (acme.base_dir / "note.txt:stream", "alternate_stream_or_device"),
+        (acme.base_dir / "a" / ".." / "b", "path_has_traversal"),
+    ]
+    refusals = []
+    for candidate, expected in cases:
+        with pytest.raises(W.UnsafePath) as error:
+            acme.require_owned(candidate)
+        assert error.value.reason == expected, (candidate, error.value.reason)
+        refusals.append([str(candidate).replace(str(tmp_path), "<tmp>"), error.value.reason])
+    H.record(
+        "lexical_ownership",
+        {
+            "foreign_metadata_calls": seen,
+            "foreign_reason": refused.value.reason,
+            "refusals": refusals,
+        },
+    )
+
+
+def test_scratch_name_is_short_and_keeps_a_near_limit_path_writable(tmp_path: Path) -> None:
+    target = tmp_path / "session.json"
+    name = S._scratch_name(target)
+    assert re.fullmatch(r"[0-9a-f]{16}\.tmp", name), name
+    assert target.name not in name
+
+    pad = 239 - len(str(tmp_path)) - 2 - len("session.json")
+    deep = tmp_path / ("d" * pad)
+    deep.mkdir()
+    deep_target = deep / "session.json"
+    assert len(str(deep_target)) == 239
+    # Compare against the previous shape that also carried the target name.
+    previous_name = ".%s.%s.tmp" % (deep_target.name, "0123456789abcdef")
+    parent_length = len(str(deep_target.parent))
+    previous_scratch_len = parent_length + 1 + len(previous_name)
+    scratch_len = parent_length + 1 + len(name)
+    assert previous_scratch_len > 259
+    assert scratch_len <= 259
+    S.write_json(deep_target, {"ok": True})
+    assert H.read_json(deep_target) == {"ok": True}
+    H.record(
+        "scratch_length",
+        {
+            "scratch_name": name,
+            "scratch_name_length": len(name),
+            "target_path_length": len(str(deep_target)),
+            "previous_scratch_path_length": previous_scratch_len,
+            "scratch_path_length": scratch_len,
+            "written": H.read_json(deep_target) == {"ok": True},
+        },
+    )
+
+
+def test_scratch_collision_is_retried_with_exclusive_create(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "session.json"
+    name_length = len(S._scratch_name(target))
+    values = iter(["0" * 16, "0" * 16, "1" * 16])
+    monkeypatch.setattr(S.secrets, "token_hex", lambda size=8: next(values))
+    occupied = tmp_path / ("%s.tmp" % ("0" * 16))
+    occupied.write_text("occupied", encoding="utf-8")
+    S.write_json(target, {"ok": True})
+    assert H.read_json(target) == {"ok": True}
+    assert occupied.read_text(encoding="utf-8") == "occupied"
+    H.record(
+        "scratch_collision",
+        {
+            "scratch_name_length": name_length,
+            "target_written": H.read_json(target) == {"ok": True},
+            "foreign_scratch_kept": occupied.read_text(encoding="utf-8") == "occupied",
         },
     )
 
@@ -298,7 +408,7 @@ def test_wrong_workspace_never_receives_the_credential(legacy, tmp_path: Path, s
         rows = (state / "requests.txt").read_text(encoding="utf-8").splitlines()
         assert all(len(row.split()) == 4 for row in rows), rows
         assert all(row.split()[3] == "auth=0" for row in rows), rows
-        assert all(row.split()[1] == "/identity" for row in rows), rows
+        assert all(row.split()[1] == "/challenge" for row in rows), rows
         H.record(
             "credential_not_sent",
             {
@@ -414,40 +524,6 @@ def test_conflicting_start_changes_no_peer_record(legacy, tmp_path: Path) -> Non
         )
     finally:
         assert first.stop() == 0
-
-
-def test_closed_connection_is_never_reopened_for_a_credential(legacy, scripts: Path, tmp_path: Path) -> None:
-    script = H.write_script(scripts, "halfclose_server.py", H.CLOSE_AFTER_IDENTITY)
-    state = tmp_path / "halfclose"
-    double = H.spawn(script, state, cwd=state.parent)
-    try:
-        ready = H.wait_until(lambda: H.read_json(state / "ready.json"))
-        identity = H.read_json(state / "identity.json")
-        client = S.InstanceClient(HOST, int(ready["port"]), identity, "fictional-token")
-        errors = []
-        for call in (lambda: client.business(101), client.stats, client.stop, client.handshake):
-            with pytest.raises(S.ServiceError) as error:
-                call()
-            errors.append([type(error.value).__name__, str(error.value)])
-        rows = (state / "requests.txt").read_text(encoding="utf-8").splitlines()
-        assert len(rows) == 4, rows
-        for row in rows:
-            method, path, auth = row.split()
-            assert method == "GET" and path == "/identity", row
-            assert auth == "auth=0", row
-        H.record(
-            "connection_reuse",
-            {
-                "calls": 4,
-                "errors": errors,
-                "requests": rows,
-                "credential_requests": sum(1 for row in rows if row.endswith("auth=1")),
-                "peer_declared_close": "Connection: close",
-            },
-        )
-    finally:
-        if double.poll() is None:
-            H.finish(double, "stop")
 
 
 def test_stale_records_from_a_dead_start_are_replaced_not_fatal(tmp_path: Path) -> None:

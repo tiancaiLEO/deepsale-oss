@@ -218,8 +218,20 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, "ok")
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
-        if length:
-            self.rfile.read(length)
+        raw = self.rfile.read(length) if length else b"{}"
+        if mode == "impostor" and self.path == "/challenge":
+            try:
+                challenge = json.loads(raw.decode("utf-8")).get("challenge", "")
+            except ValueError:
+                challenge = ""
+            body = dict(identity)
+            body["pid"] = os.getpid()
+            body["port"] = server.server_address[1]
+            body["challenge"] = challenge
+            body["proof"] = "0" * 64
+            self._record(200)
+            self._send(200, json.dumps(body), "application/json")
+            return
         self._record(200)
         self._send(200, "ok")
 
@@ -242,22 +254,31 @@ threading.Thread(target=control, daemon=True).start()
 server.serve_forever(0.05)
 """
 
-# A peer that answers the identity probe correctly and then declares the
-# connection closed. It logs every request with whether a credential header was
-# present, so a client that silently reconnects and sends the credential is
-# visible as an `auth=1` line on a second connection.
-CLOSE_AFTER_IDENTITY = r"""
-import json, os, sys, threading
+# A peer that answers the public challenge in a specific wrong way. Every
+# request is logged with whether a credential header was present, so a client
+# that sends one is visible as an `auth=1` line. Modes:
+#   no_proof      -> identity and echoed challenge, no proof field
+#   wrong_secret  -> proof computed with a fictional secret
+#   replay        -> proof for a different (replayed) challenge
+#   wrong_identity-> another instance id
+#   drop          -> closes the connection without a response
+#   halfclose     -> correct proof using the secret on stdin, then Connection: close
+PROOF_PEER = r"""
+import hashlib, hmac, json, os, sys, threading
 import socketserver
 from http.server import BaseHTTPRequestHandler
 
-state_dir = sys.argv[1]
+mode, state_dir, app_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, app_dir)
+from deepsale.service import proof_for
+
+secret = sys.stdin.readline().strip() if mode == "halfclose" else ""
 os.makedirs(state_dir, exist_ok=True)
 log_path = os.path.join(state_dir, "requests.txt")
 identity = {
-    "instance_id": "b1-halfclose",
+    "instance_id": "b1-peer",
     "workspace": "self-hosted/default",
-    "start_nonce": "c" * 16,
+    "start_nonce": "e" * 16,
     "pid": os.getpid(),
     "port": 0,
 }
@@ -272,33 +293,48 @@ class Handler(BaseHTTPRequestHandler):
         pass
     def _had_auth(self):
         return bool(self.headers.get("X-Instance-Token"))
+    def answer(self, body, close=False):
+        data = json.dumps(body).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        if close:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+        if close:
+            self.close_connection = True
     def do_GET(self):
         log(self.command, self.path, self._had_auth())
-        if self.path == "/identity":
-            body = dict(identity)
-            body["pid"] = os.getpid()
-            body["port"] = server.server_address[1]
-            data = json.dumps(body).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(data)
-            self.close_connection = True
-            return
-        self.send_response(200)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+        body = dict(identity)
+        body["pid"] = os.getpid()
+        body["port"] = server.server_address[1]
+        self.answer(body)
     def do_POST(self):
         log(self.command, self.path, self._had_auth())
+        if mode == "drop":
+            self.close_connection = True
+            self.connection.close()
+            return
         length = int(self.headers.get("Content-Length") or 0)
-        if length:
-            self.rfile.read(length)
-        self.send_response(200)
-        self.send_header("Content-Length", "2")
-        self.end_headers()
-        self.wfile.write(b"{}")
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            challenge = json.loads(raw.decode("utf-8")).get("challenge", "")
+        except ValueError:
+            challenge = ""
+        body = dict(identity)
+        body["pid"] = os.getpid()
+        body["port"] = server.server_address[1]
+        body["challenge"] = "0" * 32 if mode == "replay" else challenge
+        if mode == "wrong_identity":
+            body["instance_id"] = "b1-somebody-else"
+        if mode == "wrong_secret":
+            body["proof"] = proof_for("fictional-other-secret", body, body["challenge"])
+        if mode == "malformed_proof":
+            body["proof"] = "z" * 64
+        if mode == "halfclose":
+            body["proof"] = proof_for(secret, body, body["challenge"])
+        self.answer(body, close=(mode == "halfclose"))
 
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = False

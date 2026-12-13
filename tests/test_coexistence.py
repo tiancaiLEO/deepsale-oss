@@ -289,7 +289,7 @@ def test_wrong_connect_only_reaches_the_handshake(legacy, scripts: Path, tmp_pat
         for mode, rows in lines.items():
             for row in rows:
                 method, path, code, auth = row.split()
-                assert path == "/identity", (mode, row)
+                assert path in ("/identity", "/challenge"), (mode, row)
                 assert code == "200"
                 assert auth == "auth=0"
         H.record(
@@ -318,9 +318,9 @@ def test_restart_rejects_reused_credentials(legacy, tmp_path: Path) -> None:
     second = new_instance(root, instance_id="b1-second")
     try:
         expected = second.expected_identity()
-        with pytest.raises(S.PeerRejected) as rejected:
+        with pytest.raises(S.ServiceError) as rejected:
             S.InstanceClient(HOST, second.port, expected, previous["token"]).handshake()
-        assert rejected.value.status == 401
+        assert "proof_invalid" in str(rejected.value)
         stale = {
             "instance_id": previous_identity["instance_id"],
             "workspace": previous_identity["workspace"],
@@ -337,7 +337,7 @@ def test_restart_rejects_reused_credentials(legacy, tmp_path: Path) -> None:
             {
                 "first_instance": previous_identity["instance_id"],
                 "second_instance": second.identity.instance_id,
-                "reused_token_status": rejected.value.status,
+                "reused_token_error": str(rejected.value),
                 "stale_identity_rejected": True,
                 "business_after_reuse": stats["business_count"],
             },
@@ -431,9 +431,9 @@ def test_two_clients_run_in_parallel_and_stay_isolated(legacy, tmp_path: Path) -
         assert globex.client().stats()["business_count"] == 0
 
         acme_token = H.read_json(acme.context.session_path)["token"]
-        with pytest.raises(S.PeerRejected) as crossed:
+        with pytest.raises(S.ServiceError) as crossed:
             S.InstanceClient(HOST, globex.port, globex.expected_identity(), acme_token).handshake()
-        assert crossed.value.status == 401
+        assert "proof_invalid" in str(crossed.value)
         assert globex.client().stats()["business_count"] == 0
 
         globex_before = H.snapshot_tree(globex.context.base_dir)
@@ -453,7 +453,7 @@ def test_two_clients_run_in_parallel_and_stay_isolated(legacy, tmp_path: Path) -
                 "globex_port": globex.port,
                 "acme_business": 2,
                 "globex_business": 0,
-                "crossed_token_status": crossed.value.status,
+                "crossed_token_error": str(crossed.value),
                 "globex_unchanged": globex_after == globex_before,
                 "globex_survived_peer_stop": globex.alive(),
                 "legacy_alive": legacy.proc.poll() is None,

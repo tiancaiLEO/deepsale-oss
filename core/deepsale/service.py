@@ -14,10 +14,12 @@ it is the wrong service.
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import http.client
 import json
 import os
+import re
 import secrets
 import socketserver
 import threading
@@ -32,6 +34,9 @@ RESERVED_PORTS = frozenset({8520})
 MAX_BODY = 65536
 AUTH_HEADER = "X-Instance-Token"
 IDENTITY_FIELDS = ("instance_id", "workspace", "start_nonce", "pid", "port")
+PROOF_DOMAIN = "deepsale-b1-proof-v1"
+CHALLENGE = re.compile(r"^[0-9a-f]{16,128}$")
+PROOF = re.compile(r"^[0-9a-f]{64}$")
 
 
 class ServiceError(RuntimeError):
@@ -82,12 +87,44 @@ def check_endpoint(host, port: int) -> tuple[str, int]:
     return HOST, port
 
 
+def proof_for(credential: str, identity: dict, challenge: str) -> str:
+    """HMAC-SHA256 over the expected identity fields and the live challenge."""
+    message = "|".join(
+        (
+            PROOF_DOMAIN,
+            str(identity["instance_id"]),
+            str(identity["workspace"]),
+            str(identity["start_nonce"]),
+            str(identity["pid"]),
+            str(identity["port"]),
+            str(challenge),
+        )
+    )
+    return hmac.new(credential.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _scratch_name(path: Path) -> str:
+    """A short, random, same-directory scratch name (16 hex characters)."""
+    del path
+    return "%s.tmp" % secrets.token_hex(8)
+
+
 def write_json(path: Path, payload: dict) -> None:
     """Atomically write one workspace record through an exclusive random temp."""
     path = Path(path)
     require_private_entry(path)
-    scratch = path.with_name(".%s.%s.tmp" % (path.name, secrets.token_hex(8)))
-    handle = os.open(str(scratch), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    scratch = None
+    handle = None
+    for _ in range(10):
+        candidate = path.with_name(_scratch_name(path))
+        try:
+            handle = os.open(str(candidate), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        scratch = candidate
+        break
+    if handle is None or scratch is None:
+        raise ServiceError("scratch_name_exhausted")
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             json.dump(payload, stream, sort_keys=True)
@@ -101,7 +138,7 @@ def write_json(path: Path, payload: dict) -> None:
                 time.sleep(0.01)
     except BaseException:
         try:
-            Path(scratch).unlink()
+            scratch.unlink()
         except OSError:
             pass
         raise
@@ -176,13 +213,35 @@ class InstanceClient:
             raise PeerRejected("answer_is_not_an_object", status=status)
         return answer
 
-    def _verified_peer(self, connection) -> dict:
-        peer = self._request(connection, "GET", "/identity", token=False)
+    def _check_identity(self, peer: dict) -> None:
         for name in IDENTITY_FIELDS:
             if name not in peer:
                 raise PeerRejected("identity_incomplete", status=200)
             if str(peer[name]) != str(self._expected[name]):
                 raise IdentityMismatch("peer_%s_mismatch" % name)
+
+    def _challenge(self, connection) -> dict:
+        """Prove the peer holds this start's secret before anything is sent.
+
+        The peer must echo the fresh random challenge and return an HMAC-SHA256
+        over this expected identity and that challenge. A public identity echo is
+        not enough, and an old challenge cannot be replayed.
+        """
+        nonce = secrets.token_hex(16)
+        try:
+            peer = self._request(connection, "POST", "/challenge", {"challenge": nonce}, token=False)
+        except (OSError, http.client.HTTPException):
+            raise ServiceError("proof_exchange_failed") from None
+        self._check_identity(peer)
+        if peer.get("challenge") != nonce:
+            raise ServiceError("challenge_mismatch")
+        proof = peer.get("proof")
+        if not isinstance(proof, str) or not proof:
+            raise ServiceError("proof_missing")
+        if not PROOF.match(proof):
+            raise ServiceError("proof_malformed")
+        if not hmac.compare_digest(proof, proof_for(self._token, self._expected, nonce)):
+            raise ServiceError("proof_invalid")
         return peer
 
     def _send_verified(self, connection, method: str, path: str, payload: dict) -> dict:
@@ -195,10 +254,10 @@ class InstanceClient:
             raise ServiceError("credential_connection_lost") from None
 
     def _call(self, method: str, path: str, payload: dict) -> dict:
-        """Verify on this connection, then send the credential on this connection."""
+        """Prove, then send the credential, both on the same connection."""
         connection = self._open()
         try:
-            self._verified_peer(connection)
+            self._challenge(connection)
             answer = self._send_verified(connection, method, path, payload)
         finally:
             connection.close()
@@ -209,15 +268,18 @@ class InstanceClient:
     def identity(self) -> dict:
         connection = self._open()
         try:
-            return self._verified_peer(connection)
+            peer = self._request(connection, "GET", "/identity", token=False)
+        except (OSError, http.client.HTTPException):
+            raise ServiceError("identity_exchange_failed") from None
         finally:
             connection.close()
+        self._check_identity(peer)
+        return peer
 
     def handshake(self) -> dict:
-        peer = None
         connection = self._open()
         try:
-            peer = self._verified_peer(connection)
+            peer = self._challenge(connection)
             answer = self._send_verified(connection, "POST", "/handshake", {})
         finally:
             connection.close()
@@ -281,6 +343,20 @@ class _Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = False
     daemon_threads = True
     request_queue_size = 8
+
+    def server_bind(self) -> None:
+        """Bind, then check the dynamic allocation, then (only then) listen."""
+        self.socket.bind(self.server_address)
+        self.server_address = self.socket.getsockname()
+        try:
+            check_bind(*self.server_address)
+            if int(self.server_address[1]) == 0:
+                raise ForbiddenAddress("allocated_port_invalid")
+        except BaseException:
+            self.server_close()
+            raise
+        self.server_name = HOST
+        self.server_port = int(self.server_address[1])
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -349,6 +425,16 @@ class _Handler(BaseHTTPRequestHandler):
         payload = self._read_json_body()
         if payload is None:
             self._send(413, {"error": "body_rejected"})
+            return
+        if self.path == "/challenge":
+            challenge = payload.get("challenge")
+            if not isinstance(challenge, str) or not CHALLENGE.match(challenge):
+                self._send(400, {"error": "challenge_rejected"})
+                return
+            answer = {name: self._state.identity[name] for name in IDENTITY_FIELDS + ("started_at",)}
+            answer["challenge"] = challenge
+            answer["proof"] = proof_for(self._state.token, self._state.identity, challenge)
+            self._send(200, answer)
             return
         if not self._authorized():
             self._send(401, {"error": "unauthorized"})

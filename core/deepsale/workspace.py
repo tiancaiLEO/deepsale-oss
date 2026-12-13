@@ -323,18 +323,37 @@ class WorkspaceContext:
         return self.base_dir.joinpath(*PROCESS_DIR_PARTS)
 
     def require_owned(self, path) -> Path:
-        """Refuse anything outside this client's own tree, or reached by a link."""
+        """Own or refuse, lexically first and only then on the filesystem.
+
+        The lexical pass touches no file metadata: a path that is not plainly
+        inside this client's tree, or that names a Windows device, a UNC share,
+        a traversal segment or an alternate data stream, is refused before a
+        single ``stat``/``lstat``/``realpath`` of a foreign object happens.
+        """
         candidate = Path(os.fspath(path))
         if not candidate.is_absolute():
             raise UnsafePath("not_absolute", candidate.name)
-        if any(part in (".", "..") for part in candidate.parts):
+        parts = candidate.parts
+        if any(part in (".", "..") for part in parts):
             raise UnsafePath("path_has_traversal")
-        probe = require_private_entry(candidate)
+        if os.name == "nt":
+            text = str(candidate)
+            drive, tail = os.path.splitdrive(text)
+            if not drive or drive.startswith(("\\\\", "//")):
+                raise UnsafePath("unc_or_device_path")
+            if ":" in tail or "\x00" in text:
+                raise UnsafePath("alternate_stream_or_device")
+            for part in parts[1:]:
+                name = part.split(".", 1)[0].rstrip(" ").lower()
+                if name in _RESERVED_NAMES:
+                    raise UnsafePath("device_name_in_path", part)
+        lexical = Path(os.path.normpath(str(candidate)))
+        if not lexical.is_relative_to(self.base_dir):
+            raise UnsafePath("outside_client_base", lexical.name)
+        probe = require_private_entry(lexical)
         resolved = Path(os.path.realpath(probe))
         if not resolved.is_relative_to(self.base_dir):
             raise UnsafePath("outside_client_base", resolved.name)
-        if resolved.exists() and resolved.is_dir():
-            return resolved
         return resolved
 
     def read_credential(self, key: str) -> str | None:
