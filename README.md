@@ -20,7 +20,7 @@ DeepSale-OSS helps solo operators, teams, and Forward Deployed Engineers (FDE) d
 
 ## Status
 
-Currently in **Phase 0 (Repository Initialization & Architecture Foundation)**.  
+Currently in **Phase 1 (Core Extraction and Workspace Isolation)**.
 See [EXECUTION_PLAN.md](EXECUTION_PLAN.md) and [PROJECT_STATE.md](PROJECT_STATE.md) for the roadmap and current progress.
 
 ## License
