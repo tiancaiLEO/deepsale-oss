@@ -29,6 +29,30 @@ def _outcome(judgment_id: int, status: str, *, model_calls: int = 0, **extra) ->
     return {"judgment_id": judgment_id, "status": status, "model_calls": model_calls, **extra}
 
 
+def _refresh_failure(
+    store,
+    judgment_id: int,
+    *,
+    error_code: str,
+    failure_reason: str,
+    evidence: dict | None = None,
+) -> tuple[dict | None, int | None]:
+    """Advance the failure counter in place, or report a newly found protection."""
+    try:
+        attempts = store.record_rejudge_failure(
+            judgment_id=judgment_id,
+            error_code=error_code,
+            failure_reason=failure_reason,
+            evidence=evidence,
+        )
+    except JudgmentProtected as protected:
+        return (
+            _outcome(judgment_id, "protected", model_calls=1, reason=str(protected)),
+            None,
+        )
+    return None, attempts
+
+
 def apply(store, item: dict, spec, judge_client) -> dict:
     """Re-run the judge and evidence check for one queued failure, then write back."""
     judgment_id = item["judgment_id"]
@@ -58,21 +82,45 @@ def apply(store, item: dict, spec, judge_client) -> dict:
     reply = judge_client.judge(signal, spec)
     transport = reply.get("transport") or {}
     if transport.get("outcome") != "ok":
+        error_code = transport.get("error_code") or "JUDGE_ERROR"
+        failure_reason = "transport: %s" % transport.get("outcome")
+        protected, attempts = _refresh_failure(
+            store,
+            judgment_id,
+            error_code=error_code,
+            failure_reason=failure_reason,
+            evidence={"transport": transport},
+        )
+        if protected is not None:
+            return protected
         return _outcome(
             judgment_id,
             "still_failing",
             model_calls=1,
-            error_code=transport.get("error_code") or "JUDGE_ERROR",
+            error_code=error_code,
+            failure_reason=failure_reason,
+            attempts=attempts,
         )
     try:
         packet = build_evidence_packet(signal, reply.get("material"))
     except MaterialInvalid as failure:
+        failure_reason = str(failure)
+        protected, attempts = _refresh_failure(
+            store,
+            judgment_id,
+            error_code="MATERIAL_UNVERIFIABLE",
+            failure_reason=failure_reason,
+            evidence={"material_error": failure_reason},
+        )
+        if protected is not None:
+            return protected
         return _outcome(
             judgment_id,
             "still_failing",
             model_calls=1,
             error_code="MATERIAL_UNVERIFIABLE",
-            failure_reason=str(failure),
+            failure_reason=failure_reason,
+            attempts=attempts,
         )
     timeval_status = compute(
         signal.published_at,

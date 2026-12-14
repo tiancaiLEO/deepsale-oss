@@ -1,0 +1,269 @@
+"""A/B/C/D feedback, bound to a real delivery and its original message.
+
+``A`` means contacted, ``B`` not contacted, ``C`` not interested and ``D`` a
+deal. Only ``D`` is a deal: ``A`` never contributes to the deal count. A reply
+must resolve to a stored delivery plus its workspace, original message, batch
+and content revision. The same reply is counted once; a later conflicting reply
+updates that one row rather than creating a second posting. Revoking an
+authorization is a different action and never rewrites a feedback state.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from .errors import FeedbackInvalid, WorkspaceMismatch
+
+REPLY_STATES = {
+    "A": "contacted",
+    "B": "not_contacted",
+    "C": "not_interested",
+    "D": "deal",
+}
+STATE_REPLIES = {state: reply for reply, state in REPLY_STATES.items()}
+
+_PHRASES = (
+    ("还没联系", "B"),
+    ("没有联系", "B"),
+    ("未联系", "B"),
+    ("没联系", "B"),
+    ("未触达", "B"),
+    ("not contacted", "B"),
+    ("not_contacted", "B"),
+    ("已联系", "A"),
+    ("联系过了", "A"),
+    ("联系上", "A"),
+    ("已触达", "A"),
+    ("已沟通", "A"),
+    ("contacted", "A"),
+    ("不感兴趣", "C"),
+    ("没兴趣", "C"),
+    ("不考虑", "C"),
+    ("不需要", "C"),
+    ("not interested", "C"),
+    ("not_interested", "C"),
+    ("已成单", "D"),
+    ("已成交", "D"),
+    ("成交", "D"),
+    ("成单", "D"),
+    ("签单", "D"),
+    ("已签约", "D"),
+    ("deal", "D"),
+)
+
+
+def now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def parse_feedback(reply) -> dict:
+    """Map one human reply to the documented four states, or refuse it."""
+    if not isinstance(reply, str) or not reply.strip():
+        raise FeedbackInvalid("reply_missing")
+    text = reply.strip().casefold()
+    if text in REPLY_STATES:
+        return {"reply": text.upper(), "state": REPLY_STATES[text.upper()]}
+    if text.upper() in REPLY_STATES:
+        return {"reply": text.upper(), "state": REPLY_STATES[text.upper()]}
+    for phrase, letter in _PHRASES:
+        if phrase in text:
+            return {"reply": letter, "state": REPLY_STATES[letter]}
+    raise FeedbackInvalid("unsupported_feedback_reply")
+
+
+def _revision(value) -> str:
+    if isinstance(value, bool):
+        raise FeedbackInvalid("content_revision_invalid")
+    if isinstance(value, int) and value >= 1:
+        return "rev-%d" % value
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith("rev-"):
+            text = text[4:]
+        if text.isdigit() and int(text) >= 1:
+            return "rev-%d" % int(text)
+    raise FeedbackInvalid("content_revision_invalid")
+
+
+def _delivery(store, delivery_id):
+    connection = store._connection
+    if isinstance(delivery_id, int) and not isinstance(delivery_id, bool):
+        return connection.execute(
+            "SELECT d.*, l.task_id, l.client, t.workspace_id FROM deliveries d "
+            "JOIN leads l ON l.lead_id = d.lead_id "
+            "JOIN tasks t ON t.task_id = l.task_id WHERE d.delivery_id = ?",
+            (delivery_id,),
+        ).fetchone()
+    if isinstance(delivery_id, str):
+        text = delivery_id.strip()
+        if text.startswith("delivery-") and text[9:].isdigit():
+            return connection.execute(
+                "SELECT d.*, l.task_id, l.client, t.workspace_id FROM deliveries d "
+                "JOIN leads l ON l.lead_id = d.lead_id "
+                "JOIN tasks t ON t.task_id = l.task_id WHERE d.delivery_ref = ?",
+                (text,),
+            ).fetchone()
+        if text.isdigit():
+            return connection.execute(
+                "SELECT d.*, l.task_id, l.client, t.workspace_id FROM deliveries d "
+                "JOIN leads l ON l.lead_id = d.lead_id "
+                "JOIN tasks t ON t.task_id = l.task_id WHERE d.delivery_id = ?",
+                (int(text),),
+            ).fetchone()
+    return None
+
+
+def record_feedback(
+    store,
+    *,
+    delivery_id,
+    reply,
+    workspace_id: str | None = None,
+    original_message_id: str | None = None,
+    batch_id: str | None = None,
+    content_revision=None,
+    client_id: str | None = None,
+) -> dict:
+    """Record one reply against one delivered message; repeats are idempotent."""
+    parsed = parse_feedback(reply)
+    if client_id is not None and client_id != store.context.client:
+        raise WorkspaceMismatch("client_does_not_own_this_workspace")
+    delivery = _delivery(store, delivery_id)
+    if delivery is None:
+        raise FeedbackInvalid("delivery_missing")
+    if delivery["client"] != store.context.client:
+        raise WorkspaceMismatch("delivery_belongs_to_another_client")
+    if workspace_id is not None and workspace_id not in (
+        delivery["workspace_id"],
+        store.context.workspace,
+    ):
+        raise WorkspaceMismatch("delivery_belongs_to_another_workspace")
+    message = original_message_id or delivery["message_id"]
+    if not message:
+        raise FeedbackInvalid("original_message_required")
+    if (
+        original_message_id is not None
+        and delivery["message_id"] is not None
+        and original_message_id != delivery["message_id"]
+    ):
+        raise FeedbackInvalid("message_attribution_mismatch")
+    chosen_batch = batch_id or delivery["batch_id"]
+    if not chosen_batch:
+        raise FeedbackInvalid("batch_attribution_required")
+    if batch_id is not None and delivery["batch_id"] is not None and batch_id != delivery["batch_id"]:
+        raise FeedbackInvalid("batch_attribution_mismatch")
+    chosen_revision = _revision(
+        content_revision if content_revision is not None else delivery["content_revision"]
+    )
+    if (
+        delivery["content_revision"] is not None
+        and chosen_revision != delivery["content_revision"]
+    ):
+        raise FeedbackInvalid("revision_attribution_mismatch")
+    reference = delivery["delivery_ref"] or ("delivery-%d" % int(delivery["delivery_id"]))
+    identity = "|".join(
+        (
+            delivery["workspace_id"],
+            reference,
+            message,
+            chosen_batch,
+            chosen_revision,
+        )
+    )
+    with store._transaction() as connection:
+        existing = connection.execute(
+            "SELECT * FROM feedback_events WHERE identity_key = ?", (identity,)
+        ).fetchone()
+        if existing is not None:
+            if existing["state"] == parsed["state"]:
+                return {
+                    "recorded": False,
+                    "duplicate": True,
+                    "delivery_id": reference,
+                    "reply": parsed["reply"],
+                    "state": parsed["state"],
+                    "feedback_rows": int(
+                        connection.execute("SELECT COUNT(*) FROM feedback_events").fetchone()[0]
+                    ),
+                }
+            connection.execute(
+                "UPDATE feedback_events SET reply = ?, state = ?, updated_at = ? "
+                "WHERE identity_key = ?",
+                (parsed["reply"], parsed["state"], now(), identity),
+            )
+            return {
+                "recorded": True,
+                "duplicate": False,
+                "updated": True,
+                "delivery_id": reference,
+                "reply": parsed["reply"],
+                "state": parsed["state"],
+            }
+        connection.execute(
+            "INSERT INTO feedback_events(identity_key, workspace_id, client_id, delivery_ref, "
+            "delivery_row_id, original_message_id, batch_id, content_revision, reply, state, "
+            "recorded_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                identity,
+                delivery["workspace_id"],
+                store.context.client,
+                reference,
+                int(delivery["delivery_id"]),
+                message,
+                chosen_batch,
+                chosen_revision,
+                parsed["reply"],
+                parsed["state"],
+                now(),
+                now(),
+            ),
+        )
+        return {
+            "recorded": True,
+            "duplicate": False,
+            "delivery_id": reference,
+            "reply": parsed["reply"],
+            "state": parsed["state"],
+        }
+
+
+def feedback_summary(store) -> dict:
+    """The one funnel used by list, conversation, CLI and reports."""
+    rows = store._connection.execute(
+        "SELECT state, COUNT(*) AS total FROM feedback_events GROUP BY state"
+    ).fetchall()
+    counts = {state: 0 for state in REPLY_STATES.values()}
+    for row in rows:
+        counts[row["state"]] = int(row["total"])
+    counts["feedback_rows"] = sum(counts[state] for state in REPLY_STATES.values())
+    counts["deals"] = counts["deal"]
+    counts["deal_reply"] = "D"
+    counts["deal_counts_on"] = "D"
+    counts["contacted_reply"] = "A"
+    counts["a_counts_as_deal"] = False
+    return counts
+
+
+def funnel(store) -> dict:
+    """Consultation alias: the same A/D counters used by every surface."""
+    summary = feedback_summary(store)
+    return {
+        "contacted": summary["contacted"],
+        "deals": summary["deals"],
+        "not_contacted": summary["not_contacted"],
+        "not_interested": summary["not_interested"],
+        "deal_counts_on": "D",
+        "a_counts_as_deal": False,
+    }
+
+
+def feedback_for_delivery(store, delivery_id) -> dict | None:
+    delivery = _delivery(store, delivery_id)
+    if delivery is None:
+        return None
+    reference = delivery["delivery_ref"] or ("delivery-%d" % int(delivery["delivery_id"]))
+    row = store._connection.execute(
+        "SELECT * FROM feedback_events WHERE delivery_ref = ? ORDER BY event_id LIMIT 1",
+        (reference,),
+    ).fetchone()
+    return dict(row) if row is not None else None

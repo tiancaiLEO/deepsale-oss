@@ -157,6 +157,120 @@ CREATE TABLE IF NOT EXISTS deliveries(
     target TEXT NOT NULL,
     delivered_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS review_messages(
+    workspace_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    batch_id TEXT NOT NULL,
+    ordered_entries_json TEXT NOT NULL,
+    authorization_target TEXT,
+    authorization_scope TEXT,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(workspace_id, message_id)
+);
+CREATE TABLE IF NOT EXISTS confirmations(
+    confirmation_id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    lead_id INTEGER NOT NULL,
+    content_id INTEGER NOT NULL,
+    content_revision TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    target TEXT NOT NULL,
+    status TEXT NOT NULL,
+    requested_by TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS authorizations(
+    authorization_id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    lead_id INTEGER NOT NULL,
+    content_id INTEGER NOT NULL,
+    content_revision TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    target TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    batch_id TEXT,
+    message_id TEXT,
+    created_at TEXT NOT NULL,
+    revoked_at TEXT,
+    revoked_by TEXT,
+    revoke_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS authorizations_bound ON authorizations(lead_id, content_id, target);
+CREATE TABLE IF NOT EXISTS delivery_tasks(
+    delivery_task_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    lead_id INTEGER NOT NULL,
+    content_id INTEGER NOT NULL,
+    content_revision TEXT NOT NULL,
+    authorization_id TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    target TEXT NOT NULL,
+    message_id TEXT,
+    batch_id TEXT,
+    status TEXT NOT NULL,
+    sender_id TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    sent_at TEXT,
+    UNIQUE(lead_id, content_id, target)
+);
+CREATE INDEX IF NOT EXISTS delivery_tasks_status ON delivery_tasks(status);
+CREATE TABLE IF NOT EXISTS table_outbox(
+    outbox_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    lead_id INTEGER NOT NULL,
+    content_id INTEGER NOT NULL,
+    content_revision TEXT NOT NULL,
+    authorization_id TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    target TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    sent_at TEXT,
+    UNIQUE(lead_id, content_id, target)
+);
+CREATE INDEX IF NOT EXISTS table_outbox_status ON table_outbox(status);
+CREATE TABLE IF NOT EXISTS feedback_events(
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    identity_key TEXT NOT NULL UNIQUE,
+    workspace_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    delivery_ref TEXT NOT NULL,
+    delivery_row_id INTEGER NOT NULL,
+    original_message_id TEXT,
+    batch_id TEXT,
+    content_revision TEXT,
+    reply TEXT NOT NULL,
+    state TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS export_logs(
+    export_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    path TEXT NOT NULL,
+    item_count INTEGER NOT NULL,
+    item_keys_json TEXT NOT NULL,
+    execution_card_delta INTEGER NOT NULL,
+    exported_at TEXT NOT NULL
+);
 """
 
 _STATEMENTS = [statement.strip() for statement in SCHEMA.split(";") if statement.strip()]
@@ -166,6 +280,28 @@ _STATEMENTS = [statement.strip() for statement in SCHEMA.split(";") if statement
 _ADDED_COLUMNS = (
     ("admission_cache", "reject_code", "TEXT"),
     ("admission_cache", "reject_text", "TEXT"),
+    ("decisions", "scope", "TEXT"),
+    ("decisions", "actor", "TEXT"),
+    ("decisions", "reason_code", "TEXT"),
+    ("decisions", "reason_text", "TEXT"),
+    ("decisions", "batch_id", "TEXT"),
+    ("decisions", "content_revision", "TEXT"),
+    ("decisions", "decision_ref", "TEXT"),
+    ("deliveries", "delivery_ref", "TEXT"),
+    ("deliveries", "channel", "TEXT"),
+    ("deliveries", "authorization_id", "TEXT"),
+    ("deliveries", "message_id", "TEXT"),
+    ("deliveries", "batch_id", "TEXT"),
+    ("deliveries", "content_revision", "TEXT"),
+    ("deliveries", "payload_hash", "TEXT"),
+    ("deliveries", "workspace_id", "TEXT"),
+)
+
+# Indexes that reference an added column must run after the ALTER statements, so
+# an older database is upgraded before the index is created.
+_ADDED_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS decisions_lead ON decisions(lead_id, content_id)",
+    "CREATE INDEX IF NOT EXISTS deliveries_bound ON deliveries(lead_id, content_id, target)",
 )
 
 
@@ -242,8 +378,8 @@ class Store:
             connection.execute("PRAGMA busy_timeout = 8000")
             if cls._has_table(connection, "schema_meta"):
                 cls._verify_owner(connection, canonical.client)
-                cls._ensure_tables(connection)
-                connection.execute("PRAGMA journal_mode = WAL")
+                cls._ensure_tables_retry(connection)
+                cls._enable_wal(connection)
                 cls._pragmas(connection)
                 return cls(canonical, connection)
             connection.execute("BEGIN IMMEDIATE")
@@ -252,8 +388,8 @@ class Store:
                     # Another opener initialized this database while we waited for the lock.
                     cls._verify_owner(connection, canonical.client)
                     connection.execute("COMMIT")
-                    cls._ensure_tables(connection)
-                    connection.execute("PRAGMA journal_mode = WAL")
+                    cls._ensure_tables_retry(connection)
+                    cls._enable_wal(connection)
                     cls._pragmas(connection)
                     return cls(canonical, connection)
                 if cls._has_user_tables(connection):
@@ -263,7 +399,7 @@ class Store:
             except BaseException:
                 connection.execute("ROLLBACK")
                 raise
-            connection.execute("PRAGMA journal_mode = WAL")
+            cls._enable_wal(connection)
             cls._pragmas(connection)
             return cls(canonical, connection)
         except sqlite3.OperationalError as error:
@@ -293,6 +429,39 @@ class Store:
             ).fetchone()
             is not None
         )
+
+    @staticmethod
+    def _enable_wal(connection: sqlite3.Connection) -> None:
+        """Switch to WAL, tolerating a concurrent opener's live transaction.
+
+        ``PRAGMA journal_mode=WAL`` is itself a schema change. Two first opens of
+        the same new database can collide here even after the creating
+        transaction committed: the loser gets ``database is locked`` instead of
+        waiting on ``busy_timeout``. A short retry keeps both openers valid.
+        """
+        for attempt in range(60):
+            try:
+                connection.execute("PRAGMA journal_mode = WAL")
+                return
+            except sqlite3.OperationalError as error:
+                text = str(error).lower()
+                if "locked" not in text and "busy" not in text:
+                    raise
+                time.sleep(min(0.5, 0.02 * (attempt + 1)))
+        raise sqlite3.OperationalError("database is locked")
+
+    @classmethod
+    def _ensure_tables_retry(cls, connection: sqlite3.Connection) -> None:
+        for attempt in range(60):
+            try:
+                cls._ensure_tables(connection)
+                return
+            except sqlite3.OperationalError as error:
+                text = str(error).lower()
+                if "locked" not in text and "busy" not in text:
+                    raise
+                time.sleep(min(0.5, 0.02 * (attempt + 1)))
+        raise sqlite3.OperationalError("database is locked")
 
     @staticmethod
     def _verify_owner(connection: sqlite3.Connection, client: str) -> None:
@@ -326,6 +495,8 @@ class Store:
             }
             if column not in present:
                 connection.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, kind))
+        for statement in _ADDED_INDEXES:
+            connection.execute(statement)
 
     @classmethod
     def _create(cls, connection: sqlite3.Connection, context: WorkspaceContext) -> None:
@@ -1033,3 +1204,216 @@ class Store:
             driver_id=observation["driver_id"],
             observation_id=observation["observation_id"],
         )
+
+    # --- 1D: review, authorization, delivery, outbox and export lookups -------
+
+    _LEAD_SELECT = (
+        "SELECT l.lead_id, l.code, l.task_id, l.client, l.source_id, l.content_id, "
+        "l.first_batch_id, t.workspace_id, "
+        "s.platform, s.object_type, s.stable_source_id, s.canonical_url, "
+        "s.parent_stable_source_id, s.author_id, s.author_display, "
+        "c.revision, c.content_hash, c.text, c.city, c.published_at, c.observed_at, c.extended_json "
+        "FROM leads l "
+        "JOIN tasks t ON t.task_id = l.task_id "
+        "JOIN sources s ON s.source_id = l.source_id "
+        "JOIN contents c ON c.content_id = l.content_id "
+    )
+
+    def _lead_document(self, row) -> dict:
+        extended = json.loads(row["extended_json"])
+        revision = int(row["revision"])
+        return {
+            "lead_id": int(row["lead_id"]),
+            "code": row["code"],
+            "lead_ref": row["code"],
+            "task_id": row["task_id"],
+            "client_id": row["client"],
+            "workspace_id": row["workspace_id"],
+            "object_key": "%s|%s|%s"
+            % (row["platform"], row["object_type"], row["stable_source_id"]),
+            "source_id": int(row["source_id"]),
+            "content_id": int(row["content_id"]),
+            "content_revision": "rev-%d" % revision,
+            "revision": revision,
+            "content_hash": row["content_hash"],
+            "text": row["text"],
+            "quote": row["text"],
+            "city": row["city"],
+            "published_at": row["published_at"],
+            "observed_at": row["observed_at"],
+            "extended": extended,
+            "platform": row["platform"],
+            "object_type": row["object_type"],
+            "stable_source_id": row["stable_source_id"],
+            "source_url": row["canonical_url"],
+            "canonical_url": row["canonical_url"],
+            "parent_stable_source_id": row["parent_stable_source_id"],
+            "author_id": row["author_id"],
+            "author_display": row["author_display"],
+            "first_batch_id": row["first_batch_id"],
+        }
+
+    def lead_context(self, lead_id: int) -> dict | None:
+        """The current revision and its owner for one stored lead."""
+        row = self._connection.execute(
+            self._LEAD_SELECT + "WHERE l.lead_id = ?", (lead_id,)
+        ).fetchone()
+        return self._lead_document(row) if row is not None else None
+
+    def lead_by_code(self, code: str) -> dict | None:
+        row = self._connection.execute(
+            self._LEAD_SELECT + "WHERE l.code = ?", (code,)
+        ).fetchone()
+        return self._lead_document(row) if row is not None else None
+
+    def decision_row(self, lead_id: int, content_id: int) -> dict | None:
+        row = self._connection.execute(
+            "SELECT decision, note, decided_at, scope, actor, reason_code, reason_text, "
+            "batch_id, content_revision, decision_ref FROM decisions "
+            "WHERE lead_id = ? AND content_id = ?",
+            (lead_id, content_id),
+        ).fetchone()
+        if row is None:
+            return None
+        document = dict(row)
+        return document
+
+    def content_revision_label(self, content_id: int) -> str:
+        row = self._connection.execute(
+            "SELECT revision FROM contents WHERE content_id = ?", (content_id,)
+        ).fetchone()
+        if row is None:
+            raise StoreError("content_missing")
+        return "rev-%d" % int(row["revision"])
+
+    def content_document(self, content_id: int) -> dict | None:
+        row = self._connection.execute(
+            "SELECT content_id, source_id, revision, content_hash, text, city, "
+            "published_at, observed_at, extended_json FROM contents WHERE content_id = ?",
+            (content_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "content_id": int(row["content_id"]),
+            "source_id": int(row["source_id"]),
+            "revision": int(row["revision"]),
+            "content_revision": "rev-%d" % int(row["revision"]),
+            "content_hash": row["content_hash"],
+            "text": row["text"],
+            "quote": row["text"],
+            "city": row["city"],
+            "published_at": row["published_at"],
+            "observed_at": row["observed_at"],
+            "extended": json.loads(row["extended_json"]),
+        }
+
+    def authorization_row(self, authorization_id: str) -> dict | None:
+        row = self._connection.execute(
+            "SELECT * FROM authorizations WHERE authorization_id = ?", (authorization_id,)
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def delivery_task_row(self, task_ref) -> dict | None:
+        task_id = task_ref
+        if isinstance(task_ref, str):
+            text = task_ref.strip()
+            if text.startswith("task-"):
+                text = text[5:]
+            try:
+                task_id = int(text)
+            except ValueError:
+                return None
+        row = self._connection.execute(
+            "SELECT * FROM delivery_tasks WHERE delivery_task_id = ?", (task_id,)
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def delivery_rows(self, lead_id: int | None = None, content_id: int | None = None) -> list[dict]:
+        clauses = []
+        params: list = []
+        if lead_id is not None:
+            clauses.append("lead_id = ?")
+            params.append(lead_id)
+        if content_id is not None:
+            clauses.append("content_id = ?")
+            params.append(content_id)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self._connection.execute(
+            "SELECT * FROM deliveries" + where + " ORDER BY delivery_id", params
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def stats(self) -> dict:
+        """Row counts for the status command; no business state is derived here."""
+        names = (
+            "batches",
+            "observations",
+            "sources",
+            "contents",
+            "leads",
+            "decisions",
+            "judgments",
+            "deliveries",
+            "review_messages",
+            "confirmations",
+            "authorizations",
+            "delivery_tasks",
+            "table_outbox",
+            "feedback_events",
+            "export_logs",
+        )
+        return {
+            name: int(
+                self._connection.execute("SELECT COUNT(*) FROM %s" % name).fetchone()[0]
+            )
+            for name in names
+        }
+
+    def record_rejudge_failure(
+        self,
+        *,
+        judgment_id: int,
+        error_code: str,
+        failure_reason: str,
+        evidence: dict | None = None,
+    ) -> int:
+        """Refresh a still-failing technical row in place without changing its state.
+
+        The disposition stays ``needs_rejudge``, the failure counter advances, the
+        latest reason wins, and a human decision or a delivery still refuses the
+        update. The row identity is never replaced.
+        """
+        payload = (
+            json.dumps(evidence, ensure_ascii=False, sort_keys=True)
+            if evidence is not None
+            else None
+        )
+        with self._transaction() as connection:
+            row = connection.execute(
+                "SELECT lead_id, content_id, disposition, attempts, evidence_json "
+                "FROM judgments WHERE judgment_id = ?",
+                (judgment_id,),
+            ).fetchone()
+            if row is None:
+                raise StoreError("judgment_missing")
+            if row["disposition"] != "needs_rejudge":
+                raise JudgmentProtected("not_needs_rejudge")
+            decision = connection.execute(
+                "SELECT 1 FROM decisions WHERE lead_id = ? AND content_id = ?",
+                (row["lead_id"], row["content_id"]),
+            ).fetchone()
+            delivery = connection.execute(
+                "SELECT 1 FROM deliveries WHERE lead_id = ? AND content_id = ?",
+                (row["lead_id"], row["content_id"]),
+            ).fetchone()
+            if decision is not None or delivery is not None:
+                raise JudgmentProtected("human_decision_or_delivery_exists")
+            attempts = int(row["attempts"] or 0) + 1
+            connection.execute(
+                "UPDATE judgments SET attempts = ?, failure_reason = ?, error_code = ?, "
+                "evidence_json = COALESCE(?, evidence_json), retryable = 1, judged_at = ? "
+                "WHERE judgment_id = ? AND disposition = 'needs_rejudge'",
+                (attempts, failure_reason, error_code, payload, _now(), judgment_id),
+            )
+            return attempts

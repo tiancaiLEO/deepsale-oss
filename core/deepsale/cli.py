@@ -1,0 +1,244 @@
+"""A small standard-library CLI over the same 1B-1D business entry points.
+
+The sidebar, a phone reply and this CLI all call :class:`ReviewChannel`,
+:mod:`deepsale.delivery` and :mod:`deepsale.export`. There is no second review
+or send path here, and no credential is required: an empty explicit instance
+root is enough to review, export and inspect status locally.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from .delivery import (
+    IM_CARD,
+    WRITE_TABLE_ONLY,
+    authorize_delivery,
+    execute_delivery,
+    request_confirmation,
+    revoke_authorization,
+)
+from .errors import LedgerError, ReviewRejected
+from .export import export_both, export_csv, export_html
+from .feedback import feedback_summary
+from .review import REVIEW_AND_AUTHORIZE, REVIEW_ONLY, ReviewChannel, review_state
+from .sinks import SimulatedIMCardSink
+from .store import Store
+from .workspace import AGENCY, SELF_HOSTED, WorkspaceContext, WorkspaceError
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="deepsale", description="DeepSale local console")
+    parser.add_argument("--root", required=True, help="explicit instance root")
+    parser.add_argument("--mode", choices=(SELF_HOSTED, AGENCY), default=SELF_HOSTED)
+    parser.add_argument("--client", default=None)
+    parser.add_argument("--task", default=None)
+    parser.add_argument("--json", action="store_true", help="JSON output (always on)")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    status = commands.add_parser("status", help="show review, delivery and feedback counts")
+    status.set_defaults(handler=cmd_status)
+
+    review = commands.add_parser("review", help="record one human decision")
+    review.add_argument("--code", default=None)
+    review.add_argument("--object-key", default=None)
+    review.add_argument("--decision", required=True, choices=("pass", "reject"))
+    review.add_argument("--scope", choices=(REVIEW_ONLY, REVIEW_AND_AUTHORIZE), default=REVIEW_ONLY)
+    review.add_argument("--revision", default=None)
+    review.add_argument("--batch", default=None)
+    review.add_argument("--target", default=None)
+    review.add_argument("--delivery-scope", choices=(IM_CARD, WRITE_TABLE_ONLY), default=None)
+    review.add_argument("--auth-id", default=None)
+    review.add_argument("--message-id", default=None)
+    review.add_argument("--reason-code", default=None)
+    review.add_argument("--reason-text", default=None)
+    review.add_argument("--actor", default="human")
+    review.set_defaults(handler=cmd_review)
+
+    export = commands.add_parser("export", help="write CSV, HTML or both")
+    export.add_argument("--out", required=True)
+    export.add_argument("--format", choices=("both", "csv", "html"), default="both")
+    export.add_argument("--basename", default="pipeline-export")
+    export.add_argument("--object-key", action="append", default=None)
+    export.set_defaults(handler=cmd_export)
+
+    deliver = commands.add_parser("deliver", help="confirmation, authorization or send")
+    deliver.add_argument("--action", required=True, choices=("request", "authorize", "revoke", "send"))
+    deliver.add_argument("--code", default=None)
+    deliver.add_argument("--object-key", default=None)
+    deliver.add_argument("--target", default=None)
+    deliver.add_argument("--scope", choices=(IM_CARD, WRITE_TABLE_ONLY), default=IM_CARD)
+    deliver.add_argument("--auth-id", default=None)
+    deliver.add_argument("--task-ref", default=None)
+    deliver.add_argument("--payload-hash", default=None)
+    deliver.add_argument("--message-id", default=None)
+    deliver.add_argument("--batch", default=None)
+    deliver.add_argument("--actor", default=None)
+    deliver.set_defaults(handler=cmd_deliver)
+    return parser
+
+
+def _open_store(args) -> Store:
+    clients = (args.client,) if args.mode == AGENCY and args.client else ()
+    context = WorkspaceContext.open(
+        args.root,
+        mode=args.mode,
+        clients=clients,
+        client=args.client or "default",
+    )
+    return Store.open(context)
+
+
+def _lead(store: Store, args) -> dict:
+    if args.code:
+        lead = store.lead_by_code(args.code)
+        if lead is None:
+            raise ReviewRejected("lead_missing")
+        return lead
+    if args.object_key:
+        if not args.task:
+            raise ReviewRejected("task_required_for_object_key")
+        resolved = store.resolve_lead(args.task, args.object_key)
+        if resolved is None:
+            raise ReviewRejected("lead_missing")
+        lead = store.lead_context(resolved["lead_id"])
+        if lead is None:
+            raise ReviewRejected("lead_missing")
+        return lead
+    raise ReviewRejected("lead_or_object_key_required")
+
+
+def cmd_status(args, store: Store) -> dict:
+    return {
+        "ok": True,
+        "review": review_state(store, args.task),
+        "feedback": feedback_summary(store),
+        "counts": store.stats(),
+    }
+
+
+def cmd_review(args, store: Store) -> dict:
+    lead = _lead(store, args)
+    result = ReviewChannel(store).apply_decision(
+        actor=args.actor,
+        decision=args.decision,
+        scope=args.scope,
+        lead_id=lead["lead_id"],
+        code=lead["code"],
+        task_id=lead["task_id"],
+        content_id=lead["content_id"],
+        content_revision=args.revision or lead["content_revision"],
+        batch_id=args.batch,
+        target=args.target,
+        delivery_scope=args.delivery_scope,
+        authorization_id=args.auth_id,
+        message_id=args.message_id,
+        reason_code=args.reason_code,
+        reason_text=args.reason_text,
+    )
+    return {"ok": True, "review": result}
+
+
+def cmd_export(args, store: Store) -> dict:
+    if args.format == "both":
+        result = export_both(
+            store,
+            args.out,
+            task_id=args.task,
+            object_keys=args.object_key,
+            basename=args.basename,
+        )
+    elif args.format == "csv":
+        result = export_csv(
+            store,
+            args.out,
+            task_id=args.task,
+            object_keys=args.object_key,
+        )
+    else:
+        result = export_html(
+            store,
+            args.out,
+            task_id=args.task,
+            object_keys=args.object_key,
+        )
+    return {"ok": True, "export": result}
+
+
+def cmd_deliver(args, store: Store) -> dict:
+    if args.action == "revoke":
+        if not args.auth_id:
+            raise ReviewRejected("authorization_id_required")
+        return {
+            "ok": True,
+            "delivery": revoke_authorization(
+                store, args.auth_id, actor=args.actor or "human"
+            ),
+        }
+    if args.action == "send":
+        if not args.task_ref:
+            raise ReviewRejected("task_ref_required")
+        return {
+            "ok": True,
+            "delivery": execute_delivery(
+                store,
+                args.task_ref,
+                SimulatedIMCardSink(),
+                sender_id="cli",
+                target=args.target,
+                payload_hash=args.payload_hash,
+            ),
+        }
+    lead = _lead(store, args)
+    if args.action == "request":
+        return {
+            "ok": True,
+            "delivery": request_confirmation(
+                store,
+                lead_id=lead["lead_id"],
+                content_id=lead["content_id"],
+                scope=args.scope,
+                target=args.target or "",
+                actor=args.actor or "agent",
+            ),
+        }
+    return {
+        "ok": True,
+        "delivery": authorize_delivery(
+            store,
+            actor=args.actor or "human",
+            lead_id=lead["lead_id"],
+            content_id=lead["content_id"],
+            content_revision=lead["content_revision"],
+            scope=args.scope,
+            target=args.target or "",
+            payload_hash=args.payload_hash,
+            authorization_id=args.auth_id,
+            batch_id=args.batch,
+            message_id=args.message_id,
+        ),
+    }
+
+
+def main(argv=None) -> int:
+    parser = _parser()
+    args = parser.parse_args(argv)
+    store = None
+    try:
+        store = _open_store(args)
+        result = args.handler(args, store)
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        return 0
+    except (LedgerError, WorkspaceError, ValueError) as error:
+        code = getattr(error, "code", None) or type(error).__name__
+        print(json.dumps({"ok": False, "error": code, "detail": str(error)}, ensure_ascii=False))
+        return 2
+    finally:
+        if store is not None:
+            store.close()
+
+
+if __name__ == "__main__":  # pragma: no cover - exercised through main()
+    sys.exit(main())
