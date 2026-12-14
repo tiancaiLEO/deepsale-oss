@@ -81,6 +81,12 @@ function formatAge(stamp) {
   return String(stamp).replace('T', ' ').replace(/\.\d+/, '').replace(/([+-]\d\d:\d\d|Z)$/, '')
 }
 
+function safeSourceUrl(value) {
+  if (typeof value !== 'string') return null
+  const text = value.trim()
+  return /^https?:\/\//i.test(text) ? text : null
+}
+
 function Metric(props) {
   return h('div', { className: 'ds-metric' }, h('span', { className: 'ds-muted' }, props.label), h('b', null, props.value))
 }
@@ -91,6 +97,8 @@ function LeadRow(props) {
   const claims = (lead.claims && lead.claims.claims) || []
   const unknowns = (lead.claims && lead.claims.unknowns) || []
   const evidence = claims.map((claim) => claim.kind + '：' + claim.value + '（原文「' + claim.quote + '」）')
+  const sourceText = lead.source_url === undefined || lead.source_url === null ? '' : String(lead.source_url)
+  const sourceHref = safeSourceUrl(sourceText)
   return h(
     'li',
     { className: 'ds-lead' },
@@ -113,13 +121,11 @@ function LeadRow(props) {
       h('span', null, '发布时间 ' + formatAge(lead.published_at)),
       h('span', null, '批次 ' + (lead.batches || []).join(', ')),
     ),
-    lead.source_url
-      ? h(
-          'a',
-          { href: String(lead.source_url), target: '_blank', rel: 'noopener noreferrer' },
-          String(lead.source_url),
-        )
-      : null,
+    sourceHref
+      ? h('a', { href: sourceHref, target: '_blank', rel: 'noopener noreferrer' }, sourceText)
+      : sourceText
+        ? h('span', { className: 'ds-muted' }, sourceText)
+        : null,
     extended && Object.keys(extended).length
       ? h('div', { className: 'ds-evidence' }, '扩展字段：' + JSON.stringify(extended))
       : null,
@@ -374,6 +380,8 @@ module.exports = {
   apply,
   DeepSalePanel,
   DeepSaleIcon,
+  LeadRow,
+  safeSourceUrl,
   PANEL_ID,
 }
 return module.exports}})

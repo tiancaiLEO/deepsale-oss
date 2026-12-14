@@ -304,9 +304,11 @@ def batches_summary(store, *, task_id=None) -> list[dict]:
 
 def _batches_for_lead(store, task_id: str, source_id: int) -> list[str]:
     rows = store._connection.execute(
-        "SELECT o.batch_id FROM observations o JOIN leads l ON l.source_id = o.source_id "
-        "AND l.task_id = ? WHERE o.source_id = ? ORDER BY o.rowid",
-        (task_id, source_id),
+        "SELECT o.batch_id FROM observations o "
+        "JOIN leads l ON l.source_id = o.source_id AND l.task_id = ? "
+        "JOIN batches b ON b.batch_id = o.batch_id AND b.task_id = ? "
+        "WHERE o.source_id = ? ORDER BY o.rowid",
+        (task_id, task_id, source_id),
     ).fetchall()
     seen = []
     for row in rows:

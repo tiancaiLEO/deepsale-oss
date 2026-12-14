@@ -240,6 +240,155 @@ function fakeSlotsContext() {
   }
 }
 
+function invokeProxy(handler, { url, method = 'GET', headers = {}, body = undefined } = {}) {
+  return new Promise((done) => {
+    let status = 200
+    const responseHeaders = {}
+    const chunks = []
+    const res = {
+      get statusCode() {
+        return status
+      },
+      set statusCode(value) {
+        status = value
+      },
+      setHeader(name, value) {
+        responseHeaders[String(name).toLowerCase()] = value
+      },
+      end(data) {
+        if (data !== undefined) chunks.push(Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8'))
+        const text = Buffer.concat(chunks).toString('utf8')
+        let json = null
+        try {
+          json = JSON.parse(text)
+        } catch (error) {
+          json = null
+        }
+        done({ status, headers: responseHeaders, json, text })
+      },
+    }
+    const req = {
+      url,
+      method,
+      headers: Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value])),
+      on(event, listener) {
+        if (event === 'data' && body !== undefined) queueMicrotask(() => listener(Buffer.from(String(body), 'utf8')))
+        if (event === 'end') queueMicrotask(() => listener())
+      },
+    }
+    Promise.resolve(handler(req, res)).catch((error) => done({ status: 0, json: null, error: String((error && error.message) || error) }))
+  })
+}
+
+function findElements(node, type, found = []) {
+  if (!node || typeof node !== 'object') return found
+  if (Array.isArray(node)) {
+    for (const child of node) findElements(child, type, found)
+    return found
+  }
+  if (node.type === type) found.push(node)
+  if (node.children) findElements(node.children, type, found)
+  return found
+}
+
+async function startFakePeer(root, name, { closeChallenge = false, token = 'fake-peer-token-0123456789abcdef' } = {}) {
+  const stats = { connections: 0, tokenRequests: 0, tokenOnSecondConn: false, business: 0 }
+  let identity = null
+  const server = createServer((req, res) => {
+    const chunks = []
+    req.on('data', (chunk) => chunks.push(chunk))
+    req.on('end', () => {
+      const text = Buffer.concat(chunks).toString('utf8')
+      let parsed = {}
+      if (text) {
+        try {
+          parsed = JSON.parse(text)
+        } catch (error) {
+          parsed = {}
+        }
+      }
+      if (req.url && req.url.startsWith('/challenge')) {
+        if (req.socket) req.socket.__peerChallenged = true
+        const challenge = typeof parsed.challenge === 'string' ? parsed.challenge : ''
+        const answer = {
+          instance_id: identity.instance_id,
+          workspace: identity.workspace,
+          start_nonce: identity.start_nonce,
+          pid: identity.pid,
+          port: identity.port,
+          challenge,
+          proof: ops.proofFor(token, identity, challenge),
+        }
+        const data = Buffer.from(JSON.stringify(answer), 'utf8')
+        const headers = { 'Content-Type': 'application/json', 'Content-Length': data.length }
+        if (closeChallenge) headers.Connection = 'close'
+        res.writeHead(200, headers)
+        res.end(data, () => {
+          if (closeChallenge && req.socket) req.socket.end()
+        })
+        return
+      }
+      stats.business += 1
+      if (req.headers['x-instance-token'] !== undefined) {
+        stats.tokenRequests += 1
+        if (!(req.socket && req.socket.__peerChallenged)) stats.tokenOnSecondConn = true
+      }
+      const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1')
+      const scenario = parsedUrl.searchParams.get('case') || 'plain'
+      let answer = { ok: true }
+      if (scenario === 'plain') answer = { ok: true, instance_id: identity.instance_id, workspace: identity.workspace }
+      else if (scenario === 'missing-workspace') answer = { ok: true, instance_id: identity.instance_id }
+      else if (scenario === 'missing-instance') answer = { ok: true, workspace: identity.workspace }
+      else if (scenario === 'missing-both') answer = { ok: true }
+      const data = Buffer.from(JSON.stringify(answer), 'utf8')
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': data.length })
+      res.end(data)
+    })
+  })
+  server.on('connection', (socket) => {
+    stats.connections += 1
+    socket.__peerConnectionIndex = stats.connections
+  })
+  await new Promise((done, fail) => {
+    server.once('error', fail)
+    server.listen(0, '127.0.0.1', done)
+  })
+  identity = {
+    instance_id: 'fake-' + name,
+    workspace: 'agency/client_alpha',
+    client: 'client_alpha',
+    mode: 'agency',
+    start_nonce: 'nonce-' + name,
+    pid: 4242,
+    port: server.address().port,
+  }
+  const workspaceDir = join(root, name)
+  const runDir = join(workspaceDir, 'run')
+  mkdirSync(runDir, { recursive: true })
+  writeFileSync(
+    join(runDir, 'service.json'),
+    JSON.stringify({
+      host: '127.0.0.1',
+      port: identity.port,
+      instance_id: identity.instance_id,
+      workspace: identity.workspace,
+      client: identity.client,
+      mode: identity.mode,
+      start_nonce: identity.start_nonce,
+      pid: identity.pid,
+    }),
+    'utf8',
+  )
+  writeFileSync(join(runDir, 'instance.token'), token + '\n', 'utf8')
+  const env = {
+    DEEPSALE_WORKSPACE_DIR: workspaceDir,
+    DEEPSALE_EXPECTED_WORKSPACE: identity.workspace,
+    DEEPSALE_EXPECTED_CLIENT: identity.client,
+  }
+  const close = () => new Promise((done) => server.close(() => done()))
+  return { server, identity, env, stats, token, close }
+}
+
 function formatFunnel(funnel) {
   return {
     total: funnel.total_leads,
@@ -433,6 +582,26 @@ async function scenarioAgency(root) {
   check('agency: naming the other workspace is 403', !cross.ok && cross.status === 403 && cross.code === 'workspace_mismatch', cross)
   const crossLead = await ops.call('/api/v1/leads?client=client_alpha')
   check('agency: naming the other client is 403', !crossLead.ok && crossLead.status === 403 && crossLead.code === 'client_mismatch', crossLead)
+  const alphaProxy = serviceModule.createProxyHandler({ ops, env: clientEnv(alphaFiles) })
+  for (const [payload, code] of [
+    [{ format: 'csv', basename: 'spoof-client', client_id: 'client_beta' }, 'client_mismatch'],
+    [{ format: 'csv', basename: 'spoof-workspace', workspace_id: 'agency/client_beta' }, 'workspace_mismatch'],
+  ]) {
+    const refusedExport = await invokeProxy(alphaProxy, {
+      url: '/deepsale/api/v1/export',
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    check(
+      'agency: export body ' + (payload.client_id ? 'client_id' : 'workspace_id') + ' spoof is 403 ' + code,
+      refusedExport.status === 403 &&
+        refusedExport.json &&
+        refusedExport.json.error === code &&
+        !existsSync(join(alphaFiles.base, 'exports', payload.basename + '.csv')),
+      refusedExport,
+    )
+  }
   const alphaSnapshot = await dbSnapshot(alphaFiles)
   const betaSnapshot = await dbSnapshot(betaFiles)
   check('agency: alpha has one pass and beta one reject', alphaSnapshot.leads.find((lead) => lead.code === alphaTarget.lead_code).decision === 'pass' && betaSnapshot.leads.find((lead) => lead.code === betaTarget.lead_code).decision === 'reject', {
@@ -468,6 +637,65 @@ async function scenarioModules() {
     throw new Error('unexpected require ' + name)
   })
   check('client: exports apply and inject', typeof exports.apply === 'function' && Array.isArray(exports.inject) && exports.inject.includes('slots'), Object.keys(exports))
+  check(
+    'client: source links accept only http(s) URLs',
+    typeof exports.safeSourceUrl === 'function' &&
+      exports.safeSourceUrl('http://example.com/a') === 'http://example.com/a' &&
+      exports.safeSourceUrl('HTTPS://example.com/a') === 'HTTPS://example.com/a' &&
+      exports.safeSourceUrl('javascript:alert(1)') === null &&
+      exports.safeSourceUrl('data:text/html,<script>alert(1)</script>') === null &&
+      exports.safeSourceUrl('  JaVaScRiPt:alert(1)') === null &&
+      exports.safeSourceUrl('//evil.example/x') === null,
+    typeof exports.safeSourceUrl,
+  )
+  if (typeof exports.LeadRow === 'function') {
+    const baseLead = {
+      lead_code: 'DS-000001',
+      platform: 'xiaohongshu',
+      object_type: 'post',
+      state: 'pending_review',
+      text: 'sample lead',
+      extended: {},
+      claims: { claims: [], unknowns: [] },
+      batches: [],
+    }
+    const unsafeTree = exports.LeadRow({
+      lead: { ...baseLead, source_url: 'javascript:alert(1)' },
+      busy: false,
+      onReview: () => {},
+    })
+    const unsafeAnchors = findElements(unsafeTree, 'a')
+    check(
+      'client: javascript: source_url renders as plain text, not a link',
+      unsafeAnchors.length === 0 && JSON.stringify(unsafeTree).includes('javascript:alert(1)'),
+      unsafeAnchors.length,
+    )
+    const dataTree = exports.LeadRow({
+      lead: { ...baseLead, source_url: 'data:text/html,<b>x</b>' },
+      busy: false,
+      onReview: () => {},
+    })
+    check(
+      'client: data: source_url renders as plain text, not a link',
+      findElements(dataTree, 'a').length === 0 && JSON.stringify(dataTree).includes('data:text/html'),
+      null,
+    )
+    const safeTree = exports.LeadRow({
+      lead: { ...baseLead, source_url: 'HTTPS://example.com/x' },
+      busy: false,
+      onReview: () => {},
+    })
+    const safeAnchors = findElements(safeTree, 'a')
+    check(
+      'client: http(s) source_url renders a safe anchor',
+      safeAnchors.length === 1 &&
+        safeAnchors[0].props.href === 'HTTPS://example.com/x' &&
+        safeAnchors[0].props.rel === 'noopener noreferrer',
+      safeAnchors.length,
+    )
+  } else {
+    check('client: LeadRow export is available for the XSS regression', false, Object.keys(exports))
+  }
   const slots = fakeSlotsContext()
   exports.apply(slots.ctx)
   const names = slots.registered.map((entry) => entry.definition.name)
@@ -478,6 +706,17 @@ async function scenarioModules() {
   check('client: main key matches the panel id', main && main.definition.key === '@deepsale/dsh-plugin', main && main.definition.key)
 
   // The Node half registers without a live host and skips absent services.
+  const fallbackDisposer = agent.registerCommand({})
+  check('node: registerCommand returns null without a command registry', fallbackDisposer === null, typeof fallbackDisposer)
+  serviceModule.apply({ effect: () => {} })
+  const fallbackState = await invokeProxy(serviceModule.createProxyHandler({ ops, env: {} }), {
+    url: '/deepsale/plugin',
+  })
+  check(
+    'node: fallback plugin state reports command.registered false',
+    fallbackState.status === 200 && fallbackState.json && fallbackState.json.plugin.command.registered === false,
+    fallbackState.json,
+  )
   const registered = []
   const ctx = {
     commands: {
@@ -490,8 +729,16 @@ async function scenarioModules() {
   const dispose = agent.registerCommand(ctx)
   check('node: command registers once', registered.length === 1 && registered[0].name === 'deepsale-status' && typeof registered[0].handler === 'function', registered.map((entry) => entry.name))
   check('node: command registration is idempotent', agent.registerCommand(ctx) === dispose && registered.length === 1, registered.length)
-  const safeApply = () => serviceModule.apply({ effect: () => {}, commands: ctx })
+  const safeApply = () => serviceModule.apply(ctx)
   check('node: apply without webServer does not throw', safeApply() === undefined, null)
+  const registeredState = await invokeProxy(serviceModule.createProxyHandler({ ops, env: {} }), {
+    url: '/deepsale/plugin',
+  })
+  check(
+    'node: real command registry reports command.registered true',
+    registeredState.status === 200 && registeredState.json && registeredState.json.plugin.command.registered === true,
+    registeredState.json,
+  )
 
   // No literal private address, no external URL in the built artifacts.
   const files = ['ops.js', 'agent.js', 'index.js', 'client.js']
@@ -501,6 +748,107 @@ async function scenarioModules() {
     check('artifacts: no external URL in ' + entry.file, external.length === 0, external)
   }
   check('artifacts: ops treats 8520 only as a refusal', texts[0].text.includes('RESERVED_PORT = 8520') && !/fallback[^\n]*8520/i.test(texts[0].text), null)
+  check('artifacts: built client bundle uses LF line endings only', !texts[3].text.includes('\r'), null)
+}
+
+async function scenarioSecurity(root) {
+  rmSync(root, { recursive: true, force: true })
+  mkdirSync(root, { recursive: true })
+
+  // A healthy-looking peer that closes the connection right after its valid
+  // challenge proof must never receive the credential on a second connection.
+  const closing = await startFakePeer(root, 'closing-peer', { closeChallenge: true })
+  try {
+    const answer = await ops.call('/api/v1/status', { env: closing.env })
+    check(
+      'security: challenge closing the connection is refused',
+      !answer.ok && answer.status === 502 && answer.code === 'peer_closed_after_identity',
+      answer,
+    )
+    check(
+      'security: closing peer saw exactly one connection',
+      closing.stats.connections === 1,
+      closing.stats,
+    )
+    check(
+      'security: closing peer never received the token',
+      closing.stats.tokenRequests === 0 && closing.stats.tokenOnSecondConn === false && closing.stats.business === 0,
+      closing.stats,
+    )
+  } finally {
+    await closing.close()
+  }
+
+  // A business answer must carry both instance_id and workspace, not omit them.
+  const omitting = await startFakePeer(root, 'omitting-peer', { closeChallenge: false })
+  try {
+    for (const variant of ['missing-both', 'missing-workspace', 'missing-instance']) {
+      const answer = await ops.call('/api/v1/status?case=' + variant, { env: omitting.env })
+      check(
+        'security: business answer ' + variant + ' is rejected as identity_mismatch',
+        !answer.ok && answer.status === 502 && answer.code === 'identity_mismatch',
+        answer,
+      )
+    }
+    check(
+      'security: omitting peer never received the token on a second connection',
+      omitting.stats.tokenOnSecondConn === false && omitting.stats.connections === omitting.stats.tokenRequests,
+      omitting.stats,
+    )
+
+    // The proxy refuses cross-client/cross-workspace headers before any call.
+    let engineCalls = 0
+    const spyOps = {
+      resolveConnection: (...args) => ops.resolveConnection(...args),
+      call: (...args) => {
+        engineCalls += 1
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          body: {
+            ok: true,
+            instance_id: omitting.identity.instance_id,
+            workspace: omitting.identity.workspace,
+          },
+        })
+      },
+    }
+    const proxy = serviceModule.createProxyHandler({ ops: spyOps, env: omitting.env })
+    for (const [header, value, code] of [
+      ['x-workspace', 'agency/client_beta', 'workspace_mismatch'],
+      ['x-deepsale-workspace', 'agency/client_beta', 'workspace_mismatch'],
+      ['x-client', 'client_beta', 'client_mismatch'],
+      ['x-deepsale-client', 'client_beta', 'client_mismatch'],
+    ]) {
+      const gateway = await invokeProxy(proxy, {
+        url: '/deepsale/api/v1/status',
+        headers: { [header]: value },
+      })
+      check(
+        'security: proxy refuses ' + header + ' spoof',
+        gateway.status === 403 && gateway.json && gateway.json.error === code,
+        gateway,
+      )
+    }
+    check('security: spoofed proxy headers make zero engine calls', engineCalls === 0, { engineCalls })
+    const allowed = await invokeProxy(proxy, {
+      url: '/deepsale/api/v1/status',
+      headers: {
+        'x-workspace': omitting.identity.workspace,
+        'x-deepsale-workspace': omitting.identity.workspace,
+        'x-client': omitting.identity.client,
+        'x-deepsale-client': omitting.identity.client,
+      },
+    })
+    check(
+      'security: matching proxy headers are forwarded once',
+      allowed.status === 200 && engineCalls === 1,
+      { status: allowed.status, engineCalls },
+    )
+  } finally {
+    await omitting.close()
+  }
+  return { closing: closing.stats, omitting: omitting.stats }
 }
 
 async function main() {
@@ -521,13 +869,14 @@ async function main() {
   await scenarioModules()
   const single = await scenarioSingle(join(root, 'single'))
   const agency = await scenarioAgency(join(root, 'agency'))
+  const security = await scenarioSecurity(join(root, 'security'))
 
   const summary = {
     schema: 'deepsale.p1e.host-e2e/1',
     generated_at: new Date().toISOString(),
     runner: 'plugin/scripts/e2e-host.mjs',
     engine: { implementation: 'core/deepsale/service.py', transport: '127.0.0.1 dynamic port' },
-    scenarios: { single, agency },
+    scenarios: { single, agency, security },
     checks: results,
     failures,
     ok: failures === 0,

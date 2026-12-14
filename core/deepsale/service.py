@@ -70,6 +70,18 @@ HOST = "127.0.0.1"
 RESERVED_PORTS = frozenset({8520})
 MAX_BODY = 65536
 AUTH_HEADER = "X-Instance-Token"
+IDENTITY_HEADERS = (
+    ("X-Workspace", "workspace"),
+    ("X-DeepSale-Workspace", "workspace"),
+    ("X-Client", "client"),
+    ("X-DeepSale-Client", "client"),
+)
+IDENTITY_DOCUMENT_FIELDS = (
+    ("workspace", "workspace"),
+    ("workspace_id", "workspace"),
+    ("client", "client"),
+    ("client_id", "client"),
+)
 IDENTITY_FIELDS = ("instance_id", "workspace", "start_nonce", "pid", "port")
 PROOF_DOMAIN = "deepsale-b1-proof-v1"
 CHALLENGE = re.compile(r"^[0-9a-f]{16,128}$")
@@ -592,16 +604,39 @@ def _text_field(value, name: str, *, limit: int = 256) -> str | None:
     return text
 
 
-def identity_guard(state: _State, document) -> None:
-    """A caller that names another workspace or client is refused before any write."""
-    if not isinstance(document, dict) or state.context is None:
+def _check_identity_value(value, expected: str, field: str) -> None:
+    if value is None:
         return
-    workspace = document.get("workspace")
-    if workspace is not None and str(workspace) != state.context.workspace:
-        raise ApiError(403, "workspace_mismatch", str(workspace))
-    client = document.get("client")
-    if client is not None and str(client) != state.context.client:
-        raise ApiError(403, "client_mismatch", str(client))
+    text = value if isinstance(value, str) else str(value)
+    if not text.strip():
+        return
+    if text != expected:
+        raise ApiError(403, "%s_mismatch" % field, text)
+
+
+def identity_guard(state: _State, document=None, *, headers=None, query=None) -> None:
+    """A caller naming another workspace or client is refused before any write."""
+    if state.context is None:
+        return
+    context = state.context
+    if headers is not None:
+        for header, field in IDENTITY_HEADERS:
+            if hasattr(headers, "get_all"):
+                values = headers.get_all(header) or []
+            else:
+                values = [headers.get(header)]
+            for value in values:
+                _check_identity_value(value, getattr(context, field), field)
+    for source in (query, document):
+        if not isinstance(source, dict):
+            continue
+        for name, field in IDENTITY_DOCUMENT_FIELDS:
+            if name in source:
+                values = source[name]
+                if not isinstance(values, list):
+                    values = [values]
+                for value in values:
+                    _check_identity_value(value, getattr(context, field), field)
 
 
 def query_fields(query: str) -> dict:
@@ -1005,6 +1040,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(data)
 
@@ -1019,16 +1056,34 @@ class _Handler(BaseHTTPRequestHandler):
         return hmac.compare_digest(provided.encode("utf-8"), self._state.token.encode("utf-8"))
 
     def _read_json_body(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        if length < 0 or length > MAX_BODY:
-            return None
+        if self.headers.get("Transfer-Encoding") is not None:
+            self.close_connection = True
+            return None, (400, "transfer_encoding_unsupported")
+        raw_length = self.headers.get("Content-Length")
+        if raw_length in (None, ""):
+            length = 0
+        else:
+            text = str(raw_length).strip()
+            try:
+                length = int(text)
+            except ValueError:
+                self.close_connection = True
+                return None, (400, "invalid_content_length")
+            if length < 0:
+                self.close_connection = True
+                return None, (400, "invalid_content_length")
+        if length > MAX_BODY:
+            self.close_connection = True
+            return None, (413, "body_too_large")
         if not length:
-            return {}
+            return {}, None
         try:
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
-            return None
-        return payload if isinstance(payload, dict) else None
+            return None, (400, "invalid_json")
+        if not isinstance(payload, dict):
+            return None, (400, "body_must_be_an_object")
+        return payload, None
 
     def _count(self) -> None:
         with self._state.lock:
@@ -1046,7 +1101,12 @@ class _Handler(BaseHTTPRequestHandler):
                 raise ApiError(401, "unauthorized")
             with self._state.lock:
                 self._state.api_requests += 1
-            identity_guard(self._state, fields)
+            identity_guard(
+                self._state,
+                fields,
+                headers=self.headers,
+                query=parse_qs(query or "", keep_blank_values=True),
+            )
             task_id = _text_field(fields.get("task_id"), "task_id")
             batch_id = _text_field(fields.get("batch_id"), "batch_id")
             if path == "/api/v1/leads":
@@ -1098,13 +1158,18 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._api_send(200, body)
 
-    def _api_post(self, path: str, payload: dict) -> None:
+    def _api_post(self, path: str, query: str, payload: dict) -> None:
         try:
             if not self._authorized():
                 raise ApiError(401, "unauthorized")
             with self._state.lock:
                 self._state.api_requests += 1
-            identity_guard(self._state, payload)
+            identity_guard(
+                self._state,
+                payload,
+                headers=self.headers,
+                query=parse_qs(query or "", keep_blank_values=True),
+            )
             if path == API_RUN_ROUTE:
                 body = run_batch(self._state, payload)
             elif path == API_EXPORT_ROUTE:
@@ -1142,12 +1207,13 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         self._count()
-        payload = self._read_json_body()
-        if payload is None:
-            self._send(413, {"error": "body_rejected"})
-            return
         parsed = urlsplit(self.path)
         path = parsed.path
+        payload, body_error = self._read_json_body()
+        if body_error is not None:
+            status, code = body_error
+            self._send(status, {"error": code})
+            return
         if path == "/challenge":
             challenge = payload.get("challenge")
             if not isinstance(challenge, str) or not CHALLENGE.match(challenge):
@@ -1175,7 +1241,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, {"stopping": True})
             return
         if path in (API_RUN_ROUTE, API_EXPORT_ROUTE) or API_REVIEW_ROUTE.match(path):
-            self._api_post(path, payload)
+            self._api_post(path, parsed.query, payload)
             return
         self._send(404, {"error": "unknown_path"})
 

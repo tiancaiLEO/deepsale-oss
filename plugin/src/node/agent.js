@@ -114,11 +114,11 @@ export async function statusHandler() {
 /**
  * Register the read-only command on the host command registry.
  * @param {object} ctx a Cordis context that may provide ``commands``
- * @returns {() => void} disposer; a no-op when this context has no registry
+ * @returns {(() => void) | null} disposer; null when this context has no registry
  */
 export function registerCommand(ctx) {
   if (!ctx || !ctx.commands || typeof ctx.commands.register !== 'function') {
-    return () => {}
+    return null
   }
   if (registrations.has(ctx)) return registrations.get(ctx)
   const dispose = ctx.commands.register({

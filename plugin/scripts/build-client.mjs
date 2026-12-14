@@ -16,9 +16,13 @@ const here = dirname(fileURLToPath(import.meta.url))
 const root = dirname(here)
 
 async function packageId() {
-  const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
+  const manifest = JSON.parse(toLf(await readFile(join(root, 'package.json'), 'utf8')))
   if (!manifest.name || typeof manifest.name !== 'string') throw new Error('build-client: package name missing')
   return manifest.name
+}
+
+function toLf(text) {
+  return String(text).replace(/\r\n?/g, '\n')
 }
 
 function wrap(id, body) {
@@ -36,13 +40,16 @@ function wrap(id, body) {
 
 async function main() {
   const id = await packageId()
-  const body = await readFile(join(root, 'src', 'client', 'index.js'), 'utf8')
+  // Normalize both the source and its CSS template to LF so a Windows checkout
+  // with autocrlf=true builds byte-identical, line-ending-stable output.
+  const body = toLf(await readFile(join(root, 'src', 'client', 'index.js'), 'utf8'))
   if (!body.trim()) throw new Error('build-client: empty client source')
   for (const banned of ['import ', 'export const', 'export {', 'export default', '<script', 'cdn.', 'unpkg', 'jsdelivr', 'esm.sh']) {
     if (body.includes(banned)) throw new Error('build-client: client source must stay a plain module body: ' + banned.trim())
   }
   if (!body.includes('module.exports')) throw new Error('build-client: client source must assign module.exports')
-  const output = wrap(id, body)
+  const output = toLf(wrap(id, body))
+  if (output.includes('\r')) throw new Error('build-client: output must use LF line endings')
   if ((output.match(/__ModuleLoader__\.load\(/g) || []).length !== 1) {
     throw new Error('build-client: expected exactly one module registration')
   }

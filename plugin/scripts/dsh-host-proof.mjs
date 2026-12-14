@@ -23,7 +23,7 @@
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
 import net from 'node:net'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -34,12 +34,91 @@ const PYTHON = process.env.DEEPSALE_PYTHON || join(repo, '.venv', 'Scripts', 'py
 const checks = []
 const children = []
 let failures = 0
+let logRoot = null
+const TOKEN_QUERY = /([?&]token=)[A-Za-z0-9._~-]+/gi
+const WINDOWS_TREE_KILL = `
+import ctypes, ctypes.wintypes as w, sys
+root = int(sys.argv[1])
+k = ctypes.WinDLL('kernel32', use_last_error=True)
+TH32CS_SNAPPROCESS = 2
+PROCESS_TERMINATE = 1
+PROCESS_SYNCHRONIZE = 0x00100000
+class PROCESSENTRY32(ctypes.Structure):
+    _fields_ = [('dwSize', w.DWORD), ('cntUsage', w.DWORD), ('th32ProcessID', w.DWORD), ('th32DefaultHeapID', ctypes.c_void_p), ('th32ModuleID', w.DWORD), ('cntThreads', w.DWORD), ('th32ParentProcessID', w.DWORD), ('pcPriClassBase', ctypes.c_long), ('dwFlags', w.DWORD), ('szExeFile', w.WCHAR * 260)]
+k.CreateToolhelp32Snapshot.restype = w.HANDLE
+k.CreateToolhelp32Snapshot.argtypes = [w.DWORD, w.DWORD]
+k.Process32FirstW.argtypes = [w.HANDLE, ctypes.POINTER(PROCESSENTRY32)]
+k.Process32NextW.argtypes = [w.HANDLE, ctypes.POINTER(PROCESSENTRY32)]
+k.CloseHandle.argtypes = [w.HANDLE]
+k.OpenProcess.restype = w.HANDLE
+k.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+k.TerminateProcess.argtypes = [w.HANDLE, w.UINT]
+k.TerminateProcess.restype = w.BOOL
+k.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+snap = k.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+entries = []
+if snap not in (0, w.HANDLE(-1).value):
+    e = PROCESSENTRY32()
+    e.dwSize = ctypes.sizeof(PROCESSENTRY32)
+    ok = k.Process32FirstW(snap, ctypes.byref(e))
+    while ok:
+        entries.append((int(e.th32ProcessID), int(e.th32ParentProcessID)))
+        ok = k.Process32NextW(snap, ctypes.byref(e))
+    k.CloseHandle(snap)
+children = {}
+for pid, ppid in entries:
+    children.setdefault(ppid, []).append(pid)
+order = []
+stack = [root]
+while stack:
+    pid = stack.pop()
+    if pid not in order:
+        order.append(pid)
+        stack.extend(children.get(pid, []))
+targets = [p for p in reversed(order) if p != root] + [root]
+for pid in targets:
+    if pid <= 0:
+        continue
+    handle = k.OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, False, pid)
+    if not handle:
+        continue
+    k.TerminateProcess(handle, 1)
+    k.WaitForSingleObject(handle, 5000)
+    k.CloseHandle(handle)
+`
+
+function redactTokens(value) {
+  return String(value).replace(TOKEN_QUERY, '$1<redacted>')
+}
+
+function redactDeep(value) {
+  if (typeof value === 'string') return redactTokens(value)
+  if (Array.isArray(value)) return value.map(redactDeep)
+  if (value && typeof value === 'object') {
+    const copy = {}
+    for (const key of Object.keys(value)) copy[key] = redactDeep(value[key])
+    return copy
+  }
+  return value
+}
+
+function redactLogFiles(root) {
+  if (!root || !existsSync(root)) return
+  for (const name of readdirSync(root)) {
+    if (!name.endsWith('.log')) continue
+    const path = join(root, name)
+    const text = readFileSync(path, 'utf8')
+    const redacted = redactTokens(text)
+    if (redacted !== text) writeFileSync(path, redacted, 'utf8')
+  }
+}
 
 function check(name, condition, detail) {
   const ok = Boolean(condition)
   if (!ok) failures += 1
-  checks.push({ name, ok, detail: detail === undefined ? null : detail })
-  process.stdout.write((ok ? 'ok   ' : 'FAIL ') + name + (ok ? '' : ' :: ' + JSON.stringify(detail)) + '\n')
+  const safeDetail = detail === undefined ? null : redactDeep(detail)
+  checks.push({ name, ok, detail: safeDetail })
+  process.stdout.write((ok ? 'ok   ' : 'FAIL ') + name + (ok ? '' : ' :: ' + JSON.stringify(safeDetail)) + '\n')
   return ok
 }
 
@@ -136,20 +215,61 @@ async function waitProcessGone(pid, timeoutMs = 15000) {
   return false
 }
 
+async function killWindowsTree(pid) {
+  await new Promise((done) => {
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      done()
+    }
+    try {
+      const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      })
+      killer.once('close', finish)
+      killer.once('error', finish)
+      setTimeout(finish, 5000)
+    } catch (error) {
+      finish()
+    }
+  })
+  if (!existsSync(PYTHON)) return
+  // Confined hosts can deny taskkill's OpenProcess while the parent still
+  // holds its own child handles. Walk the Toolhelp snapshot instead and
+  // terminate every descendant (cmd wrapper -> node dsh) and the root.
+  await new Promise((done) => {
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      done()
+    }
+    try {
+      const helper = spawn(PYTHON, ['-B', '-c', WINDOWS_TREE_KILL, String(pid)], {
+        windowsHide: true,
+        stdio: 'ignore',
+      })
+      helper.once('close', finish)
+      helper.once('error', finish)
+      setTimeout(finish, 8000)
+    } catch (error) {
+      finish()
+    }
+  })
+}
+
 async function stopChild(child, timeoutMs = 15000) {
-  if (!child || child.exitCode !== null) {
-    if (child && child.__fds) closeFds(child.__fds)
+  if (!child) return true
+  if (child.exitCode !== null) {
+    if (process.platform === 'win32' && child.pid) await killWindowsTree(child.pid)
+    if (child.__fds) closeFds(child.__fds)
+    if (child.pid) await waitProcessGone(child.pid, Math.min(timeoutMs, 3000))
     return true
   }
   const pid = child.pid
-  try {
-    // Every child is started directly (node or python, never through a shell
-    // wrapper), so its own handle is the whole tree this start owns.
-    child.kill()
-  } catch (error) {
-    /* an already-dead process is not a cleanup failure */
-  }
-  const exited = await new Promise((done) => {
+  const closed = new Promise((done) => {
     const timer = setTimeout(() => done(false), timeoutMs)
     child.once('close', () => {
       clearTimeout(timer)
@@ -160,9 +280,28 @@ async function stopChild(child, timeoutMs = 15000) {
       done(true)
     }
   })
+  if (process.platform === 'win32' && pid) {
+    // A .cmd launcher runs under cmd.exe; killing only the wrapper leaves the
+    // real node/python child and its listening socket alive. Kill the tree.
+    await killWindowsTree(pid)
+    try {
+      if (child.exitCode === null) child.kill()
+    } catch (error) {
+      /* the tree helper may have already ended it */
+    }
+  } else {
+    try {
+      child.kill()
+    } catch (error) {
+      /* an already-dead process is not a cleanup failure */
+    }
+  }
+  const exited = await closed
   if (child.__fds) closeFds(child.__fds)
-  if (pid) await waitProcessGone(pid, timeoutMs)
-  return exited
+  let gone = true
+  if (pid) gone = await waitProcessGone(pid, timeoutMs)
+  if (process.platform === 'win32' && !exited) await sleep(100)
+  return exited && gone
 }
 
 async function waitFor(predicate, timeoutMs, intervalMs = 80) {
@@ -330,6 +469,7 @@ async function main() {
   mkdirSync(root, { recursive: true })
   const logs = join(root, 'logs')
   mkdirSync(logs, { recursive: true })
+  logRoot = logs
   const home = join(root, 'dsh-home')
   const agents = join(root, 'dsh-agents')
   mkdirSync(home, { recursive: true })
@@ -597,6 +737,7 @@ async function main() {
     if (!closed) leftovers.push(port)
   }
   check('shutdown: no test process still answers', leftovers.length === 0, leftovers)
+  redactLogFiles(logs)
 
   const summary = {
     schema: 'deepsale.p1e.host-proof/1',
@@ -620,7 +761,8 @@ async function main() {
     failures,
     ok: failures === 0,
   }
-  writeFileSync(join(root, 'host_proof.json'), JSON.stringify(summary, null, 2) + '\n', 'utf8')
+  const safeSummary = redactDeep(summary)
+  writeFileSync(join(root, 'host_proof.json'), JSON.stringify(safeSummary, null, 2) + '\n', 'utf8')
   process.stdout.write(JSON.stringify({ ok: summary.ok, failures, checks: checks.length }, null, 2) + '\n')
   process.exitCode = summary.ok ? 0 : 1
 }
@@ -633,6 +775,11 @@ main().catch(async (error) => {
     } catch (cleanupError) {
       /* keep the original failure */
     }
+  }
+  try {
+    redactLogFiles(logRoot)
+  } catch (cleanupError) {
+    /* keep the original failure */
   }
   process.exitCode = 1
 })

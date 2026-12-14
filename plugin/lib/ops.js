@@ -28,7 +28,7 @@
  */
 
 import http from 'node:http'
-import { createHmac, randomBytes } from 'node:crypto'
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -196,7 +196,11 @@ function requestOn(agent, target, method, path, payload, credential) {
           } catch (error) {
             json = null
           }
-          resolve({ status: response.statusCode || 0, json, text, socket: request.socket })
+          const connection = String(response.headers.connection || '').toLowerCase()
+          const connectionClose =
+            connection.split(',').map((value) => value.trim()).includes('close') ||
+            response.shouldKeepAlive === false
+          resolve({ status: response.statusCode || 0, json, text, socket: request.socket, connectionClose })
         })
       },
     )
@@ -205,6 +209,14 @@ function requestOn(agent, target, method, path, payload, credential) {
     if (body) request.write(body)
     request.end()
   })
+}
+
+function proofMatches(expected, provided) {
+  if (typeof expected !== 'string' || typeof provided !== 'string') return false
+  const left = Buffer.from(expected, 'utf8')
+  const right = Buffer.from(provided, 'utf8')
+  if (left.length !== right.length) return false
+  return timingSafeEqual(left, right)
 }
 
 /**
@@ -248,9 +260,22 @@ async function openVerified(target) {
     return { ok: false, answer: failure(502, 'proof_invalid', 'peer returned no well-formed proof') }
   }
   const expected = proofFor(target.credential, identity, challenge)
-  if (expected !== identity.proof) {
+  if (!proofMatches(expected, identity.proof)) {
     close()
     return { ok: false, answer: failure(502, 'proof_invalid', 'peer proof does not verify') }
+  }
+  if (peer.connectionClose || !peer.socket || peer.socket.destroyed || !peer.socket.writable) {
+    close()
+    return {
+      ok: false,
+      answer: failure(502, 'peer_closed_after_identity', 'peer closed the connection after proving its identity'),
+    }
+  }
+  // The proof and the credential must stay on this one socket. Replacing the
+  // factory makes a silent reconnect physically impossible: the request fails
+  // instead of opening a second connection and sending the token on it.
+  agent.createConnection = () => {
+    throw new Error('peer_closed_after_identity')
   }
   return { ok: true, agent, close, socket: peer.socket, identityChallenged: challenge }
 }
@@ -271,17 +296,35 @@ export async function call(path, options = {}) {
     const answer = await requestOn(verified.agent, target, method, path, options.body, target.credential)
     const reused = Boolean(answer.socket && verified.socket && answer.socket === verified.socket)
     lastTransport = { socketReused: reused, method, path, status: answer.status }
+    if (answer.error && String((answer.error && answer.error.message) || answer.error).includes('peer_closed_after_identity')) {
+      return failure(502, 'peer_closed_after_identity', 'peer closed the verified connection')
+    }
     if (answer.status === 0) {
+      if (!answer.socket || answer.socket.destroyed || !verified.socket || verified.socket.destroyed || !verified.socket.writable) {
+        return failure(502, 'peer_closed_after_identity', 'peer closed the verified connection')
+      }
       return failure(503, 'engine_unreachable', 'business request failed')
+    }
+    if (
+      !reused ||
+      answer.connectionClose ||
+      !verified.socket ||
+      verified.socket.destroyed ||
+      !verified.socket.writable ||
+      (answer.socket && (answer.socket.destroyed || !answer.socket.writable))
+    ) {
+      return failure(502, 'peer_closed_after_identity', 'business request did not stay on the verified connection')
     }
     if (!answer.json || typeof answer.json !== 'object') {
       return failure(502, 'identity_mismatch', 'business answer is not an object')
     }
-    if (answer.json.instance_id !== undefined && answer.json.instance_id !== target.instanceId) {
-      return failure(502, 'identity_mismatch', 'business answer is from another instance')
-    }
-    if (answer.json.workspace !== undefined && answer.json.workspace !== target.workspace) {
-      return failure(502, 'identity_mismatch', 'business answer names another workspace')
+    if (
+      typeof answer.json.instance_id !== 'string' ||
+      answer.json.instance_id !== target.instanceId ||
+      typeof answer.json.workspace !== 'string' ||
+      answer.json.workspace !== target.workspace
+    ) {
+      return failure(502, 'identity_mismatch', 'business answer identity is missing or differs')
     }
     if (answer.status !== 200) {
       return {

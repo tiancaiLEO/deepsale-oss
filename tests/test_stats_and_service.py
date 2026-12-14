@@ -676,4 +676,3 @@ def test_unknown_review_reference_is_not_found(service) -> None:
         credential=service.credential(),
     )
     assert status == 404 and answer["error"] == "lead_missing"
-

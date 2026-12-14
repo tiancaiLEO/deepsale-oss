@@ -54,6 +54,31 @@ function readBody(req) {
   })
 }
 
+function headerValues(headers, name) {
+  if (!headers) return []
+  const raw = headers[name]
+  if (raw === undefined || raw === null) return []
+  return Array.isArray(raw) ? raw : [raw]
+}
+
+function identityHeaderMismatch(req, target) {
+  if (!target || !target.ok) return null
+  const checks = [
+    ['x-workspace', target.workspace, 'workspace_mismatch'],
+    ['x-deepsale-workspace', target.workspace, 'workspace_mismatch'],
+    ['x-client', target.client, 'client_mismatch'],
+    ['x-deepsale-client', target.client, 'client_mismatch'],
+  ]
+  for (const [name, expected, code] of checks) {
+    for (const value of headerValues(req.headers, name)) {
+      const text = String(value)
+      if (!text.trim()) continue
+      if (text !== expected) return { code, detail: text }
+    }
+  }
+  return null
+}
+
 /**
  * Build the prefix handler for ``/deepsale``.
  * @param {object} [deps] injected ops for tests; defaults to the real module
@@ -95,6 +120,9 @@ export function createProxyHandler(deps = {}) {
     if (forwarded === '/api/v1/shutdown' || forwarded.startsWith('/api/v1/shutdown?') || !forwarded.startsWith('/api/v1/')) {
       return sendJson(res, 403, { ok: false, error: 'route_not_allowed' })
     }
+    const target = typeof client.resolveConnection === 'function' ? client.resolveConnection(deps.env) : null
+    const mismatch = identityHeaderMismatch(req, target)
+    if (mismatch) return sendJson(res, 403, { ok: false, error: mismatch.code, detail: mismatch.detail })
     let body
     if (req.method === 'POST') {
       const read = await readBody(req)
