@@ -1,0 +1,96 @@
+{
+  "candidate": "6b8e8e133d7e9ddee671d13b21c68787b345d39b",
+  "dsh": {
+    "total": 158,
+    "exit": 0,
+    "guard_processes": 46,
+    "blocked": [],
+    "proof_hash": "bb59f484f9b45012038d18a379e4258bebdf5f58320305cd3cc03ddd7d323905",
+    "output_hash": "a747ce2766250c50be7c9a0588865fd9ea1106775dde933691bc99dd1762fef9",
+    "duration_s": 17.95300000000134,
+    "ticks": 835,
+    "ticks_digest": "ba48a20359be2de96c751cdc943a14b32550fd3a85961701daeca6fc178a5cb8",
+    "missing": 0,
+    "legacy_requests": 0,
+    "business_requests": 0,
+    "legacy_alive_before_teardown": true,
+    "exit_after_teardown": 0,
+    "protected_file_hashes": {
+      "protected.json": "9c2a063c3c8e60407c19dc1556e78116608f41879d5340ce3d02f972f9e0f480",
+      "schedule.json": "3ddf580fe872659614174260fab99981e7016693bc61162d10500fba8095606e",
+      "legacy.db": "2e898a6e9022a3e8245cce324275175ad97b262a547725c0dc30a3455273fd4c"
+    },
+    "protected_writes_per_file_including_fixture_setup": 1,
+    "log_hashes": {
+      "sockets.log": "a03bc618198439f11b51502fbf136f067429b60bf5c8d8a87c21a504f0c42545",
+      "writes.log": "970dac5c0a89041413d49d69e7a82d2bd4d47c0fb3ac1737f17901e4fa17455e",
+      "guard.log": "8e9e77f7bc8fc93c7590f8f30f801732b13fa21630c576e7748907d8310518f6",
+      "receipt.json": "78df6e419d41ca000b263a78b278bd690b1a143f8788a1c8e11ea6cbfc8459bc"
+    },
+    "socket_events": 145,
+    "write_events": 3346,
+    "locker": 6
+  },
+  "review": {
+    "total": 158,
+    "exit": 0,
+    "guard_processes": 46,
+    "blocked": [],
+    "proof_hash": "297bfeaf154b13f277ec1fcb697e36c4dc2428ece5038cb0043834092161d6fe",
+    "output_hash": "83f0707d5600db9c9f206ae55e95ff3c40a1c7f85ed3c1ccb902fd05cfb1d663",
+    "duration_s": 17.093999999997322,
+    "ticks": 802,
+    "ticks_digest": "62905358fa71942562ae0fd5f11f93de7edc1a70a62dea4d53ad57e89d5cd591",
+    "missing": 0,
+    "legacy_requests": 0,
+    "business_requests": 0,
+    "legacy_alive_before_teardown": true,
+    "exit_after_teardown": 0,
+    "protected_file_hashes": {
+      "protected.json": "9c2a063c3c8e60407c19dc1556e78116608f41879d5340ce3d02f972f9e0f480",
+      "schedule.json": "3ddf580fe872659614174260fab99981e7016693bc61162d10500fba8095606e",
+      "legacy.db": "2e898a6e9022a3e8245cce324275175ad97b262a547725c0dc30a3455273fd4c"
+    },
+    "protected_writes_per_file_including_fixture_setup": 1,
+    "log_hashes": {
+      "sockets.log": "14d2ec34e18eb0833a18fff92e7717d40cae27a7c386be41dc3780ce601979ca",
+      "writes.log": "91805dc6c98b106d915504d774db1358659db919d9c6a36bcf2c5af1cd3b4e04",
+      "guard.log": "8e9e77f7bc8fc93c7590f8f30f801732b13fa21630c576e7748907d8310518f6",
+      "receipt.json": "81bc988cdf871c65a8919b9b93ab7d966975dd5771cc5f1f4bf9f7979f0c2210"
+    },
+    "socket_events": 145,
+    "write_events": 3317,
+    "locker": 6
+  },
+  "clean_export": {
+    "total": 158,
+    "exit": 0,
+    "guard_processes": 46,
+    "blocked": [],
+    "proof_hash": "f7f10fe0039ac6eb0a572ccb7cb72adb7c8fd3be5deaa7fc4cc7e32012fad9fe",
+    "output_hash": "80ccac63727525a7186ebacc4f1b11deba338774f02492733b1b628550cf7ece",
+    "duration_s": 23.8440000000046,
+    "ticks": 1081,
+    "ticks_digest": "fe5646fbdc12515a8cbab34306e0c2305046ba411d75d361e4f0cfeb8c98e832",
+    "missing": 0,
+    "legacy_requests": 0,
+    "business_requests": 0,
+    "legacy_alive_before_teardown": true,
+    "exit_after_teardown": 0,
+    "protected_file_hashes": {
+      "protected.json": "9c2a063c3c8e60407c19dc1556e78116608f41879d5340ce3d02f972f9e0f480",
+      "schedule.json": "3ddf580fe872659614174260fab99981e7016693bc61162d10500fba8095606e",
+      "legacy.db": "2e898a6e9022a3e8245cce324275175ad97b262a547725c0dc30a3455273fd4c"
+    },
+    "protected_writes_per_file_including_fixture_setup": 1,
+    "log_hashes": {
+      "sockets.log": "bf1c8091858363543598a467c2ec3dbf90a0635c454212a549a54196ae167619",
+      "writes.log": "17f0234acdcd46c76d4a48f407bdb29bb0a0518d97c0fffdace604073f202b64",
+      "guard.log": "8e9e77f7bc8fc93c7590f8f30f801732b13fa21630c576e7748907d8310518f6",
+      "receipt.json": "81bc988cdf871c65a8919b9b93ab7d966975dd5771cc5f1f4bf9f7979f0c2210"
+    },
+    "socket_events": 145,
+    "write_events": 3594,
+    "locker": 6
+  }
+}

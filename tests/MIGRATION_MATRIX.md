@@ -17,16 +17,16 @@
 
 | 旧函数或断言 | 保留或修正含义 | 负责包 | 新实现 | 新用例 | 实测结果 |
 |---|---|---|---|---|---|
-| `config:sheet_for` | 旧版查行业表映射，空包回落固定行业，未知包或未绑定表会报错。改为按工作区和任务显式选表，缺配置只阻止写表，本地仍可运行。[静态] 33–41 | 1B | 计划：`core/deepsale/workspace.py` | 计划：`tests/test_workspace_isolation.py` | 待验 |
-| `credentials:get_credential` | 旧版先读环境再查默认文件，找不到就返回空值。改为只读本工作区指定的凭据，缺失时禁用相应出口。[静态] 57–70 | 1B | 计划：`core/deepsale/workspace.py` | 计划：`tests/test_workspace_isolation.py` | 待验 |
-| `runtime:SingleInstance` | 保留实例锁及进程归属核验，按工作区区分实例。端口相同不能证明进程归属。[文档] | 1B | 计划：`core/deepsale/runtime.py` | 计划：`tests/test_workspace_isolation.py` | 待验 |
-| `run_lock:single_writer` | 保留：单写者锁，阻止两个进程同写一个工作区。[文档] | 1B | 计划：`core/deepsale/runtime.py` | 计划：`tests/test_lead_codes.py` | 待验 |
-| `contracts:SourceLocator` | 保留：证据定位由平台、对象类型与稳定来源标识共同确定。[文档] | 1B | 计划：`core/deepsale/models.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `providers.base:SourceItem` | 保留：只读驱动返回的原始项，不含判定结论。[文档] | 1B | 计划：`core/deepsale/drivers/base.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `adapters.xiaohongshu:XiaohongshuAdapter` | 修正：输出通用对象与扩展字段，不在主键里写平台专属字段。[文档] | 1B | 计划：`core/deepsale/adapters/xiaohongshu.py` | 计划：`tests/test_platform_agnostic.py` | 待验 |
-| `db:_stable_identity_keys` | 旧版评论用自身标识或来源定位，帖子还可按规范链接匹配。新主键按平台、对象类型及稳定来源标识区分，评论不能按父帖合并。[静态] 395–427 | 1B | 计划：`core/deepsale/store.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `m4_ingest:card_to_row` | 修正固定写入帖子类型的行为。沿用同模块 `_upsert_one` 对已有人审结论的保护，重跑保留原编号和批次关联。[静态] 122、218–241 | 1B | 计划：`core/deepsale/store.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `codes:issue` | 保留：工作区内事务发号；重跑沿用原编号。[文档] | 1B | 计划：`core/deepsale/codes.py` | 计划：`tests/test_lead_codes.py` | 待验 |
+| `config:sheet_for` | 旧版查行业表映射，空包回落固定行业，未知包或未绑定表会报错。改为按工作区和任务显式选表，缺配置只阻止写表，本地仍可运行。[静态] 33–41 | 1B | `core/deepsale/workspace.py` | `tests/test_workspace_isolation.py` · `tests/test_b2_delivery.py` | 已验（1B，`6e81185`，无腾讯表配置照常本地入库发号） |
+| `credentials:get_credential` | 旧版先读环境再查默认文件，找不到就返回空值。改为只读本工作区指定的凭据，缺失时禁用相应出口。[静态] 57–70 | 1B | `core/deepsale/workspace.py` | `tests/test_workspace_isolation.py` · `tests/test_b1_regressions.py` · `tests/test_b2_delivery.py` | 已验（1B，`6e81185`，仅读本工作区 `secrets.env`，跨户与越界链接拒绝） |
+| `runtime:SingleInstance` | 保留实例锁及进程归属核验，按工作区区分实例。端口相同不能证明进程归属。[文档] | 1B | `core/deepsale/runtime.py` · `core/deepsale/service.py` | `tests/test_workspace_isolation.py` · `tests/test_b1_peer_proof.py` · `tests/test_coexistence.py` | 已验（1B，`6b8e8e1` / `6e81185`，模拟旧实例零请求，端口冲突与错配拒连） |
+| `run_lock:single_writer` | 保留：单写者锁，阻止两个进程同写一个工作区。[文档] | 1B | `core/deepsale/runtime.py` · `core/deepsale/store.py` | `tests/test_workspace_isolation.py` · `tests/test_lead_codes.py` · `tests/test_b2_contract.py` | 已验（1B，`6e81185`，并发首开/发号/跨进程首开零错误） |
+| `contracts:SourceLocator` | 保留：证据定位由平台、对象类型与稳定来源标识共同确定。[文档] | 1B | `core/deepsale/models.py` | `tests/test_sample_contract.py` · `tests/test_ingest_sample.py` · `tests/test_b2_contract.py` | 已验（1B，`6e81185`，主表与模型 0 小红书专属字段） |
+| `providers.base:SourceItem` | 保留：只读驱动返回的原始项，不含判定结论。[文档] | 1B | `core/deepsale/drivers/base.py` · `core/deepsale/ingest.py` | `tests/test_ingest_sample.py` · `tests/test_b2_contract.py` | 已验（1B，`6e81185`，付费与写操作驱动默认闭闸拦截） |
+| `adapters.xiaohongshu:XiaohongshuAdapter` | 修正：输出通用对象与扩展字段，不在主键里写平台专属字段。[文档] | 1B | `core/deepsale/adapters/xiaohongshu.py` · `core/deepsale/adapters/__init__.py` | `tests/test_ingest_sample.py` · `tests/test_b2_delivery.py` | 已验（1B，`6e81185`，帖子/评论/通用岗位共用 `LeadSignal` 与扩展字段） |
+| `db:_stable_identity_keys` | 旧版评论用自身标识或来源定位，帖子还可按规范链接匹配。新主键按平台、对象类型及稳定来源标识区分，评论不能按父帖合并。[静态] 395–427 | 1B | `core/deepsale/store.py` | `tests/test_ingest_sample.py` · `tests/test_b2_contract.py` · `tests/test_b2_delivery.py` | 已验（1B，`6e81185`，7 次观察入 6 对象，同帖两评论独立，同文异源不合并） |
+| `m4_ingest:card_to_row` | 修正固定写入帖子类型的行为。沿用同模块 `_upsert_one` 对已有人审结论的保护，重跑保留原编号和批次关联。[静态] 122、218–241 | 1B | `core/deepsale/store.py` · `core/deepsale/ingest.py` | `tests/test_ingest_sample.py` · `tests/test_b2_contract.py` · `tests/test_b2_delivery.py` | 已验（1B，`6e81185`，规范对象类型入库，重跑保留原编号、历史批次与既有决定） |
+| `codes:issue` | 保留：工作区内事务发号；重跑沿用原编号。[文档] | 1B | `core/deepsale/codes.py` · `core/deepsale/store.py` | `tests/test_lead_codes.py` · `tests/test_b2_contract.py` · `tests/test_b2_delivery.py` | 已验（1B，`6e81185`，两户 `DS-000001` 独立发号与决定，失败事务回滚不跳号） |
 | `bsk_xhs_chain:prefilter_list_item` | 保留：廉价预筛只看任务规则，不调用判官。[文档] | 1C | 计划：`core/deepsale/prefilter.py` | 计划：`tests/test_prefilter.py` | 待验 |
 | `recall_filter:filter_items` | 旧版按标题排噪，返回保留项和过滤数。并入任务所选行业包的预筛，保留过滤计数。[静态] 66–74 | 1C | 计划：`core/deepsale/prefilter.py` | 计划：`tests/test_prefilter.py` | 待验 |
 | `borderline:worth_promoting` | 仅因软性理由被拒且有买方求助时允许复核。明确反证、招聘或卖方信号均阻止提升。复核仍须过证据检查和人审。[静态] 65–85 | 1C | 计划：`core/deepsale/judge.py` | 计划：`tests/test_judge_contract.py` | 待验 |
