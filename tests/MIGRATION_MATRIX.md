@@ -49,8 +49,8 @@
 | `stage_b_feedback:parse_feedback` | 沿用 A 已联系、B 未联系、C 不感兴趣、D 已成单。撤销授权单独处理，保留已交付事实。[静态] 10–26 [文档] | 1D | `core/deepsale/feedback.py` | `tests/test_feedback_and_sinks.py` · `tests/test_p1d_repair_blockers.py` | 已验（1D，`6342c3a`，四态口径准确，拦截否定成单；撤销授权独立处理并保留已交付事实） |
 | `export:_safe_cell` | 保留：CSV 单元格清洗；只导出已通过项。[文档] | 1D | `core/deepsale/export.py` | `tests/test_review_and_export.py` · `tests/test_p1d_repair_blockers.py` | 已验（1D，`6342c3a`，仅导出人工 `pass` 项；CSV 单元格、动态表头及零宽/NUL 前缀均转义，扩展键不覆盖规范列；单文件 HTML 无外链） |
 | `cli:cmd_review` | 保留：CLI 人审走同一业务入口，不另写一套判断。[文档] | 1D | `core/deepsale/cli.py` | `tests/test_cli_review.py` · `tests/test_p1d_repair_blockers.py` | 已验（1D，`6342c3a`，复用同一审核/交付入口；未注册客户零建库拒绝、空 `--actor` 拒绝、`--code`/`--task` 绑定核验） |
-| `serve:do_POST` | 修正：只沿用起批、查询、审核语义；去掉固定端口与外部服务探测。[文档] | 1E | 计划：`core/deepsale/service.py` | 计划：`tests/test_host_isolation.py` | 待验 |
-| `api_v1:funnel` | 修正：漏斗按 A 已联系、D 已成单统计，不再用 A 计成单。[文档] | 1E | 计划：`core/deepsale/stats.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
+| `serve:do_POST` | 修正：只沿用起批、查询、审核语义；去掉固定端口与外部服务探测。[文档] | 1E | `core/deepsale/service.py` · `core/deepsale/launcher.py` · `plugin/src/node/index.js` · `plugin/src/node/ops.js` | `tests/test_host_isolation.py` · `tests/test_stats_and_service.py` · `tests/test_p1e_repair_blockers.py` | 已验（1E，`6c92265`，动态回环端口且硬禁 8520、同连接 HMAC 挑战防替身/重连、跨户 Header/Body/Query 403、HTTP Framing 防走私、真实隔离 `dsh web` 四场景 42/42） |
+| `api_v1:funnel` | 修正：漏斗按 A 已联系、D 已成单统计，不再用 A 计成单。[文档] | 1E | `core/deepsale/stats.py` · `core/deepsale/cli.py` · `plugin/src/node/agent.js` | `tests/test_stats_and_service.py` · `tests/test_host_isolation.py` | 已验（1E，`6c92265`，纯本地 SQLite 统计；`A` 仅计 `contacted` 绝不计 `deal`，`D` 计 `deal`；CLI、HTTP、侧栏与 `/deepsale-status` 四处口径一致） |
 
 ## 刻意修正的旧行为
 
