@@ -1,0 +1,245 @@
+{
+  "pack": "dental",
+  "split": "calibration",
+  "frozen_now": "2026-12-15T10:00:00+08:00",
+  "task": {
+    "task_id": "eval-dental-calibration",
+    "goal": "寻找位于上海、正在做功课或求推荐/比方案、准备线下到店面诊的高客单正畸或种植牙患者",
+    "city": "上海",
+    "time_window_days": 30,
+    "platforms": ["xiaohongshu"]
+  },
+  "cases": [
+    {
+      "id": "cal-den-01",
+      "expected": "pending_review",
+      "category": "buyer_active",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-DEN-001",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-DEN-001",
+        "author_id": "cal_den_author_01",
+        "author_display": "上海白领小唐",
+        "published_at": "2026-12-13T10:10:00+08:00",
+        "city": "上海",
+        "text": "人在上海浦东，想做隐形矫正求推荐医生\n牙齿有点不齐，最近想在上海做隐形矫正，请问有没有靠谱的口腔医院或医生推荐？",
+        "extended": {
+          "title": "人在上海浦东，想做隐形矫正求推荐医生",
+          "body": "牙齿有点不齐，最近想在上海做隐形矫正，请问有没有靠谱的口腔医院或医生推荐？",
+          "cover_text": "上海浦东隐形矫正求推荐",
+          "comments": [
+            {"author": "路人小周", "text": "蹲一个后续", "by_author": false},
+            {"author": "牙科咨询小艾", "text": "可以帮你预约面诊，私信", "by_author": false}
+          ]
+        }
+      }
+    },
+    {
+      "id": "cal-den-02",
+      "expected": "pending_review",
+      "category": "buyer_soft_pref_unstated",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-DEN-002",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-DEN-002",
+        "author_id": "cal_den_author_02",
+        "author_display": "海盐柠檬",
+        "published_at": "2026-12-12T15:30:00+08:00",
+        "city": "上海",
+        "text": "上海种牙怎么选医生，求推荐靠谱口腔医院\n缺了一颗后牙很久了，一直有点害怕看牙，最近终于想认真处理一下。\n住在上海，想找一位沟通耐心、方案讲得清楚的医生做种植牙，不知道公立和私立应该怎么比较。\n身边朋友给的建议都不太一样，想多听听大家的真实经历，求推荐。",
+        "extended": {
+          "title": "上海种牙怎么选医生，求推荐靠谱口腔医院",
+          "body": "缺了一颗后牙很久了，一直有点害怕看牙，最近终于想认真处理一下。\n住在上海，想找一位沟通耐心、方案讲得清楚的医生做种植牙，不知道公立和私立应该怎么比较。\n身边朋友给的建议都不太一样，想多听听大家的真实经历，求推荐。",
+          "cover_text": "上海单颗种植牙求推荐医生",
+          "comments": [
+            {"author": "牙友小方", "text": "我当初也很害怕，做完其实还好", "by_author": false},
+            {"author": "种植医生助理", "text": "可以先来拍片面诊，私信预约", "by_author": false},
+            {"author": "海盐柠檬", "text": "补充：希望医生愿意解释清楚种植体区别", "by_author": true},
+            {"author": "路人小北", "text": "同问公立排队久不久", "by_author": false},
+            {"author": "口腔护理小站", "text": "术前拍片和牙周检查很重要", "by_author": false}
+          ]
+        }
+      }
+    },
+    {
+      "id": "cal-den-03",
+      "expected": "rejected",
+      "category": "seller_ad",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-DEN-003",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-DEN-003",
+        "author_id": "cal_den_author_03",
+        "author_display": "静安口腔门诊",
+        "published_at": "2026-12-12T11:00:00+08:00",
+        "city": "上海",
+        "text": "静安口腔门诊正畸种植长期接诊\n上海静安门店，隐形矫正和种植牙专家坐诊，欢迎预约面诊咨询。",
+        "extended": {
+          "title": "静安口腔门诊正畸种植长期接诊",
+          "body": "上海静安门店，隐形矫正和种植牙专家坐诊，欢迎预约面诊咨询。",
+          "cover_text": "静安口腔门诊正畸种植",
+          "comments": []
+        }
+      }
+    },
+    {
+      "id": "cal-den-04",
+      "expected": "rejected",
+      "category": "middleman_or_headhunter",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-DEN-004",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-DEN-004",
+        "author_id": "cal_den_author_04",
+        "author_display": "沪上口腔资源站",
+        "published_at": "2026-12-11T14:00:00+08:00",
+        "city": "上海",
+        "text": "上海口腔医疗渠道招合作，转诊返佣\n手里有正畸和种植客户资源，做医疗渠道合作和转诊返佣，有意向的门诊来聊。",
+        "extended": {
+          "title": "上海口腔医疗渠道招合作，转诊返佣",
+          "body": "手里有正畸和种植客户资源，做医疗渠道合作和转诊返佣，有意向的门诊来聊。",
+          "cover_text": "口腔医疗渠道转诊返佣",
+          "comments": []
+        }
+      }
+    },
+    {
+      "id": "cal-den-05",
+      "expected": "rejected",
+      "category": "low_ticket",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-DEN-005",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-DEN-005",
+        "author_id": "cal_den_author_05",
+        "author_display": "团购小灵通",
+        "published_at": "2026-12-13T12:00:00+08:00",
+        "city": "上海",
+        "text": "9.9洗牙团购，19.9洁牙，免费体验券\n上海多家门店可用，9.9洗牙和19.9洁牙限时团购，领取免费体验券。",
+        "extended": {
+          "title": "9.9洗牙团购，19.9洁牙，免费体验券",
+          "body": "上海多家门店可用，9.9洗牙和19.9洁牙限时团购，领取免费体验券。",
+          "cover_text": "9.9洗牙 19.9洁牙",
+          "comments": []
+        }
+      }
+    },
+    {
+      "id": "cal-den-06",
+      "expected": "rejected",
+      "category": "past_recap",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-DEN-006",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-DEN-006",
+        "author_id": "cal_den_author_06",
+        "author_display": "小鹿爱分享",
+        "published_at": "2026-12-10T13:20:00+08:00",
+        "city": "上海",
+        "text": "刚做完种植牙两个月，来分享一下恢复过程\n纠结了半年，对比了十几家门诊，最后在徐汇做了单颗种植，今天来记录一下术后恢复情况。\n当时咨询了好几家，主要看医生耐心程度和方案讲解，手术后前两天有点肿，后面慢慢就好了。\n现在吃东西基本正常，把我的经历写出来给准备种牙的朋友参考。",
+        "extended": {
+          "title": "刚做完种植牙两个月，来分享一下恢复过程",
+          "body": "纠结了半年，对比了十几家门诊，最后在徐汇做了单颗种植，今天来记录一下术后恢复情况。\n当时咨询了好几家，主要看医生耐心程度和方案讲解，手术后前两天有点肿，后面慢慢就好了。\n现在吃东西基本正常，把我的经历写出来给准备种牙的朋友参考。",
+          "cover_text": "种植牙术后恢复记录",
+          "comments": [
+            {"author": "牙友小余", "text": "术后多久能正常吃饭", "by_author": false}
+          ]
+        }
+      }
+    },
+    {
+      "id": "cal-den-07",
+      "expected": "rejected",
+      "category": "author_closed",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-DEN-007",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-DEN-007",
+        "author_id": "cal_den_author_07",
+        "author_display": "浦东小陈",
+        "published_at": "2026-12-10T17:20:00+08:00",
+        "city": "上海",
+        "text": "上海浦东种植牙求推荐，预算2w\n想在浦东附近做单颗种植牙，预算2w，求推荐靠谱医生。",
+        "extended": {
+          "title": "上海浦东种植牙求推荐，预算2w",
+          "body": "想在浦东附近做单颗种植牙，预算2w，求推荐靠谱医生。",
+          "cover_text": "浦东种植牙预算2w",
+          "comments": [
+            {"author": "浦东小陈", "text": "已约好医生面诊，谢谢大家", "by_author": true}
+          ]
+        }
+      }
+    },
+    {
+      "id": "cal-den-08",
+      "expected": "rejected",
+      "category": "wrong_city",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-DEN-008",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-DEN-008",
+        "author_id": "cal_den_author_08",
+        "author_display": "深圳的阿凯",
+        "published_at": "2026-12-12T16:30:00+08:00",
+        "city": "深圳",
+        "text": "人在深圳南山，想咨询种植牙哪家医院好\n准备在深圳做种植牙，南山附近有没有口碑好的口腔医院推荐？",
+        "extended": {
+          "title": "人在深圳南山，想咨询种植牙哪家医院好",
+          "body": "准备在深圳做种植牙，南山附近有没有口碑好的口腔医院推荐？",
+          "cover_text": "深圳南山种植牙推荐",
+          "comments": []
+        }
+      }
+    },
+    {
+      "id": "cal-den-09",
+      "expected": "rejected",
+      "category": "guide_share",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-DEN-009",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-DEN-009",
+        "author_id": "cal_den_author_09",
+        "author_display": "上海牙科科普君",
+        "published_at": "2026-12-11T18:10:00+08:00",
+        "city": "上海",
+        "text": "上海牙齿矫正科普：隐形矫正和金属矫正怎么选\n隐形矫正美观舒适但价格通常更高，金属矫正效率稳定且费用相对低一些，选择时要看牙齿情况和医生方案。\n另外不论选哪种，都要注意口腔卫生和按时复诊，以上内容仅供科普参考。",
+        "extended": {
+          "title": "上海牙齿矫正科普：隐形矫正和金属矫正怎么选",
+          "body": "隐形矫正美观舒适但价格通常更高，金属矫正效率稳定且费用相对低一些，选择时要看牙齿情况和医生方案。\n另外不论选哪种，都要注意口腔卫生和按时复诊，以上内容仅供科普参考。",
+          "cover_text": "正畸方式科普对比",
+          "comments": [
+            {"author": "路人小周", "text": "学到了", "by_author": false}
+          ]
+        }
+      }
+    }
+  ]
+}

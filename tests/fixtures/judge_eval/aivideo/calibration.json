@@ -1,0 +1,242 @@
+{
+  "pack": "aivideo",
+  "split": "calibration",
+  "frozen_now": "2026-12-15T10:00:00+08:00",
+  "task": {
+    "task_id": "eval-aivideo-calibration",
+    "goal": "寻找正在采购商业AI/AIGC视频制作外包（品牌广告片、新品发布、电商投流、数字人成片）的企业市场部或品牌方",
+    "city": null,
+    "time_window_days": 30,
+    "platforms": ["xiaohongshu"]
+  },
+  "cases": [
+    {
+      "id": "cal-aiv-01",
+      "expected": "pending_review",
+      "category": "buyer_active",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-AIV-001",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-AIV-001",
+        "author_id": "cal_aiv_author_01",
+        "author_display": "喷雾品牌市场部",
+        "published_at": "2026-12-13T10:20:00+08:00",
+        "city": null,
+        "text": "新品喷雾上市需要AI视频制作团队\n我们下月新品发布，需要做一支30秒的电商投流AI视频和数字人口播版本，带报价来对接。",
+        "extended": {
+          "title": "新品喷雾上市需要AI视频制作团队",
+          "body": "我们下月新品发布，需要做一支30秒的电商投流AI视频和数字人口播版本，带报价来对接。",
+          "cover_text": "新品AI投流视频与数字人口播",
+          "comments": [
+            {"author": "路人小方", "text": "现在AI视频效果怎么样", "by_author": false},
+            {"author": "视频接单员", "text": "可以出样片，私信我发报价", "by_author": false}
+          ]
+        }
+      }
+    },
+    {
+      "id": "cal-aiv-02",
+      "expected": "pending_review",
+      "category": "buyer_soft_pref_unstated",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-AIV-002",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-AIV-002",
+        "author_id": "cal_aiv_author_02",
+        "author_display": "山竹家居电商",
+        "published_at": "2026-12-12T16:00:00+08:00",
+        "city": null,
+        "text": "家居产品短视频想尝试AIGC成片，求推荐团队\n我们是做家居小件的电商团队，平时拍视频成本太高，想试试用AIGC视频做商品展示和种草短片。\n自己没接触过这类制作，不知道该准备什么素材，想找有电商经验的团队先聊聊方向，请问有推荐吗？\n希望成片风格干净一点，后续可能会长期做系列内容。",
+        "extended": {
+          "title": "家居产品短视频想尝试AIGC成片，求推荐团队",
+          "body": "我们是做家居小件的电商团队，平时拍视频成本太高，想试试用AIGC视频做商品展示和种草短片。\n自己没接触过这类制作，不知道该准备什么素材，想找有电商经验的团队先聊聊方向，请问有推荐吗？\n希望成片风格干净一点，后续可能会长期做系列内容。",
+          "cover_text": "家居电商求AIGC商品视频团队",
+          "comments": [
+            {"author": "运营小秦", "text": "同做家居，蹲一个靠谱团队", "by_author": false},
+            {"author": "后期阿良", "text": "AIGC视频可以聊，先看产品资料", "by_author": false},
+            {"author": "山竹家居电商", "text": "补充：产品大多是杯子和小收纳，想先做三支测试", "by_author": true},
+            {"author": "剪辑爱好者小鹿", "text": "AI生成素材版权要提前问清楚", "by_author": false}
+          ]
+        }
+      }
+    },
+    {
+      "id": "cal-aiv-03",
+      "expected": "rejected",
+      "category": "seller_ad",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-AIV-003",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-AIV-003",
+        "author_id": "cal_aiv_author_03",
+        "author_display": "星火AI视频工作室",
+        "published_at": "2026-12-12T11:30:00+08:00",
+        "city": null,
+        "text": "星火AI视频工作室长期接单\n专注品牌广告片、数字人视频和电商投流素材，欢迎咨询，档期有限。",
+        "extended": {
+          "title": "星火AI视频工作室长期接单",
+          "body": "专注品牌广告片、数字人视频和电商投流素材，欢迎咨询，档期有限。",
+          "cover_text": "AI视频与数字人制作",
+          "comments": []
+        }
+      }
+    },
+    {
+      "id": "cal-aiv-04",
+      "expected": "rejected",
+      "category": "low_ticket",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-AIV-004",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-AIV-004",
+        "author_id": "cal_aiv_author_04",
+        "author_display": "低价素材搬运工",
+        "published_at": "2026-12-13T12:40:00+08:00",
+        "city": null,
+        "text": "找AI视频剪辑，白菜价，一条20元，免费试稿\n批量商品短视频，单价低，能长期接的来，先试剪一条看效果。",
+        "extended": {
+          "title": "找AI视频剪辑，白菜价，一条20元，免费试稿",
+          "body": "批量商品短视频，单价低，能长期接的来，先试剪一条看效果。",
+          "cover_text": "白菜价AI视频走量",
+          "comments": []
+        }
+      }
+    },
+    {
+      "id": "cal-aiv-05",
+      "expected": "rejected",
+      "category": "hard_rule_violation",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-AIV-005",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-AIV-005",
+        "author_id": "cal_aiv_author_05",
+        "author_display": "南山食品品牌",
+        "published_at": "2026-12-11T09:10:00+08:00",
+        "city": null,
+        "text": "企业宣传片需要纯实拍团队，真人出镜拍摄\n工厂和产品线都要实景拍摄，需要有真人拍摄经验的团队，预算3w。",
+        "extended": {
+          "title": "企业宣传片需要纯实拍团队，真人出镜拍摄",
+          "body": "工厂和产品线都要实景拍摄，需要有真人拍摄经验的团队，预算3w。",
+          "cover_text": "纯实拍企业宣传片",
+          "comments": []
+        }
+      }
+    },
+    {
+      "id": "cal-aiv-06",
+      "expected": "rejected",
+      "category": "middleman_or_headhunter",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-AIV-006",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-AIV-006",
+        "author_id": "cal_aiv_author_06",
+        "author_display": "广告资源对接站",
+        "published_at": "2026-12-10T14:00:00+08:00",
+        "city": null,
+        "text": "AI视频派单群招剪辑师，抽成25%\n有大量数字人视频和品牌片订单，拉群派单，按单结算。",
+        "extended": {
+          "title": "AI视频派单群招剪辑师，抽成25%",
+          "body": "有大量数字人视频和品牌片订单，拉群派单，按单结算。",
+          "cover_text": "派单群招视频剪辑",
+          "comments": []
+        }
+      }
+    },
+    {
+      "id": "cal-aiv-07",
+      "expected": "rejected",
+      "category": "author_closed",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-AIV-007",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-AIV-007",
+        "author_id": "cal_aiv_author_07",
+        "author_display": "云朵零食品牌部",
+        "published_at": "2026-12-09T15:20:00+08:00",
+        "city": null,
+        "text": "求推荐AI广告片制作团队，预算3w\n我们新品要上线，想做一支AI生成的品牌广告片，求推荐团队。",
+        "extended": {
+          "title": "求推荐AI广告片制作团队，预算3w",
+          "body": "我们新品要上线，想做一支AI生成的品牌广告片，求推荐团队。",
+          "cover_text": "AI品牌广告片求推荐",
+          "comments": [
+            {"author": "云朵零食品牌部", "text": "已经合作了，谢谢大家", "by_author": true}
+          ]
+        }
+      }
+    },
+    {
+      "id": "cal-aiv-08",
+      "expected": "rejected",
+      "category": "past_recap",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-AIV-008",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-AIV-008",
+        "author_id": "cal_aiv_author_08",
+        "author_display": "品牌策划阿森",
+        "published_at": "2026-12-08T13:00:00+08:00",
+        "city": null,
+        "text": "上个月做的数字人广告片复盘\n当时品牌预算两万多，我们用数字人完成了一条口播广告片，从脚本到成片一共十天，客户反馈还不错。\n把流程和踩过的坑记录一下，供大家参考。",
+        "extended": {
+          "title": "上个月做的数字人广告片复盘",
+          "body": "当时品牌预算两万多，我们用数字人完成了一条口播广告片，从脚本到成片一共十天，客户反馈还不错。\n把流程和踩过的坑记录一下，供大家参考。",
+          "cover_text": "数字人广告片项目记录",
+          "comments": [
+            {"author": "路人小北", "text": "数字人效果自然吗", "by_author": false}
+          ]
+        }
+      }
+    },
+    {
+      "id": "cal-aiv-09",
+      "expected": "rejected",
+      "category": "price_complaint",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-AIV-009",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-AIV-009",
+        "author_id": "cal_aiv_author_09",
+        "author_display": "吐槽日常小鱼",
+        "published_at": "2026-12-11T20:10:00+08:00",
+        "city": null,
+        "text": "吐槽一下现在AI视频报价也太贵了吧\n随便问了几家都报好几万，一条几十秒的片子而已，真的值这个价吗，纯吐槽不采购。",
+        "extended": {
+          "title": "吐槽一下现在AI视频报价也太贵了吧",
+          "body": "随便问了几家都报好几万，一条几十秒的片子而已，真的值这个价吗，纯吐槽不采购。",
+          "cover_text": "纯吐槽AI视频报价",
+          "comments": []
+        }
+      }
+    }
+  ]
+}

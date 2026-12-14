@@ -1,0 +1,110 @@
+{
+  "name": "design",
+  "version": "1.0.0",
+  "display_name": "远程高客单专业设计外包",
+  "buyer_profile": "正在寻找远程/项目制高客单专业设计服务或远程设计岗位的企业甲方、品牌方、产品团队与创业者。有效需求包括品牌VI、包装设计、UI与交互设计、AI商业视觉、高端平面等设计外包，以及招聘明确远程的设计岗位；作者本人正在主动求购、询价、比方案、带报价来或求推荐。无效内容：接单工作室或设计师自荐广告、过往作品/案例复盘、教程干货或价目表、低客单走量/免费试稿、派单中介/抽成/猎头/实习生坐班招聘、已关闭或已完成的需求。",
+  "service_taxonomy": {
+    "品牌VI设计": ["品牌VI", "VI设计", "品牌视觉", "LOGO设计", "标志设计", "品牌升级", "品牌全案", "品牌识别"],
+    "包装设计": ["包装设计", "产品包装", "礼盒设计", "瓶贴设计", "包装盒"],
+    "UI与交互设计": ["UI设计", "交互设计", "界面设计", "小程序设计", "网页设计", "App设计", "产品界面", "官网设计"],
+    "AI商业视觉": ["AI视觉", "AIGC设计", "AI海报", "AI商业视觉", "AI绘图", "商业插画", "主视觉KV"],
+    "高端平面设计": ["平面设计", "海报设计", "画册设计", "品牌手册", "宣传册", "高端平面", "视觉设计"]
+  },
+  "supply_and_middleman_cues": {
+    "seller_voice": ["长期接单", "专业承接", "欢迎咨询", "提供设计", "在线接单", "可接单", "设计报价", "作品集展示"],
+    "merchant_nick": ["设计工作室", "视觉工作室", "设计事务所", "品牌设计", "设计中心", "创意工作室", "广告工作室", "设计公司"],
+    "middleman_nick": ["派单群", "派单中心", "外包中介", "资源对接", "兼职群", "渠道中心"],
+    "middleman": ["派单", "抽成", "拉群派单", "中介", "渠道合作", "外包派单", "转包"],
+    "guide_or_recap": ["教程", "干货", "复盘", "避坑", "价目表", "报价单", "案例展示", "作品集", "经验贴", "案例拆解"],
+    "price_table": ["价目表", "报价单", "价格表", "收费标准", "套餐价"],
+    "share_reco": ["作品分享", "案例展示", "安利", "推荐"]
+  },
+  "buyer_ask_cues": ["求推荐", "有没有推荐", "想找", "寻", "求", "预算", "带报价来", "带报价", "询价", "哪家", "有没有", "请问", "需要", "想外包", "求设计", "求方案", "求报价", "想合作", "招募", "招聘", "岗位"],
+  "direct_demand": ["求推荐", "想找", "设计外包", "远程设计", "带报价来"],
+  "indirect_intent": ["品牌升级", "包装设计", "UI设计", "海报设计", "VI设计", "视觉设计"],
+  "exclude": [],
+  "city_terms": [],
+  "exclude_signals": ["seller_self_promotion", "full_time_onsite_employment"],
+  "hard_rules": [
+    {
+      "id": "onsite_only",
+      "stage": "both",
+      "target": "text",
+      "match_any": ["驻场", "坐班", "到岗", "线下办公", "线下坐班", "五险一金", "固定办公", "必须到公司"],
+      "unless_any": ["不需要到岗", "不用到岗", "无需到岗", "不坐班", "不用坐班", "无需坐班", "到岗时间", "远程", "居家办公"],
+      "reject_code": "onsite_only_excluded",
+      "reject_text": "强坐班/驻场/线下办公，不属于远程设计外包口径。"
+    },
+    {
+      "id": "low_ticket_bulk",
+      "stage": "both",
+      "target": "text",
+      "match_any": ["免费试稿", "白菜价", "几十块", "几十元", "走量美工", "低价走量", "免费改稿", "免费出方案", "50元", "80元", "100元一张", "按张走量"],
+      "unless_any": [],
+      "reject_code": "low_ticket_excluded",
+      "reject_text": "低客单/免费试稿/走量美工需求，不符合高客单专业设计口径。"
+    },
+    {
+      "id": "middleman_dispatch",
+      "stage": "both",
+      "target": "text",
+      "match_any": ["派单群", "派单中介", "抽成", "拉群派单", "派单平台", "渠道派单", "转包抽成"],
+      "unless_any": ["勿扰"],
+      "reject_code": "middleman_excluded",
+      "reject_text": "派单中介/抽成/拉群派单，不属于终端买方需求。"
+    },
+    {
+      "id": "intern_onsite",
+      "stage": "both",
+      "target": "text",
+      "match_all": ["实习", "招聘"],
+      "unless_any": ["远程", "居家办公", "线上", "不需要到岗", "不用到岗", "无需到岗"],
+      "reject_code": "intern_onsite_excluded",
+      "reject_text": "实习生坐班招聘，不属于远程设计外包或远程岗位。"
+    }
+  ],
+  "soft_preferences": [
+    {
+      "id": "prefer_remote",
+      "description": "明确写明远程/线上协作时提高排序；未写明仅标 UNKNOWN，绝不拒单",
+      "boost_any": ["远程", "线上协作", "居家办公", "异地", "线上"],
+      "missing_field": "工作方式（是否远程）"
+    },
+    {
+      "id": "prefer_budget",
+      "description": "明确预算/报价区间时提高排序；未写明仅标 UNKNOWN，绝不拒单",
+      "boost_any": ["预算", "报价", "费用", "预算范围", "万", "元"],
+      "missing_field": "预算范围"
+    },
+    {
+      "id": "prefer_long_term",
+      "description": "明确长期合作/年度框架时提高排序",
+      "boost_any": ["长期合作", "年度框架", "按月合作", "长期"],
+      "missing_field": "合作周期"
+    },
+    {
+      "id": "prefer_timeline",
+      "description": "明确档期/交付时间时提高排序",
+      "boost_any": ["档期", "交付时间", "上线时间", "月底前", "加急"],
+      "missing_field": "时间档期"
+    }
+  ],
+  "excluded_sides": ["agency", "headhunter"],
+  "required_fields": ["交付物", "预算范围", "时间档期"],
+  "boundary_examples": [
+    {"text": "品牌升级求远程设计团队，预算充足", "expected": "buyer_active", "why": "作者主动求购且远程可执行"},
+    {"text": "招募可居家协作的视觉设计师", "expected": "buyer_active", "why": "明确远程的设计岗位属于有效甲方需求"},
+    {"text": "工作室长期承接各类海报业务", "expected": "seller_ad", "why": "供给方自荐广告"},
+    {"text": "整理过往接单案例供参考", "expected": "past_recap", "why": "过去案例展示而非新需求"}
+  ],
+  "time_window_days": 30,
+  "timezone": "+08:00",
+  "urgency_hours": 96,
+  "feedback_exclude": [],
+  "feedback_hints": [
+    "作者本人主动求购且需求描述具体时优先保留；未写明预算、档期或工作方式只在 missing_fields 标 UNKNOWN，绝不因此拒单",
+    "仅当作者本人明确说已找到、已合作或已关闭需求时才判 window=closed；路人评论说已找到不影响作者需求",
+    "接单工作室/自由设计师的自我推销判 seller_ad，过往案例展示判 past_recap，教程价目表判 guide_share"
+  ],
+  "search_seeds": ["{city} 品牌VI 外包 求推荐", "远程包装设计 需求", "UI设计外包 带报价来", "AI商业视觉 求合作"]
+}

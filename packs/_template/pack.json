@@ -1,0 +1,35 @@
+{
+  "name": "template_high_ticket",
+  "version": "1.0.0",
+  "display_name": "空白高客单行业包模板",
+  "buyer_profile": "在此描述本行业真正付费决策的买方画像（企业甲方、个人消费者、同城到店客户等，不预设单一商业模式）。",
+  "service_taxonomy": {
+    "主服务类A": ["服务同义词1", "服务同义词2"]
+  },
+  "supply_and_middleman_cues": {
+    "seller_voice": [],
+    "merchant_nick": [],
+    "middleman_nick": [],
+    "middleman": [],
+    "guide_or_recap": [],
+    "price_table": [],
+    "share_reco": []
+  },
+  "buyer_ask_cues": [],
+  "direct_demand": [],
+  "indirect_intent": [],
+  "exclude": [],
+  "city_terms": [],
+  "exclude_signals": [],
+  "hard_rules": [],
+  "soft_preferences": [],
+  "excluded_sides": ["agency", "headhunter"],
+  "required_fields": [],
+  "boundary_examples": [],
+  "time_window_days": 30,
+  "timezone": "+08:00",
+  "urgency_hours": 96,
+  "feedback_exclude": [],
+  "feedback_hints": [],
+  "search_seeds": []
+}

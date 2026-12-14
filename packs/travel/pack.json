@@ -1,0 +1,109 @@
+{
+  "name": "travel",
+  "version": "1.0.0",
+  "display_name": "高端定制游与私人包车地陪",
+  "buyer_profile": "计划未来出行、正在询价或求推荐私人包车、高端定制游、资深中文地陪或精品私家小团的真实高客单游客、家庭或企业团建甲方。有效需求需与任务指定的目标目的地/地区匹配，作者本人主动询问行程定制、包车带司机、地陪向导、私家小团报价、比方案、带日期人数预算。无效内容：找搭子/拼车/AA分摊/拼房同行、纯接送机/低价拼车顺风车、旅行社同行批发/地接同业收客/商家报价表、过往游记攻略/包车师傅自荐、商家或车队广告、已关闭或已完成的需求。",
+  "service_taxonomy": {
+    "高端定制游": ["高端定制游", "定制游", "私人定制", "行程定制", "定制行程", "私家团", "精品小团"],
+    "私人包车": ["私人包车", "包车", "包车带司机", "专车包车", "商务包车", "越野车包车"],
+    "资深地陪": ["地陪", "中文地陪", "当地向导", "私人向导", "资深向导", "陪同翻译"],
+    "私家小团": ["私家小团", "精品小团", "小团游", "家庭小团", "亲子小团"]
+  },
+  "supply_and_middleman_cues": {
+    "seller_voice": ["长期接单", "欢迎咨询", "承接包车", "包车报价", "定制游报价", "地接服务", "向导服务", "行程规划师", "派车"],
+    "merchant_nick": ["旅行社", "旅游公司", "包车车队", "地接社", "旅行工作室", "定制游工作室", "车队", "旅游定制师"],
+    "middleman_nick": ["同业群", "批发群", "资源对接", "渠道中心", "地接中心"],
+    "middleman": ["同行批发", "同业收客", "地接同行", "渠道合作", "返佣", "派单", "转包"],
+    "guide_or_recap": ["攻略", "游记", "复盘", "避坑", "价目表", "报价单", "行程分享", "旅行日记", "亲历攻略", "干货"],
+    "price_table": ["价目表", "报价单", "价格表", "收费标准", "套餐价"],
+    "share_reco": ["游记分享", "行程分享", "安利", "推荐"]
+  },
+  "buyer_ask_cues": ["求推荐", "有没有推荐", "想找", "寻", "求", "预算", "带报价来", "带报价", "询价", "哪家", "有没有", "请问", "需要", "想包车", "求包车", "求地陪", "求定制", "求行程", "求方案", "求报价", "想定制", "想咨询", "计划去", "打算去"],
+  "direct_demand": ["求推荐", "想找", "定制游", "包车", "地陪", "带报价来"],
+  "indirect_intent": ["高端定制游", "私人包车", "资深地陪", "私家小团"],
+  "exclude": [],
+  "city_terms": ["新疆", "乌鲁木齐", "伊犁", "阿勒泰", "喀什", "禾木", "喀纳斯", "赛里木湖", "南疆", "北疆"],
+  "exclude_signals": ["seller_self_promotion", "full_time_onsite_employment"],
+  "hard_rules": [
+    {
+      "id": "companion_carpool",
+      "stage": "both",
+      "target": "text",
+      "match_any": ["找搭子", "拼车", "AA分摊", "拼房", "同行分摊", "拼团", "找人拼", "组队同行", "一起分摊"],
+      "unless_any": ["不找搭子", "不需要搭子", "不拼车", "不接受拼车", "不拼团"],
+      "reject_code": "peer_carpool_excluded",
+      "reject_text": "找搭子/拼车/AA分摊/拼房同行，不属于高客单定制游或私人包车口径。"
+    },
+    {
+      "id": "low_ticket_transfer",
+      "stage": "both",
+      "target": "text",
+      "match_any": ["接送机", "接机送机", "顺风车", "低价拼车", "每天200", "一天200", "几百块", "低价团"],
+      "unless_any": [],
+      "reject_code": "low_ticket_excluded",
+      "reject_text": "纯接送机/低价拼车顺风车/低价团，不符合高客单定制出行的口径。"
+    },
+    {
+      "id": "trade_wholesale",
+      "stage": "both",
+      "target": "text",
+      "match_any": ["同行批发", "同业收客", "地接同行", "渠道批发", "旅社采购", "同业报价", "批发价收客"],
+      "unless_any": ["勿扰"],
+      "reject_code": "middleman_excluded",
+      "reject_text": "旅行社同行批发/地接同业收客，不属于真实终端游客需求。"
+    },
+    {
+      "id": "middleman_dispatch",
+      "stage": "both",
+      "target": "text",
+      "match_any": ["派单", "抽成", "拉群派单", "转包"],
+      "unless_any": ["勿扰"],
+      "reject_code": "middleman_excluded",
+      "reject_text": "派单中介/抽成/转包，不属于终端买方需求。"
+    }
+  ],
+  "soft_preferences": [
+    {
+      "id": "prefer_people",
+      "description": "明确出行人数/家庭或团建构成时提高排序；未写明仅标 UNKNOWN，绝不拒单",
+      "boost_any": ["人数", "大人", "小孩", "亲子", "一家人", "团建", "位", "口人"],
+      "missing_field": "出行人数"
+    },
+    {
+      "id": "prefer_budget",
+      "description": "明确预算/报价区间时提高排序；未写明仅标 UNKNOWN，绝不拒单",
+      "boost_any": ["预算", "报价", "费用", "万", "元"],
+      "missing_field": "预算范围"
+    },
+    {
+      "id": "prefer_date",
+      "description": "明确具体出行日期/月份时提高排序；未写明仅标 UNKNOWN，绝不拒单",
+      "boost_any": ["出行日期", "几号", "出发时间", "计划", "打算", "春节", "寒假", "暑假", "月底", "下月", "月份"],
+      "missing_field": "具体出行日期"
+    },
+    {
+      "id": "prefer_vehicle",
+      "description": "明确车型要求时提高排序",
+      "boost_any": ["车型", "越野车", "商务车", "七座", "五座", "GL8", "坦克", "房车"],
+      "missing_field": "车型要求"
+    }
+  ],
+  "excluded_sides": ["agency", "headhunter"],
+  "required_fields": ["出行人数", "预算范围", "具体出行日期", "车型要求"],
+  "boundary_examples": [
+    {"text": "计划下月去新疆，求推荐私人包车带司机", "expected": "buyer_active", "why": "真实游客主动询价私人包车"},
+    {"text": "三口之家想找资深地陪定制轻松行程", "expected": "buyer_active", "why": "家庭高客单定制游需求"},
+    {"text": "找人拼车去景区，费用AA分摊", "expected": "peer_or_job_seeker", "why": "找搭子拼车AA非高客单包车"},
+    {"text": "旅行社发布热门线路报价表", "expected": "seller_ad", "why": "商家或同业报价非终端买方"}
+  ],
+  "time_window_days": 30,
+  "timezone": "+08:00",
+  "urgency_hours": 96,
+  "feedback_exclude": [],
+  "feedback_hints": [
+    "作者本人主动询价高端定制游、私人包车、资深地陪或私家小团且目的地匹配时保留；未写人数、预算、日期或车型只在 missing_fields 标 UNKNOWN，绝不拒单",
+    "目的地必须与任务目标城市/地区匹配；作者在非目标目的地或明确去其它地区时判 task_match=false",
+    "找搭子拼车AA、纯接送机低价拼车、旅行社同业批发、过去游记攻略、商家报价表以及作者本人已找到/已定均判拒绝"
+  ],
+  "search_seeds": ["{city} 私人包车 求推荐", "{city} 高端定制游 报价", "{city} 资深地陪 带报价来", "{city} 私家小团 行程定制"]
+}

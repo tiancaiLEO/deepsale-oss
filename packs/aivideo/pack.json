@@ -1,0 +1,124 @@
+{
+  "name": "aivideo",
+  "version": "1.0.0",
+  "display_name": "商业AI视频制作外包",
+  "buyer_profile": "正在采购商业AI/AIGC视频外包或长期商业视频合作的企业市场部、品牌方、电商团队与产品团队。有效需求包括品牌广告片/TVC、新品发布视频、高端电商/投流AI视频、数字人/AIGC商业成片，作者本人正在主动求购、询价、比方案、带需求或带报价来、寻求推荐。无效内容：纯实拍/真人拍摄团队需求（无AI/AIGC/数字人需求）、低客单走量/白菜价/免费试稿、纯坐班五险一金入职岗位、吐槽报价太贵且无采购意向的非采购帖、过往成片作品展示/教程干货/价目表、商家或工作室自荐广告、派单中介/抽成、已关闭需求。",
+  "service_taxonomy": {
+    "品牌广告片/TVC": ["品牌广告片", "TVC", "品牌宣传片", "商业广告", "广告片", "企业宣传片"],
+    "新品发布视频": ["新品发布视频", "产品发布视频", "发布会视频", "新品视频", "产品宣传视频"],
+    "电商/投流AI视频": ["电商视频", "投流视频", "信息流视频", "带货视频", "商品视频", "AI电商视频"],
+    "数字人/AIGC成片": ["数字人", "虚拟主播", "AIGC视频", "AI生成视频", "AI视频", "人工智能视频", "数字人口播"]
+  },
+  "supply_and_middleman_cues": {
+    "seller_voice": ["长期接单", "专业承接", "欢迎咨询", "提供AI视频", "承接AI视频", "在线接单", "可接单", "视频报价", "作品集展示"],
+    "merchant_nick": ["AI视频工作室", "影视工作室", "数字人工作室", "视觉工作室", "视频制作公司", "广告工作室", "传媒工作室"],
+    "middleman_nick": ["派单群", "派单中心", "外包中介", "资源对接", "兼职群", "渠道中心"],
+    "middleman": ["派单", "抽成", "拉群派单", "中介", "渠道合作", "外包派单", "转包"],
+    "guide_or_recap": ["教程", "干货", "复盘", "避坑", "价目表", "报价单", "案例展示", "成片展示", "作品集", "制作流程"],
+    "price_table": ["价目表", "报价单", "价格表", "收费标准", "套餐价"],
+    "share_reco": ["成片分享", "案例展示", "安利", "推荐"]
+  },
+  "buyer_ask_cues": ["求推荐", "有没有推荐", "想找", "寻", "求", "预算", "带报价来", "带报价", "询价", "哪家", "有没有", "请问", "需要", "想外包", "求制作", "求方案", "求报价", "想合作", "采购", "招标"],
+  "direct_demand": ["求推荐", "想找", "AI视频外包", "商业视频", "带报价来"],
+  "indirect_intent": ["品牌广告片", "TVC", "新品视频", "电商视频", "数字人", "AIGC视频"],
+  "exclude": [],
+  "city_terms": [],
+  "exclude_signals": ["seller_self_promotion", "full_time_onsite_employment"],
+  "hard_rules": [
+    {
+      "id": "live_action_only",
+      "stage": "both",
+      "target": "text",
+      "match_any": ["纯实拍", "真人实拍", "实拍团队", "真人拍摄", "只做实拍", "需要实拍", "实景拍摄", "真人出镜拍摄", "传统实拍"],
+      "unless_any": ["AI", "AIGC", "人工智能", "数字人", "AI生成"],
+      "reject_code": "live_action_only_excluded",
+      "reject_text": "纯实拍/真人拍摄需求，不属于商业AI视频制作口径。"
+    },
+    {
+      "id": "low_ticket_bulk",
+      "stage": "both",
+      "target": "text",
+      "match_any": ["白菜价", "免费试稿", "几十块", "几十元", "单价低", "一条20元", "0.5r", "9.9", "199元一条", "低价走量", "免费改片"],
+      "unless_any": [],
+      "reject_code": "low_ticket_excluded",
+      "reject_text": "低客单走量或免费试稿，不符合高客单商业AI视频口径。"
+    },
+    {
+      "id": "onsite_employment",
+      "stage": "both",
+      "target": "text",
+      "match_any": ["坐班", "驻场", "到岗", "五险一金", "线下办公", "全职坐班", "固定办公"],
+      "unless_any": ["不需要到岗", "不用到岗", "无需到岗", "不坐班", "不用坐班", "无需坐班", "到岗时间", "远程", "居家办公"],
+      "reject_code": "onsite_only_excluded",
+      "reject_text": "纯坐班/驻场/五险一金入职岗位，不属于商业AI视频外包合作口径。"
+    },
+    {
+      "id": "middleman_dispatch",
+      "stage": "both",
+      "target": "text",
+      "match_any": ["派单群", "派单中介", "抽成", "拉群派单", "转包", "渠道派单"],
+      "unless_any": ["勿扰"],
+      "reject_code": "middleman_excluded",
+      "reject_text": "派单中介/抽成/转包，不属于终端买方需求。"
+    },
+    {
+      "id": "price_complaint_non_buyer",
+      "stage": "both",
+      "target": "text",
+      "match_any": ["纯吐槽", "纯吐槽不采购", "不采购", "仅吐槽", "只是吐槽"],
+      "unless_any": ["求推荐", "想找", "求报价", "带报价来", "求方案"],
+      "reject_code": "price_complaint_excluded",
+      "reject_text": "吐槽报价太贵的非采购帖，不属于商业AI视频采购需求。"
+    }
+  ],
+  "soft_preferences": [
+    {
+      "id": "prefer_duration_or_ratio",
+      "description": "明确片长或画幅比例时提高排序；未写明仅标 UNKNOWN，绝不拒单",
+      "boost_any": ["片长", "秒", "分钟", "比例", "横屏", "竖屏", "16:9", "9:16", "1:1"],
+      "missing_field": "片长/画幅比例"
+    },
+    {
+      "id": "prefer_reference",
+      "description": "明确参考片/脚本/分镜时提高排序",
+      "boost_any": ["参考片", "参考视频", "对标", "案例参考", "脚本", "分镜"],
+      "missing_field": "参考片/脚本"
+    },
+    {
+      "id": "prefer_ownership",
+      "description": "明确素材归属/版权/授权时提高排序",
+      "boost_any": ["素材归属", "版权", "买断", "授权", "商用"],
+      "missing_field": "素材归属/版权"
+    },
+    {
+      "id": "prefer_schedule",
+      "description": "明确档期/上线时间时提高排序",
+      "boost_any": ["档期", "上线时间", "发布时间", "交付时间", "月底前"],
+      "missing_field": "时间档期"
+    },
+    {
+      "id": "prefer_budget",
+      "description": "明确预算/报价区间时提高排序；未写明仅标 UNKNOWN，绝不拒单",
+      "boost_any": ["预算", "报价", "费用", "万", "元"],
+      "missing_field": "预算范围"
+    }
+  ],
+  "excluded_sides": ["agency", "headhunter"],
+  "required_fields": ["成片时长与用途", "预算范围", "交付档期"],
+  "boundary_examples": [
+    {"text": "新品上市求AI视频外包，预算三万", "expected": "buyer_active", "why": "企业主动采购AIGC商业视频"},
+    {"text": "品牌宣传片需要数字人口播成片", "expected": "buyer_active", "why": "明确数字人/AIGC商业成片需求"},
+    {"text": "纯真人团队承接企业宣传片拍摄", "expected": "seller_ad", "why": "纯实拍服务方自荐"},
+    {"text": "分享过去做过的爆款投流成片", "expected": "past_recap", "why": "过往案例复盘"}
+  ],
+  "time_window_days": 30,
+  "timezone": "+08:00",
+  "urgency_hours": 96,
+  "feedback_exclude": [],
+  "feedback_hints": [
+    "作者本人主动采购商业AI/AIGC视频且需求具体时保留；未写明片长、预算、参考片或版权时只在 missing_fields 标 UNKNOWN，绝不拒单",
+    "只有作者本人明确已找到、已定或已合作才判 window=closed；路人评论说已找到不算关闭",
+    "纯实拍团队、纯坐班入职岗位、低客单走量、吐槽价格太贵的非采购帖以及商家自荐均不属于有效买方"
+  ],
+  "search_seeds": ["{city} AI视频制作 求推荐", "品牌广告片 AIGC 外包", "电商投流AI视频 带报价来", "数字人视频 长期合作"]
+}

@@ -1,0 +1,243 @@
+{
+  "pack": "travel",
+  "split": "calibration",
+  "frozen_now": "2026-12-15T10:00:00+08:00",
+  "task": {
+    "task_id": "eval-travel-calibration",
+    "goal": "寻找计划前往新疆、正在询价或求推荐高端定制游、私人包车、资深中文地陪或精品私家小团的真实高客单游客或企业团建甲方",
+    "city": "新疆",
+    "time_window_days": 30,
+    "platforms": ["xiaohongshu"]
+  },
+  "cases": [
+    {
+      "id": "cal-trv-01",
+      "expected": "pending_review",
+      "category": "buyer_active",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-TRV-001",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-TRV-001",
+        "author_id": "cal_trv_author_01",
+        "author_display": "橘子妈妈",
+        "published_at": "2026-12-13T10:00:00+08:00",
+        "city": "新疆",
+        "text": "计划带父母去新疆玩，求推荐私人包车带司机\n打算下个月去新疆看雪，一行四个人，想找私人包车带司机，带报价来聊。",
+        "extended": {
+          "title": "计划带父母去新疆玩，求推荐私人包车带司机",
+          "body": "打算下个月去新疆看雪，一行四个人，想找私人包车带司机，带报价来聊。",
+          "cover_text": "新疆私人包车带司机 求推荐",
+          "comments": [
+            {"author": "路人小刘", "text": "同想问包车价格", "by_author": false},
+            {"author": "车队张师傅", "text": "新疆包车可以聊，私信发报价", "by_author": false}
+          ]
+        }
+      }
+    },
+    {
+      "id": "cal-trv-02",
+      "expected": "pending_review",
+      "category": "buyer_soft_pref_unstated",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-TRV-002",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-TRV-002",
+        "author_id": "cal_trv_author_02",
+        "author_display": "苏打水夫妇",
+        "published_at": "2026-12-12T15:20:00+08:00",
+        "city": "新疆",
+        "text": "第一次去新疆，想找资深地陪帮忙规划行程\n我和先生一直想去新疆走走，不想跟大团，希望找一个熟悉当地的资深地陪或者私家小团慢慢玩。\n我们对景点没有特别执念，更想体验当地生活和拍照好看的地方，不知道该怎么安排路线，求大家推荐。\n如果有靠谱的定制游团队也欢迎介绍一下，想先把大致方向聊清楚。",
+        "extended": {
+          "title": "第一次去新疆，想找资深地陪帮忙规划行程",
+          "body": "我和先生一直想去新疆走走，不想跟大团，希望找一个熟悉当地的资深地陪或者私家小团慢慢玩。\n我们对景点没有特别执念，更想体验当地生活和拍照好看的地方，不知道该怎么安排路线，求大家推荐。\n如果有靠谱的定制游团队也欢迎介绍一下，想先把大致方向聊清楚。",
+          "cover_text": "新疆资深地陪与私家小团 求推荐",
+          "comments": [
+            {"author": "旅行爱好者小安", "text": "蹲一个后续路线", "by_author": false},
+            {"author": "导游阿米尔", "text": "新疆本地向导，欢迎了解", "by_author": false},
+            {"author": "苏打水夫妇", "text": "补充：希望中文沟通顺畅，节奏不要太赶", "by_author": true},
+            {"author": "摄影阿杰", "text": "想拍照的话可以避开中午强光", "by_author": false},
+            {"author": "路人小鹿", "text": "同求靠谱地陪", "by_author": false}
+          ]
+        }
+      }
+    },
+    {
+      "id": "cal-trv-03",
+      "expected": "rejected",
+      "category": "seller_ad",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-TRV-003",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-TRV-003",
+        "author_id": "cal_trv_author_03",
+        "author_display": "西域旅行社",
+        "published_at": "2026-12-12T11:00:00+08:00",
+        "city": "新疆",
+        "text": "西域旅行社新疆定制游长期接单\n提供新疆包车、定制游和地陪服务，线路丰富，欢迎咨询。",
+        "extended": {
+          "title": "西域旅行社新疆定制游长期接单",
+          "body": "提供新疆包车、定制游和地陪服务，线路丰富，欢迎咨询。",
+          "cover_text": "新疆定制游包车承接",
+          "comments": []
+        }
+      }
+    },
+    {
+      "id": "cal-trv-04",
+      "expected": "rejected",
+      "category": "hard_rule_violation",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-TRV-004",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-TRV-004",
+        "author_id": "cal_trv_author_04",
+        "author_display": "穷游小分队",
+        "published_at": "2026-12-13T08:15:00+08:00",
+        "city": "新疆",
+        "text": "找搭子一起去新疆，拼车AA分摊\n计划下月去新疆，想找人一起拼车、拼房同行，费用AA分摊。",
+        "extended": {
+          "title": "找搭子一起去新疆，拼车AA分摊",
+          "body": "计划下月去新疆，想找人一起拼车、拼房同行，费用AA分摊。",
+          "cover_text": "新疆找搭子拼车",
+          "comments": []
+        }
+      }
+    },
+    {
+      "id": "cal-trv-05",
+      "expected": "rejected",
+      "category": "low_ticket",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-TRV-005",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-TRV-005",
+        "author_id": "cal_trv_author_05",
+        "author_display": "出差的小陈",
+        "published_at": "2026-12-12T09:20:00+08:00",
+        "city": "新疆",
+        "text": "求新疆接送机，低价拼车顺风车\n晚上到乌鲁木齐机场，只需要接机送机，每天200左右的顺风车有没有。",
+        "extended": {
+          "title": "求新疆接送机，低价拼车顺风车",
+          "body": "晚上到乌鲁木齐机场，只需要接机送机，每天200左右的顺风车有没有。",
+          "cover_text": "接送机低价拼车",
+          "comments": []
+        }
+      }
+    },
+    {
+      "id": "cal-trv-06",
+      "expected": "rejected",
+      "category": "middleman_or_headhunter",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-TRV-006",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-TRV-006",
+        "author_id": "cal_trv_author_06",
+        "author_display": "丝路地接中心",
+        "published_at": "2026-12-10T14:10:00+08:00",
+        "city": "新疆",
+        "text": "新疆地接同业收客，同行批发线路\n手上有一批新疆线路资源，做同行批发和同业收客，渠道合作欢迎联系。",
+        "extended": {
+          "title": "新疆地接同业收客，同行批发线路",
+          "body": "手上有一批新疆线路资源，做同行批发和同业收客，渠道合作欢迎联系。",
+          "cover_text": "新疆地接同业批发",
+          "comments": []
+        }
+      }
+    },
+    {
+      "id": "cal-trv-07",
+      "expected": "rejected",
+      "category": "author_closed",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-TRV-007",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-TRV-007",
+        "author_id": "cal_trv_author_07",
+        "author_display": "小圆家庭旅行记",
+        "published_at": "2026-12-09T13:30:00+08:00",
+        "city": "新疆",
+        "text": "求推荐新疆私人包车，预算2w\n我们一家五口下月去新疆，想找七座商务车私人包车，带报价来。",
+        "extended": {
+          "title": "求推荐新疆私人包车，预算2w",
+          "body": "我们一家五口下月去新疆，想找七座商务车私人包车，带报价来。",
+          "cover_text": "新疆七座商务车包车",
+          "comments": [
+            {"author": "小圆家庭旅行记", "text": "已经找到合适的司机了，谢谢大家", "by_author": true}
+          ]
+        }
+      }
+    },
+    {
+      "id": "cal-trv-08",
+      "expected": "rejected",
+      "category": "past_recap",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-TRV-008",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-TRV-008",
+        "author_id": "cal_trv_author_08",
+        "author_display": "阿远旅行笔记",
+        "published_at": "2026-12-08T20:00:00+08:00",
+        "city": "新疆",
+        "text": "新疆十天自驾游记，北疆路线分享\n上个月刚走完北疆环线，带着家人自驾了十天，把当时的总预算和路线都记下来了。\n沿途风景很美，但每天开车时间比较长，带老人小孩的话建议提前规划好休息点。\n这次只是个人行程记录，供大家参考。",
+        "extended": {
+          "title": "新疆十天自驾游记，北疆路线分享",
+          "body": "上个月刚走完北疆环线，带着家人自驾了十天，把当时的总预算和路线都记下来了。\n沿途风景很美，但每天开车时间比较长，带老人小孩的话建议提前规划好休息点。\n这次只是个人行程记录，供大家参考。",
+          "cover_text": "北疆十天自驾游记",
+          "comments": [
+            {"author": "路人小北", "text": "路线收藏了", "by_author": false}
+          ]
+        }
+      }
+    },
+    {
+      "id": "cal-trv-09",
+      "expected": "rejected",
+      "category": "wrong_city",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-TRV-009",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-TRV-009",
+        "author_id": "cal_trv_author_09",
+        "author_display": "想去大理的鱼",
+        "published_at": "2026-12-13T11:40:00+08:00",
+        "city": "云南",
+        "text": "打算去云南大理包车环洱海，求推荐司机\n下个月去大理玩，想包一辆车环洱海，一天包车大概多少钱？",
+        "extended": {
+          "title": "打算去云南大理包车环洱海，求推荐司机",
+          "body": "下个月去大理玩，想包一辆车环洱海，一天包车大概多少钱？",
+          "cover_text": "云南大理包车环洱海",
+          "comments": []
+        }
+      }
+    }
+  ]
+}

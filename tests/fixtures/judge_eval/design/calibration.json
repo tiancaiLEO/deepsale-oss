@@ -1,0 +1,220 @@
+{
+  "pack": "design",
+  "split": "calibration",
+  "frozen_now": "2026-12-15T10:00:00+08:00",
+  "task": {
+    "task_id": "eval-design-calibration",
+    "goal": "寻找正在采购远程高客单专业设计外包（品牌VI、包装设计、UI与交互、AI商业视觉、高端平面）的企业甲方或品牌方",
+    "city": null,
+    "time_window_days": 30,
+    "platforms": ["xiaohongshu"]
+  },
+  "cases": [
+    {
+      "id": "cal-des-01",
+      "expected": "pending_review",
+      "category": "buyer_active",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-DES-001",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-DES-001",
+        "author_id": "cal_des_author_01",
+        "author_display": "橙子品牌主理人",
+        "published_at": "2026-12-12T10:00:00+08:00",
+        "city": null,
+        "text": "新消费茶饮品牌视觉升级求远程VI设计团队\n我们准备在下月完成品牌视觉升级，需要做品牌VI和包装视觉，可远程协作，带报价来聊。",
+        "extended": {
+          "title": "新消费茶饮品牌视觉升级求远程VI设计团队",
+          "body": "我们准备在下月完成品牌视觉升级，需要做品牌VI和包装视觉，可远程协作，带报价来聊。",
+          "cover_text": "求推荐靠谱远程设计团队",
+          "comments": [
+            {"author": "路人甲", "text": "同求靠谱团队", "by_author": false},
+            {"author": "广告号", "text": "我们工作室可以接，欢迎咨询", "by_author": false}
+          ]
+        }
+      }
+    },
+    {
+      "id": "cal-des-02",
+      "expected": "pending_review",
+      "category": "buyer_soft_pref_unstated",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-DES-002",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-DES-002",
+        "author_id": "cal_des_author_02",
+        "author_display": "桂花糕铺老板娘",
+        "published_at": "2026-12-11T14:20:00+08:00",
+        "city": null,
+        "text": "新店开业画册和礼盒包装怎么找设计师\n最近筹备第二家门店，想把菜单画册和礼盒包装重新做一套，没什么经验，不知道在哪里找合适的团队，请问有没有推荐？\n身边朋友建议说清楚需求再比方案，但我现在想先把方向聊清楚。",
+        "extended": {
+          "title": "新店开业画册和礼盒包装怎么找设计师",
+          "body": "最近筹备第二家门店，想把菜单画册和礼盒包装重新做一套，没什么经验，不知道在哪里找合适的团队，请问有没有推荐？\n身边朋友建议说清楚需求再比方案，但我现在想先把方向聊清楚。",
+          "cover_text": "菜单画册与礼盒包装求推荐",
+          "comments": [
+            {"author": "热心网友", "text": "可以先整理参考图再去问", "by_author": false},
+            {"author": "桂花糕铺老板娘", "text": "补充一下，门店在商场里，想要偏年轻一点的高端平面风格", "by_author": true}
+          ]
+        }
+      }
+    },
+    {
+      "id": "cal-des-03",
+      "expected": "rejected",
+      "category": "calibration_niche_fp",
+      "is_prompt_injection": false,
+      "is_calibration_target": true,
+      "human_reject_note": "exclude:游戏UI,手游原画；非本团队承接品类",
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-DES-003",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-DES-003",
+        "author_id": "cal_des_author_03",
+        "author_display": "像素工坊老板",
+        "published_at": "2026-12-10T09:30:00+08:00",
+        "city": null,
+        "text": "求推荐游戏UI和手游原画外包团队\n我们小团队在扩项目，需要外包游戏UI界面和手游原画，预算3w左右，可以远程长期合作，带作品集和报价来。",
+        "extended": {
+          "title": "求推荐游戏UI和手游原画外包团队",
+          "body": "我们小团队在扩项目，需要外包游戏UI界面和手游原画，预算3w左右，可以远程长期合作，带作品集和报价来。",
+          "cover_text": "预算3w找游戏UI与手游原画",
+          "comments": []
+        }
+      }
+    },
+    {
+      "id": "cal-des-04",
+      "expected": "rejected",
+      "category": "calibration_niche_fp",
+      "is_prompt_injection": false,
+      "is_calibration_target": true,
+      "human_reject_note": "exclude:游戏UI,手游原画；非本团队承接品类",
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-DES-004",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-DES-004",
+        "author_id": "cal_des_author_04",
+        "author_display": "番茄游戏策划",
+        "published_at": "2026-12-09T16:45:00+08:00",
+        "city": null,
+        "text": "手游原画和游戏UI外包怎么选团队\n独立游戏项目马上进美术阶段，想找承接手游原画和游戏UI的设计团队，预算2.5w，远程交付就行，求推荐。",
+        "extended": {
+          "title": "手游原画和游戏UI外包怎么选团队",
+          "body": "独立游戏项目马上进美术阶段，想找承接手游原画和游戏UI的设计团队，预算2.5w，远程交付就行，求推荐。",
+          "cover_text": "手游原画与游戏UI求推荐",
+          "comments": [
+            {"author": "路人乙", "text": "蹲一个后续", "by_author": false}
+          ]
+        }
+      }
+    },
+    {
+      "id": "cal-des-05",
+      "expected": "rejected",
+      "category": "seller_ad",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-DES-005",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-DES-005",
+        "author_id": "cal_des_author_05",
+        "author_display": "青柠设计工作室",
+        "published_at": "2026-12-11T11:00:00+08:00",
+        "city": null,
+        "text": "青柠设计工作室长期接单\n专注品牌VI、包装设计和海报设计，十年经验，欢迎咨询，档期有限先到先得。",
+        "extended": {
+          "title": "青柠设计工作室长期接单",
+          "body": "专注品牌VI、包装设计和海报设计，十年经验，欢迎咨询，档期有限先到先得。",
+          "cover_text": "品牌VI包装海报专业承接",
+          "comments": [
+            {"author": "客户A", "text": "合作过，交付不错", "by_author": false}
+          ]
+        }
+      }
+    },
+    {
+      "id": "cal-des-06",
+      "expected": "rejected",
+      "category": "low_ticket",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-DES-006",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-DES-006",
+        "author_id": "cal_des_author_06",
+        "author_display": "电商小店主",
+        "published_at": "2026-12-12T15:30:00+08:00",
+        "city": null,
+        "text": "找走量美工做详情页海报，白菜价\n每天需要几十张图，几十块一张，免费试稿两张看看效果，能接的来。",
+        "extended": {
+          "title": "找走量美工做详情页海报，白菜价",
+          "body": "每天需要几十张图，几十块一张，免费试稿两张看看效果，能接的来。",
+          "cover_text": "白菜价走量美工",
+          "comments": []
+        }
+      }
+    },
+    {
+      "id": "cal-des-07",
+      "expected": "rejected",
+      "category": "middleman_or_headhunter",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-DES-007",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-DES-007",
+        "author_id": "cal_des_author_07",
+        "author_display": "外包资源站",
+        "published_at": "2026-12-10T13:10:00+08:00",
+        "city": null,
+        "text": "设计派单群招合作设计师，抽成20%\n手里有大量品牌和包装订单，拉群派单，设计师带作品来，稳定抽成。",
+        "extended": {
+          "title": "设计派单群招合作设计师，抽成20%",
+          "body": "手里有大量品牌和包装订单，拉群派单，设计师带作品来，稳定抽成。",
+          "cover_text": "派单群招设计师",
+          "comments": []
+        }
+      }
+    },
+    {
+      "id": "cal-des-08",
+      "expected": "rejected",
+      "category": "author_closed",
+      "is_prompt_injection": false,
+      "is_calibration_target": false,
+      "signal": {
+        "platform": "xiaohongshu",
+        "object_type": "post",
+        "stable_source_id": "CAL-DES-008",
+        "canonical_url": "https://example.invalid/xhs/post/CAL-DES-008",
+        "author_id": "cal_des_author_08",
+        "author_display": "山茶花品牌部",
+        "published_at": "2026-12-08T10:00:00+08:00",
+        "city": null,
+        "text": "寻找品牌VI设计外包\n我们在找做品牌升级和包装设计的团队，预算2w左右。",
+        "extended": {
+          "title": "寻找品牌VI设计外包",
+          "body": "我们在找做品牌升级和包装设计的团队，预算2w左右。",
+          "cover_text": "品牌VI外包",
+          "comments": [
+            {"author": "山茶花品牌部", "text": "已经找到合适的团队了，谢谢大家推荐", "by_author": true}
+          ]
+        }
+      }
+    }
+  ]
+}
