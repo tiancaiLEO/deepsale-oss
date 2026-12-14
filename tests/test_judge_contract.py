@@ -24,6 +24,7 @@ from c_harness import (
     write_pack,
 )
 from deepsale.admission import cache_lookup
+from deepsale.errors import UnsupportedPlatform, UntrustedField
 from deepsale.evidence import MaterialInvalid, build_evidence_packet, region_basis
 from deepsale.judge import decide_disposition, judge_batch, worth_promoting
 from deepsale.models import LeadSignal, SourceLocator
@@ -226,7 +227,20 @@ def test_worth_promoting_positive_and_negative(tmp_path) -> None:
     store.close()
 
     def packet_with(text: str, quote: str) -> dict:
-        return {"claims": [{"claim_id": "c", "kind": "intent", "value": "x", "quote": quote, "evidence_basis": "text"}]}
+        # A real packet is always annotated by ``build_evidence_packet``; a claim
+        # that is not VERIFIED is not evidence of buyer demand.
+        return {
+            "claims": [
+                {
+                    "claim_id": "c",
+                    "kind": "intent",
+                    "value": "x",
+                    "quote": quote,
+                    "evidence_basis": "text",
+                    "status": "VERIFIED",
+                }
+            ]
+        }
 
     positive = _signal("We run our own store brand and are looking for someone to refresh the labels, any suggestions?")
     assert worth_promoting(positive, spec, packet_with(positive.text, "looking for someone")) is True
@@ -336,4 +350,34 @@ def test_cache_lookup_reevaluates_the_time_window(tmp_path) -> None:
         published_at="2026-12-10T10:00:00+08:00",
     )
     assert hit is None
+    store.close()
+
+
+def test_verify_authority_checks_the_declared_task_platforms(tmp_path) -> None:
+    """The direct batch authority check must read ``task.platforms`` itself."""
+    root, context, store, spec, task = _prepare(tmp_path)
+    data = inbox()
+    batch = data["batches"][0]
+    signals = signals_from_batch(batch)
+    assert {signal.locator.platform for signal in signals} == {"xiaohongshu", "generic_jobs"}
+
+    # Both declared platforms pass, and the transaction identity comes back.
+    declared = {**task, "platforms": ["xiaohongshu", "generic_jobs"]}
+    assert store._verify_authority(store._connection, declared, batch, signals) == (
+        "task-alpha-design",
+        "batch-alpha-0001",
+    )
+
+    # Narrowing the task to one platform must refuse the other, here and not
+    # only at the ingest entry point.
+    narrowed = {**task, "platforms": ["xiaohongshu"]}
+    with pytest.raises(UnsupportedPlatform):
+        store._verify_authority(store._connection, narrowed, batch, signals)
+
+    # An absent list means "no platform restriction"; a malformed one does not.
+    unrestricted = {key: value for key, value in task.items() if key != "platforms"}
+    assert store._verify_authority(store._connection, unrestricted, batch, signals)[0] == "task-alpha-design"
+    for broken in ("xiaohongshu", ["xiaohongshu", 7], {"xiaohongshu": True}):
+        with pytest.raises(UntrustedField):
+            store._verify_authority(store._connection, {**task, "platforms": broken}, batch, signals)
     store.close()

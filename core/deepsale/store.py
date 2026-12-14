@@ -146,6 +146,8 @@ CREATE TABLE IF NOT EXISTS admission_cache(
     timeval_status TEXT NOT NULL,
     judged_at TEXT NOT NULL,
     evidence_json TEXT NOT NULL,
+    reject_code TEXT,
+    reject_text TEXT,
     PRIMARY KEY(workspace, content_hash, rules_fingerprint, judge_version)
 );
 CREATE TABLE IF NOT EXISTS deliveries(
@@ -158,6 +160,13 @@ CREATE TABLE IF NOT EXISTS deliveries(
 """
 
 _STATEMENTS = [statement.strip() for statement in SCHEMA.split(";") if statement.strip()]
+
+# Additive columns introduced after the first 1C databases were created. They are
+# applied in place on open, so a stored cache keeps working without a rewrite.
+_ADDED_COLUMNS = (
+    ("admission_cache", "reject_code", "TEXT"),
+    ("admission_cache", "reject_text", "TEXT"),
+)
 
 
 def _now() -> str:
@@ -311,6 +320,12 @@ class Store:
         in place without rewriting ``schema_version`` or the owner record."""
         for statement in _STATEMENTS:
             connection.execute(statement)
+        for table, column, kind in _ADDED_COLUMNS:
+            present = {
+                row[1] for row in connection.execute("PRAGMA table_info(%s)" % table).fetchall()
+            }
+            if column not in present:
+                connection.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, kind))
 
     @classmethod
     def _create(cls, connection: sqlite3.Connection, context: WorkspaceContext) -> None:
@@ -760,15 +775,42 @@ class Store:
         attempts: int | None = None,
         failure_reason: str | None = None,
         retryable: bool | None = None,
-    ) -> None:
-        """Persist one pipeline disposition for one (lead, content revision)."""
+    ) -> int:
+        """Persist one pipeline disposition for one (lead, content revision).
+
+        The row keeps its ``judgment_id`` across updates: a re-run refreshes the
+        stored verdict instead of replacing the identity a reviewer already saw.
+        A record a human decided or a delivery already covers is never silently
+        rewritten; changing its disposition raises :class:`JudgmentProtected`,
+        while re-recording the same state is an idempotent refresh.
+        """
         payload = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
+        identity = (lead_id, content_id, rules_fingerprint, judge_version)
         with self._transaction() as connection:
+            existing = connection.execute(
+                "SELECT judgment_id, disposition FROM judgments "
+                "WHERE lead_id = ? AND content_id = ? AND rules_fingerprint = ? AND judge_version = ?",
+                identity,
+            ).fetchone()
+            if existing is not None and existing["disposition"] != disposition:
+                protected = connection.execute(
+                    "SELECT 1 FROM decisions WHERE lead_id = ? AND content_id = ? "
+                    "UNION ALL SELECT 1 FROM deliveries WHERE lead_id = ? AND content_id = ?",
+                    (lead_id, content_id, lead_id, content_id),
+                ).fetchone()
+                if protected is not None:
+                    raise JudgmentProtected("human_decision_or_delivery_exists")
             connection.execute(
-                "INSERT OR REPLACE INTO judgments(lead_id, content_id, disposition, reject_code, "
+                "INSERT INTO judgments(lead_id, content_id, disposition, reject_code, "
                 "reject_text, rules_fingerprint, judge_version, timeval_status, evidence_json, "
                 "error_code, attempts, failure_reason, retryable, judged_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(lead_id, content_id, rules_fingerprint, judge_version) DO UPDATE SET "
+                "disposition = excluded.disposition, reject_code = excluded.reject_code, "
+                "reject_text = excluded.reject_text, timeval_status = excluded.timeval_status, "
+                "evidence_json = excluded.evidence_json, error_code = excluded.error_code, "
+                "attempts = excluded.attempts, failure_reason = excluded.failure_reason, "
+                "retryable = excluded.retryable, judged_at = excluded.judged_at",
                 (
                     lead_id,
                     content_id,
@@ -786,6 +828,12 @@ class Store:
                     _now(),
                 ),
             )
+            row = connection.execute(
+                "SELECT judgment_id FROM judgments "
+                "WHERE lead_id = ? AND content_id = ? AND rules_fingerprint = ? AND judge_version = ?",
+                identity,
+            ).fetchone()
+            return int(row["judgment_id"])
 
     def judgment_for(
         self, lead_id: int, content_id: int, rules_fingerprint: str, judge_version: str
@@ -815,7 +863,8 @@ class Store:
         self, workspace: str, content_hash: str, rules_fingerprint: str, judge_version: str
     ) -> dict | None:
         row = self._connection.execute(
-            "SELECT disposition, timeval_status, judged_at, evidence_json FROM admission_cache "
+            "SELECT disposition, timeval_status, judged_at, evidence_json, reject_code, reject_text "
+            "FROM admission_cache "
             "WHERE workspace = ? AND content_hash = ? AND rules_fingerprint = ? AND judge_version = ?",
             (workspace, content_hash, rules_fingerprint, judge_version),
         ).fetchone()
@@ -826,6 +875,8 @@ class Store:
             "timeval_status": row["timeval_status"],
             "judged_at": row["judged_at"],
             "evidence": json.loads(row["evidence_json"]),
+            "reject_code": row["reject_code"],
+            "reject_text": row["reject_text"],
         }
 
     def cache_put(
@@ -837,14 +888,33 @@ class Store:
         disposition: str,
         timeval_status: str,
         evidence: dict,
+        *,
+        reject_code: str | None = None,
+        reject_text: str | None = None,
     ) -> None:
         payload = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
         with self._transaction() as connection:
             connection.execute(
-                "INSERT OR REPLACE INTO admission_cache(workspace, content_hash, rules_fingerprint, "
-                "judge_version, disposition, timeval_status, judged_at, evidence_json) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (workspace, content_hash, rules_fingerprint, judge_version, disposition, timeval_status, _now(), payload),
+                "INSERT INTO admission_cache(workspace, content_hash, rules_fingerprint, "
+                "judge_version, disposition, timeval_status, judged_at, evidence_json, "
+                "reject_code, reject_text) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(workspace, content_hash, rules_fingerprint, judge_version) DO UPDATE SET "
+                "disposition = excluded.disposition, timeval_status = excluded.timeval_status, "
+                "judged_at = excluded.judged_at, evidence_json = excluded.evidence_json, "
+                "reject_code = excluded.reject_code, reject_text = excluded.reject_text",
+                (
+                    workspace,
+                    content_hash,
+                    rules_fingerprint,
+                    judge_version,
+                    disposition,
+                    timeval_status,
+                    _now(),
+                    payload,
+                    reject_code,
+                    reject_text,
+                ),
             )
 
     def queue_needs_rejudge(self) -> list[dict]:
@@ -869,15 +939,33 @@ class Store:
         evidence: dict,
         reject_code: str | None = None,
         reject_text: str | None = None,
+        expected_rules_fingerprint: str | None = None,
+        expected_judge_version: str | None = None,
     ) -> None:
-        """Write a successful re-judgement back in place, re-checking the lock."""
+        """Write a successful re-judgement back in place, re-checking the lock.
+
+        Only a row that is still a technical failure may be rewritten, and only
+        under the rule/judge identity the caller actually re-ran. Anything else
+        is refused rather than silently re-labelled.
+        """
         payload = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
         with self._transaction() as connection:
             row = connection.execute(
-                "SELECT lead_id, content_id FROM judgments WHERE judgment_id = ?", (judgment_id,)
+                "SELECT lead_id, content_id, disposition, rules_fingerprint, judge_version "
+                "FROM judgments WHERE judgment_id = ?",
+                (judgment_id,),
             ).fetchone()
             if row is None:
                 raise StoreError("judgment_missing")
+            if row["disposition"] != "needs_rejudge":
+                raise JudgmentProtected("not_needs_rejudge")
+            if (
+                expected_rules_fingerprint is not None
+                and row["rules_fingerprint"] != expected_rules_fingerprint
+            ):
+                raise JudgmentProtected("rules_fingerprint_mismatch")
+            if expected_judge_version is not None and row["judge_version"] != expected_judge_version:
+                raise JudgmentProtected("judge_version_mismatch")
             lead_id, content_id = row["lead_id"], row["content_id"]
             decision = connection.execute(
                 "SELECT 1 FROM decisions WHERE lead_id = ? AND content_id = ?", (lead_id, content_id)
@@ -919,7 +1007,8 @@ class Store:
             "SELECT s.platform, s.object_type, s.stable_source_id, s.parent_stable_source_id, "
             "s.canonical_url, s.author_id, s.author_display, c.text, c.city, c.published_at, "
             "c.observed_at, c.extended_json "
-            "FROM leads l JOIN sources s USING(source_id) JOIN contents c ON c.content_id = ? "
+            "FROM leads l JOIN sources s USING(source_id) "
+            "JOIN contents c ON c.content_id = ? AND c.source_id = l.source_id "
             "WHERE l.lead_id = ?",
             (content_id, lead_id),
         ).fetchone()

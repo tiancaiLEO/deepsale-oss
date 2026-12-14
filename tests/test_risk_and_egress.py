@@ -46,8 +46,14 @@ def test_paid_budget_reserves_atomically_and_reconciles_after_restart(tmp_path) 
     assert reopened.budget.snapshot()["available"] == 4
     settled = reopened.budget.settle(token)
     assert settled == 6
-    assert reopened.budget.snapshot()["spent"] == 6
-    assert reopened.budget.snapshot()["available"] == 10
+    # The settled amount is spent: it is gone from the available balance even
+    # though no reservation is outstanding any more.
+    assert reopened.budget.snapshot() == {"budget": 10, "reserved": 0, "spent": 6, "available": 4}
+    with pytest.raises(BudgetExceeded):
+        gate.check(paid=True, amount=5)
+    with pytest.raises(BudgetExceeded):
+        gate.check(paid=True, amount=8)
+    assert gate.outbound_count() == 1
 
 
 def test_paid_budget_shortfall_blocks_before_any_outbound(tmp_path) -> None:

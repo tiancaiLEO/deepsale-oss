@@ -2,12 +2,18 @@
 
 The snapshot is what the prefilter, judge, cache and rejudge all share, so every
 stage reads the same pack version, rules fingerprint, city, time window and
-injected clock. Nothing here reads the wall clock unless the caller supplies
-one, and nothing here reads the process environment or a global industry.
+injected clock. The fingerprint covers both the pack rules and the task's own
+effective conditions (platforms, city, time window, excluded signals, goal), so
+two tasks that differ in any of them can never share a cached verdict.
+
+Nothing here reads the wall clock unless the caller supplies one, and nothing
+here reads the process environment or a global industry.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -43,6 +49,53 @@ def _optional_str(value, name: str) -> str | None:
     return value
 
 
+def _optional_tokens(value, name: str) -> tuple[str, ...] | None:
+    """A declared signal exclusion list, or ``None`` when the task omits it."""
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)):
+        raise InvalidPack("%s must be a list" % name)
+    tokens = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise InvalidPack("%s must contain non-empty strings" % name)
+        tokens.append(item.strip())
+    return tuple(tokens)
+
+
+def effective_rules_fingerprint(
+    pack: IndustryPack,
+    *,
+    goal: str | None,
+    platforms: tuple[str, ...],
+    city: str | None,
+    time_window_days: int,
+    exclude_signals: tuple[str, ...],
+    review_required: bool,
+) -> str:
+    """Fingerprint the pack rules *and* the task conditions they run under.
+
+    A cache entry is only reusable when both halves match: the same pack can
+    produce a different verdict for a different city, window, platform set or
+    exclusion list, so those belong in the key rather than beside it.
+    """
+    document = {
+        "pack": pack.rules_fingerprint,
+        "pack_name": pack.name,
+        "pack_version": pack.version,
+        "goal": goal,
+        "platforms": list(platforms),
+        "city": city,
+        "time_window_days": int(time_window_days),
+        "timezone": pack.timezone,
+        "urgency_hours": int(pack.urgency_hours),
+        "exclude_signals": list(exclude_signals),
+        "review_required": bool(review_required),
+    }
+    payload = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def extract_task_spec(task: dict, pack: IndustryPack, *, clock: datetime) -> TaskSpec:
     """Build the frozen snapshot a task shares across every downstream stage."""
     if not isinstance(task, dict):
@@ -71,6 +124,11 @@ def extract_task_spec(task: dict, pack: IndustryPack, *, clock: datetime) -> Tas
         raise InvalidPack("time_window_days_invalid")
     if not isinstance(clock, datetime):
         raise InvalidPack("clock_must_be_a_datetime")
+    # A task may narrow (or widen) the pack's named signal exclusions; the pack
+    # stays the default so an existing task keeps its behaviour.
+    declared_exclusions = _optional_tokens(task.get("exclude_signals"), "exclude_signals")
+    exclude_signals = pack.exclude_signals if declared_exclusions is None else declared_exclusions
+    review_required = bool(task.get("review_required", False))
     return TaskSpec(
         task_id=task_id,
         workspace_id=wsid,
@@ -80,12 +138,20 @@ def extract_task_spec(task: dict, pack: IndustryPack, *, clock: datetime) -> Tas
         pack=pack,
         pack_name=pack.name,
         pack_version=pack.version,
-        rules_fingerprint=pack.rules_fingerprint,
+        rules_fingerprint=effective_rules_fingerprint(
+            pack,
+            goal=goal,
+            platforms=platform_tuple,
+            city=city,
+            time_window_days=window,
+            exclude_signals=exclude_signals,
+            review_required=review_required,
+        ),
         city=city,
         time_window_days=window,
         timezone=pack.timezone,
         urgency_hours=pack.urgency_hours,
-        exclude_signals=pack.exclude_signals,
-        review_required=bool(task.get("review_required", False)),
+        exclude_signals=exclude_signals,
+        review_required=review_required,
         now=clock,
     )

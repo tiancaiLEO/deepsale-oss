@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Callable
 
 
@@ -54,9 +56,11 @@ class IndustryPack:
     """One immutable ``name@version`` rule set.
 
     ``exclude_codes`` maps an exclusion token (or a hard-rule signal name) to the
-    queryable reject code the prefilter must emit when that rule fires. Every
-    field participates in :meth:`rules_fingerprint`, so a changed rule or a
-    changed version invalidates any cache keyed on that fingerprint.
+    queryable reject code the prefilter must emit when that rule fires. It is
+    exposed read-only: an in-place edit would silently drift the rules
+    fingerprint away from the data a cache entry was keyed on. Every field
+    participates in :meth:`rules_fingerprint`, so a changed rule or a changed
+    version invalidates any cache keyed on that fingerprint.
     """
 
     name: str
@@ -84,8 +88,9 @@ class IndustryPack:
         object.__setattr__(self, "exclude", _tokens(self.exclude, "exclude"))
         object.__setattr__(self, "exclude_signals", _tokens(self.exclude_signals, "exclude_signals"))
         object.__setattr__(self, "city_terms", _tokens(self.city_terms, "city_terms"))
-        if not isinstance(self.exclude_codes, dict):
+        if not isinstance(self.exclude_codes, Mapping):
             raise InvalidPack("exclude_codes must be an object")
+        object.__setattr__(self, "exclude_codes", MappingProxyType(dict(self.exclude_codes)))
         if not isinstance(self.timezone, str) or not self.timezone.strip():
             raise InvalidPack("timezone must be a non-empty string")
         object.__setattr__(self, "time_window_days", _optional_int(self.time_window_days, "time_window_days", 30))
@@ -101,7 +106,7 @@ class IndustryPack:
             "indirect_intent": list(self.indirect_intent),
             "exclude": list(self.exclude),
             "exclude_signals": list(self.exclude_signals),
-            "exclude_codes": self.exclude_codes,
+            "exclude_codes": dict(self.exclude_codes),
             "city_terms": list(self.city_terms),
             "time_window_days": self.time_window_days,
             "timezone": self.timezone,

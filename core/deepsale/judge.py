@@ -5,7 +5,18 @@ disposition is decided here. The flow is: cheap prefilter (no model), admission
 cache (re-checked against the time window), one judge call, material-only
 evidence validation, then the disposition. A transport failure or an
 unverifiable output becomes ``needs_rejudge`` (a technical failure, never a
-quality rejection and never a cache entry). ``worth_promoting`` is the only
+quality rejection and never a cache entry).
+
+A cached verdict is reused as a *judgment too*: when a repeat observation hits the
+cache, the reused disposition is written into the judgment table (unless a human
+decision or a delivery already protects that lead) and its reject reason is
+carried through, so a cached rejection never comes back as an unexplained
+``None``.
+
+``pending_review`` is never reached on body keywords alone. The task's named
+signal exclusions (on-site employment, seller self-promotion) and the pack's hard
+rule run first, and the packet must then contain at least one verified,
+substantive claim about a buyer's own demand. ``worth_promoting`` is the only
 place a borderline rejection may be promoted, and it lives here, in the judge
 layer, never in the storage/ingest split.
 """
@@ -21,7 +32,9 @@ from .models import LeadSignal
 from .prefilter import RejectReason, prefilter_list_item
 from .timeval import compute
 
-# Generic buyer-help language; it is not tied to any platform or sample.
+# Generic buyer-help language; it is not tied to any platform or sample. "no
+# in-house" is a buyer's problem statement, while a bare "in-house" is just as
+# often a seller boasting about capacity, so only the negated form is a signal.
 _BUYER_HELP = (
     "looking for",
     "who to ask",
@@ -31,12 +44,38 @@ _BUYER_HELP = (
     "outsourc",
     "outside team",
     "no in-house",
-    "in-house",
     "we need",
     "we want",
     "need a",
     "want to",
 )
+
+# Claim kinds that can carry a buyer's own demand. A region, a compensation band
+# or an employment type is evidence *about* an object, not of a purchase intent.
+_SUBSTANTIVE_CLAIM_KINDS = frozenset({"buyer_identity", "need_evidence", "task_match", "intent"})
+_SELLER_CLAIM_KINDS = frozenset({"seller_self_promotion", "service_offer", "advertising"})
+_EMPLOYMENT_CLAIM_KINDS = frozenset({"employment_type", "attendance_required"})
+# Values only a seller, an employer or a recruiter would produce.
+_COUNTER_VALUES = frozenset(
+    {"seller", "vendor", "employer", "recruiter", "self_promotion", "service_provider", "job_seeker"}
+)
+_ONSITE_TOKENS = (
+    "full_time",
+    "fulltime",
+    "full-time",
+    "onsite",
+    "on_site",
+    "on-site",
+    "in_office",
+    "in-office",
+)
+_SIGNAL_CODES = {
+    "full_time_onsite_employment": (
+        "fulltime_onsite_position",
+        "Full-time on-site employment, not an outsourcing purchase.",
+    ),
+    "seller_self_promotion": ("advertising", "Seller self-promotion rather than buyer demand."),
+}
 
 
 class JudgeClient(Protocol):
@@ -49,11 +88,112 @@ def _reject_reason_dict(reason: RejectReason | None) -> dict | None:
     return reason.as_dict() if isinstance(reason, RejectReason) else None
 
 
+def _reject_reason(reject_code: str | None, reject_text: str | None) -> dict | None:
+    if not reject_code:
+        return None
+    return {"code": reject_code, "source": "pipeline_exclusion", "stage": "judge", "text": reject_text}
+
+
+def _claims_of(packet: dict) -> list[dict]:
+    claims = (packet or {}).get("claims")
+    if not isinstance(claims, list):
+        return []
+    return [claim for claim in claims if isinstance(claim, dict)]
+
+
+def _is_counter_value(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    folded = value.strip().casefold()
+    return any(marker in folded for marker in _COUNTER_VALUES)
+
+
+def verified_demand_claims(packet: dict) -> list[dict]:
+    """Verified claims that are about a buyer's own need, not about anything else."""
+    verified = []
+    for claim in _claims_of(packet):
+        if claim.get("status") != "VERIFIED":
+            continue
+        if claim.get("kind") not in _SUBSTANTIVE_CLAIM_KINDS:
+            continue
+        if _is_counter_value(claim.get("value")):
+            continue
+        verified.append(claim)
+    return verified
+
+
+def _looks_like_onsite_employment(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    folded = value.strip().casefold()
+    return any(token in folded for token in _ONSITE_TOKENS)
+
+
+def _looks_like_self_promotion(extended: dict, claims: list[dict]) -> bool:
+    for key in ("self_promotion", "seller_self_promotion"):
+        if extended.get(key) is True:
+            return True
+    for key in ("author_role", "intent"):
+        value = extended.get(key)
+        if isinstance(value, str) and value.strip().casefold() in {
+            "seller",
+            "vendor",
+            "service_provider",
+        }:
+            return True
+    return any(claim.get("kind") in _SELLER_CLAIM_KINDS for claim in claims)
+
+
+def _signal_code(spec, name: str) -> tuple[str, str]:
+    default_code, default_text = _SIGNAL_CODES[name]
+    return str(spec.pack.exclude_codes.get(name, default_code)), default_text
+
+
+def exclusion_reason(signal: LeadSignal, spec, packet: dict) -> tuple[str, str] | None:
+    """Named task exclusions that a body-keyword match must never override."""
+    names = {str(name) for name in spec.exclude_signals or ()}
+    if not names:
+        return None
+    extended = signal.extended or {}
+    claims = _claims_of(packet)
+    if "full_time_onsite_employment" in names:
+        claim_employment = any(
+            claim.get("kind") in _EMPLOYMENT_CLAIM_KINDS
+            and _looks_like_onsite_employment(claim.get("value"))
+            for claim in claims
+        )
+        if (
+            signal.locator.object_type == "job"
+            or _looks_like_onsite_employment(extended.get("employment_type"))
+            or claim_employment
+        ):
+            return _signal_code(spec, "full_time_onsite_employment")
+    if "seller_self_promotion" in names and _looks_like_self_promotion(extended, claims):
+        return _signal_code(spec, "seller_self_promotion")
+    return None
+
+
+def _pack_hard_rule_reason(signal: LeadSignal, spec) -> tuple[str, str] | None:
+    hard_rule = getattr(spec.pack, "hard_rule", None)
+    if hard_rule is None:
+        return None
+    reason = hard_rule(signal, spec)
+    if reason is None:
+        return None
+    if isinstance(reason, RejectReason):
+        return reason.code, reason.text
+    if isinstance(reason, dict):
+        return str(reason.get("code") or "excluded"), str(reason.get("text") or "")
+    return "excluded", ""
+
+
 def worth_promoting(signal: LeadSignal, spec, packet: dict) -> bool:
     """Borderline promotion for a soft reason plus clear buyer-help language.
 
-    Any exclusion token, a job object, an employment-type feed field or a pack
-    hard-rule hit blocks promotion. The promotion must still pass quote
+    Any exclusion token, a job object, an employment-type feed field, a named
+    task exclusion or a pack hard-rule hit blocks promotion. The packet must also
+    carry a verified substantive claim, so an empty claim list can never be
+    promoted by "no problems found". The promotion must still pass quote
     verification against the source text.
     """
     text = (signal.text or "").lower()
@@ -64,8 +204,9 @@ def worth_promoting(signal: LeadSignal, spec, packet: dict) -> bool:
     extended = signal.extended or {}
     if extended.get("employment_type"):
         return False
-    hard_rule = getattr(spec.pack, "hard_rule", None)
-    if hard_rule is not None and hard_rule(signal, spec) is not None:
+    if exclusion_reason(signal, spec, packet) is not None:
+        return False
+    if _pack_hard_rule_reason(signal, spec) is not None:
         return False
     soft = any(token.lower() in text for token in spec.pack.indirect_intent)
     direct = any(token.lower() in text for token in spec.pack.direct_demand)
@@ -73,7 +214,9 @@ def worth_promoting(signal: LeadSignal, spec, packet: dict) -> bool:
         return False
     if not any(marker in text for marker in _BUYER_HELP):
         return False
-    claims = (packet or {}).get("claims") or []
+    claims = _claims_of(packet)
+    if not verified_demand_claims(packet):
+        return False
     return not enforce_voice_in_source(claims, signal.text)
 
 
@@ -81,10 +224,22 @@ def decide_disposition(signal: LeadSignal, spec, packet: dict, timeval_status: s
     """Return (disposition, reject_code, reject_text)."""
     if timeval_status == "expired":
         return "rejected", "expired", "Past the task time window."
+    # The task's named exclusions and the pack's own rules are checked before any
+    # body keyword can promote the object to review.
+    named = exclusion_reason(signal, spec, packet)
+    if named is not None:
+        return "rejected", named[0], named[1]
     text = (signal.text or "").lower()
     exclude = [token for token in spec.pack.exclude if token.lower() in text]
     if exclude:
         return "rejected", spec.pack.exclude_codes.get(exclude[0], "excluded"), "Excluded by pack rule."
+    hard = _pack_hard_rule_reason(signal, spec)
+    if hard is not None:
+        return "rejected", hard[0], hard[1]
+    # Body keywords alone are not demand: without a verified substantive claim
+    # the object cannot be promoted to review.
+    if not verified_demand_claims(packet):
+        return "rejected", "no_verified_demand_evidence", "No verified buyer or demand evidence in the packet."
     direct = [token for token in spec.pack.direct_demand if token.lower() in text]
     if direct:
         return "pending_review", None, None
@@ -163,12 +318,33 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
         timeval_status = _timeval(signal, spec)
         if cached is not None:
             cache_hits += 1
+            cached_disposition = cached["disposition"]
+            cached_code = cached.get("reject_code")
+            cached_text = cached.get("reject_text")
+            # Reuse the verdict as a judgment too, unless a human decision or a
+            # delivery already covers this lead and content revision.
+            if store.judgment_for(
+                lead_id, content_id, spec.rules_fingerprint, judge_client.version
+            ) is None and not (
+                store.has_human_decision(lead_id, content_id) or store.has_delivery(lead_id, content_id)
+            ):
+                store.record_judgment(
+                    lead_id=lead_id,
+                    content_id=content_id,
+                    disposition=cached_disposition,
+                    reject_code=cached_code,
+                    reject_text=cached_text,
+                    rules_fingerprint=spec.rules_fingerprint,
+                    judge_version=judge_client.version,
+                    timeval_status=timeval_status,
+                    evidence=cached.get("evidence") or {},
+                )
             objects[object_key] = {
                 "code": code,
-                "disposition": cached["disposition"],
+                "disposition": cached_disposition,
                 "model_calls": 0,
                 "from_cache": True,
-                "reject_reason": None,
+                "reject_reason": _reject_reason(cached_code, cached_text),
                 "timeval_status": timeval_status,
             }
             continue
@@ -260,15 +436,15 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
             disposition,
             timeval_status,
             packet,
+            reject_code=reject_code,
+            reject_text=reject_text,
         )
         objects[object_key] = {
             "code": code,
             "disposition": disposition,
             "model_calls": 1,
             "from_cache": False,
-            "reject_reason": {"code": reject_code, "source": "pipeline_exclusion", "stage": "judge", "text": reject_text}
-            if reject_code
-            else None,
+            "reject_reason": _reject_reason(reject_code, reject_text),
             "timeval_status": timeval_status,
         }
 

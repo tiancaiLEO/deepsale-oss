@@ -4,6 +4,14 @@ Every mutation is a read-modify-write under an exclusive lock file followed by a
 atomic ``os.replace``, so two writers (threads or processes) can never clobber
 each other's counters. All state lives under ``context.base_dir``; nothing here
 touches a shared or global directory.
+
+Two details matter on Windows. A read is also a lock-protected operation: the
+replacement of the file fails with ``PermissionError`` while another handle has
+it open, so an unlocked ``read_text`` racing an ``os.replace`` used to surface as
+``WinError 5``. And the in-process lock is keyed on the *normalised* path, not on
+the instance: two :class:`StateStore` objects built for the same file (a restart,
+a second gate, a different spelling) share one re-entrant lock, so no thread can
+sneak between another instance's read and write.
 """
 
 from __future__ import annotations
@@ -15,25 +23,58 @@ import threading
 import time
 from pathlib import Path
 
+# How long to keep retrying a replacement the platform refused, and how long a
+# lock file may stay claimed before the wait gives up.
+_REPLACE_RETRIES = 60
+_REPLACE_BACKOFF_S = 0.005
+_REPLACE_BACKOFF_MAX_S = 0.1
+_ACQUIRE_ATTEMPTS = 400
+_ACQUIRE_INTERVAL_S = 0.01
+
+_LOCKS_GUARD = threading.Lock()
+_LOCKS: dict[str, threading.RLock] = {}
+
 
 class StateError(RuntimeError):
     code = "state_error"
 
 
+def _lock_key(path: Path) -> str:
+    """One stable key per physical file, whatever spelling reached us."""
+    try:
+        absolute = os.path.abspath(os.fspath(path))
+    except (OSError, TypeError):  # pragma: no cover - defensive for odd inputs
+        absolute = str(path)
+    return os.path.normcase(absolute)
+
+
+def _shared_lock(path: Path) -> threading.RLock:
+    key = _lock_key(path)
+    with _LOCKS_GUARD:
+        lock = _LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _LOCKS[key] = lock
+        return lock
+
+
 class StateStore:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
-        self._lock = threading.Lock()
+        self._lock = _shared_lock(self.path)
         self._lock_path = self.path.with_name(self.path.name + ".lock")
 
     def _acquire(self) -> None:
-        for _ in range(200):
+        # The lock file is a sibling of the state file, so its directory has to
+        # exist before the very first reservation of a fresh workspace.
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        for _ in range(_ACQUIRE_ATTEMPTS):
             try:
                 handle = os.open(str(self._lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 os.close(handle)
                 return
             except FileExistsError:
-                time.sleep(0.01)
+                time.sleep(_ACQUIRE_INTERVAL_S)
         raise StateError("lock_timeout: %s" % self.path.name)
 
     def _release(self) -> None:
@@ -42,12 +83,17 @@ class StateStore:
         except OSError:
             pass
 
-    def read(self) -> dict:
+    def _read_unlocked(self) -> dict:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except (FileNotFoundError, ValueError, OSError):
             return {}
         return data if isinstance(data, dict) else {}
+
+    def read(self) -> dict:
+        """Read the state under the shared lock, never mid-replacement."""
+        with self._lock:
+            return self._read_unlocked()
 
     def _write(self, payload: dict) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -55,7 +101,23 @@ class StateStore:
         scratch.write_text(
             json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding="utf-8"
         )
-        os.replace(scratch, self.path)
+        delay = _REPLACE_BACKOFF_S
+        for attempt in range(_REPLACE_RETRIES):
+            try:
+                os.replace(scratch, self.path)
+                return
+            except PermissionError as error:
+                # A short-lived handle elsewhere (an antivirus scan, a second
+                # process finishing its own replace) refuses the swap. Back off
+                # and retry instead of failing the whole reservation.
+                if attempt == _REPLACE_RETRIES - 1:
+                    try:
+                        scratch.unlink()
+                    except OSError:
+                        pass
+                    raise StateError("write_failed: %s" % self.path.name) from error
+                time.sleep(delay)
+                delay = min(delay * 2, _REPLACE_BACKOFF_MAX_S)
 
     def update(self, fn) -> dict:
         """Atomically apply ``fn`` to the current state and return the new state.
@@ -66,7 +128,7 @@ class StateStore:
         with self._lock:
             self._acquire()
             try:
-                data = self.read()
+                data = self._read_unlocked()
                 result = fn(data)
                 if result is not None:
                     data = result

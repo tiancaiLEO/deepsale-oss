@@ -2,11 +2,18 @@
 
 ``EgressGate`` is fail-closed: no outbound or paid call happens until the switch
 is explicitly opened, and a paid call reserves budget atomically before any
-outbound is counted. ``RiskGuard`` stops batches on a daily limit, a round
-cooldown or a risk wall, and its counters survive concurrent writers and
-restarts. ``RunGuard`` separates environmental failures from repeated errors and
-stops after the retry limit. Every entry point (manual, simulated timer, retry)
-uses the same check-then-record methods.
+outbound is counted. A reservation that cannot be turned into an outbound call is
+released again, so a failed ledger write never strands budget.
+
+``RiskGuard`` stops batches on a daily limit, a round cooldown or a risk wall, and
+its counters survive concurrent writers and restarts. ``RunGuard`` separates
+environmental failures from repeated errors: the same-error pause needs an
+unbroken run of one code, while the batch stop counts every consecutive failure.
+
+No guard re-applies its defaults on construction: a rebuild only fills in the
+keys a fresh workspace does not have yet, so the operator's persisted limits
+survive a restart. Every entry point (manual, simulated timer, retry) uses the
+same check-then-record methods.
 """
 
 from __future__ import annotations
@@ -30,14 +37,34 @@ class BudgetExceeded(GateError):
     code = "budget_exceeded"
 
 
+RISK_DEFAULTS = {"daily_limit": 100, "cooldown_s": 0}
+RUN_DEFAULTS = {"pause_threshold": 3, "repeat_limit": 3, "retry_limit": 5}
+
+
 def _now_iso(now) -> str:
     if isinstance(now, str):
         return now
     return now.isoformat()
 
 
+def _seed_missing(**defaults):
+    """A mutation that fills in missing keys and never overwrites a stored one."""
+
+    def mutate(data: dict) -> dict:
+        for key, value in defaults.items():
+            data.setdefault(key, value)
+        return data
+
+    return mutate
+
+
 class BudgetLedger:
-    """Atomic per-workspace budget: reserve before spend, reconcile after restart."""
+    """Atomic per-workspace budget: reserve before spend, reconcile after restart.
+
+    ``available`` is what has never been committed: the budget minus what is
+    already spent and minus what is currently reserved. A settled reservation
+    moves into ``spent`` and stays there, so it can never be reserved twice.
+    """
 
     def __init__(self, context: WorkspaceContext) -> None:
         self.state = StateStore(context.base_dir / "run" / "budget.json")
@@ -49,11 +76,14 @@ class BudgetLedger:
 
     def snapshot(self) -> dict:
         data = self.state.read()
+        budget = int(data.get("budget", 0))
+        reserved = int(data.get("reserved", 0))
+        spent = int(data.get("spent", 0))
         return {
-            "budget": int(data.get("budget", 0)),
-            "reserved": int(data.get("reserved", 0)),
-            "spent": int(data.get("spent", 0)),
-            "available": int(data.get("budget", 0)) - int(data.get("reserved", 0)),
+            "budget": budget,
+            "reserved": reserved,
+            "spent": spent,
+            "available": budget - spent - reserved,
         }
 
     def reserve(self, amount: int) -> str:
@@ -65,7 +95,9 @@ class BudgetLedger:
         def mutate(data: dict) -> dict:
             budget = int(data.get("budget", 0))
             reserved = int(data.get("reserved", 0))
-            if amount > budget - reserved:
+            spent = int(data.get("spent", 0))
+            available = budget - spent - reserved
+            if amount > available:
                 raise BudgetExceeded("budget_insufficient")
             data["reserved"] = reserved + amount
             data.setdefault("reservations", {})[reservation_id] = amount
@@ -88,6 +120,24 @@ class BudgetLedger:
 
         self.state.update(mutate)
         return settled["amount"]
+
+    def release(self, reservation_id: str) -> int:
+        """Drop a reservation without spending it; returns the released amount.
+
+        This is the rollback path: a reservation that never became an outbound
+        call must go back to ``available`` and must not appear in ``spent``.
+        """
+        released = {"amount": 0}
+
+        def mutate(data: dict) -> dict:
+            reservations = data.get("reservations", {})
+            amount = int(reservations.pop(reservation_id, 0))
+            released["amount"] = amount
+            data["reserved"] = max(0, int(data.get("reserved", 0)) - amount)
+            return data
+
+        self.state.update(mutate)
+        return released["amount"]
 
 
 class EgressGate:
@@ -114,7 +164,17 @@ class EgressGate:
         reservation_id = None
         if paid:
             reservation_id = self.budget.reserve(amount)
-        self.ledger.update(lambda d: {**d, "outbound": int(d.get("outbound", 0)) + 1})
+        try:
+            self.ledger.update(lambda d: {**d, "outbound": int(d.get("outbound", 0)) + 1})
+        except BaseException:
+            # The outbound was never counted, so the reservation must not stay
+            # claimed: release it before surfacing the failure.
+            if reservation_id is not None:
+                try:
+                    self.budget.release(reservation_id)
+                except StateError:
+                    pass
+            raise
         return reservation_id
 
 
@@ -123,7 +183,9 @@ class RiskGuard:
 
     def __init__(self, context: WorkspaceContext) -> None:
         self.state = StateStore(context.base_dir / "run" / "risk.json")
-        self.configure()
+        # Fill in only what a fresh workspace lacks. A restart must never reset
+        # an operator-configured daily limit or cooldown back to the defaults.
+        self.state.update(_seed_missing(**RISK_DEFAULTS))
 
     def configure(self, *, daily_limit: int = 100, cooldown_s: int = 0) -> None:
         def mutate(data: dict) -> dict:
@@ -196,15 +258,33 @@ def _as_datetime(now) -> datetime:
 
 
 class RunGuard:
-    """Environmental vs repeated failure handling with pause and stop."""
+    """Environmental vs repeated failure handling with pause and stop.
+
+    Two different questions, two different counters:
+
+    * ``same_error_streak`` counts an unbroken run of one error code and drives
+      the same-error pause. A different code resets it to one, so an alternating
+      ``errA``/``errB`` feed is a wobbling service, not one repeating fault.
+    * ``consecutive_failures`` counts every consecutive failure whatever its code
+      and drives the batch stop at ``retry_limit``.
+    """
 
     def __init__(self, context: WorkspaceContext) -> None:
         self.state = StateStore(context.base_dir / "run" / "run_guard.json")
-        self.configure()
+        self.state.update(_seed_missing(**RUN_DEFAULTS))
 
-    def configure(self, *, pause_threshold: int = 3, retry_limit: int = 5) -> None:
+    def configure(
+        self,
+        *,
+        pause_threshold: int | None = None,
+        retry_limit: int = 5,
+        repeat_limit: int | None = None,
+    ) -> None:
+        threshold = repeat_limit if repeat_limit is not None else (3 if pause_threshold is None else pause_threshold)
+
         def mutate(data: dict) -> dict:
-            data["pause_threshold"] = int(pause_threshold)
+            data["pause_threshold"] = int(threshold)
+            data["repeat_limit"] = int(threshold)
             data["retry_limit"] = int(retry_limit)
             return data
 
@@ -215,15 +295,26 @@ class RunGuard:
             if environmental:
                 data["environmental_failures"] = int(data.get("environmental_failures", 0)) + 1
                 return data
-            consecutive = data.setdefault("consecutive", {})
-            consecutive[error_kind] = int(consecutive.get(error_kind, 0)) + 1
-            data["last_error"] = error_kind
-            threshold = int(data.get("pause_threshold", 3))
-            if consecutive[error_kind] >= threshold:
+            kind = str(error_kind)
+            legacy = data.setdefault("consecutive", {})
+            legacy[kind] = int(legacy.get(kind, 0)) + 1
+            data["last_error"] = kind
+            if data.get("last_error_code") == kind:
+                data["same_error_streak"] = int(data.get("same_error_streak", 0)) + 1
+            else:
+                data["last_error_code"] = kind
+                data["same_error_streak"] = 1
+            threshold = int(
+                data.get("repeat_limit")
+                or data.get("pause_threshold")
+                or RUN_DEFAULTS["repeat_limit"]
+            )
+            if data["same_error_streak"] >= max(1, threshold):
                 data["paused"] = True
             total = int(data.get("total_failures", 0)) + 1
             data["total_failures"] = total
-            if total >= int(data.get("retry_limit", 5)):
+            data["consecutive_failures"] = total
+            if total >= int(data.get("retry_limit") or RUN_DEFAULTS["retry_limit"]):
                 data["stopped"] = True
             return data
 
@@ -233,6 +324,9 @@ class RunGuard:
         def mutate(data: dict) -> dict:
             data["consecutive"] = {}
             data["total_failures"] = 0
+            data["consecutive_failures"] = 0
+            data["same_error_streak"] = 0
+            data["last_error_code"] = None
             data["paused"] = False
             return data
 
@@ -248,4 +342,11 @@ class RunGuard:
         return int(self.state.read().get("environmental_failures", 0))
 
     def total_failures(self) -> int:
+        """Consecutive (non-environmental) failures since the last success."""
         return int(self.state.read().get("total_failures", 0))
+
+    def consecutive_failures(self) -> int:
+        return self.total_failures()
+
+    def same_error_streak(self) -> int:
+        return int(self.state.read().get("same_error_streak", 0))

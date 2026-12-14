@@ -2,9 +2,13 @@
 
 Only ``needs_rejudge`` entries are picked up; normal ``rejected`` /
 ``pending_review`` rows and anything a human already decided or delivered are
-never touched. A successful re-run writes the new disposition back in place
-under the same ``(workspace, task, object, revision)`` identity, after re-checking
-inside the transaction that no human decision or delivery exists.
+never touched. Every one of those checks runs *before* the model is called, so a
+protected or stale item costs nothing and cannot be re-labelled with a verdict
+produced by a different rule set or judge version.
+
+A successful re-run writes the new disposition back in place under the same
+``(workspace, task, object, revision)`` identity, and the transaction re-checks
+the rule identity, the judge version and the human/delivery lock a second time.
 """
 
 from __future__ import annotations
@@ -21,32 +25,55 @@ def queue(store) -> list[dict]:
     return store.queue_needs_rejudge()
 
 
+def _outcome(judgment_id: int, status: str, *, model_calls: int = 0, **extra) -> dict:
+    return {"judgment_id": judgment_id, "status": status, "model_calls": model_calls, **extra}
+
+
 def apply(store, item: dict, spec, judge_client) -> dict:
     """Re-run the judge and evidence check for one queued failure, then write back."""
     judgment_id = item["judgment_id"]
     lead_id = item["lead_id"]
     content_id = item["content_id"]
+
+    recorded_rules = item.get("rules_fingerprint")
+    recorded_judge = item.get("judge_version")
+    # Never answer an old verdict with a different rule set or judge version.
+    if recorded_rules is not None and recorded_rules != spec.rules_fingerprint:
+        return _outcome(judgment_id, "skipped", reason="rules_fingerprint_mismatch")
+    if recorded_judge is not None and recorded_judge != judge_client.version:
+        return _outcome(judgment_id, "skipped", reason="judge_version_mismatch")
+
+    current = store.judgment_for(lead_id, content_id, spec.rules_fingerprint, judge_client.version)
+    if current is None or current["judgment_id"] != judgment_id:
+        return _outcome(judgment_id, "skipped", reason="judgment_missing")
+    if current["disposition"] != "needs_rejudge":
+        return _outcome(judgment_id, "protected", reason="not_needs_rejudge")
+    if store.has_human_decision(lead_id, content_id) or store.has_delivery(lead_id, content_id):
+        return _outcome(judgment_id, "protected", reason="human_decision_or_delivery_exists")
+
     signal = store.signal_for_lead(lead_id, content_id)
     if signal is None:
-        return {"judgment_id": judgment_id, "status": "skipped", "reason": "signal_missing"}
+        return _outcome(judgment_id, "skipped", reason="signal_missing")
 
     reply = judge_client.judge(signal, spec)
     transport = reply.get("transport") or {}
     if transport.get("outcome") != "ok":
-        return {
-            "judgment_id": judgment_id,
-            "status": "still_failing",
-            "error_code": transport.get("error_code") or "JUDGE_ERROR",
-        }
+        return _outcome(
+            judgment_id,
+            "still_failing",
+            model_calls=1,
+            error_code=transport.get("error_code") or "JUDGE_ERROR",
+        )
     try:
         packet = build_evidence_packet(signal, reply.get("material"))
     except MaterialInvalid as failure:
-        return {
-            "judgment_id": judgment_id,
-            "status": "still_failing",
-            "error_code": "MATERIAL_UNVERIFIABLE",
-            "failure_reason": str(failure),
-        }
+        return _outcome(
+            judgment_id,
+            "still_failing",
+            model_calls=1,
+            error_code="MATERIAL_UNVERIFIABLE",
+            failure_reason=str(failure),
+        )
     timeval_status = compute(
         signal.published_at,
         now=spec.now,
@@ -63,9 +90,11 @@ def apply(store, item: dict, spec, judge_client) -> dict:
             evidence=packet,
             reject_code=reject_code,
             reject_text=reject_text,
+            expected_rules_fingerprint=spec.rules_fingerprint,
+            expected_judge_version=judge_client.version,
         )
     except JudgmentProtected as protected:
-        return {"judgment_id": judgment_id, "status": "protected", "reason": str(protected)}
+        return _outcome(judgment_id, "protected", model_calls=1, reason=str(protected))
     if disposition in ("pending_review", "rejected"):
         store.cache_put(
             store.context.workspace,
@@ -75,8 +104,10 @@ def apply(store, item: dict, spec, judge_client) -> dict:
             disposition,
             timeval_status,
             packet,
+            reject_code=reject_code,
+            reject_text=reject_text,
         )
-    return {"judgment_id": judgment_id, "status": "rewritten", "disposition": disposition}
+    return _outcome(judgment_id, "rewritten", model_calls=1, disposition=disposition)
 
 
 def run_rejudge(store, spec, judge_client) -> dict:

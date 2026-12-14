@@ -1,12 +1,20 @@
 """Content-addressed admission cache, scoped per workspace and rule version.
 
-A cached verdict is reused only when the content hash, the rules fingerprint and
-the judge version all match, and only after the time window has been re-checked
-with the injected clock. A technical failure is never a valid hit and is never
+A cached verdict is reused only when the whole effective input matches: the same
+workspace, the same object identity (platform and object type, not just the text),
+the same rules fingerprint and the same judge version. Only then is the time
+window re-checked with the injected clock.
+
+Hashing the object identity matters: a ``post`` and a ``job`` that happen to
+carry identical text are different objects with different rules, so one may never
+answer for the other. A technical failure is never a valid hit and is never
 written into the cache.
 """
 
 from __future__ import annotations
+
+import hashlib
+import json
 
 from .models import content_hash
 from .timeval import compute
@@ -18,7 +26,19 @@ def cache_key(workspace: str, digest: str, rules_fingerprint: str, judge_version
 
 
 def signal_digest(signal) -> str:
-    return content_hash(signal.text, signal.city, signal.extended)
+    """An opaque identity for the *object* whose verdict may be reused.
+
+    The material content is only half of it: the platform and object type are
+    part of what the verdict is about, so they are part of the key.
+    """
+    locator = signal.locator
+    document = {
+        "content": content_hash(signal.text, signal.city, signal.extended),
+        "platform": locator.platform,
+        "object_type": locator.object_type,
+    }
+    payload = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def cache_lookup(
