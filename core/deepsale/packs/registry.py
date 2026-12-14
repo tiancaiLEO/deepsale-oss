@@ -1,7 +1,11 @@
 """Workspace-scoped pack loading, with no global current industry and no fallback.
 
 A :class:`PackRegistry` reads packs from one workspace's ``packs/`` directory.
-Each pack is stored as ``packs/<name>/<version>.json``.
+Each pack is stored as ``packs/<name>/<version>.json`` or ``packs/<name>/pack.json``.
+A read-only ``builtin_packs_dir`` may be supplied as a lower-priority fallback;
+a workspace pack always wins over a builtin pack. Workspace-level feedback
+overrides live in ``config/feedback_overrides/<name>.json`` and are applied to a
+new immutable instance, so builtin packs are never mutated on disk.
 
 The name and version are validated as strict, portable identifiers *before* any
 path is built or probed. A pack name is caller data, and a traversal segment would
@@ -41,32 +45,149 @@ def _validated(kind: str, value) -> str:
 class PackRegistry:
     """Load ``name@version`` packs from exactly one workspace directory."""
 
-    def __init__(self, context: WorkspaceContext) -> None:
+    def __init__(
+        self,
+        context: WorkspaceContext,
+        builtin_packs_dir: Path | None = None,
+    ) -> None:
         self.context = context
         self.packs_dir = context.base_dir / "packs"
+        self.builtin_packs_dir = (
+            Path(builtin_packs_dir) if builtin_packs_dir is not None else None
+        )
 
     def pack_path(self, name: str, version: str) -> Path:
         return self.packs_dir / name / ("%s.json" % version)
 
-    def load(self, name: str, version: str, *, hard_rule=None) -> IndustryPack:
-        # Identity first: nothing below this line runs for a bad identifier, so
-        # an out-of-bounds name cannot probe any file system at all.
-        name = _validated("name", name)
-        version = _validated("version", version)
-        path = self.pack_path(name, version)
-        try:
-            owned = self.context.require_owned(path)
-        except UnsafePath:
-            raise InvalidPack("pack_outside_workspace: %s@%s" % (name, version)) from None
-        if not owned.exists():
-            raise PackNotFound("pack_not_found: %s@%s" % (name, version))
+    def _workspace_pack_json_path(self, name: str) -> Path:
+        return self.packs_dir / name / "pack.json"
+
+    def _feedback_override_path(self, name: str) -> Path:
+        return self.context.base_dir / "config" / "feedback_overrides" / ("%s.json" % name)
+
+    def _load_document(
+        self,
+        *,
+        owned: Path,
+        name: str,
+        version: str,
+        hard_rule,
+        allow_version_mismatch_as_missing: bool,
+    ) -> IndustryPack | None:
         try:
             payload = json.loads(owned.read_text(encoding="utf-8"))
         except (ValueError, UnicodeDecodeError):
             raise InvalidPack("pack_unreadable: %s@%s" % (name, version)) from None
         if not isinstance(payload, dict):
             raise InvalidPack("pack_must_be_an_object")
+        if allow_version_mismatch_as_missing:
+            declared_version = payload.get("version")
+            if declared_version != version:
+                return None
         pack = IndustryPack.from_dict(payload, hard_rule=hard_rule)
         if pack.name != name or pack.version != version:
             raise InvalidPack("pack_identity_mismatch: %s@%s" % (name, version))
         return pack
+
+    def _load_builtin(
+        self,
+        *,
+        name: str,
+        version: str,
+        hard_rule,
+    ) -> IndustryPack | None:
+        base = self.builtin_packs_dir
+        if base is None:
+            return None
+        base_real = Path(base).resolve()
+        candidates = (
+            (base / name / ("%s.json" % version), False),
+            (base / name / "pack.json", True),
+        )
+        for candidate, allow_version_mismatch_as_missing in candidates:
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                raise InvalidPack("pack_outside_builtin: %s@%s" % (name, version)) from None
+            if not resolved.is_relative_to(base_real):
+                raise InvalidPack("pack_outside_builtin: %s@%s" % (name, version))
+            if not resolved.is_file():
+                continue
+            pack = self._load_document(
+                owned=resolved,
+                name=name,
+                version=version,
+                hard_rule=hard_rule,
+                allow_version_mismatch_as_missing=allow_version_mismatch_as_missing,
+            )
+            if pack is not None:
+                return pack
+        return None
+
+    def _apply_feedback_override(self, pack: IndustryPack, name: str) -> IndustryPack:
+        path = self._feedback_override_path(name)
+        try:
+            owned = self.context.require_owned(path)
+        except UnsafePath:
+            raise InvalidPack("feedback_override_outside_workspace: %s" % name) from None
+        if not owned.exists():
+            return pack
+        try:
+            payload = json.loads(owned.read_text(encoding="utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise InvalidPack("feedback_override_unreadable: %s" % name) from None
+        if not isinstance(payload, dict):
+            raise InvalidPack("feedback_override_must_be_an_object")
+        feedback_exclude = payload.get("feedback_exclude", ())
+        feedback_hints = payload.get("feedback_hints", ())
+        if not isinstance(feedback_exclude, (list, tuple)):
+            raise InvalidPack("feedback_override_exclude_invalid: %s" % name)
+        if not isinstance(feedback_hints, (list, tuple)):
+            raise InvalidPack("feedback_override_hints_invalid: %s" % name)
+        return pack.with_feedback_overrides(
+            feedback_exclude=feedback_exclude,
+            feedback_hints=feedback_hints,
+        )
+
+    def load(self, name: str, version: str, *, hard_rule=None) -> IndustryPack:
+        # Identity first: nothing below this line runs for a bad identifier, so
+        # an out-of-bounds name cannot probe any file system at all.
+        name = _validated("name", name)
+        version = _validated("version", version)
+
+        pack: IndustryPack | None = None
+        path = self.pack_path(name, version)
+        try:
+            owned = self.context.require_owned(path)
+        except UnsafePath:
+            raise InvalidPack("pack_outside_workspace: %s@%s" % (name, version)) from None
+        if owned.exists():
+            pack = self._load_document(
+                owned=owned,
+                name=name,
+                version=version,
+                hard_rule=hard_rule,
+                allow_version_mismatch_as_missing=False,
+            )
+        else:
+            fallback = self._workspace_pack_json_path(name)
+            try:
+                owned_fallback = self.context.require_owned(fallback)
+            except UnsafePath:
+                raise InvalidPack("pack_outside_workspace: %s@%s" % (name, version)) from None
+            if owned_fallback.exists():
+                pack = self._load_document(
+                    owned=owned_fallback,
+                    name=name,
+                    version=version,
+                    hard_rule=hard_rule,
+                    allow_version_mismatch_as_missing=True,
+                )
+
+        if pack is None and self.builtin_packs_dir is not None:
+            pack = self._load_builtin(name=name, version=version, hard_rule=hard_rule)
+
+        if pack is None:
+            raise PackNotFound("pack_not_found: %s@%s" % (name, version))
+
+        return self._apply_feedback_override(pack, name)

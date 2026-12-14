@@ -29,8 +29,15 @@ from .admission import cache_lookup, signal_digest
 from .claims import enforce_voice_in_source
 from .evidence import MaterialInvalid, build_evidence_packet
 from .models import LeadSignal
-from .prefilter import RejectReason, prefilter_list_item
-from .timeval import compute
+from .prefilter import (
+    RejectReason,
+    evaluate_declarative_rules,
+    extract_signal_parts,
+    has_closure_signal,
+    prefilter_list_item,
+    strip_hashtags,
+)
+from .timeval import check_text_dates, compute
 
 # Generic buyer-help language; it is not tied to any platform or sample. "no
 # in-house" is a buyer's problem statement, while a bare "in-house" is just as
@@ -253,8 +260,94 @@ def worth_promoting(signal: LeadSignal, spec, packet: dict) -> bool:
     return not enforce_voice_in_source(claims, signal.text)
 
 
+def _semantic_decide(signal: LeadSignal, spec, packet: dict, timeval_status: str) -> tuple[str, str | None, str | None]:
+    if timeval_status == "expired":
+        return "rejected", "expired", "Past the task time window."
+    parts = extract_signal_parts(signal)
+    dates = check_text_dates(parts["title"], parts["body"], now=spec.now)
+    if dates["expired"]:
+        return "rejected", "event_date_expired", "Event date in source text has already passed."
+    if dates["conflict"]:
+        packet["date_conflict"] = True
+    for comment in parts["author_comments"]:
+        if has_closure_signal(comment) is not None:
+            return "rejected", "author_comment_closed", "Author closed the demand in comments."
+    named = exclusion_reason(signal, spec, packet)
+    if named is not None:
+        return "rejected", named[0], named[1]
+    text = (signal.text or "").lower()
+    exclude = [token for token in spec.pack.exclude if token.lower() in text]
+    if exclude:
+        return "rejected", spec.pack.exclude_codes.get(exclude[0], "excluded"), "Excluded by pack rule."
+    feedback_tokens = getattr(spec.pack, "feedback_exclude", ()) or ()
+    if feedback_tokens:
+        stripped = strip_hashtags(
+            "\n".join(part for part in (parts["title"], parts["body"], parts["cover"]) if part)
+        ).casefold()
+        for token in feedback_tokens:
+            if token.casefold() in stripped:
+                return "rejected", "feedback_excluded", "Feedback exclusion token matched in source text."
+    hard = _pack_hard_rule_reason(signal, spec)
+    if hard is not None:
+        return "rejected", hard[0], hard[1]
+    declarative = evaluate_declarative_rules(spec.pack, signal, stage="judge")
+    if declarative is not None:
+        return "rejected", declarative.code, declarative.text
+    side = packet.get("side")
+    if side in (getattr(spec.pack, "excluded_sides", ()) or ()):
+        return "rejected", "excluded_side:%s" % side, "Excluded demand side: %s." % side
+    classification = packet.get("classification")
+    if classification != "buyer_active":
+        return (
+            "rejected",
+            "semantic_classification:%s" % classification,
+            "Semantic classification is not buyer_active: %s." % classification,
+        )
+    window = packet.get("window")
+    if window != "open":
+        return (
+            "rejected",
+            "semantic_window:%s" % window,
+            "Demand window is not open: %s." % window,
+        )
+    if packet.get("task_match") is False:
+        return "rejected", "task_mismatch", "Task does not match the pack task."
+    if packet.get("worth_following") is not True:
+        return "rejected", "not_worth_following", "Semantic verdict says not worth following."
+
+    author_text = parts["author_text"]
+    folded_author = author_text.casefold()
+    hits: list[str] = []
+    missing_fields = list(packet.get("missing_fields") or [])
+    unknowns = list(packet.get("unknowns") or [])
+    for preference in getattr(spec.pack, "soft_preferences", ()) or ():
+        matched = any(cue.casefold() in folded_author for cue in preference.boost_any)
+        if matched:
+            if preference.id not in hits:
+                hits.append(preference.id)
+        elif preference.missing_field:
+            if preference.missing_field not in missing_fields:
+                missing_fields.append(preference.missing_field)
+            if preference.missing_field not in unknowns:
+                unknowns.append(preference.missing_field)
+    for field in getattr(spec.pack, "required_fields", ()) or ():
+        if field.casefold() in folded_author:
+            continue
+        if field not in missing_fields:
+            missing_fields.append(field)
+        if field not in unknowns:
+            unknowns.append(field)
+    packet["missing_fields"] = missing_fields
+    packet["unknowns"] = unknowns
+    packet["soft_preference_hits"] = hits
+    packet["intent_tier"] = "high" if hits else "standard"
+    return "pending_review", None, None
+
+
 def decide_disposition(signal: LeadSignal, spec, packet: dict, timeval_status: str) -> tuple[str, str | None, str | None]:
     """Return (disposition, reject_code, reject_text)."""
+    if isinstance(packet, dict) and packet.get("schema") == "high_ticket_v1":
+        return _semantic_decide(signal, spec, packet, timeval_status)
     if timeval_status == "expired":
         return "rejected", "expired", "Past the task time window."
     # The task's named exclusions and the pack's own rules are checked before any
@@ -448,6 +541,41 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
             continue
 
         disposition, reject_code, reject_text = decide_disposition(signal, spec, packet, timeval_status)
+        item_model_calls = 1
+        if (
+            disposition == "rejected"
+            and reject_code == "task_mismatch"
+            and packet.get("classification") == "buyer_active"
+            and packet.get("window") == "open"
+        ):
+            review_hook = getattr(judge_client, "review_borderline", None)
+            if callable(review_hook):
+                model_calls += 1
+                item_model_calls = 2
+                reviewed = review_hook(signal, spec)
+                reviewed_material = None
+                review_ok = False
+                if isinstance(reviewed, dict):
+                    if "transport" in reviewed or "material" in reviewed:
+                        review_transport = reviewed.get("transport") or {}
+                        reviewed_material = reviewed.get("material")
+                        review_ok = (
+                            not review_transport
+                            or review_transport.get("outcome") == "ok"
+                        )
+                    else:
+                        reviewed_material = reviewed
+                        review_ok = True
+                if review_ok and reviewed_material is not None:
+                    try:
+                        reviewed_packet = build_evidence_packet(signal, reviewed_material)
+                    except MaterialInvalid:
+                        reviewed_packet = None
+                    if reviewed_packet is not None:
+                        packet = reviewed_packet
+                        disposition, reject_code, reject_text = decide_disposition(
+                            signal, spec, packet, timeval_status
+                        )
         if disposition == "rejected":
             quality_rejection_count_delta += 1
         store.record_judgment(
@@ -475,7 +603,7 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
         objects[object_key] = {
             "code": code,
             "disposition": disposition,
-            "model_calls": 1,
+            "model_calls": item_model_calls,
             "from_cache": False,
             "reject_reason": _reject_reason(reject_code, reject_text),
             "timeval_status": timeval_status,

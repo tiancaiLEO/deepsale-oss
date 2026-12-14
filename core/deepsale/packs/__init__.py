@@ -6,7 +6,22 @@ through the environment, and never falls back to another industry when a pack
 is missing or invalid.
 """
 
-from .base import IndustryPack, PackError, PackNotFound, InvalidPack
+from .base import (
+    DeclarativeRule,
+    IndustryPack,
+    InvalidPack,
+    PackError,
+    PackNotFound,
+    SoftPreference,
+)
 from .registry import PackRegistry
 
-__all__ = ["IndustryPack", "PackRegistry", "PackError", "PackNotFound", "InvalidPack"]
+__all__ = [
+    "DeclarativeRule",
+    "IndustryPack",
+    "PackRegistry",
+    "PackError",
+    "PackNotFound",
+    "InvalidPack",
+    "SoftPreference",
+]
