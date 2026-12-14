@@ -552,38 +552,44 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
         ):
             review_hook = getattr(judge_client, "review_borderline", None)
             if callable(review_hook):
-                model_calls += 1
-                item_model_calls = 2
+                review_skipped = False
                 try:
                     reviewed = review_hook(signal, spec)
                 except MaterialInvalid:
                     reviewed = None
-                reviewed_material = None
-                review_ok = False
-                if isinstance(reviewed, dict):
-                    if "transport" in reviewed or "material" in reviewed:
-                        review_transport = reviewed.get("transport") or {}
-                        reviewed_material = reviewed.get("material")
-                        review_ok = (
-                            not review_transport
-                            or review_transport.get("outcome") == "ok"
-                        )
-                    else:
-                        reviewed_material = reviewed
-                        review_ok = True
-                if review_ok and reviewed_material is not None:
-                    try:
-                        reviewed_packet = build_evidence_packet(signal, reviewed_material)
-                    except MaterialInvalid:
-                        reviewed_packet = None
-                        borderline_failed = True
-                    if reviewed_packet is not None:
-                        packet = reviewed_packet
-                        disposition, reject_code, reject_text = decide_disposition(
-                            signal, spec, packet, timeval_status
-                        )
                 else:
-                    borderline_failed = True
+                    review_skipped = reviewed is None
+                if not review_skipped:
+                    model_calls += 1
+                    item_model_calls = 2
+                    reviewed_material = None
+                    review_ok = False
+                    if isinstance(reviewed, dict):
+                        if "transport" in reviewed or "material" in reviewed:
+                            review_transport = reviewed.get("transport") or {}
+                            reviewed_material = reviewed.get("material")
+                            review_ok = (
+                                not review_transport
+                                or review_transport.get("outcome") == "ok"
+                            )
+                        else:
+                            reviewed_material = reviewed
+                            review_ok = True
+                    if review_ok and reviewed_material is not None:
+                        try:
+                            reviewed_packet = build_evidence_packet(
+                                signal, reviewed_material
+                            )
+                        except MaterialInvalid:
+                            reviewed_packet = None
+                            borderline_failed = True
+                        if reviewed_packet is not None:
+                            packet = reviewed_packet
+                            disposition, reject_code, reject_text = decide_disposition(
+                                signal, spec, packet, timeval_status
+                            )
+                    else:
+                        borderline_failed = True
         if disposition == "rejected":
             quality_rejection_count_delta += 1
         store.record_judgment(
