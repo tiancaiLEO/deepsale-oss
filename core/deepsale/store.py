@@ -9,6 +9,7 @@ another client is refused before anything is written.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -28,7 +29,7 @@ from .errors import (
     UntrustedField,
     WorkspaceMismatch,
 )
-from .models import content_hash
+from .models import LeadSignal, content_hash, validate_identifier
 from .workspace import WorkspaceContext, WorkspaceError, require_private_entry
 
 SCHEMA_VERSION = "2"
@@ -125,6 +126,46 @@ def _now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def _identifier(document, name: str, error) -> str:
+    if not isinstance(document, dict):
+        raise error("not_an_object")
+    try:
+        return validate_identifier(document.get(name), name)
+    except ValueError as failure:
+        raise error(str(failure)) from None
+
+
+def _signal_document(signal) -> dict:
+    return {
+        "observation_id": signal.observation_id,
+        "driver_id": signal.driver_id,
+        "platform": signal.locator.platform,
+        "object_type": signal.locator.object_type,
+        "stable_source_id": signal.locator.stable_source_id,
+        "parent_stable_source_id": signal.parent_stable_source_id,
+        "canonical_url": signal.canonical_url,
+        "author_id": signal.author_id,
+        "author_display": signal.author_display,
+        "published_at": signal.published_at,
+        "observed_at": signal.observed_at,
+        "city": signal.city,
+        "text": signal.text,
+        "extended": signal.extended,
+        "content_hash": content_hash(signal.text, signal.city, signal.extended),
+    }
+
+
+def batch_manifest(task: dict, batch: dict, signals: list) -> str:
+    """Fingerprint the effective task snapshot, batch and every normalised signal."""
+    document = {
+        "task": task,
+        "batch": batch,
+        "items": [_signal_document(signal) for signal in signals],
+    }
+    payload = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 class Store:
     """One client's ledger; opening it revalidates the trusted workspace first."""
 
@@ -148,41 +189,34 @@ class Store:
         if canonical != context:
             raise StorageUnsafe("context_mismatch")
         require_private_entry(canonical.db_path)
-        existed = canonical.db_path.exists() and canonical.db_path.stat().st_size > 0
         connection = sqlite3.connect(str(canonical.db_path), timeout=15.0, isolation_level=None)
         connection.row_factory = sqlite3.Row
         try:
             connection.execute("PRAGMA busy_timeout = 8000")
-            has_meta = (
-                connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'"
-                ).fetchone()
-                is not None
-            )
-            if has_meta:
-                owner = connection.execute(
-                    "SELECT value FROM schema_meta WHERE key = 'owner_client'"
-                ).fetchone()
-                if owner is None:
-                    raise StorageUnsafe("owner_missing")
-                if owner[0] != canonical.client:
-                    raise WorkspaceMismatch("database_belongs_to_another_client")
-                version = connection.execute(
-                    "SELECT value FROM schema_meta WHERE key = 'schema_version'"
-                ).fetchone()
-                if version is None or version[0] != SCHEMA_VERSION:
-                    raise StorageUnsafe("schema_version_mismatch")
+            if cls._has_table(connection, "schema_meta"):
+                cls._verify_owner(connection, canonical.client)
                 cls._pragmas(connection)
                 return cls(canonical, connection)
-            if existed:
-                raise StorageUnsafe("foreign_database")
-            cls._create(connection, canonical)
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                if cls._has_table(connection, "schema_meta"):
+                    # Another opener initialized this database while we waited for the lock.
+                    cls._verify_owner(connection, canonical.client)
+                    connection.execute("COMMIT")
+                    cls._pragmas(connection)
+                    return cls(canonical, connection)
+                if cls._has_user_tables(connection):
+                    raise StorageUnsafe("foreign_database")
+                cls._create(connection, canonical)
+                connection.execute("COMMIT")
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+            connection.execute("PRAGMA journal_mode = WAL")
             cls._pragmas(connection)
             return cls(canonical, connection)
         except sqlite3.OperationalError as error:
             connection.close()
-            if "already exists" in str(error).lower():
-                return cls.open(canonical)
             raise StorageUnsafe("storage_not_openable: %s" % type(error).__name__) from None
         except (StorageUnsafe, WorkspaceMismatch):
             connection.close()
@@ -192,27 +226,53 @@ class Store:
             raise StorageUnsafe("not_a_database: %s" % type(error).__name__) from None
 
     @staticmethod
+    def _has_table(connection: sqlite3.Connection, name: str) -> bool:
+        return (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+            ).fetchone()
+            is not None
+        )
+
+    @staticmethod
+    def _has_user_tables(connection: sqlite3.Connection) -> bool:
+        return (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+
+    @staticmethod
+    def _verify_owner(connection: sqlite3.Connection, client: str) -> None:
+        owner = connection.execute(
+            "SELECT value FROM schema_meta WHERE key = 'owner_client'"
+        ).fetchone()
+        if owner is None:
+            raise StorageUnsafe("owner_missing")
+        if owner[0] != client:
+            raise WorkspaceMismatch("database_belongs_to_another_client")
+        version = connection.execute(
+            "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+        ).fetchone()
+        if version is None or version[0] != SCHEMA_VERSION:
+            raise StorageUnsafe("schema_version_mismatch")
+
+    @staticmethod
     def _pragmas(connection: sqlite3.Connection) -> None:
-        connection.execute("PRAGMA journal_mode = WAL")
         connection.execute("PRAGMA synchronous = NORMAL")
         connection.execute("PRAGMA foreign_keys = ON")
 
     @staticmethod
     def _create(connection: sqlite3.Connection, context: WorkspaceContext) -> None:
-        connection.execute("BEGIN IMMEDIATE")
-        try:
-            for statement in _STATEMENTS:
-                connection.execute(statement)
-            connection.execute(
-                "INSERT INTO schema_meta(key, value) VALUES ('owner_client', ?)", (context.client,)
-            )
-            connection.execute(
-                "INSERT INTO schema_meta(key, value) VALUES ('schema_version', ?)", (SCHEMA_VERSION,)
-            )
-            connection.execute("COMMIT")
-        except BaseException:
-            connection.execute("ROLLBACK")
-            raise
+        for statement in _STATEMENTS:
+            connection.execute(statement)
+        connection.execute(
+            "INSERT INTO schema_meta(key, value) VALUES ('owner_client', ?)", (context.client,)
+        )
+        connection.execute(
+            "INSERT INTO schema_meta(key, value) VALUES ('schema_version', ?)", (SCHEMA_VERSION,)
+        )
 
     def close(self) -> None:
         connection, self._connection = self._connection, None
@@ -301,23 +361,58 @@ class Store:
                 time.sleep(min(0.5, 0.02 * (attempt + 1)))
         raise BatchWriteFailed("database_busy")
 
-    def write_batch(self, *, task: dict, batch: dict, signals: list, manifest: str) -> dict:
+    def write_batch(self, *, task: dict, batch: dict, signals: list) -> dict:
+        """The final persistence interface; it verifies authority and fingerprints itself."""
+        signals = list(signals)
+        for signal in signals:
+            if not isinstance(signal, LeadSignal):
+                raise UntrustedField("signal_type_invalid")
         snapshot = {"task": task, "batch": batch}
+        manifest = batch_manifest(task, batch, signals)
         return self._retry(
             self._write_once,
             task,
             batch,
             json.dumps(snapshot, sort_keys=True, ensure_ascii=False),
-            list(signals),
+            signals,
             manifest,
         )
 
+    def _verify_authority(self, connection, task: dict, batch: dict, signals: list) -> tuple[str, str]:
+        """Re-check owner, task, client, workspace binding and signals inside the transaction."""
+        owner = connection.execute(
+            "SELECT value FROM schema_meta WHERE key = 'owner_client'"
+        ).fetchone()
+        if owner is None:
+            raise StorageUnsafe("owner_missing")
+        if owner[0] != self.context.client:
+            raise WorkspaceMismatch("database_belongs_to_another_client")
+        task_id = _identifier(task, "task_id", UnknownTask)
+        workspace_id = _identifier(task, "workspace_id", WorkspaceMismatch)
+        batch_id = _identifier(batch, "batch_id", UntrustedField)
+        declared = task.get("client_id")
+        if not isinstance(declared, str) or not declared.strip():
+            raise WorkspaceMismatch("declared_client_missing")
+        if declared != self.context.client:
+            raise WorkspaceMismatch("declared_client_does_not_match_workspace")
+        binding = connection.execute(
+            "SELECT client FROM task_binding WHERE workspace_id = ? AND task_id = ?",
+            (workspace_id, task_id),
+        ).fetchone()
+        if binding is None:
+            raise UnknownTask("workspace_or_task_not_bound")
+        if binding["client"] != self.context.client:
+            raise WorkspaceMismatch("binding_belongs_to_another_client")
+        for signal in signals:
+            if not isinstance(signal, LeadSignal):
+                raise UntrustedField("signal_type_invalid")
+        return task_id, batch_id
+
     def _write_once(self, task: dict, batch: dict, snapshot_json: str, signals: list, manifest: str) -> dict:
-        task_id = str(task["task_id"])
-        batch_id = str(batch["batch_id"])
         connection = self._connection
         connection.execute("BEGIN IMMEDIATE")
         try:
+            task_id, batch_id = self._verify_authority(connection, task, batch, signals)
             existing = connection.execute(
                 "SELECT task_id, manifest FROM batches WHERE batch_id = ?", (batch_id,)
             ).fetchone()

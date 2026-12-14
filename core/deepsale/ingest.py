@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
-
 from .errors import (
     DriverRefused,
     PaidSourceRefused,
@@ -13,7 +10,7 @@ from .errors import (
     UntrustedField,
     WorkspaceMismatch,
 )
-from .models import content_hash, validate_identifier
+from .models import validate_identifier
 from .store import Store
 
 
@@ -24,36 +21,6 @@ def _required(document, name: str, error) -> str:
         return validate_identifier(document.get(name), name)
     except ValueError as failure:
         raise error(str(failure)) from None
-
-
-def _signal_document(signal) -> dict:
-    return {
-        "observation_id": signal.observation_id,
-        "driver_id": signal.driver_id,
-        "platform": signal.locator.platform,
-        "object_type": signal.locator.object_type,
-        "stable_source_id": signal.locator.stable_source_id,
-        "parent_stable_source_id": signal.parent_stable_source_id,
-        "canonical_url": signal.canonical_url,
-        "author_id": signal.author_id,
-        "author_display": signal.author_display,
-        "published_at": signal.published_at,
-        "observed_at": signal.observed_at,
-        "city": signal.city,
-        "text": signal.text,
-        "extended": signal.extended,
-        "content_hash": content_hash(signal.text, signal.city, signal.extended),
-    }
-
-
-def _manifest(task: dict, batch: dict, signals: list) -> str:
-    document = {
-        "task": task,
-        "batch": batch,
-        "items": [_signal_document(signal) for signal in signals],
-    }
-    payload = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def ingest_batch(store: Store, task: dict, batch: dict, drivers: list, adapters: dict) -> dict:
@@ -97,9 +64,4 @@ def ingest_batch(store: Store, task: dict, batch: dict, drivers: list, adapters:
                 raise UnsupportedPlatform(str(item.platform))
             signals.append(adapter.to_signal(item))
 
-    return store.write_batch(
-        task=task,
-        batch=batch,
-        manifest=_manifest(task, batch, signals),
-        signals=signals,
-    )
+    return store.write_batch(task=task, batch=batch, signals=signals)

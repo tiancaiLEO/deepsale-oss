@@ -11,7 +11,6 @@ from b2_harness import (
     batch_meta,
     build_adapters,
     build_drivers,
-    delivered,
     inbox,
     open_store,
     read_only,

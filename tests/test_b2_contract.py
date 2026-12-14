@@ -5,16 +5,20 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
+import threading
 from pathlib import Path
 
 import pytest
 
 from b2_harness import (
+    batch_meta,
     batch_of,
     build_adapters,
+    build_drivers,
     counts,
     counter,
     drivers_for,
+    inbox,
     ingest,
     open_store,
     read_only,
@@ -84,6 +88,184 @@ def test_one_workspace_binds_two_tasks_independently(tmp_path: Path) -> None:
         },
     )
     store.close()
+
+
+def test_two_connections_open_one_fresh_database_concurrently(tmp_path: Path) -> None:
+    import time
+
+    rounds = 5
+    observations = []
+    for index in range(rounds):
+        root = tmp_path / ("round-%d" % index)
+        context = WorkspaceContext.open(root, mode="agency", clients=CLIENTS, client="client_alpha")
+        assert not context.db_path.exists()
+        barrier = threading.Barrier(2, timeout=15)
+        release = threading.Event()
+        opened: list[str] = []
+        errors: list[str] = []
+
+        def worker(round_index: int) -> None:
+            try:
+                barrier.wait(timeout=15)
+                store = Store.open(context)
+            except BaseException as error:  # noqa: BLE001 - recorded for the receipt
+                errors.append(repr(error))
+                return
+            try:
+                opened.append("%s-%s" % (round_index, store.context.client))
+                release.wait(timeout=30)
+            finally:
+                store.close()
+
+        threads = [threading.Thread(target=worker, args=(index,)) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and len(opened) + len(errors) < 2:
+            time.sleep(0.01)
+        database = read_only(context.db_path)
+        try:
+            owners = database.execute(
+                "SELECT COUNT(*) FROM schema_meta WHERE key = 'owner_client'"
+            ).fetchone()[0]
+            versions = database.execute(
+                "SELECT COUNT(*) FROM schema_meta WHERE key = 'schema_version'"
+            ).fetchone()[0]
+            tables = sorted(
+                row[0]
+                for row in database.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+                )
+            )
+            owner = database.execute(
+                "SELECT value FROM schema_meta WHERE key = 'owner_client'"
+            ).fetchone()[0]
+        finally:
+            database.close()
+        release.set()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert not any(thread.is_alive() for thread in threads), "concurrent open did not finish"
+        assert errors == [], (index, errors)
+        assert len(opened) == 2
+        assert owners == 1 and versions == 1
+        assert owner == "client_alpha"
+        assert "leads" in tables and "schema_meta" in tables
+        observations.append({"round": index, "tables": len(tables), "owners": owners})
+    record_b2(
+        "b2_concurrent_first_open",
+        {"rounds": rounds, "observations": observations},
+    )
+
+
+def test_header_only_database_is_initialized_on_retry(tmp_path: Path) -> None:
+    context = WorkspaceContext.open(tmp_path / "retry", mode="agency", clients=CLIENTS, client="client_alpha")
+    connection = sqlite3.connect(str(context.db_path))
+    try:
+        connection.execute("PRAGMA user_version = 1")
+        connection.commit()
+    finally:
+        connection.close()
+    assert context.db_path.exists() and context.db_path.stat().st_size > 0
+    store = Store.open(context)
+    try:
+        store.bind_task("task-x", "alpha")
+        database = read_only(store.path)
+        try:
+            tables = [
+                row[0]
+                for row in database.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+                )
+            ]
+            owner = database.execute(
+                "SELECT value FROM schema_meta WHERE key = 'owner_client'"
+            ).fetchone()[0]
+        finally:
+            database.close()
+        assert "leads" in tables and owner == "client_alpha"
+        record_b2("b2_init_retry", {"tables": len(tables), "owner": owner, "bytes": context.db_path.stat().st_size})
+    finally:
+        store.close()
+
+
+def test_unowned_database_with_tables_is_refused_before_writing(tmp_path: Path) -> None:
+    context = WorkspaceContext.open(tmp_path / "foreign", mode="agency", clients=CLIENTS, client="client_alpha")
+    connection = sqlite3.connect(str(context.db_path))
+    try:
+        connection.execute("CREATE TABLE foreign_rows(value TEXT)")
+        connection.commit()
+    finally:
+        connection.close()
+    before = context.db_path.read_bytes()
+    with pytest.raises(StorageUnsafe):
+        Store.open(context)
+    assert context.db_path.read_bytes() == before
+    record_b2("b2_foreign_table_refused", {"refused": True, "bytes_unchanged": True})
+
+
+def test_direct_write_batch_cannot_cross_clients(tmp_path: Path) -> None:
+    root = tmp_path / "direct-write"
+    alpha_context = WorkspaceContext.open(root, mode="agency", clients=CLIENTS, client="client_alpha")
+    beta_context = WorkspaceContext.open(root, mode="agency", clients=CLIENTS, client="client_beta")
+    alpha = Store.open(alpha_context)
+    alpha.bind_task("task-alpha-design", "alpha")
+    data = inbox()
+    task_document = data["task"]
+    batch = data["batches"][0]
+    adapters = build_adapters()
+    signals = [
+        adapters[item.platform].to_signal(item)
+        for driver in build_drivers(batch)
+        for item in driver.fetch()
+    ]
+    assert len(signals) == 7
+    ingest_batch(alpha, task_document, batch_meta(batch), build_drivers(batch), adapters)
+    tampered = dict(task_document)
+    tampered["client_id"] = "client_beta"
+    with pytest.raises(WorkspaceMismatch):
+        alpha.write_batch(task=tampered, batch=batch_meta(batch), signals=signals)
+    assert counts(alpha)["observations"] == 7
+    alpha.close()
+
+    beta = Store.open(beta_context)
+    try:
+        with pytest.raises(WorkspaceMismatch):
+            beta.write_batch(task=task_document, batch=batch_meta(batch), signals=signals)
+        beta.bind_task("task-alpha-design", "alpha")  # same names, but this database belongs to beta
+        before = counts(beta)
+        with pytest.raises(WorkspaceMismatch):
+            beta.write_batch(task=task_document, batch=batch_meta(batch), signals=signals)
+        assert counts(beta) == before
+        unbound = task(task_id="task-unknown", workspace_id="alpha", client_id="client_beta")
+        with pytest.raises(UnknownTask):
+            beta.write_batch(task=unbound, batch=batch_meta(batch), signals=signals)
+        with pytest.raises(TypeError):
+            beta.write_batch(task=task_document, batch=batch_meta(batch), signals=signals, manifest="test")
+        with pytest.raises(UntrustedField):
+            beta.write_batch(task=task_document, batch=batch_meta(batch), signals=[{"observation_id": "o"}])
+        assert counts(beta) == before
+        database = read_only(beta.path)
+        try:
+            rows = database.execute("SELECT COUNT(*) FROM observations").fetchone()[0]
+        finally:
+            database.close()
+        assert rows == 0
+        record_b2(
+            "b2_direct_write_guard",
+            {
+                "declared_client_mismatch": "WorkspaceMismatch",
+                "same_named_binding": "WorkspaceMismatch",
+                "replay_with_tampered_client": "WorkspaceMismatch",
+                "unbound_task": "UnknownTask",
+                "manifest_kwarg": "TypeError",
+                "non_signal": "UntrustedField",
+                "beta_observations": rows,
+                "beta_counts": before,
+            },
+        )
+    finally:
+        beta.close()
 
 
 def test_concurrent_binding_is_idempotent(tmp_path: Path) -> None:

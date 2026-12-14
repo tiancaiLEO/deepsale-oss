@@ -82,3 +82,13 @@ def legacy(scripts: Path, tmp_path_factory) -> Legacy:
             name for name in final["files"] if name not in {"config/protected.json", "config/schedule.json", "data/legacy.db"}
         ]
         H.record("legacy_final", final)
+
+
+# --- B2 delivery fixture (separate section; the B1 fixtures above are unchanged) ---
+
+
+@pytest.fixture(scope="session")
+def delivered(tmp_path_factory):
+    from b2_harness import build_delivered
+
+    return build_delivered(tmp_path_factory)

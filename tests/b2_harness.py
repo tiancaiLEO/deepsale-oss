@@ -1,4 +1,4 @@
-"""B2 test support: synthetic sample wiring, store opening and proof recording.
+"""B2 test support: synthetic sample wiring, concurrent delivery proof, recording.
 
 Kept out of ``conftest.py`` so the B1 fixtures stay untouched.
 """
@@ -9,12 +9,16 @@ import hashlib
 import json
 import os
 import sqlite3
+import threading
+import time
 from pathlib import Path
-
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INBOX_PATH = REPO_ROOT / "tests" / "fixtures" / "inbox.json"
+CLIENTS = ("client_alpha", "client_beta")
+ALPHA_SECRET = "alpha-fictional-sheet-key"
+BETA_SECRET = "beta-fictional-sheet-key"
+BARRIER_TIMEOUT = 15.0
 
 TASK_BASE = {
     "task_id": "task-alpha-design",
@@ -46,7 +50,51 @@ def build_adapters() -> dict:
     return {"xiaohongshu": XiaohongshuAdapter(), "generic_jobs": GenericAdapter()}
 
 
-def build_drivers(batch: dict) -> list:
+class Handshake:
+    """One arrival per thread; both threads must arrive before either continues."""
+
+    def __init__(self, parties: int = 2, timeout: float = BARRIER_TIMEOUT) -> None:
+        self.parties = parties
+        self.timeout = timeout
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._arrived = 0
+        self._released = threading.Event()
+
+    def wait(self) -> None:
+        if getattr(self._local, "done", False):
+            return
+        with self._lock:
+            self._arrived += 1
+            if self._arrived >= self.parties:
+                self._released.set()
+        if not self._released.wait(self.timeout):
+            raise TimeoutError("handshake timed out after %.1fs" % self.timeout)
+        self._local.done = True
+
+
+class BarrierDriver:
+    """Static driver that meets its sibling inside ``fetch``, during the ingest."""
+
+    read_only = True
+    paid = False
+    synthetic = True
+
+    def __init__(self, driver_id: str, platform: str, records: list, handshake: Handshake) -> None:
+        self.driver_id = driver_id
+        self.platform = platform
+        self._records = list(records)
+        self._handshake = handshake
+
+    def fetch(self):
+        from deepsale.drivers.base import SourceItem
+
+        self._handshake.wait()
+        for record in self._records:
+            yield SourceItem.from_record(self.driver_id, record)
+
+
+def build_drivers(batch: dict, handshake: Handshake | None = None) -> list:
     from deepsale.drivers.base import StaticDriver
 
     grouped: dict[str, list] = {}
@@ -55,8 +103,13 @@ def build_drivers(batch: dict) -> list:
         driver_id = observation["driver_id"]
         grouped.setdefault(driver_id, []).append(observation)
         platforms[driver_id] = observation["fetch"]["platform"]
+    if handshake is None:
+        return [
+            StaticDriver(driver_id, platforms[driver_id], records)
+            for driver_id, records in grouped.items()
+        ]
     return [
-        StaticDriver(driver_id, platforms[driver_id], records)
+        BarrierDriver(driver_id, platforms[driver_id], records, handshake)
         for driver_id, records in grouped.items()
     ]
 
@@ -131,7 +184,7 @@ def ingest(shop, batch: dict, records: list[dict], *, task_document: dict | None
     )
 
 
-def open_store(root: Path, client: str = "client_alpha", clients=("client_alpha", "client_beta")):
+def open_store(root: Path, client: str = "client_alpha", clients=CLIENTS):
     from deepsale.store import Store
     from deepsale.workspace import AGENCY, WorkspaceContext
 
@@ -176,41 +229,71 @@ def record_b2(case: str, observed: dict) -> None:
     os.replace(scratch, path)
 
 
-@pytest.fixture(scope="session")
-def delivered(tmp_path_factory):
-    """Two-batch alpha ledger and the parallel beta ledger, closed and read back."""
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_client_configuration(context, secret: str) -> None:
+    (context.base_dir / "secrets.env").write_text("SHEET_KEY=%s\n" % secret, encoding="utf-8")
+    for area in ("packs", "schedules", "callbacks", "sinks"):
+        (context.base_dir / area / "marker.json").write_text(
+            json.dumps({"client": context.client, "area": area}), encoding="utf-8"
+        )
+
+
+def _decision_row(path: Path, code: str):
+    database = read_only(path)
+    try:
+        row = database.execute(
+            "SELECT l.code, c.revision, d.decision FROM decisions d "
+            "JOIN leads l USING(lead_id) JOIN contents c USING(content_id) WHERE l.code = ?",
+            (code,),
+        ).fetchone()
+        return list(row) if row is not None else None
+    finally:
+        database.close()
+
+
+def _add_decision(path: Path, code: str, decision: str, when: str) -> None:
+    connection = sqlite3.connect(str(path))
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            connection.execute(
+                "INSERT INTO decisions(lead_id, content_id, decision, note, decided_at) "
+                "SELECT lead_id, content_id, ?, ?, ? FROM leads WHERE code = ?",
+                (decision, "prepared by test SQL", when, code),
+            )
+            connection.execute("COMMIT")
+        except BaseException:
+            connection.execute("ROLLBACK")
+            raise
+    finally:
+        connection.close()
+
+
+def build_delivered(tmp_path_factory):
+    """Two clients under one dedicated root, concurrent first batches, reopen ordering."""
     import shutil
 
     from deepsale.ingest import ingest_batch
+    from deepsale.store import Store
+    from deepsale.workspace import AGENCY, WorkspaceContext
 
     base = tmp_path_factory.mktemp("b2-delivered")
+    root = base / "instance"
     data = inbox()
     task_document = data["task"]
     batches = data["batches"]
     adapters = build_adapters()
 
-    alpha = open_store(base / "alpha-root", "client_alpha")
-    alpha.bind_task(task_document["task_id"], task_document["workspace_id"])
-    first = ingest_batch(
-        alpha, task_document, batch_meta(batches[0]), build_drivers(batches[0]), adapters
-    )
-    alpha.close()
-    alpha = open_store(base / "alpha-root", "client_alpha")
-    second = ingest_batch(
-        alpha, task_document, batch_meta(batches[1]), build_drivers(batches[1]), adapters
-    )
-    post_code = first["codes"]["obs-post-driver-a"]
-    connection = sqlite3.connect(str(alpha.path))
-    try:
-        connection.execute(
-            "INSERT INTO decisions(lead_id, content_id, decision, note, decided_at) "
-            "SELECT lead_id, content_id, ?, ?, ? FROM leads WHERE code = ?",
-            ("approved", "prepared by test SQL", "2026-12-13T09:10:00+08:00", post_code),
-        )
-        connection.commit()
-    finally:
-        connection.close()
-    alpha.close()
+    alpha_context = WorkspaceContext.open(root, mode=AGENCY, clients=CLIENTS, client="client_alpha")
+    beta_context = WorkspaceContext.open(root, mode=AGENCY, clients=CLIENTS, client="client_beta")
+    _write_client_configuration(alpha_context, ALPHA_SECRET)
+    _write_client_configuration(beta_context, BETA_SECRET)
+    alpha_secret = alpha_context.read_credential("SHEET_KEY")
+    beta_secret = beta_context.read_credential("SHEET_KEY")
+    assert alpha_secret == ALPHA_SECRET and beta_secret == BETA_SECRET
 
     beta_task = dict(task_document)
     beta_task.update({"task_id": "task-beta-design", "workspace_id": "beta", "client_id": "client_beta"})
@@ -258,33 +341,95 @@ def delivered(tmp_path_factory):
             },
         ],
     }
-    beta = open_store(base / "beta-root", "client_beta")
-    beta.bind_task(beta_task["task_id"], beta_task["workspace_id"])
-    beta_result = ingest_batch(
-        beta, beta_task, batch_meta(beta_batch), build_drivers(beta_batch), adapters
+
+    setup = Store.open(alpha_context)
+    setup.bind_task(task_document["task_id"], task_document["workspace_id"])
+    setup.close()
+    setup = Store.open(beta_context)
+    setup.bind_task(beta_task["task_id"], beta_task["workspace_id"])
+    setup.close()
+
+    barrier = Handshake(2, BARRIER_TIMEOUT)
+    results: dict[str, dict] = {}
+    timing: dict[str, dict] = {}
+    errors: list[str] = []
+
+    def worker(name: str, context, task_doc: dict, batch: dict) -> None:
+        try:
+            shop = Store.open(context)
+            try:
+                drivers = build_drivers(batch, barrier)
+                wall_started = time.time()
+                started = time.perf_counter()
+                results[name] = ingest_batch(shop, task_doc, batch_meta(batch), drivers, adapters)
+                finished = time.perf_counter()
+                wall_finished = time.time()
+                timing[name] = {
+                    "started": started,
+                    "finished": finished,
+                    "wall_started": wall_started,
+                    "wall_finished": wall_finished,
+                    "thread": threading.get_ident(),
+                }
+            finally:
+                shop.close()
+        except BaseException as error:  # noqa: BLE001 - recorded for the receipt
+            errors.append("%s: %r" % (name, error))
+
+    threads = [
+        threading.Thread(target=worker, args=("alpha", alpha_context, task_document, batches[0])),
+        threading.Thread(target=worker, args=("beta", beta_context, beta_task, beta_batch)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert not any(thread.is_alive() for thread in threads), "concurrent ingest did not finish"
+    assert errors == [], errors
+
+    alpha_window = timing["alpha"]
+    beta_window = timing["beta"]
+    overlap_seconds = round(
+        min(alpha_window["finished"], beta_window["finished"])
+        - max(alpha_window["started"], beta_window["started"]),
+        6,
     )
-    connection = sqlite3.connect(str(beta.path))
+    distinct_threads = alpha_window["thread"] != beta_window["thread"]
+    assert overlap_seconds > 0 and distinct_threads, (overlap_seconds, distinct_threads, timing)
+    first = results["alpha"]
+    beta_result = results["beta"]
+
+    _add_decision(alpha_context.db_path, first["codes"]["obs-post-driver-a"], "approved", "2026-12-13T09:10:00+08:00")
+    _add_decision(beta_context.db_path, beta_result["codes"]["beta-obs-post"], "rejected", "2026-12-13T09:12:00+08:00")
+    beta_hash_before_second = _sha(beta_context.db_path)
+
+    alpha = Store.open(alpha_context)
     try:
-        connection.execute(
-            "INSERT INTO decisions(lead_id, content_id, decision, note, decided_at) "
-            "SELECT lead_id, content_id, ?, ?, ? FROM leads WHERE code = ?",
-            ("rejected", "prepared by test SQL", "2026-12-13T09:12:00+08:00", beta_result["codes"]["beta-obs-post"]),
+        decision_before = _decision_row(alpha_context.db_path, first["codes"]["obs-post-driver-a"])
+        assert decision_before is not None and decision_before[2] == "approved"
+        second = ingest_batch(
+            alpha, task_document, batch_meta(batches[1]), build_drivers(batches[1]), adapters
         )
-        connection.commit()
+        replay = ingest_batch(
+            alpha, task_document, batch_meta(batches[1]), build_drivers(batches[1]), adapters
+        )
+        decision_after = _decision_row(alpha_context.db_path, first["codes"]["obs-post-driver-a"])
     finally:
-        connection.close()
-    beta.close()
+        alpha.close()
+    assert replay["replayed"] is True
+    beta_hash_after_second = _sha(beta_context.db_path)
+    assert beta_hash_before_second == beta_hash_after_second
 
     proof_dir = os.environ.get("OSS_PROOF_DIR")
-    alpha_db = alpha.path
-    beta_db = beta.path
+    alpha_db = alpha_context.db_path
+    beta_db = beta_context.db_path
     if proof_dir:
         target = Path(proof_dir)
         target.mkdir(parents=True, exist_ok=True)
         alpha_db = target / "client_alpha.db"
         beta_db = target / "client_beta.db"
-        shutil.copyfile(alpha.path, alpha_db)
-        shutil.copyfile(beta.path, beta_db)
+        shutil.copyfile(alpha_context.db_path, alpha_db)
+        shutil.copyfile(beta_context.db_path, beta_db)
 
     def readback(path: Path) -> dict:
         database = read_only(path)
@@ -332,33 +477,159 @@ def delivered(tmp_path_factory):
 
     alpha_stats = readback(alpha_db)
     beta_stats = readback(beta_db)
+
+    def detail(path: Path) -> dict:
+        database = read_only(path)
+        database.row_factory = sqlite3.Row
+        try:
+            row = database.execute(
+                "SELECT l.code, c.revision, c.text, c.content_hash, s.canonical_url, "
+                "s.parent_stable_source_id, c.extended_json, d.decision "
+                "FROM leads l JOIN contents c ON c.content_id = l.content_id "
+                "JOIN sources s USING(source_id) "
+                "LEFT JOIN decisions d ON d.lead_id = l.lead_id AND d.content_id = l.content_id "
+                "WHERE l.code = 'DS-000001'"
+            ).fetchone()
+            batches = [
+                item[0]
+                for item in database.execute(
+                    "SELECT DISTINCT o.batch_id FROM observations o "
+                    "JOIN leads l ON l.source_id = o.source_id "
+                    "JOIN batches b ON b.batch_id = o.batch_id AND b.task_id = l.task_id "
+                    "WHERE l.code = 'DS-000001' ORDER BY o.rowid"
+                )
+            ]
+            comments = [
+                list(item)
+                for item in database.execute(
+                    "SELECT s.stable_source_id, s.parent_stable_source_id, l.code FROM sources s "
+                    "JOIN leads l ON l.source_id = s.source_id WHERE s.object_type = 'comment' "
+                    "ORDER BY s.source_id"
+                )
+            ]
+            jobs = [
+                list(item)
+                for item in database.execute(
+                    "SELECT s.stable_source_id, c.extended_json FROM contents c "
+                    "JOIN sources s USING(source_id) WHERE s.object_type = 'job' ORDER BY s.source_id"
+                )
+            ]
+            integrity = database.execute("PRAGMA integrity_check").fetchone()[0]
+            foreign = [list(item) for item in database.execute("PRAGMA foreign_key_check")]
+        finally:
+            database.close()
+        return {
+            "code": row["code"],
+            "revision": row["revision"],
+            "text": row["text"],
+            "content_hash": row["content_hash"],
+            "canonical_url": row["canonical_url"],
+            "parent_stable_source_id": row["parent_stable_source_id"],
+            "extended": json.loads(row["extended_json"]),
+            "decision": row["decision"],
+            "batches": batches,
+            "comments": comments,
+            "jobs": jobs,
+            "integrity": integrity,
+            "foreign_key_violations": foreign,
+        }
+
+    alpha_detail = detail(alpha_db)
+    beta_detail = detail(beta_db)
+    assert alpha_detail["integrity"] == "ok" and beta_detail["integrity"] == "ok"
+    assert alpha_detail["foreign_key_violations"] == [] and beta_detail["foreign_key_violations"] == []
+    record_b2("b2_ledger_detail", {"alpha": alpha_detail, "beta": beta_detail})
+
+    timing_record = {
+        "parties": 2,
+        "timeout_seconds": BARRIER_TIMEOUT,
+        "distinct_threads": distinct_threads,
+        "overlap": overlap_seconds > 0,
+        "overlap_seconds": overlap_seconds,
+        "overlap_wall_seconds": round(
+            min(alpha_window["wall_finished"], beta_window["wall_finished"])
+            - max(alpha_window["wall_started"], beta_window["wall_started"]),
+            3,
+        ),
+        "alpha_seconds": round(alpha_window["finished"] - alpha_window["started"], 4),
+        "beta_seconds": round(beta_window["finished"] - beta_window["started"], 4),
+        "windows": {
+            "alpha": {key: round(value, 6) if isinstance(value, float) else value for key, value in alpha_window.items()},
+            "beta": {key: round(value, 6) if isinstance(value, float) else value for key, value in beta_window.items()},
+        },
+    }
+
+    def marker_summary(context) -> dict:
+        return {
+            "base": context.base_dir.relative_to(root).as_posix(),
+            "database": context.db_path.name,
+            "secret_matches": context.read_credential("SHEET_KEY") == (
+                ALPHA_SECRET if context.client == "client_alpha" else BETA_SECRET
+            ),
+            "secret_sha256_12": hashlib.sha256(
+                (context.read_credential("SHEET_KEY") or "").encode("utf-8")
+            ).hexdigest()[:12],
+            "markers": {
+                area: hashlib.sha256(
+                    (context.base_dir / area / "marker.json").read_bytes()
+                ).hexdigest()[:12]
+                for area in ("packs", "schedules", "callbacks", "sinks")
+            },
+        }
+
+    config = {"alpha": marker_summary(alpha_context), "beta": marker_summary(beta_context)}
+    assert config["alpha"]["secret_sha256_12"] != config["beta"]["secret_sha256_12"]
+    assert config["alpha"]["markers"] != config["beta"]["markers"]
+
     record_b2(
         "delivered",
         {
+            "root": "instance",
             "alpha": alpha_stats,
             "beta": beta_stats,
+            "config": config,
+            "timing": timing_record,
+            "ledger": {"alpha": alpha_detail, "beta": beta_detail},
             "first_batch": {
-                "observations": first["observations"],
-                "objects": first["objects_seen"],
-                "new_codes": first["new_codes"],
+                "alpha": {
+                    "observations": first["observations"],
+                    "objects": first["objects_seen"],
+                    "codes": first["new_codes"],
+                    "decision": "approved",
+                    "revision": 1,
+                },
+                "beta": {
+                    "observations": beta_result["observations"],
+                    "objects": beta_result["objects_seen"],
+                    "codes": beta_result["new_codes"],
+                    "decision": "rejected",
+                    "revision": 1,
+                },
             },
             "second_batch": {
                 "observations": second["observations"],
                 "objects": second["objects_seen"],
                 "new_codes": second["new_codes"],
                 "reused_codes": second["reused_codes"],
+                "replayed": replay["replayed"],
             },
-            "alpha_batches": [first["batch_id"], second["batch_id"]],
+            "reopen": {
+                "decision_present_before_batch2": decision_before is not None,
+                "decision_present_after_batch2": decision_after is not None,
+                "decision": {"code": decision_before[0], "revision": decision_before[1], "decision": decision_before[2]},
+                "beta_unchanged_by_alpha_batch2": beta_hash_before_second == beta_hash_after_second,
+            },
         },
     )
     return {
         "base": base,
-        "alpha_root": base / "alpha-root",
-        "beta_root": base / "beta-root",
+        "root": root,
+        "alpha_root": root,
+        "beta_root": root,
         "alpha_db": alpha_db,
         "beta_db": beta_db,
-        "alpha_work_db": alpha.path,
-        "beta_work_db": beta.path,
+        "alpha_work_db": alpha_context.db_path,
+        "beta_work_db": beta_context.db_path,
         "task": task_document,
         "batches": batches,
         "first": first,
@@ -366,4 +637,13 @@ def delivered(tmp_path_factory):
         "beta_result": beta_result,
         "alpha_stats": alpha_stats,
         "beta_stats": beta_stats,
+        "timing": timing_record,
+        "ledger": {"alpha": alpha_detail, "beta": beta_detail},
+        "config": config,
+        "reopen": {
+            "decision_present_before_batch2": decision_before is not None,
+            "decision_present_after_batch2": decision_after is not None,
+            "decision": {"code": decision_before[0], "revision": decision_before[1], "decision": decision_before[2]},
+            "beta_unchanged_by_alpha_batch2": beta_hash_before_second == beta_hash_after_second,
+        },
     }
