@@ -27,21 +27,21 @@
 | `db:_stable_identity_keys` | 旧版评论用自身标识或来源定位，帖子还可按规范链接匹配。新主键按平台、对象类型及稳定来源标识区分，评论不能按父帖合并。[静态] 395–427 | 1B | `core/deepsale/store.py` | `tests/test_ingest_sample.py` · `tests/test_b2_contract.py` · `tests/test_b2_delivery.py` | 已验（1B，`6e81185`，7 次观察入 6 对象，同帖两评论独立，同文异源不合并） |
 | `m4_ingest:card_to_row` | 修正固定写入帖子类型的行为。沿用同模块 `_upsert_one` 对已有人审结论的保护，重跑保留原编号和批次关联。[静态] 122、218–241 | 1B | `core/deepsale/store.py` · `core/deepsale/ingest.py` | `tests/test_ingest_sample.py` · `tests/test_b2_contract.py` · `tests/test_b2_delivery.py` | 已验（1B，`6e81185`，规范对象类型入库，重跑保留原编号、历史批次与既有决定） |
 | `codes:issue` | 保留：工作区内事务发号；重跑沿用原编号。[文档] | 1B | `core/deepsale/codes.py` · `core/deepsale/store.py` | `tests/test_lead_codes.py` · `tests/test_b2_contract.py` · `tests/test_b2_delivery.py` | 已验（1B，`6e81185`，两户 `DS-000001` 独立发号与决定，失败事务回滚不跳号） |
-| `bsk_xhs_chain:prefilter_list_item` | 保留：廉价预筛只看任务规则，不调用判官。[文档] | 1C | 计划：`core/deepsale/prefilter.py` | 计划：`tests/test_prefilter.py` | 待验 |
-| `recall_filter:filter_items` | 旧版按标题排噪，返回保留项和过滤数。并入任务所选行业包的预筛，保留过滤计数。[静态] 66–74 | 1C | 计划：`core/deepsale/prefilter.py` | 计划：`tests/test_prefilter.py` | 待验 |
-| `borderline:worth_promoting` | 仅因软性理由被拒且有买方求助时允许复核。明确反证、招聘或卖方信号均阻止提升。复核仍须过证据检查和人审。[静态] 65–85 | 1C | 计划：`core/deepsale/judge.py` | 计划：`tests/test_judge_contract.py` | 待验 |
-| `admission:content_hash` | 旧版对标题和正文生成摘要。新缓存还要区分工作区、任务条件、规则和判官版本，使用前复核时效。摘要不决定对象身份。[静态] 42–43 [文档] | 1C | 计划：`core/deepsale/admission.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `rejudge:queue` | 旧版从拒绝中挑技术失败，`_apply` 按帖子更新。改为单列技术失败，按工作区、对象及版本回写，写前再查人审决定与交付记录。[静态] 78–93、156–195 | 1C | 计划：`core/deepsale/rejudge.py` | 计划：`tests/test_rejudge.py` | 待验 |
-| `claims:enforce_voice_in_source` | 保留：引用必须能回指原文，删掉原文即不合格。[文档] | 1C | 计划：`core/deepsale/claims.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `evidence_packet:build_evidence_packet` | 保留：证据包校验，缺失信息标未知。[文档] | 1C | 计划：`core/deepsale/evidence.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `timeval:compute` | 按任务指定的当地时区和发布日期解释相对时间，日期无法确定时标未知。超过需求截止判过期，超过最晚销售行动时间但尚未过期时标紧急。时间规则随行业包加载。[静态] 336–447 | 1C | 计划：`core/deepsale/timeval.py` | 计划：`tests/test_judge_contract.py` | 待验 |
-| `discovery:extract_task_spec` | 保留：任务条件固定进批次快照，供预筛与判定共用。[文档] | 1C | 计划：`core/deepsale/tasks.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `packs.base:IndustryPack` | 保留：行业包与版本。[文档] | 1C | 计划：`core/deepsale/packs/base.py` | 计划：`tests/test_pack_selection.py` | 待验 |
-| `packs.rule_registry:active_rules` | 修正：按工作区与任务加载，去掉进程全局的当前行业。[文档] | 1C | 计划：`core/deepsale/packs/registry.py` | 计划：`tests/test_pack_selection.py` | 待验 |
-| `egress_gate:check` | 保留：外发前校验，默认关闭。[文档] | 1C | 计划：`core/deepsale/gates.py` | 计划：`tests/test_risk_and_egress.py` | 待验 |
-| `risk_guard:can_start_round` | 保留：停批判断放在实际调用前。[文档] | 1C | 计划：`core/deepsale/gates.py` | 计划：`tests/test_risk_and_egress.py` | 待验 |
-| `run_guard:on_failure` | 环境异常另行处理。同一错误连续出现时暂停并上报，连续失败达到重试上限时停止。[静态] 103–140 | 1C | 计划：`core/deepsale/gates.py` | 计划：`tests/test_risk_and_egress.py` | 待验 |
-| `note_ledger:should_skip` | 已读记录在有效期内跳过，失败记录在冷却期内跳过，失效来源停止重开。按工作区保存，独立于判定缓存。[静态] 113–131 | 1C | 计划：`core/deepsale/ledger.py` | 计划：`tests/test_risk_and_egress.py` | 待验 |
+| `bsk_xhs_chain:prefilter_list_item` | 保留：廉价预筛只看任务规则，不调用判官。[文档] | 1C | `core/deepsale/prefilter.py` | `tests/test_prefilter.py` | 已验（1C，`6485aa2`，广告/全职岗位给出明确拒因，0 模型调用） |
+| `recall_filter:filter_items` | 旧版按标题排噪，返回保留项和过滤数。并入任务所选行业包的预筛，保留过滤计数。[静态] 66–74 | 1C | `core/deepsale/prefilter.py` | `tests/test_prefilter.py` | 已验（1C，`6485aa2`，保留项/被拒项与过滤计数一致） |
+| `borderline:worth_promoting` | 仅因软性理由被拒且有买方求助时允许复核。明确反证、招聘或卖方信号均阻止提升。复核仍须过证据检查和人审。[静态] 65–85 | 1C | `core/deepsale/judge.py` | `tests/test_judge_contract.py` · `tests/test_p1c_repair_judge.py` | 已验（1C，`6485aa2`，仅在判定层执行，强制要求 VERIFIED 买方证据，拦截招聘/卖方/空 claims/`in-house` 反例） |
+| `admission:content_hash` | 旧版对标题和正文生成摘要。新缓存还要区分工作区、任务条件、规则和判官版本，使用前复核时效。摘要不决定对象身份。[静态] 42–43 [文档] | 1C | `core/deepsale/admission.py` · `core/deepsale/store.py` | `tests/test_judge_contract.py` · `tests/test_p1c_repair_judge.py` | 已验（1C，`6485aa2`，含平台/对象类型与有效任务条件，复用前复核时效，命中落库且 0 额外模型调用） |
+| `rejudge:queue` | 旧版从拒绝中挑技术失败，`_apply` 按帖子更新。改为单列技术失败，按工作区、对象及版本回写，写前再查人审决定与交付记录。[静态] 78–93、156–195 | 1C | `core/deepsale/rejudge.py` · `core/deepsale/store.py` | `tests/test_rejudge.py` · `tests/test_p1c_repair_judge.py` | 已验（1C，`6485aa2`，仅处理 `needs_rejudge`，非失败项与已有人审/交付项硬拒绝且 0 模型调用） |
+| `claims:enforce_voice_in_source` | 保留：引用必须能回指原文，删掉原文即不合格。[文档] | 1C | `core/deepsale/claims.py` | `tests/test_judge_contract.py` | 已验（1C，`6485aa2`，删改原文引用片段即校验失败） |
+| `evidence_packet:build_evidence_packet` | 保留：证据包校验，缺失信息标未知。[文档] | 1C | `core/deepsale/evidence.py` | `tests/test_judge_contract.py` | 已验（1C，`6485aa2`，禁用状态键硬拒绝，区分 `VERIFIED`/`INFERRED`/`UNKNOWN` 与 `structured_city` 来源） |
+| `timeval:compute` | 按任务指定的当地时区和发布日期解释相对时间，日期无法确定时标未知。超过需求截止判过期，超过最晚销售行动时间但尚未过期时标紧急。时间规则随行业包加载。[静态] 336–447 | 1C | `core/deepsale/timeval.py` | `tests/test_judge_contract.py` | 已验（1C，`6485aa2`，注入固定时钟，`valid`/`urgent`/`expired`/`unknown` 全部通过） |
+| `discovery:extract_task_spec` | 保留：任务条件固定进批次快照，供预筛与判定共用。[文档] | 1C | `core/deepsale/tasks.py` | `tests/test_pack_selection.py` · `tests/test_p1c_repair_judge.py` | 已验（1C，`6485aa2`，目标/平台/包版本/有效任务指纹/城市/时效固化为不可变 `TaskSpec`） |
+| `packs.base:IndustryPack` | 保留：行业包与版本。[文档] | 1C | `core/deepsale/packs/base.py` | `tests/test_pack_selection.py` · `tests/test_p1c_repair_packs_and_store.py` | 已验（1C，`6485aa2`，不可变包定义与 `MappingProxyType` 规则指纹） |
+| `packs.rule_registry:active_rules` | 修正：按工作区与任务加载，去掉进程全局的当前行业。[文档] | 1C | `core/deepsale/packs/registry.py` | `tests/test_pack_selection.py` · `tests/test_p1c_repair_packs_and_store.py` | 已验（1C，`6485aa2`，两户同名异规则包并发隔离、移走示范包可跑新包、越界包名零探测） |
+| `egress_gate:check` | 保留：外发前校验，默认关闭。[文档] | 1C | `core/deepsale/gates.py` · `core/deepsale/state.py` | `tests/test_risk_and_egress.py` · `tests/test_p1c_repair_gates.py` | 已验（1C，`6485aa2`，默认闭闸、20 线程并发原子预留 0 超支/0 泄漏、结算扣 `spent`、重启可对账） |
+| `risk_guard:can_start_round` | 保留：停批判断放在实际调用前。[文档] | 1C | `core/deepsale/gates.py` · `core/deepsale/state.py` | `tests/test_risk_and_egress.py` · `tests/test_p1c_repair_gates.py` | 已验（1C，`6485aa2`，日上限/冷却/撞墙停批跨重启保留，并发写 `risk_hits` 单调不回退） |
+| `run_guard:on_failure` | 环境异常另行处理。同一错误连续出现时暂停并上报，连续失败达到重试上限时停止。[静态] 103–140 | 1C | `core/deepsale/gates.py` | `tests/test_risk_and_egress.py` · `tests/test_p1c_repair_gates.py` | 已验（1C，`6485aa2`，区分连续同错与总连续失败，交替错码不误停，阈值跨重启保留） |
+| `note_ledger:should_skip` | 已读记录在有效期内跳过，失败记录在冷却期内跳过，失效来源停止重开。按工作区保存，独立于判定缓存。[静态] 113–131 | 1C | `core/deepsale/ledger.py` · `core/deepsale/state.py` | `tests/test_risk_and_egress.py` | 已验（1C，`6485aa2`，按工作区持久化，独立于判定缓存，跨户零串台） |
 | `review_apply:_queue_action` | 修正：保存“仅审核”意图；重放不得沿用允许发卡的默认值。[文档] | 1D | 计划：`core/deepsale/review.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
 | `push_confirm:claim` | 保留：每个目标同一任务只被一个发送者领取。[文档] | 1D | 计划：`core/deepsale/delivery.py` | 计划：`tests/test_delivery.py` | 待验 |
 | `execution:start` | 旧版优先读表，缺记录时查本地，会按编号猜行业并使用默认接收人。保留未批和已交付拦截，改由本地记录及针对目标、版本的明确授权决定交付。[静态] 288–436 | 1D | 计划：`core/deepsale/delivery.py` | 计划：`tests/test_delivery.py` | 待验 |
