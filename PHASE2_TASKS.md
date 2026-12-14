@@ -1,0 +1,83 @@
+# 第二期施工明细 · 全链路功能/接口/按钮对齐与 2A–2F 规范（排在 Phase 1.1 之后）
+
+[阶段 1.1 审批单](phase1_1_design.md) · [第二期审批单 v3](phase2_design.md) · [产品规划](EXECUTION_PLAN.md) · [第一期终验报告](docs/verification/1F.md)
+
+**开工前提**　先完成 [阶段 1.1](phase1_1_design.md)（高客单深度意图判定与持续校准底座、4 包跨包稳定盲评达标）并合并 `main`；本期直接复用阶段 1.1 交付的 `prompt_builder.py`、`llm_judge.py`、`feedback_profile.py` 与纯声明式行业包，且须等产品负责人最终确认本期审批单后开工。全程继续执行三方分离治理：**DSH（OpenCode Go · DeepSeek V4.1 Flash Max）施工 → 独立只读 Antigravity Review 红队闸门 → 总控干净副本独立复验**。
+
+---
+
+## 一、全流程链路核对表（防脱节总图：用户动作 → 后端支撑 → 侧栏界面/按钮）
+
+每个环节写死上下游接口与前端动作，避免“房子建好后再拆墙补线”：
+
+| 用户流程环节 | 后端模块与 HTTP 接口（全部经 `/deepsale/api/*` 同源代理） | 前端侧栏界面 / 关键按钮与展示 | 落地子阶段 |
+|---|---|---|---|
+| **0. 就绪检查与数据存放** | `GET /api/v1/workspace`（返回模式/客户/工作区目录/`deepsale.db` 路径与大小/`exports/` 路径与历史导出文件，**零明文密钥**）；`GET /api/v1/readiness`（模型/BSK 登录态/TikHub 开关与预算余量/企微飞书配置/风控熔断状态）；`POST /api/v1/settings/test-llm`；`POST /api/v1/sinks/test`；`POST /api/v1/risk/resume` | **「设置」视图**：① 本机数据存放卡片（展示工作区目录、`deepsale.db`、`exports/` 路径 + 一键复制）；② 判官/抓取源（BSK 免费 / TikHub 付费+预算上限）/IM 通道配置状态与测试按钮；③ BSK 未登录提示（给出隔离登录指引）；④ 触发风控熔断时显示原因 + **「人工解除熔断」按钮** | **2A** 骨架与数据路径展示 → **2B** 接真判官/BSK/TikHub/熔断恢复 → **2C** 接 IM 连通测试 |
+| **1. 提需求与选行业包** | `GET /api/v1/packs`（列出内置+工作区行业包、版本及 `draft/trial/active` 状态）；2D 增加「深潜销售」Preset + `deepsale_run` 对话工具 | **「任务」视图**：选行业包（显示正式/试用标签）、写目标与城市、选抓取源（样例 / BSK 免费 / TikHub 付费）、**「开始跑批」按钮** | **2A** 侧栏 → **2D** 对话 Preset |
+| **2. 后台异步抓取与随时停止** | `POST /api/v1/runs`（异步启动后台跑批立即返回 `run_id`，防止真抓+真判超时）；`GET /api/v1/runs` 与 `GET /api/v1/runs/{run_id}`（实时阶段与计数）；`POST /api/v1/runs/{run_id}/stop`（写 `stop.flag` 优雅停止）；`drivers/xhs_bsk.py`、`drivers/xhs_tikhub.py`、`env_guard.py`、`query_planner.py` | **「任务」视图运行条**：实时阶段进度（`抓取中 → 预筛 → 判官中 → 完成/已停止/熔断`）+ 已抓/预筛/已判计数 + **「立即停止」按钮**（刷新页面不丢状态） | **2A** 异步运行框架与 UI → **2B** 接真 BSK / TikHub |
+| **3. 预筛、真判官与待重判救回** | `llm_judge.py`（纯 stdlib 调 OpenAI 兼容 API，读工作区 `secrets.env`，复用 1C 证据核验与缓存）；`GET /api/v1/rejudge/queue`；`POST /api/v1/rejudge/run`（复用 1C `rejudge.apply`，只重判技术失败项） | **「待审核」顶部提示条**：有超时/解析失败项时显示「N 条待重判」+ **「一键重试判定」按钮** | **2A** 接口与 UI 按钮 → **2B** 接 Magpie `DeepSeek V4.1 Flash` 真判官 |
+| **4. 侧栏人工审核与拒因采集** | 复用 1E `GET /api/v1/leads`、`POST /api/v1/leads/{code}/review`（强制 `actor="human"`，记录 `reject_reason` 供调词与标错校准） | **「待审核」视图**：线索编号、平台标签、原帖链接、原文引用证据、未知项、**「通过（进入待推送）」按钮**、**「拒绝」按钮 + 快捷拒因标签**（同行广告/全职求职/非目标城市/过期/预算不符/自定义） | **2A** 完整交付 |
+| **5. 待推送确认与真实发卡** | `GET /api/v1/deliveries`（待推送/已推送/失败/待核对列表）；`POST /api/v1/deliveries/authorize`（生成或校验待推送单）；`POST /api/v1/deliveries/{id}/execute`（挂载 1D 单领防重发 + 实时 `material_hash` + `sinks/wecom.py` / `sinks/feishu.py`）；`POST /api/v1/deliveries/{id}/cancel`；`GET /api/v1/leads/{code}/copy`（生成只读话术） | **「待推送」视图**：列出已通过线索及对话 `deepsale_push` 建的待确认单；每条支持选出口目标（企微/飞书）、预览/一键生成话术、**「确认推送执行卡」按钮（含二次确认弹窗）**、**「取消」按钮**；发送明确失败显示 **「重试」按钮**，状态不明显示「待核对（禁止盲发）」 | **2A** 队列/弹窗/取消骨架 → **2C** 接真企微/飞书发卡 → **2D** 接话术与对话建单 |
+| **6. 线索库、本地导出与回执漏斗** | 复用 1E `POST /api/v1/export`（落盘工作区 `exports/*.csv` 与 `*.html`）+ `GET /api/v1/funnel`；新增 `POST /api/v1/deliveries/{id}/feedback`（复用 1D `feedback.py` 防重与防否定成单） | **「线索库」视图**：按状态/任务/行业包筛选；**「导出 CSV / HTML」按钮**（返回本机路径并可复制）；已推送线索卡片提供 **A（已联系）/ B（未联系）/ C（不感兴趣）/ D（已成单）快捷回执按钮**（Webhook 用户无需回调也能闭环漏斗） | **2A** 线索库/导出/快捷回执与漏斗联动 |
+| **7. 定时自动跑批与拒因调词迭代** | `scheduler.py` + `GET/POST/PATCH/DELETE /api/v1/schedules` + `POST /api/v1/schedules/{id}/trigger`（每 1h/2h/每日、与手动跑批互斥、重启仅恢复本工作区、零写宿主机计划任务）；`GET /api/v1/diagnose`（拒因直方图与调词建议） | **「设置 → 定时任务」面板**：新建/启停/删除定时规则（1h / 2h / 每日）、**「立即试跑一次」按钮**、最近执行记录与下次运行时间；**「看板」视图**：展示漏斗 + 拒因分布与换词建议 | **2C** 定时任务全落地 → **2D** 诊断工具联动 |
+| **8. 行业包 5 步孵化与人控转正** | `packs` 版本生命周期（`draft/trial/active`）；`POST /api/v1/packs/{pack}/eval` & `deepsale pack eval`；`POST /api/v1/packs/{pack}/promote`（仅限显式 `actor="human"` + 指定 `workspace` + `version`） | **「行业包 / 孵化」面板**：查看版本状态（`trial`/`active`）、**「查看评测对比」按钮**、**「确认转正此版本」按钮**（不点或刷新永不自动转正） | **2E** 全落地 |
+
+---
+
+## 二、老仓 P2 核心模块的逐项取舍（老仓只读，绝不修改老仓）
+
+| 老仓来源模块 | 去向与负责包 | 精简与改造要点 |
+|---|---|---|
+| `packs.design_queries`、`packs.design_rules` | **2A** | 脱敏为 `packs/design/`（`pack.yaml` + 可选 `rules.py` + `golden_cases.json`）；去掉对 `travel_rules` 的隐式继承与私人表 ID |
+| `packs.travel_rules`、`packs.travel_v0` | **2A** | 脱敏为 `packs/travel/`（保留服务族优先级与目的地/时效口径，去私人映射）+ 新增 `packs/_template/` 空白模板 |
+| `plugin/src/client/index.js`（5 视图精简抽取） | **2A** | 在第一期零依赖 `plugin/src/client/index.js` 基础上精简补齐上表全部 5 视图与按钮（任务/进度/停止、待审/快捷拒因/待重判、待推送/确认推卡、线索库/导出/ABCD 回执、看板与设置含数据存放路径与就绪体检），100% 同源代理、零 8520 直连 |
+| `xhs_detail_comments`、`cover_ocr`、`env_guard`、`discovery_route` | **2B** | 抽出只读 `drivers/xhs_bsk.py`（独立 `BSK_HOME`、仅读公开页与首屏评论、0 写操作）+ `env_guard.py`（按工作区 2 次熔断、支持 `POST /api/v1/risk/resume` 人工恢复、Windows 无黑窗）+ 可选封面 OCR 降级 |
+| `early_stop`、`query_adapt`、`query_memory`、`query_pool`、`query_regen`、`query_stats`、`topic_seeds` | **2B** | **7 合 1 精简**为单一轻量 `query_planner.py`（首轮拆词 + 按拒因直方图改写表达 + 词表对账 + 早停），彻底消除全局活动行业耦合 |
+| `providers.tikhub` | **2B** | 抽出只读 `drivers/xhs_tikhub.py`（App V2 只读搜索/详情/评论），强制挂接 1C `EgressGate` + `BudgetLedger`（默认锁闭 0 费、用户自配 Key+预算开闸放量、重试计入、重启可对账），经同一 `XiaohongshuAdapter` 输出同构 `LeadSignal` |
+| `wecom_app`、`wecom_merged_card`、`wecom_text` + 飞书适配 + `scheduler` | **2C** | 抽出脱敏可配置的 `sinks/wecom.py` 与 `sinks/feishu.py`（挂接 1D `delivery.py` 单领授权链，凭据只读本工作区 `secrets.env`，无配置不阻断本地闭环）；落地按工作区隔离的 `scheduler.py`（`interval` 1h/2h、`daily`、`once`，与手动跑批互斥锁、重启只恢复本工作区，不注册宿主机 Windows 计划任务） |
+| `plugin/preset/cordis.patch.yml`、`plugin/src/node/agent.js`（8 工具）+ `exec_analysis`/`llm_copy` 轻量语义 | **2D** | 脱敏交付「深潜销售」Preset + 8 个核心工具（`deepsale_run`、`deepsale_status`、`deepsale_leads`、`deepsale_review`、`deepsale_push` 仅建待确认单、`deepsale_stop`、`deepsale_diagnose`、`deepsale_copy`），全部经 `ops.js` 走同连接 HMAC 挑战访问同一引擎 |
+| `experiment`（1,863 行） | **不迁（砍掉）** | 历史离线脚本不迁入；评测与前后对比由 2E 的 `deepsale pack eval` 轻量实现替代 |
+
+---
+
+## 三、逐包施工与退回红线（2A → 2F）
+
+### 2A · 示范包脱敏 + 异步运行框架 + 全流程主干侧栏 UI（纯离线可全验）
+- **施工内容**：
+  1. 交付脱敏 `packs/design/`、`packs/travel/`、`packs/_template/`；实现 `GET /api/v1/packs` 动态发现内置包与工作区包（新增文件夹即识别，缺包不回退默认行业）。
+  2. 扩展 `service.py`：新增**后台异步跑批执行器**（`POST /api/v1/runs`、`GET /api/v1/runs`、`GET /api/v1/runs/{run_id}`、`POST /api/v1/runs/{run_id}/stop`）、**工作区数据路径与就绪体检接口**（`GET /api/v1/workspace`、`GET /api/v1/readiness`、`POST /api/v1/risk/resume`，严禁返回明文密钥）、**待重判队列接口**（`GET /api/v1/rejudge/queue`、`POST /api/v1/rejudge/run`）、**待推送管理与回执接口**（`GET /api/v1/deliveries`、`POST /api/v1/deliveries/authorize`、`POST /api/v1/deliveries/{id}/cancel`、`POST /api/v1/deliveries/{id}/feedback`）。
+  3. 扩展零依赖 `plugin/src/client/index.js`：补齐第 1 节核对表的 5 大视图与按钮（任务起批/实时进度/停止、待审核+快捷拒因+待重判重试、待推送+选目标+二次确认弹窗、线索库+一键导 CSV/HTML+A/B/C/D 快捷回执、漏斗看板与设置页展示本机工作区/`deepsale.db`/`exports/` 路径与就绪体检）。
+- **验收与退回条件**：两示范包离线回归与并发全绿；移走示范包跑自定义包核心 0 改动；异步跑批可中途停止且重启不破坏库；真浏览器实测侧栏 5 视图与全部按钮切换流畅、0 JS 报错、无外部 IM 配置照常完成本地审核/回执/导出并在设置页看到本机存放路径；`test_no_secrets.py` 0 命中。
+
+### 2B · 小红书双线真抓取（BSK 免费线 + TikHub 付费线）+ Magpie 真判官 + 调词迭代
+- **施工内容**：
+  1. **真实大模型判官**：实现 `core/deepsale/llm_judge.py`（纯 stdlib `urllib`，从工作区 `secrets.env` 读取 `DEEPSALE_LLM_BASE_URL` / `DEEPSALE_LLM_API_KEY` / `DEEPSALE_LLM_MODEL`），挂接 `POST /api/v1/settings/test-llm` 连通检测，100% 复用 1C `claims` 逐字核验、`evidence`、`admission` 缓存与 `rejudge` 超时保护（本机实测统一配置 Magpie `DeepSeek V4.1 Flash`，代码零硬编码私有路由）。
+  2. **免费线 BSK**：实现只读 `drivers/xhs_bsk.py`（独立 `BSK_HOME`、登录态检测、节流、首屏评论、封面 OCR 可选降级、**硬禁任何点赞/评论/私信/反爬绕过**）+ 工作区 `env_guard.py`（2 次熔断 + 侧栏「人工解除熔断」联动）+ `query_planner.py`（拒因调词、早停、词表对账），接入 2A 异步运行器。
+  3. **付费线 TikHub**：实现只读 `drivers/xhs_tikhub.py`，强绑定 `EgressGate` + `BudgetLedger`（默认锁闭 0 外发请求，支持在侧栏/任务里显式开闸并设预算上限，重启可对账），经同一 `XiaohongshuAdapter` 输出与 BSK 完全同构的 `LeadSignal`（SQLite 主表 0 小红书专属列）。
+- **验收与退回条件**：
+  - 离线全套单测与红队用例全过（默认关闭 TikHub 0 外发、超预算/并发抢额 0 超支、写操作拦截、环境 2 次熔断与人工恢复、调词不越界）；
+  - **真机双线实测**：① 先用 **BSK 免费线** 异步抓取小红书样本 + Magpie `DeepSeek V4.1 Flash` 真判官跑通，验证实时进度、停止、原帖引用/拒因、待重判一键重试、重跑缓存 0 重复消耗；② 再切到 **TikHub 付费线**（小额测试预算上限）真抓样本，验证跨驱动同帖去重并产出 **BSK vs TikHub 真实效果与单条成本对照表**。
+
+### 2C · 真实企微 / 飞书推卡 + 工作区定时任务（每 1–2 小时）+ 双示范包 ①→⑦ 全跑通
+- **施工内容**：
+  1. 实现 `sinks/wecom.py`（企业微信应用/Webhook 卡片）与 `sinks/feishu.py`（飞书交互卡片/Webhook），接入 `POST /api/v1/deliveries/{id}/execute` 与 `POST /api/v1/sinks/test`（连通测试绝不发业务线索卡），严格挂载 1D `delivery.py` 的人工授权、实时 `material_hash` 防篡改、单领防双击重发及 A/B/C/D 回执记录（凭据只读工作区 `secrets.env`）。
+  2. 实现工作区隔离的 `scheduler.py` 与 `/api/v1/schedules`（列表/创建/启停/删除/立即试跑）+ 侧栏定时面板：支持设置 **每 1 小时 / 每 2 小时 / 每日** 定时跑批、手动与定时互斥锁（防撞批）、环境熔断自动暂停上报、进程重启仅恢复本工作区已启用的定时任务（**严禁写宿主机 Windows 计划任务**）。
+  3. 在隔离真 DSH 沙箱中，用 **`design` 和 `travel` 两个示范包**双双执行完整手动闭环（抓取 → 判官 → 侧栏待审核 → 点通过进待推送 → 点「推送」让测试企微/飞书真收卡 → 登记回执更新漏斗），并实测定时任务按周期自动触发跑批（测试中可用短间隔验证触发后再配置 1h/2h 持久化核验）。
+- **验收与退回条件**：未点审核/未点推送 0 发卡；双击推送严格 1 张卡；跨客户定时与推送零串台；测试企微或飞书真实收到带编号、原帖链接与原文证据的执行卡；Webhook 模式下侧栏快捷回执与漏斗精确同步；定时任务重启不丢配置且不干扰宿主机私有定时任务；**`design` 与 `travel` 两包均跑通 ①→⑦**。
+
+### 2D · 「深潜销售」对话 Preset + 8 个核心工具（双入口打通同一引擎）
+- **施工内容**：
+  1. 脱敏交付 `plugin/preset/`（「深潜销售」Preset）与 `plugin/src/node/agent.js` 8 个核心工具（`deepsale_run`、`deepsale_status`、`deepsale_leads`、`deepsale_review`、`deepsale_push` 仅建待确认单不直接发卡、`deepsale_stop`、`deepsale_diagnose`、`deepsale_copy`），全部复用 `ops.js` 同连接 HMAC 挑战与引擎接口。
+  2. 补齐引擎侧只读诊断（`GET /api/v1/diagnose`：按拒因分布与漏斗给出换词建议）与只读话术建议（`GET /api/v1/leads/{code}/copy`：基于原文证据生成跟进话术，绝不自动发送），并在侧栏「待推送」接入话术预览按钮、在「看板」接入拒因诊断。
+- **验收与退回条件**：人在环红线压测——`deepsale_push` / 对话工具绝不能绕过人工确认直接发卡（仅建待确认单出现在侧栏「待推送」）；在「深潜销售」对话框提需求起批、停批、查状态、看诊断、写话术，与侧栏看到完全一致的批次、编号与漏斗数字。
+
+### 2E · 行业包 5 步孵化 SOP + 第 3 个全新行业包跑通 ①→⑦
+- **施工内容**：
+  1. 实现按 `(workspace, pack, version)` 持久化的行业包生命周期（`draft` / `trial` / `active`）与版本保留。
+  2. 实现 `deepsale pack eval`、`POST /api/v1/packs/{pack}/eval` 与 `POST /api/v1/packs/{pack}/promote`（仅接受显式 `actor="human"` + 指定工作区与版本），并在侧栏展示行业包版本状态、评测对比与「确认转正」按钮，贯通 5 步孵化流程（访谈 → 生成初版包 → 小样本真实试跑 → 侧栏标错校准升版本 → 前后对比与人控转正）。
+  3. 现场孵化**第 3 个带城市限制的新行业包**，将其完整跑通一遍 ①→⑦（真抓取 → 真判官 → 侧栏审核 → 待推送推卡 → 反馈漏斗）。
+- **验收与退回条件（人控转正两条铁律必过）**：① 忽略提示、超时或选继续试跑，重启后仍在 `trial`；② 明确同意转正后，**仅指定工作区的指定版本**变为 `active`，不影响其他工作区和旧版；第 3 个新包零改核心代码跑通 ①→⑦。
+
+### 2F · 总控独立真机复验 + 产品负责人亲手端到端验收
+- 总控从干净副本复跑全量测试、5 条红线反例（重点压测真实采集 0 写操作、TikHub 默认 0 费/超预算 0 费、对话工具 0 越权发卡、跨户定时/推送 0 串台、凭据接口 0 明文回传）；
+- 提供一键隔离启动脚本拉起真 DSH 沙箱，由产品负责人亲自在浏览器验收 **3 个行业包（`design` + `travel` + 孵化新包）的完整 ①→⑦ + 定时闭环**，确认稳定后放行进入 Phase 3（陌生用户从 GitHub 下载空白安装进桌面端、自定义数据根目录、可选腾讯表只读单向同步 + 孵出第 4 个包打磨稳定发版 `v0.1.0`）。
