@@ -13,6 +13,7 @@ transport failures, bad JSON or unverifiable material.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import os
@@ -29,7 +30,7 @@ from pathlib import Path
 from typing import Callable
 
 from .prompt_builder import build_judge_messages
-from .workspace import WorkspaceError
+from .workspace import WorkspaceError, require_private_entry
 
 _TRANSIENT_HTTP_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
 _HARD_HTTP_CODES = frozenset({400, 401, 403, 404})
@@ -67,12 +68,28 @@ def _unquote(value: str) -> str:
 
 
 def _is_loopback(host: str) -> bool:
-    folded = host.strip().casefold().rstrip(".")
-    if folded == "localhost" or folded == "::1":
+    folded = host.strip().casefold()
+    while folded.endswith("."):
+        folded = folded[:-1]
+    if not folded:
+        return False
+    if folded == "localhost" or folded.endswith(".localhost"):
         return True
-    if folded.startswith("127."):
+    try:
+        address = ipaddress.ip_address(folded)
+    except ValueError:
+        return bool(
+            re.fullmatch(
+                r"(?:0[xX][0-9a-fA-F]+|\d+)(?:\.(?:0[xX][0-9a-fA-F]+|\d+))*",
+                folded,
+            )
+        )
+    if address.is_loopback or address.is_unspecified:
         return True
-    return folded == "0.0.0.0"
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        mapped = address.ipv4_mapped
+        return mapped.is_loopback or mapped.is_unspecified
+    return False
 
 
 def _validate_base_url(value) -> str:
@@ -89,6 +106,8 @@ def _validate_base_url(value) -> str:
         raise LLMConfigError("base_url_invalid") from None
     if parsed.scheme.lower() not in ("http", "https"):
         raise LLMConfigError("base_url_scheme_invalid")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise LLMConfigError("base_url_forbidden_parts")
     host = parsed.hostname
     if not isinstance(host, str) or not host.strip():
         raise LLMConfigError("base_url_host_missing")
@@ -241,6 +260,10 @@ class LLMJudgeConfig:
                 raise LLMConfigError(
                     "credential_source_rejected:%s" % type(error).__name__
                 ) from None
+            except UnicodeDecodeError as error:
+                raise LLMConfigError(
+                    "credential_source_unreadable:%s" % type(error).__name__
+                ) from None
             except OSError as error:
                 raise LLMConfigError(
                     "credential_source_unreadable:%s" % type(error).__name__
@@ -257,15 +280,21 @@ class LLMJudgeConfig:
         """Read judge settings from one explicit local ``KEY=VALUE`` file."""
         candidate = Path(os.fspath(path))
         try:
+            candidate = require_private_entry(candidate)
+        except WorkspaceError as error:
+            raise LLMConfigError(
+                "env_file_rejected:%s" % type(error).__name__
+            ) from None
+        except OSError as error:
+            raise LLMConfigError(
+                "env_file_unreadable:%s" % type(error).__name__
+            ) from None
+        try:
             info = os.lstat(candidate)
         except FileNotFoundError:
             raise LLMConfigError("env_file_missing") from None
         except OSError as error:
             raise LLMConfigError("env_file_unreadable:%s" % type(error).__name__) from None
-        if stat.S_ISLNK(info.st_mode) or (
-            getattr(info, "st_file_attributes", 0) & 0x400
-        ):
-            raise LLMConfigError("env_file_is_link")
         if not stat.S_ISREG(info.st_mode):
             raise LLMConfigError("env_file_not_regular")
         if info.st_nlink != 1:
@@ -379,6 +408,10 @@ def extract_content_only(response_payload: dict) -> str:
     return content
 
 
+def _reject_constant(value):
+    raise ValueError("non_standard_json_constant")
+
+
 def parse_judge_json(content: str) -> dict | None:
     """Extract and parse the outermost JSON object from model text."""
     if not isinstance(content, str):
@@ -390,12 +423,27 @@ def parse_judge_json(content: str) -> dict | None:
         text = _FENCE_OPEN_RE.sub("", text, count=1)
         text = _FENCE_CLOSE_RE.sub("", text, count=1)
         text = text.strip()
+    if not text:
+        return None
+    try:
+        direct = json.loads(text, parse_constant=_reject_constant)
+    except (ValueError, TypeError):
+        direct = None
+        direct_parsed = False
+    else:
+        direct_parsed = True
+    if direct_parsed:
+        return direct if isinstance(direct, dict) else None
+    if text.startswith("["):
+        return None
     start = text.find("{")
     end = text.rfind("}")
     if start < 0 or end < 0 or end <= start:
         return None
     try:
-        parsed = json.loads(text[start : end + 1])
+        parsed = json.loads(
+            text[start : end + 1], parse_constant=_reject_constant
+        )
     except (ValueError, TypeError):
         return None
     if not isinstance(parsed, dict):
@@ -655,6 +703,7 @@ class OpenAICompatibleJudgeClient:
             )
         last_failure: tuple[str, str] | None = None
         skip_remaining_models = False
+        deadline_exhausted = False
         pin_allowed = True
 
         for model in candidates:
@@ -665,7 +714,9 @@ class OpenAICompatibleJudgeClient:
                 remaining = deadline - self._clock()
                 if remaining <= 0:
                     last_failure = last_failure or ("timeout", "TIMEOUT")
-                    errors.append("deadline_exhausted")
+                    if not deadline_exhausted:
+                        errors.append("deadline_exhausted")
+                    deadline_exhausted = True
                     break
                 attempts_for_model += 1
                 total_attempts += 1
@@ -728,7 +779,7 @@ class OpenAICompatibleJudgeClient:
                         },
                         "material": parsed,
                     }
-            if skip_remaining_models:
+            if skip_remaining_models or deadline_exhausted:
                 break
 
         if last_failure is None:

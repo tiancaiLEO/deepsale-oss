@@ -27,6 +27,11 @@ from .packs.registry import _validated
 _EXPLICIT_EXCLUDE_RE = re.compile(r"(?i)(?:exclude|排除)\s*[:：]\s*([^\n;；]+)")
 _EXPLICIT_SPLIT_RE = re.compile(r"[,，、;；|]+")
 _UNCATEGORIZED = "uncategorized"
+_RESERVED_WINDOWS_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {"com%d" % index for index in range(1, 10)}
+    | {"lpt%d" % index for index in range(1, 10)}
+)
 
 
 class FeedbackCalibrationError(RuntimeError):
@@ -43,6 +48,32 @@ class FeedbackCalibrationDenied(FeedbackCalibrationError):
     """A calibration request refused by the human-in-the-loop gate."""
 
     code = "feedback_calibration_denied"
+
+
+def _validated_pack_name(value) -> str:
+    name = _validated("name", value)
+    base = name.split(".", 1)[0].rstrip(" ").casefold()
+    if base in _RESERVED_WINDOWS_NAMES:
+        raise InvalidPack("reserved_pack_name")
+    return name
+
+
+def _author_text_from_row(text, extended_json) -> str:
+    parts: list[str] = []
+    if isinstance(text, str) and text:
+        parts.append(text)
+    extended = None
+    if isinstance(extended_json, str) and extended_json.strip():
+        try:
+            extended = json.loads(extended_json)
+        except (ValueError, TypeError):
+            extended = None
+    if isinstance(extended, Mapping):
+        for key in ("title", "body", "full_text", "cover_text", "cover"):
+            value = extended.get(key)
+            if isinstance(value, str) and value:
+                parts.append(value)
+    return "\n".join(parts)
 
 
 def match_service_categories(text: str, taxonomy: Mapping[str, tuple[str, ...]]) -> list[str]:
@@ -214,11 +245,12 @@ def build_feedback_profile(store, pack, *, min_exclude_count: int = 2) -> dict:
 
     decision_rows = connection.execute(
         "SELECT d.decision, d.reason_code, d.reason_text, d.note, "
-        "c.text AS text, b.snapshot_json AS snapshot_json "
+        "c.text AS text, c.extended_json AS extended_json, "
+        "b.snapshot_json AS snapshot_json "
         "FROM decisions d "
         "JOIN leads l ON l.lead_id = d.lead_id "
         "JOIN contents c ON c.content_id = d.content_id "
-        "JOIN batches b ON b.batch_id = l.first_batch_id "
+        "JOIN batches b ON b.batch_id = COALESCE(d.batch_id, l.first_batch_id) "
         "WHERE d.actor = 'human' AND l.client = ? AND b.client = ? "
         "ORDER BY d.lead_id, d.content_id",
         (client, client),
@@ -228,15 +260,15 @@ def build_feedback_profile(store, pack, *, min_exclude_count: int = 2) -> dict:
         if pack_name not in _row_pack_names(row["snapshot_json"]):
             continue
         decision = row["decision"]
-        text = row["text"] if isinstance(row["text"], str) else ""
-        categories_hit = match_service_categories(text, taxonomy)
+        author_text = _author_text_from_row(row["text"], row["extended_json"])
+        categories_hit = match_service_categories(author_text, taxonomy)
         if decision == "pass":
             counts["human_pass"] += 1
             for category in categories_hit:
                 score_category(category, 2)
                 stats_for(category)["approved"] += 1
-            if text:
-                positive_texts.append(text)
+            if author_text:
+                positive_texts.append(author_text)
         elif decision == "reject":
             counts["human_reject"] += 1
             for category in categories_hit:
@@ -281,12 +313,13 @@ def build_feedback_profile(store, pack, *, min_exclude_count: int = 2) -> dict:
             add_candidate(original)
 
     feedback_rows = connection.execute(
-        "SELECT fe.state AS state, c.text AS text, b.snapshot_json AS snapshot_json "
+        "SELECT fe.state AS state, c.text AS text, "
+        "c.extended_json AS extended_json, b.snapshot_json AS snapshot_json "
         "FROM feedback_events fe "
         "JOIN deliveries d ON d.delivery_id = fe.delivery_row_id "
         "JOIN leads l ON l.lead_id = d.lead_id "
         "JOIN contents c ON c.content_id = d.content_id "
-        "JOIN batches b ON b.batch_id = l.first_batch_id "
+        "JOIN batches b ON b.batch_id = COALESCE(fe.batch_id, d.batch_id, l.first_batch_id) "
         "WHERE fe.client_id = ? AND l.client = ? AND b.client = ? "
         "ORDER BY fe.event_id",
         (client, client, client),
@@ -296,27 +329,27 @@ def build_feedback_profile(store, pack, *, min_exclude_count: int = 2) -> dict:
         if pack_name not in _row_pack_names(row["snapshot_json"]):
             continue
         state = row["state"]
-        text = row["text"] if isinstance(row["text"], str) else ""
+        author_text = _author_text_from_row(row["text"], row["extended_json"])
         if state == "contacted":
             counts["feedback_a_contacted"] += 1
-            for category in match_service_categories(text, taxonomy):
+            for category in match_service_categories(author_text, taxonomy):
                 stats_for(category)["contacted"] += 1
         elif state == "not_contacted":
             counts["feedback_b_not_contacted"] += 1
-            for category in match_service_categories(text, taxonomy):
+            for category in match_service_categories(author_text, taxonomy):
                 stats_for(category)["not_contacted"] += 1
         elif state == "not_interested":
             counts["feedback_c_not_interested"] += 1
-            for category in match_service_categories(text, taxonomy):
+            for category in match_service_categories(author_text, taxonomy):
                 score_category(category, -3)
                 stats_for(category)["not_interested"] += 1
         elif state == "deal":
             counts["feedback_d_deal"] += 1
-            for category in match_service_categories(text, taxonomy):
+            for category in match_service_categories(author_text, taxonomy):
                 score_category(category, 5)
                 stats_for(category)["deal"] += 1
-            if text:
-                positive_texts.append(text)
+            if author_text:
+                positive_texts.append(author_text)
 
     folded_positive = [positive.casefold() for positive in positive_texts]
     candidate_exclude: list[str] = []
@@ -441,7 +474,7 @@ def _validated_terms(value, name: str) -> list[str]:
 
 def load_feedback_override(context, pack_name: str) -> dict:
     """Load one workspace override after validating the pack identifier."""
-    name = _validated("name", pack_name)
+    name = _validated_pack_name(pack_name)
     path = _override_path(context, name)
     owned = context.require_owned(path)
     empty = {
@@ -489,9 +522,19 @@ def apply_feedback_calibration(
     """Preview or atomically apply one human-confirmed pack override."""
     if actor != "human":
         raise FeedbackCalibrationDenied("human_actor_required")
-    name = _validated("name", pack_name)
-    if profile is not None and not isinstance(profile, Mapping):
-        raise FeedbackCalibrationError("invalid_profile")
+    if not isinstance(confirm, bool):
+        raise FeedbackCalibrationDenied("confirm_must_be_bool")
+    name = _validated_pack_name(pack_name)
+    context = store.context
+    if profile is not None:
+        if not isinstance(profile, Mapping):
+            raise FeedbackCalibrationError("profile_scope_mismatch")
+        if (
+            profile.get("pack_name") != name
+            or profile.get("workspace") != context.workspace
+            or profile.get("client") != context.client
+        ):
+            raise FeedbackCalibrationError("profile_scope_mismatch")
     exclude_source = feedback_exclude
     hints_source = feedback_hints
     if not exclude_source and isinstance(profile, Mapping):
@@ -500,7 +543,6 @@ def apply_feedback_calibration(
         hints_source = profile.get("screening_hints", ())
     terms_exclude = _validated_terms(exclude_source, "feedback_exclude")
     terms_hints = _validated_terms(hints_source, "feedback_hints")
-    context = store.context
     if confirm is not True:
         return {
             "applied": False,

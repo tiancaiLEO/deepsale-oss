@@ -1055,6 +1055,7 @@ def _insert_decision(
     reason_code: str = "",
     reason_text: str = "",
     note: str = "",
+    batch_id: str | None = None,
 ) -> None:
     with store._transaction() as connection:
         connection.execute(
@@ -1071,14 +1072,16 @@ def _insert_decision(
                 actor,
                 reason_code or None,
                 reason_text or None,
-                row["first_batch_id"],
+                batch_id or row["first_batch_id"],
                 "rev-1",
                 "decision-ref-%d" % row["lead_id"],
             ),
         )
 
 
-def _insert_delivery(store, row, tag: str) -> int:
+def _insert_delivery(
+    store, row, tag: str, *, batch_id: str | None = None
+) -> int:
     with store._transaction() as connection:
         cursor = connection.execute(
             "INSERT INTO deliveries(lead_id, content_id, target, delivered_at, "
@@ -1092,7 +1095,7 @@ def _insert_delivery(store, row, tag: str) -> int:
                 "delivery-" + tag,
                 "table",
                 "message-" + tag,
-                row["first_batch_id"],
+                batch_id or row["first_batch_id"],
                 "rev-1",
                 "payload-" + tag,
                 "alpha",
@@ -1108,6 +1111,8 @@ def _insert_feedback(
     reply: str,
     state: str,
     key: str,
+    *,
+    batch_id: str | None = None,
 ) -> None:
     with store._transaction() as connection:
         connection.execute(
@@ -1122,7 +1127,7 @@ def _insert_feedback(
                 "delivery-%d" % delivery_id,
                 delivery_id,
                 "message-%d" % delivery_id,
-                row["first_batch_id"],
+                batch_id or row["first_batch_id"],
                 "rev-1",
                 reply,
                 state,
@@ -1355,6 +1360,9 @@ def test_calibration_gate_preview_override_and_registry_roundtrip(
         actor="human",
         confirm=False,
         profile={
+            "pack_name": pack.name,
+            "workspace": context.workspace,
+            "client": context.client,
             "candidate_exclude": ["低价", "低价"],
             "screening_hints": ["人工提示", "人工提示"],
         },
@@ -1642,3 +1650,406 @@ def test_cross_client_cross_pack_isolation_and_traversal_refused(
     assert beta_profile["counts"]["human_pass"] == 1
     alpha_store.close()
     beta_store.close()
+
+
+# --- 8. rework 1.1B regression tests (6 blockers + 5 P2 items) -------------
+
+
+def _make_directory_link(link: Path, target: Path) -> None:
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+        return
+    os.symlink(target, link, target_is_directory=True)
+
+
+def _remove_directory_link(link: Path) -> None:
+    try:
+        os.rmdir(link)
+    except OSError:
+        try:
+            os.unlink(link)
+        except OSError:
+            pass
+
+
+def test_profile_scope_mismatch_refused_before_preview_or_write(tmp_path) -> None:
+    store_alpha, context_alpha, spec_alpha, batch_alpha, doc_alpha = _setup(
+        tmp_path, pack_doc=_pack_doc("shared")
+    )
+    profile_alpha = build_feedback_profile(
+        store_alpha, IndustryPack.from_dict(doc_alpha)
+    )
+    assert profile_alpha["pack_name"] == "shared"
+    assert profile_alpha["workspace"] == context_alpha.workspace
+    assert profile_alpha["client"] == context_alpha.client
+
+    root = tmp_path / "instance"
+    context_beta = open_workspace(root, "client_beta")
+    write_pack(context_beta, _pack_doc("shared"))
+    write_pack(context_beta, _pack_doc("beta_pack"))
+    store_beta = open_store(root, "client_beta")
+    beta_override_dir = context_beta.base_dir / "config" / "feedback_overrides"
+
+    for profile_value, target_name in (
+        (profile_alpha, "beta_pack"),
+        (profile_alpha, "shared"),
+        ("not-a-mapping", "shared"),
+        (
+            {
+                "pack_name": "shared",
+                "workspace": context_beta.workspace,
+                "candidate_exclude": ["跨租户"],
+            },
+            "shared",
+        ),
+        (
+            {
+                "pack_name": "shared",
+                "workspace": context_beta.workspace,
+                "client": context_alpha.client,
+                "candidate_exclude": ["跨租户"],
+            },
+            "shared",
+        ),
+    ):
+        for confirm in (False, True):
+            with pytest.raises(FeedbackCalibrationError) as caught:
+                apply_feedback_calibration(
+                    store_beta,
+                    target_name,
+                    actor="human",
+                    confirm=confirm,
+                    profile=profile_value,
+                )
+            assert "profile_scope_mismatch" in str(caught.value)
+    assert not beta_override_dir.exists()
+
+    profile_beta = build_feedback_profile(
+        store_beta, IndustryPack.from_dict(_pack_doc("shared"))
+    )
+    preview = apply_feedback_calibration(
+        store_beta,
+        "shared",
+        actor="human",
+        confirm=False,
+        profile=profile_beta,
+    )
+    assert preview["applied"] is False
+    assert preview["preview"] is True
+    assert preview["workspace"] == context_beta.workspace
+    assert not beta_override_dir.exists()
+    store_alpha.close()
+    store_beta.close()
+
+
+def test_from_env_file_rejects_ancestor_directory_link(tmp_path) -> None:
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    env_path = victim / "judge.env"
+    env_path.write_text(
+        "DEEPSALE_LLM_BASE_URL=http://127.0.0.1:9000/v1\n"
+        + "DEEPSALE_LLM_API_KEY="
+        + SECRET
+        + "\nDEEPSALE_LLM_MODEL=model-a\n",
+        encoding="utf-8",
+    )
+    link = tmp_path / "linked_dir"
+    _make_directory_link(link, victim)
+    try:
+        with pytest.raises(LLMConfigError) as caught:
+            LLMJudgeConfig.from_env_file(link / "judge.env")
+        assert SECRET not in str(caught.value)
+    finally:
+        _remove_directory_link(link)
+
+
+def test_base_url_rejects_userinfo_query_fragment_without_echo() -> None:
+    urls = [
+        "https://user:" + SECRET + "@example.invalid/v1",
+        "https://user@example.invalid/v1",
+        "https://example.invalid/v1?api_key=" + SECRET,
+        "https://example.invalid/v1#" + SECRET,
+        "http://user:pass@127.0.0.1:9000/v1",
+    ]
+    for url in urls:
+        with pytest.raises(LLMConfigError) as caught:
+            LLMJudgeConfig(base_url=url, api_key=SECRET, model="model-a")
+        assert SECRET not in str(caught.value)
+        assert "pass" not in str(caught.value)
+        assert "example.invalid" not in str(caught.value)
+
+
+def test_reserved_port_8520_blocks_loopback_variants() -> None:
+    hosts = [
+        "[::]",
+        "[0:0:0:0:0:0:0:1]",
+        "[::ffff:127.0.0.1]",
+        "foo.localhost",
+        "localhost.",
+        "LOCALHOST",
+        "2130706433",
+        "0x7f000001",
+        "0177.0.0.1",
+        "127.1",
+    ]
+    for host in hosts:
+        with pytest.raises(LLMConfigError) as caught:
+            LLMJudgeConfig(
+                base_url="http://%s:8520/v1" % host,
+                api_key=SECRET,
+                model="model-a",
+            )
+        assert "8520" in str(caught.value)
+        assert SECRET not in str(caught.value)
+    allowed = LLMJudgeConfig(
+        base_url="http://[2001:db8::1]:8520/v1",
+        api_key=SECRET,
+        model="model-a",
+    )
+    assert allowed.base_url == "http://[2001:db8::1]:8520/v1"
+
+
+def test_decisions_and_feedback_respect_batch_id_on_reobserved_lead(
+    tmp_path,
+) -> None:
+    store, context, spec, batch_alpha, doc_alpha = _setup(
+        tmp_path,
+        pack_doc=_pack_doc("pack_alpha"),
+        observations=[
+            _observation("SRC-REOBS", "想找靠谱团队做方案，预算充足")
+        ],
+    )
+    write_pack(context, _pack_doc("pack_beta"))
+    task_beta = {
+        "task_id": "task-beta",
+        "workspace_id": "alpha",
+        "client_id": "client_alpha",
+        "platforms": ["xiaohongshu"],
+        "pack": {"name": "pack_beta", "version": "1.0.0"},
+        "city": "SAMPLE-CITY-A",
+    }
+    store.bind_task("task-beta", "alpha")
+    batch_beta_doc = {
+        "batch_id": "batch-beta",
+        "run_at": "2026-12-13T08:00:00+08:00",
+        "trigger": "manual_run",
+        "task_snapshot": {
+            "pack": "pack_beta@1.0.0",
+            "city": "SAMPLE-CITY-A",
+            "time_window_days": 30,
+        },
+        "observations": [
+            _observation("SRC-OTHER", "想找靠谱团队做方案，预算充足")
+        ],
+    }
+    ingest(store, task_beta, batch_beta_doc)
+    row = _lead_row(store, "SRC-REOBS")
+    _insert_decision(
+        store,
+        row,
+        "reject",
+        reason_code="beta_reason",
+        note="排除:改派词",
+        batch_id="batch-beta",
+    )
+    delivery_id = _insert_delivery(
+        store, row, "reobs", batch_id="batch-beta"
+    )
+    _insert_feedback(
+        store,
+        row,
+        delivery_id,
+        "D",
+        "deal",
+        "reobs-deal",
+        batch_id="batch-beta",
+    )
+    profile_alpha = build_feedback_profile(
+        store, IndustryPack.from_dict(doc_alpha)
+    )
+    profile_beta = build_feedback_profile(
+        store, IndustryPack.from_dict(_pack_doc("pack_beta"))
+    )
+    assert profile_alpha["counts"]["human_reject"] == 0
+    assert profile_alpha["counts"]["feedback_d_deal"] == 0
+    assert profile_alpha["candidate_exclude"] == []
+    assert profile_beta["counts"]["human_reject"] == 1
+    assert profile_beta["counts"]["feedback_d_deal"] == 1
+    assert "改派词" in profile_beta["candidate_exclude"]
+    store.close()
+
+
+def test_extended_json_author_text_matching_and_positive_protection(
+    tmp_path,
+) -> None:
+    observations = [
+        _observation(
+            "SRC-POS",
+            "想找靠谱团队",
+            extended={
+                "title": "广告推广方案咨询",
+                "body": "保护词正文",
+                "cover_text": "保护词封面",
+            },
+        ),
+        _observation(
+            "SRC-REJ",
+            "普通文本",
+            extended={"full_text": "其他内容"},
+        ),
+        _observation(
+            "SRC-C",
+            "普通文本",
+            extended={
+                "title": "普通标题",
+                "cover": "普通封面",
+                "bystander_comments": ["广告推广方案咨询"],
+            },
+        ),
+    ]
+    store, context, spec, batch, document = _setup(
+        tmp_path, observations=observations
+    )
+    pack = IndustryPack.from_dict(document)
+    _insert_decision(store, _lead_row(store, "SRC-POS"), "pass")
+    _insert_decision(
+        store,
+        _lead_row(store, "SRC-REJ"),
+        "reject",
+        reason_code="r1",
+        note="排除:保护词,保留词",
+    )
+    c_row = _lead_row(store, "SRC-C")
+    c_delivery = _insert_delivery(store, c_row, "c-ext")
+    _insert_feedback(store, c_row, c_delivery, "C", "not_interested", "c-ext-1")
+    profile = build_feedback_profile(store, pack)
+    assert profile["service_scores"]["paid_ads"] == 2
+    assert profile["service_scores"]["strategy"] == 2
+    assert "保护词" not in profile["candidate_exclude"]
+    assert "保留词" in profile["candidate_exclude"]
+    assert profile["counts"]["feedback_c_not_interested"] == 1
+    store.close()
+
+
+def test_reserved_windows_device_pack_names_rejected_before_preview(
+    tmp_path,
+) -> None:
+    store, context, spec, batch, pack = _calibration_case(
+        tmp_path, [("SRC-DEV", "想找靠谱团队做方案，预算充足")]
+    )
+    for bad_name in (
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        "COM1",
+        "com9",
+        "LPT1",
+        "lpt9",
+        "con.json",
+    ):
+        with pytest.raises(InvalidPack):
+            apply_feedback_calibration(
+                store,
+                bad_name,
+                actor="human",
+                confirm=False,
+                feedback_exclude=["非法"],
+            )
+        with pytest.raises(InvalidPack):
+            load_feedback_override(context, bad_name)
+    preview = apply_feedback_calibration(
+        store,
+        "console",
+        actor="human",
+        confirm=False,
+        feedback_exclude=["正常词"],
+    )
+    assert preview["applied"] is False
+    assert not (context.base_dir / "config" / "feedback_overrides").exists()
+    store.close()
+
+
+def test_confirm_must_be_bool_gate(tmp_path) -> None:
+    store, context, spec, batch, pack = _calibration_case(
+        tmp_path, [("SRC-CONF", "想找靠谱团队做方案，预算充足")]
+    )
+    for bad_confirm in ("true", 1, 0, None, [], {"a": 1}, 1.0):
+        with pytest.raises(FeedbackCalibrationDenied) as caught:
+            apply_feedback_calibration(
+                store, pack.name, actor="human", confirm=bad_confirm
+            )
+        assert "confirm_must_be_bool" in str(caught.value)
+        assert caught.value.code == "feedback_calibration_denied"
+    assert not (context.base_dir / "config" / "feedback_overrides").exists()
+    store.close()
+
+
+def test_parse_judge_json_rejects_arrays_scalars_and_constants() -> None:
+    rejected = [
+        '[{"task_match": true}]',
+        "```json\n[{\"task_match\": true}]\n```",
+        '[{"task_match": true}] trailing',
+        "123",
+        "true",
+        "false",
+        "null",
+        '"text"',
+        '{"confidence": NaN}',
+        '{"x": Infinity}',
+        '{"x": -Infinity}',
+        "NaN",
+        "Infinity",
+        "-Infinity",
+    ]
+    for text in rejected:
+        assert parse_judge_json(text) is None, text
+    assert parse_judge_json('{"task_match": true}') == {"task_match": True}
+    assert parse_judge_json("prefix {\"task_match\": true} suffix") == {
+        "task_match": True
+    }
+
+
+def test_deadline_exhausted_error_emitted_at_most_once(tmp_path) -> None:
+    store, context, spec, batch, _ = _setup(tmp_path)
+    signal = signals_from_batch(batch)[0]
+    calls = [0]
+
+    def clock_fn() -> float:
+        calls[0] += 1
+        return 0.0 if calls[0] == 1 else 100.0
+
+    def opener(request, timeout=None):
+        raise AssertionError("opener must not be called after deadline")
+
+    client = OpenAICompatibleJudgeClient(
+        LLMJudgeConfig(
+            base_url="http://127.0.0.1:9/v1",
+            api_key=SECRET,
+            model="primary-model",
+            fallback_models=("fallback-model",),
+            timeout_s=1.0,
+            max_attempts=2,
+        ),
+        opener=opener,
+        clock_fn=clock_fn,
+        sleep_fn=lambda seconds: None,
+    )
+    receipt = client.judge(signal, spec)
+    assert receipt["transport"]["outcome"] == "timeout"
+    assert receipt["transport"]["attempts"] == 0
+    assert receipt["transport"]["models_tried"] == []
+    assert receipt["transport"]["errors"].count("deadline_exhausted") == 1
+    store.close()
+
+
+def test_from_workspace_invalid_utf8_secrets_wrapped_as_llm_config_error(
+    tmp_path,
+) -> None:
+    context = open_workspace(tmp_path / "ws_bad_utf8")
+    context.secrets_path.write_bytes(b"\xff\xfe\xfa\x00bad")
+    with pytest.raises(LLMConfigError) as caught:
+        LLMJudgeConfig.from_workspace(context)
+    assert SECRET not in str(caught.value)
