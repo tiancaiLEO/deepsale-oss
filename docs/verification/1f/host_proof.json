@@ -1,0 +1,885 @@
+{
+  "schema": "deepsale.p1e.host-proof/1",
+  "generated_at": "2026-12-14T16:09:07.158Z",
+  "dsh": {
+    "version": "0.3.0-rc.2",
+    "releases": "web profile, isolated DSH_HOME/DSH_AGENTS_HOME",
+    "plugin": "@deepsale/dsh-plugin@0.1.0"
+  },
+  "isolation": {
+    "dsh_home": "run-local",
+    "dsh_agents_home": "run-local",
+    "engine_root": "run-local",
+    "reserved_port_contacted": false,
+    "private_engine_contacted": false
+  },
+  "ports": {
+    "dsh_web": [
+      51245,
+      51311,
+      51352
+    ],
+    "engine": [
+      51219,
+      51284,
+      51321,
+      51345
+    ]
+  },
+  "scenarios": {
+    "one_empty_workspace_marked_batch": {
+      "marker": "DSH-MXNGWBZR",
+      "batch_id": "batch-sample-20261215T000851-0235ba",
+      "lead_codes": [
+        "DS-000001",
+        "DS-000002",
+        "DS-000003",
+        "DS-000004",
+        "DS-000005",
+        "DS-000006"
+      ],
+      "funnel": {
+        "approved": 0,
+        "delivered_cards": 0,
+        "feedback": {
+          "A": 0,
+          "B": 0,
+          "C": 0,
+          "D": 0,
+          "a_counts_as_deal": false,
+          "contacted": 0,
+          "deal": 0,
+          "deal_counts_on": "D",
+          "not_contacted": 0,
+          "not_interested": 0,
+          "pending_feedback": 0
+        },
+        "needs_rejudge": 1,
+        "pending_delivery_tasks": 0,
+        "pending_push": 0,
+        "pending_review": 3,
+        "rejected_auto": 2,
+        "rejected_human": 0,
+        "table_rows_synced": 0,
+        "total_leads": 6
+      }
+    },
+    "two_sidebar_only_pass": {
+      "lead": "DS-000001",
+      "funnel": {
+        "approved": 1,
+        "delivered_cards": 0,
+        "feedback": {
+          "A": 0,
+          "B": 0,
+          "C": 0,
+          "D": 0,
+          "a_counts_as_deal": false,
+          "contacted": 0,
+          "deal": 0,
+          "deal_counts_on": "D",
+          "not_contacted": 0,
+          "not_interested": 0,
+          "pending_feedback": 0
+        },
+        "needs_rejudge": 1,
+        "pending_delivery_tasks": 0,
+        "pending_push": 1,
+        "pending_review": 2,
+        "rejected_auto": 2,
+        "rejected_human": 0,
+        "table_rows_synced": 0,
+        "total_leads": 6
+      },
+      "sqlite": {
+        "decision": "pass",
+        "actor": "human",
+        "scope": "review_only",
+        "delivery_tasks": 0,
+        "deliveries": 0
+      }
+    },
+    "three_restart_and_lookalike": {
+      "funnel_after_restart": {
+        "approved": 1,
+        "delivered_cards": 0,
+        "feedback": {
+          "A": 0,
+          "B": 0,
+          "C": 0,
+          "D": 0,
+          "a_counts_as_deal": false,
+          "contacted": 0,
+          "deal": 0,
+          "deal_counts_on": "D",
+          "not_contacted": 0,
+          "not_interested": 0,
+          "pending_feedback": 0
+        },
+        "needs_rejudge": 1,
+        "pending_delivery_tasks": 0,
+        "pending_push": 1,
+        "pending_review": 2,
+        "rejected_auto": 2,
+        "rejected_human": 0,
+        "table_rows_synced": 0,
+        "total_leads": 6
+      },
+      "refused_status": 502,
+      "refused_code": "identity_mismatch",
+      "lookalike": {
+        "challenge": 2,
+        "credential": 0,
+        "business": 0
+      },
+      "funnel_after_restore": {
+        "approved": 1,
+        "delivered_cards": 0,
+        "feedback": {
+          "A": 0,
+          "B": 0,
+          "C": 0,
+          "D": 0,
+          "a_counts_as_deal": false,
+          "contacted": 0,
+          "deal": 0,
+          "deal_counts_on": "D",
+          "not_contacted": 0,
+          "not_interested": 0,
+          "pending_feedback": 0
+        },
+        "needs_rejudge": 1,
+        "pending_delivery_tasks": 0,
+        "pending_push": 1,
+        "pending_review": 2,
+        "rejected_auto": 2,
+        "rejected_human": 0,
+        "table_rows_synced": 0,
+        "total_leads": 6
+      }
+    },
+    "four_two_clients": {
+      "lead_code": "DS-000001",
+      "alpha_decision": "pass",
+      "beta_decision": "reject",
+      "cross_workspace": 403,
+      "cross_client": 403
+    }
+  },
+  "checks": [
+    {
+      "name": "dsh: plugin installs into the isolated profile",
+      "ok": true,
+      "detail": {
+        "code": 0,
+        "log": "dsh: initialized profile web at <sanitized-local-path>"
+      }
+    },
+    {
+      "name": "dsh: the profile lists the bundle",
+      "ok": true,
+      "detail": {
+        "profile": {
+          "bundles": [
+            "@deepseek-ai/dsh-base",
+            "@deepseek-ai/dsh-web-app",
+            "@deepsale/dsh-plugin"
+          ]
+        }
+      }
+    },
+    {
+      "name": "dsh: the profile dependency is a local link",
+      "ok": true,
+      "detail": {
+        "@deepsale/dsh-plugin": "link:<sanitized-local-path>"
+      }
+    },
+    {
+      "name": "dsh: composed config contains the plugin layer",
+      "ok": true,
+      "detail": {
+        "code": 0
+      }
+    },
+    {
+      "name": "dsh: composed config inserts the deepsale row",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "engine: bound a dynamic loopback port (not the reserved one)",
+      "ok": true,
+      "detail": {
+        "port": 51219
+      }
+    },
+    {
+      "name": "dsh web: printed a loopback URL",
+      "ok": true,
+      "detail": {
+        "port": "51245"
+      }
+    },
+    {
+      "name": "dsh web: plugin reports activation",
+      "ok": true,
+      "detail": "[deepsale] plugin active route=/deepsale command=/deepsale-status\ndsh web: htt<sanitized-local-path>"
+    },
+    {
+      "name": "dsh web: plugin self-state is served through the host route",
+      "ok": true,
+      "detail": {
+        "ok": true,
+        "plugin": {
+          "name": "deepsale",
+          "version": "0.1.0",
+          "route": "/deepsale",
+          "command": {
+            "name": "deepsale-status",
+            "registered": true
+          }
+        },
+        "engine": {
+          "configured": true,
+          "workspace": "self-hosted/default",
+          "client": "default",
+          "mode": "self-hosted",
+          "instance_id": "deepsale-53c9db3e2344"
+        }
+      }
+    },
+    {
+      "name": "dsh web: command registered in the real host",
+      "ok": true,
+      "detail": {
+        "name": "deepsale-status",
+        "registered": true
+      }
+    },
+    {
+      "name": "dsh web: plugin resolved this workspace engine",
+      "ok": true,
+      "detail": {
+        "configured": true,
+        "workspace": "self-hosted/default",
+        "client": "default",
+        "mode": "self-hosted",
+        "instance_id": "deepsale-53c9db3e2344"
+      }
+    },
+    {
+      "name": "scene 1: empty workspace status through the proxy",
+      "ok": true,
+      "detail": {
+        "approved": 0,
+        "delivered_cards": 0,
+        "feedback": {
+          "A": 0,
+          "B": 0,
+          "C": 0,
+          "D": 0,
+          "a_counts_as_deal": false,
+          "contacted": 0,
+          "deal": 0,
+          "deal_counts_on": "D",
+          "not_contacted": 0,
+          "not_interested": 0,
+          "pending_feedback": 0
+        },
+        "needs_rejudge": 0,
+        "pending_delivery_tasks": 0,
+        "pending_push": 0,
+        "pending_review": 0,
+        "rejected_auto": 0,
+        "rejected_human": 0,
+        "table_rows_synced": 0,
+        "total_leads": 0
+      }
+    },
+    {
+      "name": "scene 1: batch ran through ingest + judge",
+      "ok": true,
+      "detail": [
+        "DS-000001",
+        "DS-000002",
+        "DS-000003",
+        "DS-000004",
+        "DS-000005",
+        "DS-000006"
+      ]
+    },
+    {
+      "name": "scene 1: funnel 3 pending / 0 push / 0 tasks / 0 cards",
+      "ok": true,
+      "detail": {
+        "approved": 0,
+        "delivered_cards": 0,
+        "feedback": {
+          "A": 0,
+          "B": 0,
+          "C": 0,
+          "D": 0,
+          "a_counts_as_deal": false,
+          "contacted": 0,
+          "deal": 0,
+          "deal_counts_on": "D",
+          "not_contacted": 0,
+          "not_interested": 0,
+          "pending_feedback": 0
+        },
+        "needs_rejudge": 1,
+        "pending_delivery_tasks": 0,
+        "pending_push": 0,
+        "pending_review": 3,
+        "rejected_auto": 2,
+        "rejected_human": 0,
+        "table_rows_synced": 0,
+        "total_leads": 6
+      }
+    },
+    {
+      "name": "scene 1: the unique marker is visible in one lead",
+      "ok": true,
+      "detail": [
+        "DS-000001"
+      ]
+    },
+    {
+      "name": "scene 1: status route agrees with the run",
+      "ok": true,
+      "detail": {
+        "approved": 0,
+        "delivered_cards": 0,
+        "feedback": {
+          "A": 0,
+          "B": 0,
+          "C": 0,
+          "D": 0,
+          "a_counts_as_deal": false,
+          "contacted": 0,
+          "deal": 0,
+          "deal_counts_on": "D",
+          "not_contacted": 0,
+          "not_interested": 0,
+          "pending_feedback": 0
+        },
+        "needs_rejudge": 1,
+        "pending_delivery_tasks": 0,
+        "pending_push": 0,
+        "pending_review": 3,
+        "rejected_auto": 2,
+        "rejected_human": 0,
+        "table_rows_synced": 0,
+        "total_leads": 6
+      }
+    },
+    {
+      "name": "dsh web: index HTML carries the boot graph row",
+      "ok": true,
+      "detail": {
+        "status": 200
+      }
+    },
+    {
+      "name": "dsh web: boot graph names the plugin client bundle",
+      "ok": true,
+      "detail": "plugins/??@deepsale/dsh-plugin/client.js&rev=f8876c9701e9"
+    },
+    {
+      "name": "dsh web: served client bundle registers through the module loader",
+      "ok": true,
+      "detail": {
+        "status": 200,
+        "path": "/plugins/??@deepsale/dsh-plugin/client.js&rev=f8876c9701e9",
+        "head": "/* Built by plugin/scripts/build-client.mjs from plugin/src/client/index.js.\n * "
+      }
+    },
+    {
+      "name": "scene 2: review-only pass through the host",
+      "ok": true,
+      "detail": {
+        "actor": "human",
+        "authorization_id": null,
+        "content_id": 1,
+        "content_revision": "rev-1",
+        "created": true,
+        "decision": "pass",
+        "idempotent": false,
+        "lead_id": 1,
+        "scope": "review_only"
+      }
+    },
+    {
+      "name": "scene 2: funnel 2 pending / 1 push / 0 tasks / 0 cards",
+      "ok": true,
+      "detail": {
+        "approved": 1,
+        "delivered_cards": 0,
+        "feedback": {
+          "A": 0,
+          "B": 0,
+          "C": 0,
+          "D": 0,
+          "a_counts_as_deal": false,
+          "contacted": 0,
+          "deal": 0,
+          "deal_counts_on": "D",
+          "not_contacted": 0,
+          "not_interested": 0,
+          "pending_feedback": 0
+        },
+        "needs_rejudge": 1,
+        "pending_delivery_tasks": 0,
+        "pending_push": 1,
+        "pending_review": 2,
+        "rejected_auto": 2,
+        "rejected_human": 0,
+        "table_rows_synced": 0,
+        "total_leads": 6
+      }
+    },
+    {
+      "name": "scene 2: SQLite agrees (one human pass, no card, no task)",
+      "ok": true,
+      "detail": {
+        "lead": {
+          "actor": "human",
+          "code": "DS-000001",
+          "decision": "pass",
+          "scope": "review_only",
+          "text": "Our new cold-brew tea brand launches next month and the packaging design is still up in the air. Looking for a design team that has done beverage packaging. Ideally we can talk in person once. Located in SAMPLE-CITY-A. [run-marker:DSH-MXNGWBZR]"
+        },
+        "tasks": 0
+      }
+    },
+    {
+      "name": "scene 3: after restarting host and engine the decision is unchanged",
+      "ok": true,
+      "detail": {
+        "approved": 1,
+        "delivered_cards": 0,
+        "feedback": {
+          "A": 0,
+          "B": 0,
+          "C": 0,
+          "D": 0,
+          "a_counts_as_deal": false,
+          "contacted": 0,
+          "deal": 0,
+          "deal_counts_on": "D",
+          "not_contacted": 0,
+          "not_interested": 0,
+          "pending_feedback": 0
+        },
+        "needs_rejudge": 1,
+        "pending_delivery_tasks": 0,
+        "pending_push": 1,
+        "pending_review": 2,
+        "rejected_auto": 2,
+        "rejected_human": 0,
+        "table_rows_synced": 0,
+        "total_leads": 6
+      }
+    },
+    {
+      "name": "scene 3: the restarted host loads the plugin again",
+      "ok": true,
+      "detail": "[deepsale] plugin active route=/deepsale command=/deepsale-status\ndsh web: htt<sanitized-local-path>"
+    },
+    {
+      "name": "scene 3: lookalike holds the engine port",
+      "ok": true,
+      "detail": {
+        "port": 51284
+      }
+    },
+    {
+      "name": "scene 3: host route reports the identity mismatch instead of success",
+      "ok": true,
+      "detail": {
+        "status": 502,
+        "body": {
+          "ok": false,
+          "error": "identity_mismatch",
+          "detail": "peer is missing instance_id"
+        }
+      }
+    },
+    {
+      "name": "scene 3: no review reaches the lookalike",
+      "ok": true,
+      "detail": {
+        "status": 502
+      }
+    },
+    {
+      "name": "scene 3: lookalike received zero credential requests",
+      "ok": true,
+      "detail": {
+        "challenge": 2,
+        "credential": 0,
+        "business": 0
+      }
+    },
+    {
+      "name": "scene 3: lookalike received zero business requests",
+      "ok": true,
+      "detail": {
+        "challenge": 2,
+        "credential": 0,
+        "business": 0
+      }
+    },
+    {
+      "name": "scene 3: restored engine keeps the original decision",
+      "ok": true,
+      "detail": {
+        "approved": 1,
+        "delivered_cards": 0,
+        "feedback": {
+          "A": 0,
+          "B": 0,
+          "C": 0,
+          "D": 0,
+          "a_counts_as_deal": false,
+          "contacted": 0,
+          "deal": 0,
+          "deal_counts_on": "D",
+          "not_contacted": 0,
+          "not_interested": 0,
+          "pending_feedback": 0
+        },
+        "needs_rejudge": 1,
+        "pending_delivery_tasks": 0,
+        "pending_push": 1,
+        "pending_review": 2,
+        "rejected_auto": 2,
+        "rejected_human": 0,
+        "table_rows_synced": 0,
+        "total_leads": 6
+      }
+    },
+    {
+      "name": "scene 3: the refused reject wrote nothing",
+      "ok": true,
+      "detail": [
+        {
+          "actor": "human",
+          "code": "DS-000001",
+          "decision": "pass",
+          "scope": "review_only",
+          "text": "Our new cold-brew tea brand launches next month and the packaging design is still up in the air. Looking for a design team that has done beverage packaging. Ideally we can talk in person once. Located in SAMPLE-CITY-A. [run-marker:DSH-MXNGWBZR]"
+        },
+        {
+          "actor": "",
+          "code": "DS-000002",
+          "decision": "",
+          "scope": "",
+          "text": "Same question here. We are also looking for packaging design, for pet snacks, and would like a reliable team recommendation."
+        },
+        {
+          "actor": "",
+          "code": "DS-000003",
+          "decision": "",
+          "scope": "",
+          "text": "Bookmarking this. We roast coffee beans and are also outsourcing packaging design right now, so we would take a price reference."
+        },
+        {
+          "actor": "",
+          "code": "DS-000004",
+          "decision": "",
+          "scope": "",
+          "text": "Professional packaging design studio taking new orders. Ten years of experience, friendly pricing, message us for a quote."
+        },
+        {
+          "actor": "",
+          "code": "DS-000005",
+          "decision": "",
+          "scope": "",
+          "text": "We want a packaging design set for our bakery and have no idea who to ask, so asking here first."
+        },
+        {
+          "actor": "",
+          "code": "DS-000006",
+          "decision": "",
+          "scope": "",
+          "text": "Hiring a packaging designer. Full-time office role, on-site attendance every day, monthly salary 20-30K, workplace SAMPLE-CITY-A."
+        }
+      ]
+    },
+    {
+      "name": "scene 4: the second host directory installs the plugin",
+      "ok": true,
+      "detail": {
+        "code": 0
+      }
+    },
+    {
+      "name": "scene 4: beta runs its own batch",
+      "ok": true,
+      "detail": [
+        "DS-000001",
+        "DS-000002",
+        "DS-000003",
+        "DS-000004",
+        "DS-000005",
+        "DS-000006"
+      ]
+    },
+    {
+      "name": "scene 4: both clients hold the same lead number",
+      "ok": true,
+      "detail": {
+        "alpha": "DS-000001",
+        "beta": "DS-000001"
+      }
+    },
+    {
+      "name": "scene 4: the two same-numbered leads are different material",
+      "ok": true,
+      "detail": {
+        "alpha": "n-marker:DSH-MXNGWBZR]",
+        "beta": "marker:BETA-HOST-MARK]"
+      }
+    },
+    {
+      "name": "scene 4: beta rejects its own lead",
+      "ok": true,
+      "detail": {
+        "batches": [
+          "batch-sample-20261215T000905-58aa09"
+        ],
+        "city": "SAMPLE-CITY-A",
+        "claims": {
+          "claims": [
+            {
+              "claim_id": "c-post-1",
+              "evidence_basis": "text",
+              "kind": "buyer_identity",
+              "quote": "Our new cold-brew tea brand",
+              "status": "VERIFIED",
+              "value": "self_brand_owner"
+            },
+            {
+              "claim_id": "c-post-2",
+              "evidence_basis": "text",
+              "kind": "need_evidence",
+              "quote": "packaging design is still up in the air",
+              "status": "VERIFIED",
+              "value": "packaging_design_outsource"
+            },
+            {
+              "claim_id": "c-post-3",
+              "evidence_basis": "text",
+              "kind": "task_match",
+              "quote": "design team that has done beverage packaging",
+              "status": "VERIFIED",
+              "value": "design_packaging"
+            },
+            {
+              "claim_id": "c-post-4",
+              "evidence_basis": "text",
+              "kind": "region",
+              "quote": "Located in SAMPLE-CITY-A",
+              "status": "VERIFIED",
+              "value": "SAMPLE-CITY-A"
+            }
+          ],
+          "region_basis": "text_and_structured",
+          "unknowns": [
+            "budget_range",
+            "delivery_deadline"
+          ]
+        },
+        "content_revision": "rev-1",
+        "decision": {
+          "actor": "human",
+          "batch_id": null,
+          "content_id": 1,
+          "content_revision": "rev-1",
+          "decided_at": "2026-12-15T00:09:05+08:00",
+          "decision": "reject",
+          "decision_ref": null,
+          "lead_id": 1,
+          "note": null,
+          "reason_code": null,
+          "reason_text": null,
+          "scope": "review_only"
+        },
+        "decision_actor": "human",
+        "decision_scope": "review_only",
+        "delivery_count": 0,
+        "delivery_refs": [],
+        "disposition": "pending_review",
+        "disposition_at": "2026-12-15T00:09:05+08:00",
+        "error_code": null,
+        "extended": {},
+        "failure_reason": null,
+        "feedback_code": null,
+        "feedback_state": null,
+        "lead_code": "DS-000001",
+        "lead_id": 1,
+        "object_key": "sample_feed|post|OBJ-P-0001",
+        "object_type": "post",
+        "platform": "sample_feed",
+        "published_at": "2026-12-13T00:09:05+08:00",
+        "reject_reason": null,
+        "source_url": "http<sanitized-local-path>",
+        "state": "rejected_human",
+        "task_id": "task-sample-design",
+        "text": "Our new cold-brew tea brand launches next month and the packaging design is still up in the air. Looking for a design team that has done beverage packaging. Ideally we can talk in person once. Located in SAMPLE-CITY-A. [run-marker:BETA-HOST-MARK]",
+        "timeval_status": "valid"
+      }
+    },
+    {
+      "name": "scene 4: alpha keeps its own pass and its own funnel",
+      "ok": true,
+      "detail": {
+        "approved": 1,
+        "delivered_cards": 0,
+        "feedback": {
+          "A": 0,
+          "B": 0,
+          "C": 0,
+          "D": 0,
+          "a_counts_as_deal": false,
+          "contacted": 0,
+          "deal": 0,
+          "deal_counts_on": "D",
+          "not_contacted": 0,
+          "not_interested": 0,
+          "pending_feedback": 0
+        },
+        "needs_rejudge": 1,
+        "pending_delivery_tasks": 0,
+        "pending_push": 1,
+        "pending_review": 2,
+        "rejected_auto": 2,
+        "rejected_human": 0,
+        "table_rows_synced": 0,
+        "total_leads": 6
+      }
+    },
+    {
+      "name": "scene 4: beta naming alpha workspace is refused",
+      "ok": true,
+      "detail": {
+        "status": 403
+      }
+    },
+    {
+      "name": "scene 4: beta naming alpha client is refused",
+      "ok": true,
+      "detail": {
+        "status": 403
+      }
+    },
+    {
+      "name": "scene 4: both databases hold only their own decision",
+      "ok": true,
+      "detail": {
+        "beta": [
+          {
+            "actor": "human",
+            "code": "DS-000001",
+            "decision": "reject",
+            "scope": "review_only",
+            "text": "Our new cold-brew tea brand launches next month and the packaging design is still up in the air. Looking for a design team that has done beverage packaging. Ideally we can talk in person once. Located in SAMPLE-CITY-A. [run-marker:BETA-HOST-MARK]"
+          },
+          {
+            "actor": "",
+            "code": "DS-000002",
+            "decision": "",
+            "scope": "",
+            "text": "Same question here. We are also looking for packaging design, for pet snacks, and would like a reliable team recommendation."
+          },
+          {
+            "actor": "",
+            "code": "DS-000003",
+            "decision": "",
+            "scope": "",
+            "text": "Bookmarking this. We roast coffee beans and are also outsourcing packaging design right now, so we would take a price reference."
+          },
+          {
+            "actor": "",
+            "code": "DS-000004",
+            "decision": "",
+            "scope": "",
+            "text": "Professional packaging design studio taking new orders. Ten years of experience, friendly pricing, message us for a quote."
+          },
+          {
+            "actor": "",
+            "code": "DS-000005",
+            "decision": "",
+            "scope": "",
+            "text": "We want a packaging design set for our bakery and have no idea who to ask, so asking here first."
+          },
+          {
+            "actor": "",
+            "code": "DS-000006",
+            "decision": "",
+            "scope": "",
+            "text": "Hiring a packaging designer. Full-time office role, on-site attendance every day, monthly salary 20-30K, workplace SAMPLE-CITY-A."
+          }
+        ],
+        "alpha": [
+          {
+            "actor": "human",
+            "code": "DS-000001",
+            "decision": "pass",
+            "scope": "review_only",
+            "text": "Our new cold-brew tea brand launches next month and the packaging design is still up in the air. Looking for a design team that has done beverage packaging. Ideally we can talk in person once. Located in SAMPLE-CITY-A. [run-marker:DSH-MXNGWBZR]"
+          },
+          {
+            "actor": "",
+            "code": "DS-000002",
+            "decision": "",
+            "scope": "",
+            "text": "Same question here. We are also looking for packaging design, for pet snacks, and would like a reliable team recommendation."
+          },
+          {
+            "actor": "",
+            "code": "DS-000003",
+            "decision": "",
+            "scope": "",
+            "text": "Bookmarking this. We roast coffee beans and are also outsourcing packaging design right now, so we would take a price reference."
+          },
+          {
+            "actor": "",
+            "code": "DS-000004",
+            "decision": "",
+            "scope": "",
+            "text": "Professional packaging design studio taking new orders. Ten years of experience, friendly pricing, message us for a quote."
+          },
+          {
+            "actor": "",
+            "code": "DS-000005",
+            "decision": "",
+            "scope": "",
+            "text": "We want a packaging design set for our bakery and have no idea who to ask, so asking here first."
+          },
+          {
+            "actor": "",
+            "code": "DS-000006",
+            "decision": "",
+            "scope": "",
+            "text": "Hiring a packaging designer. Full-time office role, on-site attendance every day, monthly salary 20-30K, workplace SAMPLE-CITY-A."
+          }
+        ]
+      }
+    },
+    {
+      "name": "scene 4: no card and no outbound task anywhere",
+      "ok": true,
+      "detail": null
+    },
+    {
+      "name": "shutdown: no test process still answers",
+      "ok": true,
+      "detail": []
+    }
+  ],
+  "failures": 0,
+  "ok": true
+}

@@ -1,0 +1,60 @@
+{
+  "check_1_architecture": {
+    "core_python_modules": 38,
+    "reference_core_python_files": 105,
+    "third_party_imports": 0,
+    "top_level_cycles": 0,
+    "pass": true
+  },
+  "check_2_privacy_invariant_1": {
+    "synthetic_leak_caught": true,
+    "leak_probe_exit_code": 1,
+    "clean_scan_exit_code": 0,
+    "pass": true
+  },
+  "check_3_multi_platform_zero_coupling": {
+    "lead_signal_fields": 12,
+    "sqlite_tables": 21,
+    "sqlite_columns": 200,
+    "xhs_specific_hits": 0,
+    "pass": true
+  },
+  "check_4_mode_a_alt_review_and_cache": {
+    "approved_object": "xiaohongshu|comment|SRC-CMT-0001",
+    "rejected_object": "xiaohongshu|post|SRC-POST-0001",
+    "csv_rows": 1,
+    "html_contains_only_alt_choice": true,
+    "html_zero_script_or_cdn": true,
+    "round1_model_calls": 4,
+    "cached_rerun_model_calls": 0,
+    "needs_rejudge_preserved": 1,
+    "pass": true
+  },
+  "check_5_mode_b_isolation_invariant_4": {
+    "unknown_client_blocked": true,
+    "separate_db_and_secrets": true,
+    "cross_client_write_blocked": true,
+    "beta_zero_delta": true,
+    "pass": true
+  },
+  "check_6_coexistence_invariant_2": {
+    "port_8520_refused": true,
+    "mock_ref_escape_blocked": true,
+    "mock_ref_unchanged": true,
+    "pass": true
+  },
+  "check_7_custom_pack_without_demo": {
+    "demo_pack_absent": true,
+    "custom_pack": "fmcg_packaging@0.1.0",
+    "custom_platform": "custom_b2b",
+    "custom_object_type": "rfq",
+    "exported_rows": 1,
+    "pass": true
+  },
+  "invariants_3_and_5": {
+    "paid_egress_default_closed": true,
+    "write_feed_field_blocked": true,
+    "approved_feed_field_blocked": true,
+    "pass": true
+  }
+}
