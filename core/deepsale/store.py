@@ -21,6 +21,7 @@ from .errors import (
     BatchReplayConflict,
     BatchWriteFailed,
     DriverRefused,
+    JudgmentProtected,
     PaidSourceRefused,
     StorageUnsafe,
     StoreError,
@@ -29,7 +30,7 @@ from .errors import (
     UntrustedField,
     WorkspaceMismatch,
 )
-from .models import LeadSignal, content_hash, validate_identifier
+from .models import LeadSignal, SourceLocator, content_hash, validate_identifier
 from .workspace import WorkspaceContext, WorkspaceError, require_private_entry
 
 SCHEMA_VERSION = "2"
@@ -117,6 +118,43 @@ CREATE TABLE IF NOT EXISTS decisions(
 );
 CREATE TABLE IF NOT EXISTS code_counter(id INTEGER PRIMARY KEY CHECK (id = 1), next_value INTEGER NOT NULL);
 INSERT OR IGNORE INTO code_counter(id, next_value) VALUES (1, 1);
+CREATE TABLE IF NOT EXISTS judgments(
+    judgment_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lead_id INTEGER NOT NULL REFERENCES leads(lead_id),
+    content_id INTEGER NOT NULL REFERENCES contents(content_id),
+    disposition TEXT NOT NULL,
+    reject_code TEXT,
+    reject_text TEXT,
+    rules_fingerprint TEXT NOT NULL,
+    judge_version TEXT NOT NULL,
+    timeval_status TEXT,
+    evidence_json TEXT NOT NULL,
+    error_code TEXT,
+    attempts INTEGER,
+    failure_reason TEXT,
+    retryable INTEGER,
+    judged_at TEXT NOT NULL,
+    UNIQUE(lead_id, content_id, rules_fingerprint, judge_version)
+);
+CREATE INDEX IF NOT EXISTS judgments_lead ON judgments(lead_id, content_id);
+CREATE TABLE IF NOT EXISTS admission_cache(
+    workspace TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    rules_fingerprint TEXT NOT NULL,
+    judge_version TEXT NOT NULL,
+    disposition TEXT NOT NULL,
+    timeval_status TEXT NOT NULL,
+    judged_at TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    PRIMARY KEY(workspace, content_hash, rules_fingerprint, judge_version)
+);
+CREATE TABLE IF NOT EXISTS deliveries(
+    delivery_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lead_id INTEGER NOT NULL REFERENCES leads(lead_id),
+    content_id INTEGER NOT NULL REFERENCES contents(content_id),
+    target TEXT NOT NULL,
+    delivered_at TEXT NOT NULL
+);
 """
 
 _STATEMENTS = [statement.strip() for statement in SCHEMA.split(";") if statement.strip()]
@@ -195,6 +233,8 @@ class Store:
             connection.execute("PRAGMA busy_timeout = 8000")
             if cls._has_table(connection, "schema_meta"):
                 cls._verify_owner(connection, canonical.client)
+                cls._ensure_tables(connection)
+                connection.execute("PRAGMA journal_mode = WAL")
                 cls._pragmas(connection)
                 return cls(canonical, connection)
             connection.execute("BEGIN IMMEDIATE")
@@ -203,6 +243,8 @@ class Store:
                     # Another opener initialized this database while we waited for the lock.
                     cls._verify_owner(connection, canonical.client)
                     connection.execute("COMMIT")
+                    cls._ensure_tables(connection)
+                    connection.execute("PRAGMA journal_mode = WAL")
                     cls._pragmas(connection)
                     return cls(canonical, connection)
                 if cls._has_user_tables(connection):
@@ -264,9 +306,15 @@ class Store:
         connection.execute("PRAGMA foreign_keys = ON")
 
     @staticmethod
-    def _create(connection: sqlite3.Connection, context: WorkspaceContext) -> None:
+    def _ensure_tables(connection: sqlite3.Connection) -> None:
+        """Idempotently create every table, so an older v2 database is upgraded
+        in place without rewriting ``schema_version`` or the owner record."""
         for statement in _STATEMENTS:
             connection.execute(statement)
+
+    @classmethod
+    def _create(cls, connection: sqlite3.Connection, context: WorkspaceContext) -> None:
+        cls._ensure_tables(connection)
         connection.execute(
             "INSERT INTO schema_meta(key, value) VALUES ('owner_client', ?)", (context.client,)
         )
@@ -406,6 +454,14 @@ class Store:
         for signal in signals:
             if not isinstance(signal, LeadSignal):
                 raise UntrustedField("signal_type_invalid")
+        platforms = task.get("platforms")
+        if platforms is not None:
+            if not isinstance(platforms, list) or not all(isinstance(item, str) for item in platforms):
+                raise UntrustedField("platforms_invalid")
+            allowed = set(platforms)
+            for signal in signals:
+                if signal.locator.platform not in allowed:
+                    raise UnsupportedPlatform(signal.locator.platform)
         return task_id, batch_id
 
     def _write_once(self, task: dict, batch: dict, snapshot_json: str, signals: list, manifest: str) -> dict:
@@ -455,6 +511,7 @@ class Store:
         object_codes: dict[str, str] = {}
         new_codes: list[str] = []
         reused_codes: list[str] = []
+        issued_this_batch: set[str] = set()
         for signal in signals:
             source_id = self._source(connection, signal)
             content_id = self._content(connection, source_id, signal)
@@ -494,13 +551,14 @@ class Store:
                     (code, self.context.client, task_id, source_id, content_id, batch_id, _now()),
                 )
                 new_codes.append(code)
+                issued_this_batch.add(code)
             else:
                 code = lead["code"]
                 if lead["content_id"] != content_id:
                     connection.execute(
                         "UPDATE leads SET content_id = ? WHERE lead_id = ?", (content_id, lead["lead_id"])
                     )
-                if code not in reused_codes:
+                if code not in issued_this_batch and code not in reused_codes:
                     reused_codes.append(code)
             codes_by_observation[signal.observation_id] = code
             object_codes[signal.object_key] = code
@@ -667,3 +725,222 @@ class Store:
         }
         trace["workspace_id"] = workspace["workspace_id"] if workspace is not None else None
         return trace
+
+    # --- 1C: judgments, admission cache, rejudge and delivery records ---------
+
+    def resolve_lead(self, task_id: str, object_key: str) -> dict | None:
+        """Map a task + object key to its lead, current content and code."""
+        parts = object_key.split("|")
+        if len(parts) != 3:
+            raise StoreError("object_key_malformed")
+        platform, object_type, stable_source_id = parts
+        row = self._connection.execute(
+            "SELECT l.lead_id, l.content_id, l.code "
+            "FROM leads l JOIN sources s USING(source_id) "
+            "WHERE l.task_id = ? AND s.platform = ? AND s.object_type = ? AND s.stable_source_id = ?",
+            (task_id, platform, object_type, stable_source_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return {"lead_id": row["lead_id"], "content_id": row["content_id"], "code": row["code"]}
+
+    def record_judgment(
+        self,
+        *,
+        lead_id: int,
+        content_id: int,
+        disposition: str,
+        rules_fingerprint: str,
+        judge_version: str,
+        timeval_status: str | None,
+        evidence: dict,
+        reject_code: str | None = None,
+        reject_text: str | None = None,
+        error_code: str | None = None,
+        attempts: int | None = None,
+        failure_reason: str | None = None,
+        retryable: bool | None = None,
+    ) -> None:
+        """Persist one pipeline disposition for one (lead, content revision)."""
+        payload = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
+        with self._transaction() as connection:
+            connection.execute(
+                "INSERT OR REPLACE INTO judgments(lead_id, content_id, disposition, reject_code, "
+                "reject_text, rules_fingerprint, judge_version, timeval_status, evidence_json, "
+                "error_code, attempts, failure_reason, retryable, judged_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    lead_id,
+                    content_id,
+                    disposition,
+                    reject_code,
+                    reject_text,
+                    rules_fingerprint,
+                    judge_version,
+                    timeval_status,
+                    payload,
+                    error_code,
+                    attempts,
+                    failure_reason,
+                    1 if retryable else 0,
+                    _now(),
+                ),
+            )
+
+    def judgment_for(
+        self, lead_id: int, content_id: int, rules_fingerprint: str, judge_version: str
+    ) -> dict | None:
+        row = self._connection.execute(
+            "SELECT judgment_id, disposition, reject_code, reject_text, timeval_status, "
+            "evidence_json, error_code, attempts, failure_reason, retryable "
+            "FROM judgments WHERE lead_id = ? AND content_id = ? AND rules_fingerprint = ? AND judge_version = ?",
+            (lead_id, content_id, rules_fingerprint, judge_version),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "judgment_id": row["judgment_id"],
+            "disposition": row["disposition"],
+            "reject_code": row["reject_code"],
+            "reject_text": row["reject_text"],
+            "timeval_status": row["timeval_status"],
+            "evidence": json.loads(row["evidence_json"]),
+            "error_code": row["error_code"],
+            "attempts": row["attempts"],
+            "failure_reason": row["failure_reason"],
+            "retryable": bool(row["retryable"]),
+        }
+
+    def cache_get(
+        self, workspace: str, content_hash: str, rules_fingerprint: str, judge_version: str
+    ) -> dict | None:
+        row = self._connection.execute(
+            "SELECT disposition, timeval_status, judged_at, evidence_json FROM admission_cache "
+            "WHERE workspace = ? AND content_hash = ? AND rules_fingerprint = ? AND judge_version = ?",
+            (workspace, content_hash, rules_fingerprint, judge_version),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "disposition": row["disposition"],
+            "timeval_status": row["timeval_status"],
+            "judged_at": row["judged_at"],
+            "evidence": json.loads(row["evidence_json"]),
+        }
+
+    def cache_put(
+        self,
+        workspace: str,
+        content_hash: str,
+        rules_fingerprint: str,
+        judge_version: str,
+        disposition: str,
+        timeval_status: str,
+        evidence: dict,
+    ) -> None:
+        payload = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
+        with self._transaction() as connection:
+            connection.execute(
+                "INSERT OR REPLACE INTO admission_cache(workspace, content_hash, rules_fingerprint, "
+                "judge_version, disposition, timeval_status, judged_at, evidence_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (workspace, content_hash, rules_fingerprint, judge_version, disposition, timeval_status, _now(), payload),
+            )
+
+    def queue_needs_rejudge(self) -> list[dict]:
+        """Only technical failures that no human decision or delivery protects."""
+        rows = self._connection.execute(
+            "SELECT j.judgment_id, j.lead_id, j.content_id, j.error_code, j.attempts, "
+            "j.failure_reason, j.rules_fingerprint, j.judge_version "
+            "FROM judgments j "
+            "WHERE j.disposition = 'needs_rejudge' "
+            "AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.lead_id = j.lead_id AND d.content_id = j.content_id) "
+            "AND NOT EXISTS (SELECT 1 FROM deliveries v WHERE v.lead_id = j.lead_id AND v.content_id = j.content_id) "
+            "ORDER BY j.judgment_id"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def rejudge_writeback(
+        self,
+        *,
+        judgment_id: int,
+        disposition: str,
+        timeval_status: str | None,
+        evidence: dict,
+        reject_code: str | None = None,
+        reject_text: str | None = None,
+    ) -> None:
+        """Write a successful re-judgement back in place, re-checking the lock."""
+        payload = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
+        with self._transaction() as connection:
+            row = connection.execute(
+                "SELECT lead_id, content_id FROM judgments WHERE judgment_id = ?", (judgment_id,)
+            ).fetchone()
+            if row is None:
+                raise StoreError("judgment_missing")
+            lead_id, content_id = row["lead_id"], row["content_id"]
+            decision = connection.execute(
+                "SELECT 1 FROM decisions WHERE lead_id = ? AND content_id = ?", (lead_id, content_id)
+            ).fetchone()
+            delivery = connection.execute(
+                "SELECT 1 FROM deliveries WHERE lead_id = ? AND content_id = ?", (lead_id, content_id)
+            ).fetchone()
+            if decision is not None or delivery is not None:
+                raise JudgmentProtected("human_decision_or_delivery_exists")
+            connection.execute(
+                "UPDATE judgments SET disposition = ?, reject_code = ?, reject_text = ?, "
+                "timeval_status = ?, evidence_json = ?, error_code = NULL, attempts = NULL, "
+                "failure_reason = NULL, retryable = 0, judged_at = ? WHERE judgment_id = ?",
+                (disposition, reject_code, reject_text, timeval_status, payload, _now(), judgment_id),
+            )
+
+    def has_human_decision(self, lead_id: int, content_id: int) -> bool:
+        row = self._connection.execute(
+            "SELECT 1 FROM decisions WHERE lead_id = ? AND content_id = ?", (lead_id, content_id)
+        ).fetchone()
+        return row is not None
+
+    def has_delivery(self, lead_id: int, content_id: int) -> bool:
+        row = self._connection.execute(
+            "SELECT 1 FROM deliveries WHERE lead_id = ? AND content_id = ?", (lead_id, content_id)
+        ).fetchone()
+        return row is not None
+
+    def record_delivery(self, lead_id: int, content_id: int, target: str) -> None:
+        with self._transaction() as connection:
+            connection.execute(
+                "INSERT INTO deliveries(lead_id, content_id, target, delivered_at) VALUES (?, ?, ?, ?)",
+                (lead_id, content_id, target, _now()),
+            )
+
+    def signal_for_lead(self, lead_id: int, content_id: int) -> LeadSignal | None:
+        """Reconstruct the normalised signal for a stored lead and content."""
+        row = self._connection.execute(
+            "SELECT s.platform, s.object_type, s.stable_source_id, s.parent_stable_source_id, "
+            "s.canonical_url, s.author_id, s.author_display, c.text, c.city, c.published_at, "
+            "c.observed_at, c.extended_json "
+            "FROM leads l JOIN sources s USING(source_id) JOIN contents c ON c.content_id = ? "
+            "WHERE l.lead_id = ?",
+            (content_id, lead_id),
+        ).fetchone()
+        if row is None:
+            return None
+        observation = self._connection.execute(
+            "SELECT observation_id, driver_id FROM observations WHERE source_id = "
+            "(SELECT source_id FROM leads WHERE lead_id = ?) ORDER BY rowid LIMIT 1",
+            (lead_id,),
+        ).fetchone()
+        return LeadSignal(
+            locator=SourceLocator(row["platform"], row["object_type"], row["stable_source_id"]),
+            canonical_url=row["canonical_url"],
+            text=row["text"],
+            author_id=row["author_id"],
+            author_display=row["author_display"],
+            published_at=row["published_at"],
+            observed_at=row["observed_at"],
+            city=row["city"],
+            parent_stable_source_id=row["parent_stable_source_id"],
+            extended=json.loads(row["extended_json"]),
+            driver_id=observation["driver_id"],
+            observation_id=observation["observation_id"],
+        )

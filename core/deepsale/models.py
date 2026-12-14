@@ -68,6 +68,12 @@ class LeadSignal:
     driver_id: str
     observation_id: str
 
+    def __post_init__(self) -> None:
+        validate_identifier(self.observation_id, "observation_id")
+        validate_identifier(self.driver_id, "driver_id")
+        if not isinstance(self.extended, dict):
+            raise TypeError("extended must be a dict")
+
     @property
     def object_key(self) -> str:
         return self.locator.key

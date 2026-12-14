@@ -45,3 +45,10 @@ class PaidSourceRefused(StoreError):
 
 class UnsupportedPlatform(StoreError):
     code = "unsupported_platform"
+
+
+class JudgmentProtected(StoreError):
+    """A technical-failure write-back was refused because a human decision or a
+    delivery record already exists for that lead and content revision."""
+
+    code = "judgment_protected"

@@ -464,8 +464,11 @@ def build_delivered(tmp_path_factory):
             ).fetchone()[0]
         finally:
             database.close()
+        # A relative path keeps the two clients distinct when no proof directory
+        # is requested (both databases are named ``deepsale.db`` on disk).
+        display = path.name if proof_dir else path.relative_to(root).as_posix()
         return {
-            "path": path.name,
+            "path": display,
             "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             "size": path.stat().st_size,
             "owner_client": owner,
