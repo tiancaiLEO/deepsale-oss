@@ -17,7 +17,8 @@ import hashlib
 import json
 
 from .models import content_hash
-from .timeval import compute
+from .prefilter import extract_signal_parts
+from .timeval import check_text_dates, compute
 
 
 def cache_key(workspace: str, digest: str, rules_fingerprint: str, judge_version: str) -> tuple:
@@ -50,6 +51,9 @@ def cache_lookup(
     judge_version: str,
     spec,
     published_at,
+    signal=None,
+    title: str | None = None,
+    body: str | None = None,
 ) -> dict | None:
     """Return a reusable cached verdict, or ``None`` on miss or expiry."""
     cached = store.cache_get(workspace, digest, rules_fingerprint, judge_version)
@@ -64,4 +68,12 @@ def cache_lookup(
     )
     if timeval.status == "expired" or cached.get("timeval_status") == "expired":
         return None
+    if signal is not None:
+        parts = extract_signal_parts(signal)
+        title = parts["title"]
+        body = parts["body"]
+    if title is not None or body is not None:
+        dates = check_text_dates(title or "", body or "", now=spec.now)
+        if dates["expired"]:
+            return None
     return cached

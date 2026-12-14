@@ -111,20 +111,18 @@ def verify_evidence_quote(quote: str, author_source: str) -> tuple[bool, str, bo
             if len(cleaned) < length:
                 continue
             fragment = cleaned[:length]
-            if len(fragment) < 8:
+            normalized_fragment = "".join(fragment.split())
+            if len(normalized_fragment) < 8:
                 continue
             if fragment in author_source:
                 return True, fragment, True
-            normalized_fragment = "".join(fragment.split())
             if normalized_fragment and normalized_fragment in normalized_source:
                 return True, fragment, True
     return False, "", False
 
 
 def _semantic_flag(material: dict) -> bool:
-    return "claims" not in material and any(
-        key in material for key in ("classification", "worth_following", "evidence_quote")
-    )
+    return any(field_name in material for field_name in SEMANTIC_REQUIRED_FIELDS)
 
 
 def _validate_semantic_material(signal, material: dict) -> dict:
@@ -231,6 +229,8 @@ def build_evidence_packet(signal, material) -> dict:
     if forbidden:
         raise MaterialInvalid("forbidden_state_key: %s" % ",".join(sorted(forbidden)))
     if _semantic_flag(material):
+        if "claims" in material:
+            raise MaterialInvalid("mixed_claims_and_semantic_material")
         return _validate_semantic_material(signal, material)
     claims = material.get("claims") or []
     if not isinstance(claims, list):

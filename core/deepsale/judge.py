@@ -440,6 +440,7 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
             judge_version=judge_client.version,
             spec=spec,
             published_at=signal.published_at,
+            signal=signal,
         )
         timeval_status = _timeval(signal, spec)
         if cached is not None:
@@ -542,6 +543,7 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
 
         disposition, reject_code, reject_text = decide_disposition(signal, spec, packet, timeval_status)
         item_model_calls = 1
+        borderline_failed = False
         if (
             disposition == "rejected"
             and reject_code == "task_mismatch"
@@ -552,7 +554,10 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
             if callable(review_hook):
                 model_calls += 1
                 item_model_calls = 2
-                reviewed = review_hook(signal, spec)
+                try:
+                    reviewed = review_hook(signal, spec)
+                except MaterialInvalid:
+                    reviewed = None
                 reviewed_material = None
                 review_ok = False
                 if isinstance(reviewed, dict):
@@ -571,11 +576,14 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
                         reviewed_packet = build_evidence_packet(signal, reviewed_material)
                     except MaterialInvalid:
                         reviewed_packet = None
+                        borderline_failed = True
                     if reviewed_packet is not None:
                         packet = reviewed_packet
                         disposition, reject_code, reject_text = decide_disposition(
                             signal, spec, packet, timeval_status
                         )
+                else:
+                    borderline_failed = True
         if disposition == "rejected":
             quality_rejection_count_delta += 1
         store.record_judgment(
@@ -589,17 +597,18 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
             timeval_status=timeval_status,
             evidence=packet,
         )
-        store.cache_put(
-            workspace,
-            digest,
-            spec.rules_fingerprint,
-            judge_client.version,
-            disposition,
-            timeval_status,
-            packet,
-            reject_code=reject_code,
-            reject_text=reject_text,
-        )
+        if not borderline_failed:
+            store.cache_put(
+                workspace,
+                digest,
+                spec.rules_fingerprint,
+                judge_client.version,
+                disposition,
+                timeval_status,
+                packet,
+                reject_code=reject_code,
+                reject_text=reject_text,
+            )
         objects[object_key] = {
             "code": code,
             "disposition": disposition,

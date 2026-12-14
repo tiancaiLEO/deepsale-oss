@@ -17,7 +17,7 @@ from datetime import datetime
 from .models import LeadSignal
 from .timeval import list_time_age_days
 
-_HASHTAG = re.compile(r"#[^#\n]{1,32}#")
+_HASHTAG = re.compile(r"#[^\s#]{1,32}#?")
 _COVER_POINTERS = ("见图", "如图", "看图", "如下")
 _SHARE_DEFAULT = ()
 
@@ -115,15 +115,17 @@ def _comment_is_author(item, signal: LeadSignal) -> bool:
         return True
     if item.get("role") in ("bystander", "other", "viewer"):
         return False
-    display = getattr(signal, "author_display", None) or ""
+    raw_display = getattr(signal, "author_display", None)
+    display = raw_display.strip() if isinstance(raw_display, str) else ""
     for key in ("author", "name", "author_display", "nickname"):
         value = item.get(key)
-        if isinstance(value, str) and display and value.strip() == display.strip():
+        if isinstance(value, str) and display and value.strip() == display:
             return True
-    author_id = getattr(signal, "author_id", None) or ""
+    raw_author_id = getattr(signal, "author_id", None)
+    author_id = raw_author_id.strip() if isinstance(raw_author_id, str) else ""
     for key in ("author_id", "user_id", "handle"):
         value = item.get(key)
-        if isinstance(value, str) and author_id and value.strip() == author_id.strip():
+        if isinstance(value, str) and author_id and value.strip() == author_id:
             return True
     return False
 
@@ -144,8 +146,12 @@ def extract_signal_parts(signal: LeadSignal) -> dict:
     if not isinstance(raw_body, str) or not raw_body:
         raw_body = extended.get("full_text")
     body = raw_body if isinstance(raw_body, str) else ""
+    raw_text = getattr(signal, "text", None) or ""
     if not title and not body:
-        body = getattr(signal, "text", None) or ""
+        body = raw_text
+    elif title and not body and "body" not in extended and "full_text" not in extended:
+        if raw_text.strip() != title.strip():
+            body = raw_text
     raw_cover = extended.get("cover_text")
     if not isinstance(raw_cover, str):
         raw_cover = extended.get("cover")
@@ -279,6 +285,8 @@ def evaluate_declarative_rules(pack, signal: LeadSignal, *, stage: str) -> Rejec
             phrase
             for phrase in rule.unless_any
             if any(_contains(phrase, term) for term in match_any)
+            or any(_contains(phrase, term) for term in rule.match_all)
+            or bool(_regex_matches(rule.match_regex, phrase))
         ]
         guard_phrases = [
             phrase
@@ -603,4 +611,8 @@ def prefilter_order(signal: LeadSignal, spec=None, *, now=None) -> tuple:
         bucket = 4
     else:
         bucket = 5
-    return (bucket, prefilter_priority(signal, spec), -(age or 0.0))
+    return (
+        bucket,
+        prefilter_priority(signal, spec),
+        age if age is not None else float("inf"),
+    )

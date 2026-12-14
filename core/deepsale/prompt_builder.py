@@ -9,6 +9,7 @@ block, with a sandwich reminder after the block.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Sequence
 
 from .models import LeadSignal
@@ -20,9 +21,7 @@ _DELIMITER_CLOSE = "</untrusted_source_data>"
 
 def _escape_untrusted(value) -> str:
     text = "" if value is None else str(value)
-    return text.replace("</untrusted_source_data", "&lt;/untrusted_source_data").replace(
-        "<untrusted_source_data", "&lt;untrusted_source_data"
-    )
+    return re.sub(r"(?i)<(/?\s*untrusted_source_data)", r"&lt;\1", text)
 
 
 def _source_nonce(signal: LeadSignal) -> str:
@@ -144,7 +143,7 @@ def build_judge_system_prompt(
         "第二步 · classification（六选一）：\n"
         "  - buyer_active：作者本人正在主动寻找/求购/询价/选择服务；\n"
         "  - seller_ad：商家、服务方、工作室或机构的自我推销/软广；\n"
-        "  - past_recap：过去时复盘、已完成经历、成果展示或游记式回顾；\n"
+        "  - past_recap：过去时复盘、已完成经历、成果展示或事后复盘/经验回顾；\n"
         "  - guide_share：教程、干货、攻略、经验分享或资源汇总；\n"
         "  - peer_or_job_seeker：同行组队、找搭子、求职招聘或同业交流；\n"
         "  - noise：无关闲聊、广告噪音或其他不可跟进内容。\n"

@@ -66,6 +66,9 @@ _BUDGET_CUES = (
     "预算约",
     "价格约",
     "报价约",
+    "大概",
+    "大约",
+    "约",
 )
 _PRICE_SUFFIXES = (
     "w",
@@ -89,6 +92,9 @@ _PRICE_SUFFIXES = (
     "RMB",
 )
 _CURRENCY_SYMBOLS = frozenset("¥￥$€£")
+_PRICE_RANGE_AFTER = re.compile(
+    r"^\s*[-~～到至]\s*\d+(?:\.\d+)?\s*[万千wWkK元块]"
+)
 
 
 class TimeValueError(ValueError):
@@ -176,6 +182,8 @@ def _parse_absolute(text: str, tz: tzinfo) -> datetime | None:
 def _bare_year(month: int, now: datetime) -> int:
     if month < now.month - 6:
         return now.year + 1
+    if month > now.month + 6:
+        return now.year - 1
     return now.year
 
 
@@ -263,10 +271,13 @@ def _resolve(value, now: datetime, tz: tzinfo) -> datetime | None:
     text = value.strip()
     if not text:
         return None
-    relative = _parse_relative(text, now)
+    cleaned = _clean_time_text(text)
+    if not cleaned:
+        return None
+    relative = _parse_relative(cleaned, now)
     if relative is not None:
         return relative
-    return _parse_absolute(text, tz)
+    return _parse_absolute(cleaned, tz)
 
 
 def compute(
@@ -324,7 +335,7 @@ def list_time_age_days(list_time, *, now, timezone: str | None = None) -> float 
 
 
 def _dot_like_allowed(text: str, start: int, end: int) -> bool:
-    prefix = text[:start].rstrip()
+    prefix = re.sub(r"[\s:：]+$", "", text[:start])
     if prefix:
         if prefix[-1] in _CURRENCY_SYMBOLS:
             return False
@@ -333,6 +344,8 @@ def _dot_like_allowed(text: str, start: int, end: int) -> bool:
     rest = text[end:].lstrip()
     if rest:
         if any(rest.startswith(suffix) for suffix in _PRICE_SUFFIXES):
+            return False
+        if _PRICE_RANGE_AFTER.match(text[end:]):
             return False
     return True
 
@@ -373,7 +386,11 @@ def extract_event_dates(text: str, *, now: datetime) -> list[date]:
             if parts:
                 year = int(parts.group(1))
                 first = _validate_date(year, int(parts.group(2)), int(parts.group(3)))
-                second = _validate_date(year, int(parts.group(4)), int(parts.group(5)))
+                end_month = int(parts.group(4))
+                end_day = int(parts.group(5))
+                second = _validate_date(year, end_month, end_day)
+                if first is not None and second is not None and second < first:
+                    second = _validate_date(year + 1, end_month, end_day)
                 if first:
                     found.append(first)
                 if second:
