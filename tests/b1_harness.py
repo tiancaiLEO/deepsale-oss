@@ -451,7 +451,10 @@ def read_json(path: Path):
     path = Path(path)
     if not path.is_file():
         return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
 
 
 def read_ticks(path: Path) -> list[tuple[int, float]]:
