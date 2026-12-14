@@ -42,13 +42,13 @@
 | `risk_guard:can_start_round` | 保留：停批判断放在实际调用前。[文档] | 1C | `core/deepsale/gates.py` · `core/deepsale/state.py` | `tests/test_risk_and_egress.py` · `tests/test_p1c_repair_gates.py` | 已验（1C，`6485aa2`，日上限/冷却/撞墙停批跨重启保留，并发写 `risk_hits` 单调不回退） |
 | `run_guard:on_failure` | 环境异常另行处理。同一错误连续出现时暂停并上报，连续失败达到重试上限时停止。[静态] 103–140 | 1C | `core/deepsale/gates.py` | `tests/test_risk_and_egress.py` · `tests/test_p1c_repair_gates.py` | 已验（1C，`6485aa2`，区分连续同错与总连续失败，交替错码不误停，阈值跨重启保留） |
 | `note_ledger:should_skip` | 已读记录在有效期内跳过，失败记录在冷却期内跳过，失效来源停止重开。按工作区保存，独立于判定缓存。[静态] 113–131 | 1C | `core/deepsale/ledger.py` · `core/deepsale/state.py` | `tests/test_risk_and_egress.py` | 已验（1C，`6485aa2`，按工作区持久化，独立于判定缓存，跨户零串台） |
-| `review_apply:_queue_action` | 修正：保存“仅审核”意图；重放不得沿用允许发卡的默认值。[文档] | 1D | 计划：`core/deepsale/review.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `push_confirm:claim` | 保留：每个目标同一任务只被一个发送者领取。[文档] | 1D | 计划：`core/deepsale/delivery.py` | 计划：`tests/test_delivery.py` | 待验 |
-| `execution:start` | 旧版优先读表，缺记录时查本地，会按编号猜行业并使用默认接收人。保留未批和已交付拦截，改由本地记录及针对目标、版本的明确授权决定交付。[静态] 288–436 | 1D | 计划：`core/deepsale/delivery.py` | 计划：`tests/test_delivery.py` | 待验 |
-| `tencent_outbox:enqueue` | 保留：写表出口入队；补表只补表，不触发发卡。[文档] | 1D | 计划：`core/deepsale/sinks/table.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `stage_b_feedback:parse_feedback` | 沿用 A 已联系、B 未联系、C 不感兴趣、D 已成单。撤销授权单独处理，保留已交付事实。[静态] 10–26 [文档] | 1D | 计划：`core/deepsale/feedback.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `export:_safe_cell` | 保留：CSV 单元格清洗；只导出已通过项。[文档] | 1D | 计划：`core/deepsale/export.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
-| `cli:cmd_review` | 保留：CLI 人审走同一业务入口，不另写一套判断。[文档] | 1D | 计划：`core/deepsale/cli.py` | 计划：`tests/test_cli_review.py` | 待验 |
+| `review_apply:_queue_action` | 修正：保存“仅审核”意图；重放不得沿用允许发卡的默认值。[文档] | 1D | `core/deepsale/review.py` | `tests/test_review_and_export.py` · `tests/test_p1d_repair_blockers.py` | 已验（1D，`6342c3a`，保存 `review_only` 意图；离线 `replay` 强制显式 `actor="human"`；重放不扩授权、不默认发卡） |
+| `push_confirm:claim` | 保留：每个目标同一任务只被一个发送者领取。[文档] | 1D | `core/deepsale/delivery.py` | `tests/test_delivery.py` · `tests/test_p1d_repair_blockers.py` | 已验（1D，`6342c3a`，20 独立连接并发 `execute_delivery` 严格 1 送达 / 19 抑制、0 错误） |
+| `execution:start` | 旧版优先读表，缺记录时查本地，会按编号猜行业并使用默认接收人。保留未批和已交付拦截，改由本地记录及针对目标、版本的明确授权决定交付。[静态] 288–436 | 1D | `core/deepsale/delivery.py` | `tests/test_delivery.py` · `tests/test_p1d_repair_blockers.py` | 已验（1D，`6342c3a`，凭本地人工通过与目标/版本绑定授权交付；发送前实时重算 `material_hash` 并校验 `actor="human"` 与 `scope="im_card"`） |
+| `tencent_outbox:enqueue` | 保留：写表出口入队；补表只补表，不触发发卡。[文档] | 1D | `core/deepsale/sinks/table.py` · `core/deepsale/sinks/__init__.py` | `tests/test_feedback_and_sinks.py` · `tests/test_p1d_repair_blockers.py` | 已验（1D，`6342c3a`，单向写表出站盒同事务原子领取与归属/哈希校验，补表不发卡，10 连接并发严格写 1 行） |
+| `stage_b_feedback:parse_feedback` | 沿用 A 已联系、B 未联系、C 不感兴趣、D 已成单。撤销授权单独处理，保留已交付事实。[静态] 10–26 [文档] | 1D | `core/deepsale/feedback.py` | `tests/test_feedback_and_sinks.py` · `tests/test_p1d_repair_blockers.py` | 已验（1D，`6342c3a`，四态口径准确，拦截否定成单；撤销授权独立处理并保留已交付事实） |
+| `export:_safe_cell` | 保留：CSV 单元格清洗；只导出已通过项。[文档] | 1D | `core/deepsale/export.py` | `tests/test_review_and_export.py` · `tests/test_p1d_repair_blockers.py` | 已验（1D，`6342c3a`，仅导出人工 `pass` 项；CSV 单元格、动态表头及零宽/NUL 前缀均转义，扩展键不覆盖规范列；单文件 HTML 无外链） |
+| `cli:cmd_review` | 保留：CLI 人审走同一业务入口，不另写一套判断。[文档] | 1D | `core/deepsale/cli.py` | `tests/test_cli_review.py` · `tests/test_p1d_repair_blockers.py` | 已验（1D，`6342c3a`，复用同一审核/交付入口；未注册客户零建库拒绝、空 `--actor` 拒绝、`--code`/`--task` 绑定核验） |
 | `serve:do_POST` | 修正：只沿用起批、查询、审核语义；去掉固定端口与外部服务探测。[文档] | 1E | 计划：`core/deepsale/service.py` | 计划：`tests/test_host_isolation.py` | 待验 |
 | `api_v1:funnel` | 修正：漏斗按 A 已联系、D 已成单统计，不再用 A 计成单。[文档] | 1E | 计划：`core/deepsale/stats.py` | 计划：`tests/test_sample_contract.py`（样例契约） | 待验 |
 
