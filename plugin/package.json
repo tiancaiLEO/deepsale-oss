@@ -1,0 +1,43 @@
+{
+  "name": "@deepsale/dsh-plugin",
+  "description": "DeepSale OSS sidebar and read-only status command for one local DeepSale workspace",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "lib/index.js",
+  "license": "MIT",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/index.js",
+    "lib/agent.js",
+    "lib/ops.js",
+    "lib/client.js",
+    "cordis.patch.yml",
+    "package.json"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
+    },
+    "compatibility": {
+      "dshReleases": {
+        "0.2.2-rc.1+": "compatible"
+      }
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.1 <0.4.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs && node scripts/build-client.mjs"
+  }
+}

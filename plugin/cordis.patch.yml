@@ -1,0 +1,3 @@
+- insert:
+    - id: deepsale
+      name: '@deepsale/dsh-plugin'

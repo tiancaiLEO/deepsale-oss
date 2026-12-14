@@ -118,6 +118,11 @@ class TableOutbox:
             authorization = _authorization_row(connection, authorization_id)
             if authorization is None:
                 raise AuthorizationInvalid("authorization_missing")
+            # Early tenant check: an authorization minted for another client may
+            # never be enqueued here, even before the lead/workspace checks below.
+            # ``flush`` repeats it as the second lock on the same door.
+            if authorization["client_id"] != self.store.context.client:
+                raise AuthorizationInvalid("client_mismatch")
             if authorization["scope"] != WRITE_TABLE_ONLY:
                 raise AuthorizationInvalid("not_a_table_authorization")
             if authorization["revoked_at"] is not None:

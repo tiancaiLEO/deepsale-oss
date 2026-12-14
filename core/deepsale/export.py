@@ -32,17 +32,24 @@ _INVISIBLE = "\x00\u200b\u200c\u200d\u2060\ufeff"
 
 
 def _safe_cell(value) -> str:
-    """Escape CSV formula injection, including after leading whitespace."""
+    """Escape CSV formula injection, including after leading whitespace.
+
+    The prefix is stripped in a loop: a cell can mix whitespace and invisible
+    characters before the formula (``"\\x00 =1+1"``, ``"\\u200b =1+1"``), and a
+    single pass over one class would stop in front of the other and leave the
+    formula in the leading position. The loop consumes both classes until the
+    first visible character, and only then decides whether to quote.
+    """
     text = "" if value is None else str(value)
     if not text:
         return ""
     if text[0] in _DANGEROUS:
         return "'" + text
-    stripped = text.lstrip()
-    if stripped and stripped[0] in _DANGEROUS:
-        return "'" + text
-    visible = stripped.lstrip(_INVISIBLE)
-    if visible and visible[0] in _DANGEROUS:
+    index = 0
+    length = len(text)
+    while index < length and (text[index].isspace() or text[index] in _INVISIBLE):
+        index += 1
+    if index < length and text[index] in _DANGEROUS:
         return "'" + text
     return text
 

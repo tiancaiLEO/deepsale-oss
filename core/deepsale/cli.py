@@ -28,6 +28,7 @@ from .errors import LedgerError, ReviewRejected
 from .export import export_both, export_csv, export_html
 from .feedback import feedback_summary
 from .review import REVIEW_AND_AUTHORIZE, REVIEW_ONLY, ReviewChannel, review_state
+from . import stats
 from .sinks import SimulatedIMCardSink
 from .store import Store
 from .workspace import (
@@ -91,6 +92,13 @@ def _parser() -> argparse.ArgumentParser:
     deliver.add_argument("--batch", default=None)
     deliver.add_argument("--actor", default=None)
     deliver.set_defaults(handler=cmd_deliver)
+
+    serve = commands.add_parser("serve", help="serve this workspace on a dynamic loopback port")
+    serve.add_argument("--init", action="store_true", help="create this client (agency only)")
+    serve.add_argument("--replies-file", default=None, help="offline judge material")
+    serve.add_argument("--sample-file", default=None, help="synthetic sample input")
+    serve.add_argument("--instance-id", default=None)
+    serve.set_defaults(handler=None)
     return parser
 
 
@@ -168,8 +176,10 @@ def _lead(store: Store, args) -> dict:
 
 
 def cmd_status(args, store: Store) -> dict:
+    """The same funnel the sidebar and the HTTP surface read, plus 1D counts."""
     return {
         "ok": True,
+        "status": stats.workspace_status(store, task_id=args.task),
         "review": review_state(store, args.task),
         "feedback": feedback_summary(store),
         "counts": store.stats(),
@@ -285,6 +295,23 @@ def cmd_deliver(args, store: Store) -> dict:
 def main(argv=None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.command == "serve":
+        # The service owns the workspace lock and its own lifecycle; the CLI must
+        # not open the database first, or a second open would race the service.
+        from .launcher import serve_main
+
+        forwarded = ["--root", args.root, "--mode", args.mode]
+        if args.client:
+            forwarded.extend(["--client", args.client])
+        if args.instance_id:
+            forwarded.extend(["--instance-id", args.instance_id])
+        if args.replies_file:
+            forwarded.extend(["--replies-file", args.replies_file])
+        if args.sample_file:
+            forwarded.extend(["--sample-file", args.sample_file])
+        if args.init:
+            forwarded.append("--init")
+        return serve_main(forwarded)
     store = None
     try:
         store = _open_store(args)
