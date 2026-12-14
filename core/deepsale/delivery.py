@@ -16,6 +16,7 @@ never silently re-sent.
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime
 
@@ -26,6 +27,7 @@ from .errors import (
     HumanApprovalRequired,
     UnauthorizedActor,
 )
+from .models import content_hash
 from .sinks import AMBIGUOUS, FAILED, SUCCESS, SinkResult, normalize_result
 
 HUMAN = "human"
@@ -122,21 +124,46 @@ def _payload_hash(content) -> str:
     return content["content_hash"]
 
 
-def _validate_target_scope(scope: str, target: str) -> None:
+def material_hash(content) -> str | None:
+    """Recompute the digest of the stored payload: text, city and extended blob.
+
+    The column value is only a claim about the row. Recomputing from the material
+    is what makes an in-place edit of ``contents.text`` (or city, or the extended
+    blob) a payload change instead of a silent re-send of different content.
+
+    A row whose material cannot be re-serialized yields ``None``, which never
+    equals a stored hash, so a corrupt row fails closed instead of raising.
+    """
+    try:
+        return content_hash(
+            content["text"], content["city"], json.loads(content["extended_json"])
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _validate_target_scope(scope: str, target: str) -> str:
+    """Refuse an unknown queue and return the normalized target."""
     if scope not in AUTHORIZATION_SCOPES:
         raise AuthorizationInvalid("authorization_scope_invalid")
-    _required_text(target, "target")
+    return _required_text(target, "target")
 
 
 def _queue_task(connection, store, authorization, *, message_id, batch_id):
     """Create or reuse the one outbound task for this lead/content/target."""
-    table = "delivery_tasks" if authorization["scope"] == IM_CARD else "table_outbox"
-    if table == "delivery_tasks":
+    scope = authorization["scope"]
+    if scope == IM_CARD:
+        table = "delivery_tasks"
         if message_id is None:
             message_id = "MSG-%s" % authorization["authorization_id"]
         if batch_id is None:
             lead = _lead_row(connection, authorization["lead_id"])
             batch_id = lead["first_batch_id"] if lead is not None else None
+    elif scope == WRITE_TABLE_ONLY:
+        table = "table_outbox"
+    else:
+        # A scope this module does not own must never fall through into a queue.
+        raise AuthorizationInvalid("authorization_scope_invalid")
     existing = _owned_task(
         connection,
         table,
@@ -197,6 +224,7 @@ def _authorize_in_transaction(
 ) -> dict:
     """Validate and persist one authorization; called inside the caller's transaction."""
     require_human(actor)
+    target = _validate_target_scope(scope, target)
     lead = _lead_row(connection, lead_id)
     if lead is None:
         raise AuthorizationInvalid("lead_missing")
@@ -212,10 +240,14 @@ def _authorize_in_transaction(
     content = _content_row(connection, content_id)
     if content is None:
         raise AuthorizationInvalid("content_missing")
-    if payload_hash != _payload_hash(content):
+    if payload_hash != _payload_hash(content) or material_hash(content) != payload_hash:
         raise AuthorizationInvalid("payload_hash_mismatch")
     decision = _decision_row(connection, lead_id, content_id)
-    if decision is None or decision["decision"] != "pass":
+    if (
+        decision is None
+        or decision["decision"] != "pass"
+        or decision["actor"] != HUMAN
+    ):
         raise HumanApprovalRequired("human_pass_required")
     if _delivery_exists(connection, lead_id, content_id, target):
         raise DeliveryRefused("already_delivered")
@@ -318,7 +350,7 @@ def authorize_delivery(
     require_human(actor, approved=approved)
     if explicit is not True:
         raise AuthorizationInvalid("explicit_human_authorization_required")
-    _validate_target_scope(scope, target)
+    target = _validate_target_scope(scope, target)
     if lead_id is None:
         raise AuthorizationInvalid("lead_missing")
     with store._transaction() as connection:
@@ -395,7 +427,7 @@ def request_confirmation(
     client_id: str | None = None,
 ) -> dict:
     """An agent's pending request; it never creates an authorization or a card."""
-    _validate_target_scope(scope, target)
+    target = _validate_target_scope(scope, target)
     with store._transaction() as connection:
         lead = _lead_row(connection, int(lead_id))
         if lead is None:
@@ -526,13 +558,24 @@ def _claim_and_validate(
             ):
                 if authorization[field] != task[field]:
                     raise DeliveryRefused("authorization_mismatch")
+            if authorization["actor"] != HUMAN:
+                raise DeliveryRefused("authorization_not_human")
+            if authorization["scope"] != IM_CARD:
+                raise DeliveryRefused("authorization_scope_mismatch")
             decision = _decision_row(connection, task["lead_id"], task["content_id"])
-            if decision is None or decision["decision"] != "pass":
+            if (
+                decision is None
+                or decision["decision"] != "pass"
+                or decision["actor"] != HUMAN
+            ):
                 raise DeliveryRefused("human_pass_missing")
             content = _content_row(connection, task["content_id"])
             if content is None:
                 raise DeliveryRefused("content_missing")
-            if content["content_hash"] != authorization["payload_hash"]:
+            if (
+                content["content_hash"] != authorization["payload_hash"]
+                or material_hash(content) != authorization["payload_hash"]
+            ):
                 raise DeliveryRefused("payload_hash_mismatch")
             if _delivery_exists(
                 connection, task["lead_id"], task["content_id"], task["target"]
@@ -659,7 +702,13 @@ def claim_delivery_task(
     task_id=None,
     sender_id: str = "operator",
 ) -> dict:
-    """Atomically claim one outbound task; every later claimer is suppressed."""
+    """Atomically claim one outbound task; every later claimer is suppressed.
+
+    This is the claim half of a two-phase caller only: it never calls a sink and
+    performs no binding re-check. ``execute_delivery`` is the one send path, and
+    it re-validates the authorization, decision and payload inside the claim
+    transaction before any sink is called.
+    """
     reference = task_ref if task_ref is not None else task_id
     if reference is None:
         raise DeliveryRefused("task_missing")

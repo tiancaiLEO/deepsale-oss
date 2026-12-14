@@ -132,7 +132,7 @@ def _looks_like_onsite_employment(value) -> bool:
     return any(token in folded for token in _ONSITE_TOKENS)
 
 
-def _counter_signal(claims: list[dict]) -> str | None:
+def _counter_signal(claims: list[dict], names=None) -> str | None:
     """A model-supplied counter-identity claim, even beside ordinary evidence.
 
     A packet may contain a normal ``need_evidence`` claim *and* a verified
@@ -140,14 +140,22 @@ def _counter_signal(claims: list[dict]) -> str | None:
     The counter-claim is not a second opinion to be filtered out: it names the
     author as the wrong side of the transaction, so the named task exclusion
     must reject the object before any demand claim can promote it.
+
+    Every counter claim is scanned, not only the first one: a packet can name a
+    seller identity *and* an employer identity, and the earlier claim must never
+    mask a later exclusion the task actually enables.
     """
     for claim in claims:
         if not _is_counter_value(claim.get("value")):
             continue
         folded = str(claim.get("value") or "").strip().casefold()
-        if any(marker in folded for marker in ("employer", "recruiter", "job_seeker")):
-            return "full_time_onsite_employment"
-        return "seller_self_promotion"
+        signal = (
+            "full_time_onsite_employment"
+            if any(marker in folded for marker in ("employer", "recruiter", "job_seeker"))
+            else "seller_self_promotion"
+        )
+        if names is None or signal in names:
+            return signal
     return None
 
 
@@ -178,8 +186,8 @@ def exclusion_reason(signal: LeadSignal, spec, packet: dict) -> tuple[str, str] 
         return None
     extended = signal.extended or {}
     claims = _claims_of(packet)
-    counter = _counter_signal(claims)
-    if counter is not None and counter in names:
+    counter = _counter_signal(claims, names)
+    if counter is not None:
         return _signal_code(spec, counter)
     if "full_time_onsite_employment" in names:
         claim_employment = any(

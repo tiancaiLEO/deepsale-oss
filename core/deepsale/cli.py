@@ -2,8 +2,10 @@
 
 The sidebar, a phone reply and this CLI all call :class:`ReviewChannel`,
 :mod:`deepsale.delivery` and :mod:`deepsale.export`. There is no second review
-or send path here, and no credential is required: an empty explicit instance
-root is enough to review, export and inspect status locally.
+or send path here, and no credential is required: an existing explicit instance
+root is enough to review, export and inspect status locally. The CLI only opens
+a workspace that already exists; it never creates a client or a database for a
+name it does not recognise.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from .delivery import (
     IM_CARD,
@@ -18,6 +21,7 @@ from .delivery import (
     authorize_delivery,
     execute_delivery,
     request_confirmation,
+    require_human,
     revoke_authorization,
 )
 from .errors import LedgerError, ReviewRejected
@@ -26,7 +30,17 @@ from .feedback import feedback_summary
 from .review import REVIEW_AND_AUTHORIZE, REVIEW_ONLY, ReviewChannel, review_state
 from .sinks import SimulatedIMCardSink
 from .store import Store
-from .workspace import AGENCY, SELF_HOSTED, WorkspaceContext, WorkspaceError
+from .workspace import (
+    AGENCY,
+    CLIENTS_DIR,
+    DEFAULT_CLIENT,
+    SELF_HOSTED,
+    WORKSPACES_DIR,
+    UnknownClient,
+    WorkspaceContext,
+    WorkspaceError,
+    validate_client_name,
+)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -54,7 +68,7 @@ def _parser() -> argparse.ArgumentParser:
     review.add_argument("--message-id", default=None)
     review.add_argument("--reason-code", default=None)
     review.add_argument("--reason-text", default=None)
-    review.add_argument("--actor", default="human")
+    review.add_argument("--actor", default=None)
     review.set_defaults(handler=cmd_review)
 
     export = commands.add_parser("export", help="write CSV, HTML or both")
@@ -80,15 +94,56 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _registered_clients(root) -> tuple[str, ...]:
+    """Only the client directories that already exist under this instance root."""
+    clients_dir = Path(root) / WORKSPACES_DIR / CLIENTS_DIR
+    if not clients_dir.is_dir():
+        return ()
+    names = set()
+    for entry in clients_dir.iterdir():
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            names.add(validate_client_name(entry.name))
+        except WorkspaceError:
+            continue
+    return tuple(sorted(names))
+
+
 def _open_store(args) -> Store:
-    clients = (args.client,) if args.mode == AGENCY and args.client else ()
-    context = WorkspaceContext.open(
-        args.root,
-        mode=args.mode,
-        clients=clients,
-        client=args.client or "default",
-    )
+    """Open only an already-registered workspace; never create one for a name.
+
+    An unknown ``--client`` must fail before a directory or a database appears,
+    so the CLI never turns a typo into a new tenant on disk.
+    """
+    if args.mode == AGENCY:
+        if not args.client:
+            raise UnknownClient("client_required", "--client is required in agency mode")
+        registered = _registered_clients(args.root)
+        if args.client not in registered:
+            raise UnknownClient("client_not_registered", str(args.client))
+        context = WorkspaceContext.open(
+            args.root,
+            mode=AGENCY,
+            clients=registered,
+            client=args.client,
+            create=False,
+        )
+    else:
+        if args.client not in (None, DEFAULT_CLIENT):
+            raise UnknownClient("self_hosted_only_default", str(args.client))
+        context = WorkspaceContext.open(
+            args.root,
+            mode=SELF_HOSTED,
+            client=DEFAULT_CLIENT,
+            create=False,
+        )
     return Store.open(context)
+
+
+def _actor(args, default: str) -> str:
+    """An explicit empty or non-human actor is a refusal, never a fallback."""
+    return default if args.actor is None else args.actor
 
 
 def _lead(store: Store, args) -> dict:
@@ -96,6 +151,8 @@ def _lead(store: Store, args) -> dict:
         lead = store.lead_by_code(args.code)
         if lead is None:
             raise ReviewRejected("lead_missing")
+        if args.task is not None and lead["task_id"] != args.task:
+            raise ReviewRejected("task_mismatch")
         return lead
     if args.object_key:
         if not args.task:
@@ -122,7 +179,7 @@ def cmd_status(args, store: Store) -> dict:
 def cmd_review(args, store: Store) -> dict:
     lead = _lead(store, args)
     result = ReviewChannel(store).apply_decision(
-        actor=args.actor,
+        actor=_actor(args, "human"),
         decision=args.decision,
         scope=args.scope,
         lead_id=lead["lead_id"],
@@ -174,12 +231,15 @@ def cmd_deliver(args, store: Store) -> dict:
         return {
             "ok": True,
             "delivery": revoke_authorization(
-                store, args.auth_id, actor=args.actor or "human"
+                store, args.auth_id, actor=_actor(args, "human")
             ),
         }
     if args.action == "send":
         if not args.task_ref:
             raise ReviewRejected("task_ref_required")
+        # The operator who dispatches the card is the human step; an explicit
+        # empty or non-human actor is a refusal, not a fallback.
+        require_human(_actor(args, "human"))
         return {
             "ok": True,
             "delivery": execute_delivery(
@@ -201,14 +261,14 @@ def cmd_deliver(args, store: Store) -> dict:
                 content_id=lead["content_id"],
                 scope=args.scope,
                 target=args.target or "",
-                actor=args.actor or "agent",
+                actor=_actor(args, "agent"),
             ),
         }
     return {
         "ok": True,
         "delivery": authorize_delivery(
             store,
-            actor=args.actor or "human",
+            actor=_actor(args, "human"),
             lead_id=lead["lead_id"],
             content_id=lead["content_id"],
             content_revision=lead["content_revision"],

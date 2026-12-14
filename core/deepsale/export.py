@@ -26,6 +26,9 @@ REQUIRED_COLUMNS = (
     "source_url",
 )
 _DANGEROUS = ("=", "+", "-", "@", "\t", "\r", "\n")
+# Zero-width and NUL characters are invisible to the reader but still precede a
+# formula, so the escape decision looks past them as well as past whitespace.
+_INVISIBLE = "\x00\u200b\u200c\u200d\u2060\ufeff"
 
 
 def _safe_cell(value) -> str:
@@ -37,6 +40,9 @@ def _safe_cell(value) -> str:
         return "'" + text
     stripped = text.lstrip()
     if stripped and stripped[0] in _DANGEROUS:
+        return "'" + text
+    visible = stripped.lstrip(_INVISIBLE)
+    if visible and visible[0] in _DANGEROUS:
         return "'" + text
     return text
 
@@ -60,7 +66,8 @@ def _items(store, *, task_id=None, object_keys=None) -> list[dict]:
         "AND d.content_id = l.content_id "
         "JOIN sources s ON s.source_id = l.source_id "
         "JOIN contents c ON c.content_id = l.content_id "
-        "WHERE d.decision = 'pass' AND (? IS NULL OR l.task_id = ?) "
+        "WHERE d.decision = 'pass' AND d.actor = 'human' "
+        "AND (? IS NULL OR l.task_id = ?) "
         "ORDER BY l.lead_id"
     )
     rows = store._connection.execute(query, (task_id, task_id)).fetchall()
@@ -103,7 +110,7 @@ def _headers(items: list[dict]) -> list[str]:
             key
             for item in items
             for key in item["extended"]
-            if key not in headers
+            if key not in headers and key != "extended"
         }
     )
     for key in extra:
@@ -112,12 +119,14 @@ def _headers(items: list[dict]) -> list[str]:
     return headers
 
 
-def _cell_value(item: dict, header: str) -> str:
+def _cell_value(item: dict, header: str):
     if header == "extended":
         return json.dumps(item["extended"], ensure_ascii=False, sort_keys=True)
-    if header in item["extended"]:
-        return item["extended"][header]
-    return item.get(header)
+    if header in REQUIRED_COLUMNS or header == "city":
+        # A canonical column is owned by the record itself; an extended field
+        # with the same name may never overwrite it.
+        return item.get(header)
+    return item["extended"].get(header)
 
 
 def _log(store, *, kind: str, path: Path, items: list[dict]) -> int:
@@ -151,7 +160,9 @@ def export_csv(
     headers = _headers(items)
     with destination.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle)
-        writer.writerow(headers)
+        # A dynamic extended key reaches this point as a header cell too, so the
+        # header row gets exactly the same formula-injection escaping as a value.
+        writer.writerow([_safe_cell(header) for header in headers])
         for item in items:
             writer.writerow([_safe_cell(_cell_value(item, header)) for header in headers])
     log_id = _log(store, kind="csv", path=destination, items=items)

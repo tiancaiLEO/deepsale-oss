@@ -21,8 +21,8 @@ import uuid
 from datetime import datetime
 
 from .delivery import (
+    AUTHORIZATION_SCOPES,
     HUMAN,
-    IM_CARD,
     _authorization_row,
     _authorize_in_transaction,
     _content_row,
@@ -37,7 +37,6 @@ from .errors import (
     AuthorizationInvalid,
     ReviewConflict,
     ReviewRejected,
-    UnauthorizedActor,
     WorkspaceMismatch,
 )
 
@@ -218,12 +217,17 @@ class ReviewChannel:
             if entry.get("content_revision") not in (None, lead["content_revision"]):
                 raise ReviewRejected("summary_revision_stale")
             normalized.append(_entry(self.store, lead))
-        if authorization_target is not None and authorization_scope not in (
-            None,
-            IM_CARD,
-            "write_table_only",
-        ):
-            raise AuthorizationInvalid("authorization_scope_invalid")
+        if authorization_target is None:
+            # A queue with nowhere to go could never be authorized.
+            if authorization_scope is not None:
+                raise AuthorizationInvalid("authorization_target_missing")
+        else:
+            # A target with no scope would leave the reply path to invent one.
+            if not isinstance(authorization_target, str) or not authorization_target.strip():
+                raise AuthorizationInvalid("target_missing")
+            if authorization_scope not in AUTHORIZATION_SCOPES:
+                raise AuthorizationInvalid("authorization_scope_invalid")
+            authorization_target = authorization_target.strip()
         chosen_message = message_id or ("MSG-%s" % uuid.uuid4().hex)
         document = {
             "workspace_id": lead_workspace,
@@ -314,6 +318,12 @@ class ReviewChannel:
         entry = candidates[0]
         decision = _reply_decision(reply)
         target = message["authorization_target"] if decision == "pass" else None
+        if target is not None:
+            # A reply may only act on a target and queue the human saw together.
+            if not str(target).strip():
+                raise ReviewRejected("authorization_target_missing")
+            if message["authorization_scope"] not in AUTHORIZATION_SCOPES:
+                raise ReviewRejected("delivery_scope_missing")
         scope = REVIEW_AND_AUTHORIZE if target else REVIEW_ONLY
         result = self.apply_decision(
             actor=actor,
@@ -324,7 +334,8 @@ class ReviewChannel:
             content_revision=entry["content_revision"],
             batch_id=message["batch_id"],
             target=target,
-            delivery_scope=message["authorization_scope"] or IM_CARD,
+            delivery_scope=message["authorization_scope"],
+            message_id=chosen_message,
         )
         return {
             "message_id": chosen_message,
@@ -456,30 +467,73 @@ class ReviewChannel:
             }
             if chosen_scope == REVIEW_AND_AUTHORIZE:
                 chosen_auth_id = authorization_id
-                if (
-                    chosen_auth_id is None
-                    and existing is not None
-                    and existing["decision_ref"]
-                ):
-                    chosen_auth_id = existing["decision_ref"]
                 previous = (
                     _authorization_row(connection, chosen_auth_id)
                     if chosen_auth_id is not None
                     else None
                 )
+                if (
+                    previous is None
+                    and existing is not None
+                    and existing["decision_ref"]
+                ):
+                    # Reuse the stored authorization only for the exact same
+                    # (target, delivery_scope) pair. A second explicit human
+                    # authorization for another queue is a new record, not a
+                    # conflict with the previous one.
+                    candidate = _authorization_row(connection, existing["decision_ref"])
+                    if candidate is not None and (
+                        (target is None or target == candidate["target"])
+                        and (
+                            delivery_scope is None
+                            or delivery_scope == candidate["scope"]
+                        )
+                    ):
+                        chosen_auth_id = existing["decision_ref"]
+                        previous = candidate
+                # An explicitly blank target or queue is a refusal, never an
+                # invitation to substitute the previous authorization's pair.
+                if target is not None and not str(target).strip():
+                    raise ReviewRejected("authorization_target_missing")
+                if delivery_scope is not None and delivery_scope not in AUTHORIZATION_SCOPES:
+                    raise ReviewRejected("delivery_scope_invalid")
                 if previous is not None:
                     target = target or previous["target"]
                     delivery_scope = delivery_scope or previous["scope"]
-                if not target:
+                if target is None or not str(target).strip():
                     raise ReviewRejected("authorization_target_missing")
                 if delivery_scope is None:
                     raise ReviewRejected("delivery_scope_missing")
+                target = str(target).strip()
                 content = _content_row(connection, int(lead["content_id"]))
                 if content is None:
                     raise ReviewRejected("content_missing")
                 chosen_hash = payload_hash or (
                     previous["payload_hash"] if previous is not None else content["content_hash"]
                 )
+                if chosen_auth_id is None:
+                    # The same human authorization for the same queue is
+                    # idempotent even when an intervening authorization moved
+                    # `decisions.decision_ref` to another target.
+                    stored = connection.execute(
+                        "SELECT authorization_id FROM authorizations WHERE "
+                        "lead_id = ? AND content_id = ? AND client_id = ? "
+                        "AND workspace_id = ? AND scope = ? AND target = ? "
+                        "AND payload_hash = ? AND actor = ? AND revoked_at IS NULL "
+                        "ORDER BY created_at, authorization_id LIMIT 1",
+                        (
+                            chosen_lead_id,
+                            int(lead["content_id"]),
+                            lead["client"],
+                            lead["workspace_id"],
+                            delivery_scope,
+                            target,
+                            chosen_hash,
+                            HUMAN,
+                        ),
+                    ).fetchone()
+                    if stored is not None:
+                        chosen_auth_id = stored["authorization_id"]
                 authorization = _authorize_in_transaction(
                     connection,
                     self.store,
@@ -519,13 +573,14 @@ class ReviewChannel:
             return result
 
     def replay(self, record: dict) -> dict:
-        """Replay an offline review record without ever widening its scope."""
+        """Replay an offline review record without ever widening its scope.
+
+        The record must carry an explicit ``actor == "human"``. An offline file
+        that omits the actor is not a human action, and filling it in here would
+        turn a stored document into an execution card on its own.
+        """
         document = dict(record)
         document.setdefault("scope", REVIEW_ONLY)
-        if "actor" not in document:
-            if document.get("approved") is not None:
-                raise UnauthorizedActor("human_actor_required")
-            document["actor"] = HUMAN
         allowed = {
             "actor",
             "decision",

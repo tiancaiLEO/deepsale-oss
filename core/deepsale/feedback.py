@@ -10,6 +10,7 @@ authorization is a different action and never rewrites a feedback state.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 
 from .errors import FeedbackInvalid, WorkspaceMismatch
@@ -21,6 +22,15 @@ REPLY_STATES = {
     "D": "deal",
 }
 STATE_REPLIES = {state: reply for reply, state in REPLY_STATES.items()}
+
+# A negated deal is not a deal. The negation has to sit directly on the deal
+# word ("未成交") so an unrelated word such as "未来" never silently turns a
+# neutral reply into a rejection either.
+_NEGATED_DEAL_ZH = re.compile(
+    r"(?:尚未|还没有|还没|没有|未(?!来)|没|无|不)\s*(?:成单|成交|签单|签约)"
+)
+_NEGATED_WORDS = frozenset({"no", "not", "never", "nope", "without"})
+_DEAL_WORDS = frozenset({"deal", "deals"})
 
 _PHRASES = (
     ("还没联系", "B"),
@@ -56,6 +66,19 @@ def now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def _negated_deal(text: str) -> bool:
+    """True when the reply says a deal did *not* happen."""
+    if _NEGATED_DEAL_ZH.search(text):
+        return True
+    words = [word for word in re.split(r"[^a-z0-9]+", text) if word]
+    for index, word in enumerate(words):
+        if word in _DEAL_WORDS and _NEGATED_WORDS.intersection(
+            words[max(0, index - 2) : index]
+        ):
+            return True
+    return False
+
+
 def parse_feedback(reply) -> dict:
     """Map one human reply to the documented four states, or refuse it."""
     if not isinstance(reply, str) or not reply.strip():
@@ -65,6 +88,8 @@ def parse_feedback(reply) -> dict:
         return {"reply": text.upper(), "state": REPLY_STATES[text.upper()]}
     if text.upper() in REPLY_STATES:
         return {"reply": text.upper(), "state": REPLY_STATES[text.upper()]}
+    if _negated_deal(text):
+        raise FeedbackInvalid("negated_deal_reply")
     for phrase, letter in _PHRASES:
         if phrase in text:
             return {"reply": letter, "state": REPLY_STATES[letter]}

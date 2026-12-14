@@ -14,11 +14,13 @@ import threading
 from dataclasses import dataclass, field
 
 from ..delivery import (
+    HUMAN,
     WRITE_TABLE_ONLY,
     _authorization_row,
     _content_row,
     _decision_row,
     _lead_row,
+    material_hash,
     now,
 )
 from ..errors import AuthorizationInvalid, DeliveryRefused
@@ -120,6 +122,8 @@ class TableOutbox:
                 raise AuthorizationInvalid("not_a_table_authorization")
             if authorization["revoked_at"] is not None:
                 raise AuthorizationInvalid("authorization_revoked")
+            if authorization["actor"] != HUMAN:
+                raise AuthorizationInvalid("authorization_not_human")
             chosen_lead = int(lead_id if lead_id is not None else authorization["lead_id"])
             chosen_content = int(
                 content_id if content_id is not None else authorization["content_id"]
@@ -136,11 +140,21 @@ class TableOutbox:
                 raise AuthorizationInvalid("lead_missing")
             if lead["content_id"] != chosen_content:
                 raise AuthorizationInvalid("content_revision_stale")
+            if lead["client"] != self.store.context.client:
+                raise AuthorizationInvalid("client_mismatch")
+            if lead["workspace_id"] != authorization["workspace_id"]:
+                raise AuthorizationInvalid("workspace_mismatch")
             decision = _decision_row(connection, chosen_lead, chosen_content)
-            if decision is None or decision["decision"] != "pass":
+            if (
+                decision is None
+                or decision["decision"] != "pass"
+                or decision["actor"] != HUMAN
+            ):
                 raise AuthorizationInvalid("human_pass_required")
             content = _content_row(connection, chosen_content)
             if content is None or content["content_hash"] != authorization["payload_hash"]:
+                raise AuthorizationInvalid("payload_hash_mismatch")
+            if material_hash(content) != authorization["payload_hash"]:
                 raise AuthorizationInvalid("payload_hash_mismatch")
             existing = connection.execute(
                 "SELECT * FROM table_outbox WHERE lead_id = ? AND content_id = ? AND target = ?",
@@ -173,7 +187,13 @@ class TableOutbox:
             ).fetchone()
             return {**dict(row), "created": True}
 
-    def _claim(self, outbox_id: int) -> dict | None:
+    def _claim_and_validate(self, outbox_id: int) -> dict:
+        """Claim and re-validate one row inside the same ``BEGIN IMMEDIATE``.
+
+        A refusal is recorded as ``blocked`` in that one transaction; any other
+        exception rolls the claim back, so the row stays ``pending``/``failed``
+        and is retryable instead of being parked in ``sending`` forever.
+        """
         with self.store._transaction() as connection:
             cursor = connection.execute(
                 "UPDATE table_outbox SET status = 'sending', attempts = attempts + 1, "
@@ -181,62 +201,93 @@ class TableOutbox:
                 (now(), outbox_id),
             )
             if cursor.rowcount != 1:
-                return None
-            row = connection.execute(
-                "SELECT * FROM table_outbox WHERE outbox_id = ?", (outbox_id,)
-            ).fetchone()
-            return dict(row)
+                return {"claimed": False}
+            row = dict(
+                connection.execute(
+                    "SELECT * FROM table_outbox WHERE outbox_id = ?", (outbox_id,)
+                ).fetchone()
+            )
+            try:
+                _lead, payload, _authorization = self._validate(connection, row)
+            except DeliveryRefused as refusal:
+                connection.execute(
+                    "UPDATE table_outbox SET status = 'blocked', last_error = ?, "
+                    "updated_at = ? WHERE outbox_id = ?",
+                    (str(refusal), now(), outbox_id),
+                )
+                return {
+                    "claimed": True,
+                    "blocked": True,
+                    "reason": str(refusal),
+                    "row": row,
+                }
+            return {"claimed": True, "row": row, "payload": payload}
 
-    def _validate(self, row: dict) -> tuple[dict, dict, dict]:
-        with self.store._transaction() as connection:
-            authorization = _authorization_row(connection, row["authorization_id"])
-            if authorization is None:
-                raise DeliveryRefused("authorization_missing")
-            if authorization["revoked_at"] is not None:
-                raise DeliveryRefused("authorization_revoked")
-            if authorization["scope"] != WRITE_TABLE_ONLY:
-                raise DeliveryRefused("not_a_table_authorization")
-            for field in (
-                "workspace_id",
-                "client_id",
-                "lead_id",
-                "content_id",
-                "content_revision",
-                "payload_hash",
-                "scope",
-                "target",
-            ):
-                if authorization[field] != row[field]:
-                    raise DeliveryRefused("authorization_mismatch")
-            lead = _lead_row(connection, row["lead_id"])
-            if lead is None:
-                raise DeliveryRefused("lead_missing")
-            if lead["content_id"] != row["content_id"]:
-                raise DeliveryRefused("content_revision_changed")
-            decision = _decision_row(connection, row["lead_id"], row["content_id"])
-            if decision is None or decision["decision"] != "pass":
-                raise DeliveryRefused("human_pass_missing")
-            content = _content_row(connection, row["content_id"])
-            if content is None:
-                raise DeliveryRefused("content_missing")
-            if content["content_hash"] != row["payload_hash"]:
-                raise DeliveryRefused("payload_hash_mismatch")
-            lead_doc = self.store._lead_document(lead)
-            payload = {
-                "object_key": lead_doc["object_key"],
-                "lead_ref": lead_doc["code"],
-                "lead_code": lead_doc["code"],
-                "batch_id": lead_doc["first_batch_id"],
-                "object_type": lead_doc["object_type"],
-                "platform": lead_doc["platform"],
-                "quote": content["text"],
-                "source_url": lead_doc["canonical_url"],
-                "content_revision": row["content_revision"],
-                "payload_hash": row["payload_hash"],
-                "target": row["target"],
-                "authorization_id": row["authorization_id"],
-            }
-            return lead, payload, authorization
+    def _validate(self, connection, row: dict) -> tuple[dict, dict, dict]:
+        """Every binding plus an in-place recomputation of the real payload."""
+        authorization = _authorization_row(connection, row["authorization_id"])
+        if authorization is None:
+            raise DeliveryRefused("authorization_missing")
+        if authorization["revoked_at"] is not None:
+            raise DeliveryRefused("authorization_revoked")
+        if authorization["scope"] != WRITE_TABLE_ONLY:
+            raise DeliveryRefused("not_a_table_authorization")
+        if authorization["actor"] != HUMAN:
+            raise DeliveryRefused("authorization_not_human")
+        for field in (
+            "workspace_id",
+            "client_id",
+            "lead_id",
+            "content_id",
+            "content_revision",
+            "payload_hash",
+            "scope",
+            "target",
+        ):
+            if authorization[field] != row[field]:
+                raise DeliveryRefused("authorization_mismatch")
+        if row["client_id"] != self.store.context.client:
+            raise DeliveryRefused("client_mismatch")
+        lead = _lead_row(connection, row["lead_id"])
+        if lead is None:
+            raise DeliveryRefused("lead_missing")
+        if lead["content_id"] != row["content_id"]:
+            raise DeliveryRefused("content_revision_changed")
+        if lead["client"] != self.store.context.client:
+            raise DeliveryRefused("client_mismatch")
+        if lead["workspace_id"] != row["workspace_id"]:
+            raise DeliveryRefused("workspace_mismatch")
+        decision = _decision_row(connection, row["lead_id"], row["content_id"])
+        if (
+            decision is None
+            or decision["decision"] != "pass"
+            or decision["actor"] != HUMAN
+        ):
+            raise DeliveryRefused("human_pass_missing")
+        content = _content_row(connection, row["content_id"])
+        if content is None:
+            raise DeliveryRefused("content_missing")
+        if (
+            content["content_hash"] != row["payload_hash"]
+            or material_hash(content) != row["payload_hash"]
+        ):
+            raise DeliveryRefused("payload_hash_mismatch")
+        lead_doc = self.store._lead_document(lead)
+        payload = {
+            "object_key": lead_doc["object_key"],
+            "lead_ref": lead_doc["code"],
+            "lead_code": lead_doc["code"],
+            "batch_id": lead_doc["first_batch_id"],
+            "object_type": lead_doc["object_type"],
+            "platform": lead_doc["platform"],
+            "quote": content["text"],
+            "source_url": lead_doc["canonical_url"],
+            "content_revision": row["content_revision"],
+            "payload_hash": row["payload_hash"],
+            "target": row["target"],
+            "authorization_id": row["authorization_id"],
+        }
+        return lead, payload, authorization
 
     def flush(self, sink) -> dict:
         """Flush pending/failed table rows; no IM task is created anywhere."""
@@ -255,21 +306,15 @@ class TableOutbox:
         ]
         for row in pending:
             summary["attempted"] += 1
-            claimed = self._claim(int(row["outbox_id"]))
-            if claimed is None:
+            claim = self._claim_and_validate(int(row["outbox_id"]))
+            if not claim["claimed"]:
                 summary["skipped"] += 1
                 continue
-            try:
-                _lead, payload, _authorization = self._validate(claimed)
-            except DeliveryRefused as refusal:
-                with self.store._transaction() as connection:
-                    connection.execute(
-                        "UPDATE table_outbox SET status = 'blocked', last_error = ?, "
-                        "updated_at = ? WHERE outbox_id = ?",
-                        (str(refusal), now(), claimed["outbox_id"]),
-                    )
+            if claim.get("blocked"):
                 summary["refused"] += 1
                 continue
+            claimed = claim["row"]
+            payload = claim["payload"]
             try:
                 outcome = sink.deliver(payload, claimed["target"])
             except Exception as failure:
