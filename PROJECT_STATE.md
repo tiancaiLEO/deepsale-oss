@@ -1,6 +1,17 @@
 # Project State — DeepSale-OSS
 
 ## Current Phase
+
+### Phase 2 已批准，2A 开工（2026-12-15）
+
+产品负责人已明确回复 Approved。唯一集成分支为 `tiancaiLEO/deepsale-oss-phase-2`，代码基线 `7d3c114`。执行[二期审批单 v3](phase2_design.md)与[二期分包清单](PHASE2_TASKS.md)的 2A–2F 顺序，沿用 1.1.2 纯 JSON 包、判官和客户私有偏好层。历史 496 项守护测试与 45 项隐私及防硬编码检查为回归基线。各包待独立验收。
+
+- 2A 打通离线异步任务、五视图侧栏、人工审核、导出和模拟交付回执。按[客户偏好规范](docs/CLIENT_PREFERENCE_TASK.md)接入五项选填底线卡与至少两次有效重复后人工勾选确认的建议，保留显式命中限制。接入手动重判。
+- 2B 先实测独立 BSK 免费只读链路与真判官。TikHub 默认零请求，实测条数与预算上限须另报产品负责人确认后才能调用。2B 提供验活能力，2C 按工作区对超时队列有界退避补判，发卡前重验原帖与授权。仅人工确认具体内容与目标后可外发。
+- 2D 验收双入口与八工具。2E 在已有四包之外现场孵化带城市限制的第五个高客单行业，避开 dental。2F 验收设计、旅游、新行业三包真机闭环。
+- 本期由 Codex 总控，DSH 负责编码、测试与真机首测。每包新开隔离的 Codex Extra 6.3 只读审查会话，总控在干净副本独立复验五条不变量后才合并。子工作树按父子关系挂在本期工作树下，不含本地私有参考说明。仅在子工作树或干净克隆运行守护验证。禁用保留端口与原有宿主环境。同一阻塞连续两次失败按 Lock 4 记录并升级。
+
+### 历史阶段与交接记录
 - **Phase 0: Repository Foundation** — Completed (`main` initialized, public GitHub repo created, governance & plan committed).
 - **Phase 1 approved** — The owner approved [v7](phase1_design.md) on 2026-12-13. [Product decisions](EXECUTION_PLAN.md#decisions) and [packages 1A–1F](PHASE1_TASKS.md#packages) govern this phase.
 - **1A accepted** — [Verification receipt](docs/verification/1A.md) for `309a1cb` relative to V7 baseline `3f8c01c`. The DSH chat in `oss-p1a-build` handled only `tests/` and one ignore exception. Independent review used `oss-p1a-review`. No production modules or live integration in 1A.
