@@ -87,6 +87,7 @@ class EnvironmentGuard:
             "cooldown_until": raw.get("cooldown_until")
             if isinstance(raw.get("cooldown_until"), str)
             else None,
+            "human_required": raw.get("human_required") is True,
         }
 
     def cooldown_remaining(self) -> int:

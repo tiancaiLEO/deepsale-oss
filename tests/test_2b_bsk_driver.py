@@ -870,14 +870,11 @@ def test_bsk_unowned_session_refused_and_identity_changes_stop(tmp_path) -> None
     owner.search_notes("设计")
     owner.close_session()
     before = len(shared_fake.calls)
-    intruder = _driver(other, shared_fake)
-    with pytest.raises(bsk.BskHumanRequired) as caught:
-        intruder.search_notes("设计")
-    assert caught.value.reason == "unowned_session"
-    commands = [c["argv"][0] for c in shared_fake.calls[before:]]
-    assert commands == ["status", "sync"]
-    assert intruder.usage.loads() == 0
-    assert RiskGuard(other).walled() is True
+    with pytest.raises(bsk.BskConfigError) as caught:
+        _driver(other, shared_fake)
+    assert caught.value.reason == "bsk_home_owned_by_other"
+    assert shared_fake.calls[before:] == []
+    assert bsk.BskUsage(other).loads() == 0
 
 
 def test_bsk_browser_lease_blocks_concurrent_browser_and_releases(tmp_path) -> None:
@@ -888,15 +885,8 @@ def test_bsk_browser_lease_blocks_concurrent_browser_and_releases(tmp_path) -> N
     workspace_a = WorkspaceContext.open(
         root / "a", mode="self-hosted", client="default", create=True
     )
-    workspace_b = WorkspaceContext.open(
-        root / "b", mode="self-hosted", client="default", create=True
-    )
     workspace_a.secrets_path.write_text(
         "\n".join(bsk_secrets_lines(shared_home, scope="scope-a")) + "\n",
-        encoding="utf-8",
-    )
-    workspace_b.secrets_path.write_text(
-        "\n".join(bsk_secrets_lines(shared_home, scope="scope-b")) + "\n",
         encoding="utf-8",
     )
     started = threading.Event()
@@ -924,16 +914,17 @@ def test_bsk_browser_lease_blocks_concurrent_browser_and_releases(tmp_path) -> N
     ):
         time.sleep(0.01)
     assert any(call["argv"][0] == "open" for call in fake_a.calls)
-    blocked = _driver(workspace_b, fake_b)
+    blocked = _driver(workspace_a, fake_b)
     with pytest.raises(bsk.BskBlocked) as caught:
         blocked.search_notes("设计")
     assert caught.value.reason == "browser_busy"
     assert fake_b.calls == []
-    assert blocked.usage.loads() == 0
+    assert blocked.usage.loads() == 1
     finished.wait(5)
     worker.join(timeout=5)
     assert results["a"] and results["a"][0]["note_id"] == NOTE_A
-    retry = _driver(workspace_b, fake_b)
+    rewind_bsk_batch_clock(workspace_a)
+    retry = _driver(workspace_a, fake_b)
     notes = retry.search_notes("设计")
     assert [item["note_id"] for item in notes] == [NOTE_A]
     retry.close_session()

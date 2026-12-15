@@ -37,7 +37,13 @@ from ..adapters.xiaohongshu import (
     extract_notes_from_payload,
     validate_note_id,
 )
-from ..gates import BudgetExceeded, EgressBlocked, EgressGate, RiskGuard
+from ..gates import (
+    BudgetExceeded,
+    EgressBlocked,
+    EgressGate,
+    GateError,
+    RiskGuard,
+)
 
 DRIVER_ID = "tikhub-paid"
 SOURCE_ID = "tikhub"
@@ -159,13 +165,17 @@ def tikhub_status(context) -> dict:
     gate = EgressGate(context)
     enabled = gate.is_open()
     snapshot = gate.budget.snapshot()
+    budget_abnormal = bool(snapshot.get("abnormal"))
     budget = int(snapshot["budget"])
     reserved = int(snapshot["reserved"])
     spent = int(snapshot["spent"])
     available = int(snapshot["available"])
     reason = None
     status = "ready"
-    if not enabled:
+    if budget_abnormal:
+        status = "state_abnormal"
+        reason = "budget_state_abnormal"
+    elif not enabled:
         status = "disabled"
         reason = "egress_closed"
     elif not configured:
@@ -417,6 +427,14 @@ class TikHubDriver:
             raise TikHubBlocked("risk_wall")
         if self.max_requests is not None and self.requests_made >= int(self.max_requests):
             raise TikHubBlocked("request_limit_reached")
+    def _pre_send_check(self) -> None:
+        self._check_before_attempt()
+        try:
+            outbound = self.gate.outbound_count()
+        except GateError:
+            raise TikHubBlocked("egress_state_abnormal") from None
+        if outbound >= ABSOLUTE_MAX_REQUESTS:
+            raise TikHubBlocked("request_limit_reached")
 
     def _settle(self, reservation_id: str) -> int:
         amount = int(self.gate.budget.settle(reservation_id))
@@ -446,37 +464,58 @@ class TikHubDriver:
                 self._check_before_attempt()
                 if self.requests_made >= hard_limit:
                     raise TikHubBlocked("request_limit_reached")
+                holder: dict = {}
+                transport_error = False
+                result = None
                 try:
-                    reservation = self.gate.check(
-                        paid=True, amount=self.config.cost_cents
-                    )
+                    with self.gate.guard_send(
+                        paid=True,
+                        amount=self.config.cost_cents,
+                        pre_send=self._pre_send_check,
+                    ) as reservation:
+                        holder["reservation"] = reservation
+                        self.requests_made += 1
+                        try:
+                            result = self.transport.get(
+                                path, dict(params), headers, self.config.timeout_s
+                            )
+                        except Exception:
+                            transport_error = True
                 except EgressBlocked:
+                    if callable(self.should_stop) and self.should_stop():
+                        raise TikHubBlocked("stopped") from None
                     raise TikHubBlocked("egress_closed") from None
-                except BudgetExceeded:
+                except BudgetExceeded as error:
+                    if "abnormal" in str(error):
+                        raise TikHubBlocked("budget_state_abnormal") from None
                     raise TikHubBlocked("budget_exhausted") from None
-                self.requests_made += 1
-                try:
-                    result = self.transport.get(
-                        path, dict(params), headers, self.config.timeout_s
-                    )
-                except Exception:
+                except GateError:
+                    raise TikHubBlocked("egress_state_abnormal") from None
+                reservation = holder.get("reservation")
+                if transport_error:
                     # The request may have reached the provider: bill the attempt.
-                    self._settle(reservation)
+                    if reservation is not None:
+                        self._settle(reservation)
                     self.failed_requests += 1
                     last_reason = "transport_error"
                     if attempt + 1 < attempts:
                         if self.retry_backoff_s > 0:
                             self._sleep(self.retry_backoff_s)
+                            if callable(self.should_stop) and self.should_stop():
+                                raise TikHubBlocked("stopped")
                         continue
                     self.last_failure = last_reason
                     raise TikHubRequestError(last_reason, retryable=False) from None
                 if not isinstance(result, dict):
-                    self._settle(reservation)
+                    if reservation is not None:
+                        self._settle(reservation)
                     self.failed_requests += 1
                     last_reason = "transport_error"
                     if attempt + 1 < attempts:
                         if self.retry_backoff_s > 0:
                             self._sleep(self.retry_backoff_s)
+                            if callable(self.should_stop) and self.should_stop():
+                                raise TikHubBlocked("stopped")
                         continue
                     self.last_failure = last_reason
                     raise TikHubRequestError(last_reason, retryable=False)
@@ -488,13 +527,15 @@ class TikHubDriver:
                 payload = result.get("json")
                 error = result.get("error")
                 if 200 <= status < 300 and isinstance(payload, dict) and not error:
-                    self._settle(reservation)
+                    if reservation is not None:
+                        self._settle(reservation)
                     self.success_requests += 1
                     return payload
                 # Any attempt that reached the transport is conservatively billed;
                 # retries each reserve and settle separately, so budget cannot grow
                 # past its cap on failures, timeouts or ambiguous responses.
-                self._settle(reservation)
+                if reservation is not None:
+                    self._settle(reservation)
                 self.failed_requests += 1
                 if 400 <= status < 500 and not error:
                     if status in (401, 403):
@@ -507,6 +548,8 @@ class TikHubDriver:
                         if attempt + 1 < attempts:
                             if self.retry_backoff_s > 0:
                                 self._sleep(self.retry_backoff_s)
+                                if callable(self.should_stop) and self.should_stop():
+                                    raise TikHubBlocked("stopped")
                             continue
                         self.last_failure = last_reason
                         raise TikHubRequestError(
@@ -548,6 +591,8 @@ class TikHubDriver:
                 if attempt + 1 < attempts:
                     if self.retry_backoff_s > 0:
                         self._sleep(self.retry_backoff_s)
+                        if callable(self.should_stop) and self.should_stop():
+                            raise TikHubBlocked("stopped")
                     continue
                 self.last_failure = last_reason
                 raise TikHubRequestError(last_reason, retryable=False)

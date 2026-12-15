@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import math
 import os
 import re
 import shutil
@@ -115,6 +116,18 @@ _GENERIC_LINK_LABELS = frozenset(
         "反馈",
         "客服",
         "下载",
+    }
+)
+_SIGNED_OUT_TITLES = frozenset(
+    {
+        "未登录",
+        "登录",
+        "登录/注册",
+        "登录注册",
+        "sign in",
+        "log in",
+        "login",
+        "登录后查看",
     }
 )
 _SESSION_MISSING_MARKERS = (
@@ -266,6 +279,16 @@ _MAX_LINK_READS_BOUNDS = (1, 40)
 _MIN_BATCH_INTERVAL_S = 2400
 _MAX_TRACKED_READS = 500
 _USAGE_FILENAME = "bsk_usage.json"
+_OWNER_FILENAME = ".deepsale-owner.json"
+_LOGIN_STATUSES = frozenset(
+    {
+        "not_checked",
+        "connected",
+        "session_active",
+        "login_required",
+        "browser_unavailable",
+    }
+)
 _MAX_SETTLE_STEPS_DEFAULT = 2
 _MAX_SETTLE_STEPS_BOUNDS = (0, 4)
 _SETTLE_DELAY_DEFAULT_S = 0.2
@@ -502,6 +525,7 @@ class BskConfig:
         default_home = Path(os.path.realpath(Path.home() / ".bsk"))
         if os.path.normcase(str(resolved_home)) == os.path.normcase(str(default_home)):
             raise BskConfigError("default_bsk_home_forbidden")
+        _validate_home_path(context, resolved_home)
         bsk_bin = read("DEEPSALE_BSK_BIN") or "bsk"
         if os.path.sep in bsk_bin or (os.path.altsep and os.path.altsep in bsk_bin):
             if not Path(bsk_bin).is_absolute():
@@ -617,6 +641,104 @@ def _scope_fingerprint(config: BskConfig) -> str:
     return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
 
 
+def _owner_identity(context) -> str:
+    material = "%s\0%s" % (
+        os.path.normcase(os.path.realpath(context.root)),
+        context.workspace,
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+
+
+def _is_within(path: Path, parent: Path) -> bool:
+    try:
+        return os.path.commonpath(
+            [os.path.normcase(str(path)), os.path.normcase(str(parent))]
+        ) == os.path.normcase(str(parent))
+    except ValueError:
+        return False
+
+
+def _read_home_owner(marker: Path) -> str | None:
+    """Return the recorded owner identity, or None when the marker is invalid."""
+    if os.path.islink(marker):
+        return None
+    try:
+        info = os.lstat(marker)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+    if not os.path.isfile(marker) or getattr(info, "st_nlink", 1) != 1:
+        return None
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("version") != 1:
+        return None
+    owner = payload.get("owner")
+    if not isinstance(owner, str) or len(owner) != 32:
+        return None
+    return owner
+
+
+def _validate_home_owner(context, home: Path) -> None:
+    marker = Path(home) / _OWNER_FILENAME
+    if not os.path.lexists(marker):
+        return
+    owner = _read_home_owner(marker)
+    if owner is None:
+        raise BskConfigError("bsk_home_owner_abnormal")
+    if owner != _owner_identity(context):
+        raise BskConfigError("bsk_home_owned_by_other")
+
+
+def _claim_home_owner(context, home: Path) -> None:
+    marker = Path(home) / _OWNER_FILENAME
+    identity = _owner_identity(context)
+    payload = json.dumps(
+        {"version": 1, "owner": identity}, ensure_ascii=False, sort_keys=True
+    ).encode("utf-8")
+    try:
+        fd = os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        for _ in range(20):
+            owner = _read_home_owner(marker)
+            if owner is not None:
+                if owner != identity:
+                    raise BskConfigError("bsk_home_owned_by_other")
+                return
+            time.sleep(0.01)
+        raise BskConfigError("bsk_home_owner_abnormal") from None
+    except OSError:
+        raise BskBlocked("bsk_home_not_writable") from None
+    try:
+        os.write(fd, payload)
+    except OSError:
+        try:
+            os.close(fd)
+        finally:
+            try:
+                os.unlink(marker)
+            except OSError:
+                pass
+        raise BskBlocked("bsk_home_not_writable") from None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _validate_home_path(context, home: Path) -> None:
+    """Refuse another workspace's directory before any marker or lock write."""
+    workspaces_root = Path(os.path.realpath(Path(context.root) / "workspaces"))
+    own_base = Path(os.path.realpath(context.base_dir))
+    if _is_within(home, workspaces_root) and not _is_within(home, own_base):
+        raise BskConfigError("bsk_home_foreign_workspace")
+    _validate_home_owner(context, home)
+
+
 def _parse_time(value) -> datetime | None:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -635,45 +757,91 @@ class BskUsage:
     def __init__(self, context) -> None:
         self.state = StateStore(context.base_dir / "run" / _USAGE_FILENAME)
 
-    def _data(self) -> dict:
-        probe = self.state.inspect()
-        if not probe["valid"]:
-            raise BskBlocked("usage_state_abnormal")
-        raw = probe["data"]
-        try:
-            loads = max(0, int(raw.get("loads", 0)))
-        except (TypeError, ValueError):
-            loads = 0
+    @staticmethod
+    def _normalize(raw) -> dict:
+        if not isinstance(raw, dict):
+            raise ValueError("usage_not_object")
+        loads = raw.get("loads", 0)
+        if isinstance(loads, bool) or not isinstance(loads, int) or loads < 0:
+            raise ValueError("usage_loads_invalid")
         last_batch_at = raw.get("last_batch_at")
-        if not isinstance(last_batch_at, str):
-            last_batch_at = None
-        read_notes = raw.get("read_notes")
+        if last_batch_at is not None:
+            if not isinstance(last_batch_at, str) or not last_batch_at.strip():
+                raise ValueError("usage_last_batch_invalid")
+            if _parse_time(last_batch_at) is None:
+                raise ValueError("usage_last_batch_invalid")
+        raw_notes = raw.get("read_notes", {})
+        if not isinstance(raw_notes, dict):
+            raise ValueError("usage_read_notes_invalid")
         cleaned: dict[str, str] = {}
-        if isinstance(read_notes, dict):
-            items = list(read_notes.items())[-_MAX_TRACKED_READS:]
-            for key, value in items:
-                if isinstance(key, str) and key and isinstance(value, str):
-                    cleaned[key] = value
+        for key, value in raw_notes.items():
+            if not isinstance(key, str) or not key:
+                raise ValueError("usage_read_notes_invalid")
+            if not isinstance(value, str) or _parse_time(value) is None:
+                raise ValueError("usage_read_notes_invalid")
+            cleaned[key] = value
+        if len(cleaned) > _MAX_TRACKED_READS:
+            cleaned = dict(list(cleaned.items())[-_MAX_TRACKED_READS:])
         raw_session = raw.get("session")
         session = None
-        if isinstance(raw_session, dict):
+        if raw_session is not None:
+            if not isinstance(raw_session, dict):
+                raise ValueError("usage_session_invalid")
             fingerprint = raw_session.get("scope_fingerprint")
-            if isinstance(fingerprint, str) and fingerprint:
-                session = {
-                    "scope_fingerprint": fingerprint,
-                    "session_id": raw_session.get("session_id")
-                    if isinstance(raw_session.get("session_id"), str)
-                    else None,
-                    "tab_id": raw_session.get("tab_id")
-                    if isinstance(raw_session.get("tab_id"), str)
-                    else None,
-                }
+            if not isinstance(fingerprint, str) or not fingerprint:
+                raise ValueError("usage_session_invalid")
+            session_id = raw_session.get("session_id")
+            tab_id = raw_session.get("tab_id")
+            for value in (session_id, tab_id):
+                if value is not None and not isinstance(value, str):
+                    raise ValueError("usage_session_invalid")
+            owned_at = raw_session.get("owned_at")
+            if owned_at is not None and (
+                not isinstance(owned_at, str) or _parse_time(owned_at) is None
+            ):
+                raise ValueError("usage_session_invalid")
+            session = {
+                "scope_fingerprint": fingerprint,
+                "session_id": session_id,
+                "tab_id": tab_id,
+                "owned_at": owned_at,
+            }
+        login_status = raw.get("login_status")
+        if login_status is None:
+            login_status = "not_checked"
+        elif not isinstance(login_status, str) or login_status not in _LOGIN_STATUSES:
+            raise ValueError("usage_login_status_invalid")
         return {
             "loads": loads,
             "last_batch_at": last_batch_at,
             "read_notes": cleaned,
             "session": session,
+            "login_status": login_status,
         }
+
+    def _data(self) -> dict:
+        probe = self.state.inspect()
+        if not probe["valid"]:
+            raise BskBlocked("usage_state_abnormal")
+        try:
+            return self._normalize(probe["data"])
+        except ValueError:
+            raise BskBlocked("usage_state_abnormal") from None
+
+    def _update(self, mutate):
+        def apply(data: dict) -> dict:
+            try:
+                normalized = self._normalize(data)
+            except ValueError:
+                raise BskBlocked("usage_state_abnormal") from None
+            return mutate(normalized)
+
+        try:
+            self.state.update(apply, strict=True)
+        except BskBlocked:
+            raise
+        except StateError:
+            raise BskBlocked("usage_state_abnormal") from None
 
     def snapshot(self) -> dict:
         data = self._data()
@@ -681,6 +849,7 @@ class BskUsage:
             "loads": data["loads"],
             "last_batch_at": data["last_batch_at"],
             "read_count": len(data["read_notes"]),
+            "login_status": data["login_status"],
         }
 
     def loads(self) -> int:
@@ -708,10 +877,17 @@ class BskUsage:
             }
             return data
 
-        try:
-            self.state.update(mutate, strict=True)
-        except StateError:
-            raise BskBlocked("usage_state_abnormal") from None
+        self._update(mutate)
+
+    def record_login_status(self, status: str) -> None:
+        if not isinstance(status, str) or status not in _LOGIN_STATUSES:
+            raise ValueError("login_status_invalid")
+
+        def mutate(data: dict) -> dict:
+            data["login_status"] = status
+            return data
+
+        self._update(mutate)
 
     def mark_read(self, note_id: str, now=None) -> None:
         if not isinstance(note_id, str) or not note_id:
@@ -719,29 +895,21 @@ class BskUsage:
         stamp = _now_local(now).isoformat(timespec="seconds")
 
         def mutate(data: dict) -> dict:
-            notes = data.get("read_notes")
-            if not isinstance(notes, dict):
-                notes = {}
+            notes = dict(data["read_notes"])
             notes[note_id] = stamp
             if len(notes) > _MAX_TRACKED_READS:
                 notes = dict(list(notes.items())[-_MAX_TRACKED_READS:])
             data["read_notes"] = notes
             return data
 
-        try:
-            self.state.update(mutate, strict=True)
-        except StateError:
-            raise BskBlocked("usage_state_abnormal") from None
+        self._update(mutate)
 
     def consume_load(self, max_total_loads: int, kind: str = "search") -> int:
         del kind
         consumed = {"loads": 0}
 
         def mutate(data: dict) -> dict:
-            try:
-                loads = max(0, int(data.get("loads", 0)))
-            except (TypeError, ValueError):
-                loads = 0
+            loads = data["loads"]
             if loads >= int(max_total_loads):
                 raise BskBlocked("load_limit_reached")
             loads += 1
@@ -749,10 +917,7 @@ class BskUsage:
             consumed["loads"] = loads
             return data
 
-        try:
-            self.state.update(mutate, strict=True)
-        except StateError:
-            raise BskBlocked("usage_state_abnormal") from None
+        self._update(mutate)
         return int(consumed["loads"])
 
     def batch_cooldown_remaining(self, min_batch_interval_s: int, now=None) -> int:
@@ -761,34 +926,27 @@ class BskUsage:
         if last is None:
             return 0
         elapsed = (_now_local(now) - last).total_seconds()
-        remaining = int(min_batch_interval_s) - int(elapsed)
-        return max(0, remaining)
+        remaining = float(min_batch_interval_s) - elapsed
+        return max(0, int(math.ceil(remaining))) if remaining > 0 else 0
 
     def begin_batch(self, config: BskConfig, now=None) -> dict:
         stamp = _now_local(now)
         outcome = {"started": False}
 
         def mutate(data: dict) -> dict:
-            try:
-                loads = max(0, int(data.get("loads", 0)))
-            except (TypeError, ValueError):
-                loads = 0
+            loads = data["loads"]
             if loads >= int(config.max_total_loads):
                 raise BskBlocked("load_limit_reached")
             last = _parse_time(data.get("last_batch_at"))
             if last is not None:
                 elapsed = (stamp - last).total_seconds()
-                remaining = int(config.min_batch_interval_s) - int(elapsed)
-                if remaining > 0:
+                if elapsed < float(config.min_batch_interval_s):
                     raise BskBlocked("batch_cooldown")
-            data["last_batch_at"] = stamp.isoformat(timespec="seconds")
+            data["last_batch_at"] = stamp.isoformat()
             outcome["started"] = True
             return data
 
-        try:
-            self.state.update(mutate, strict=True)
-        except StateError:
-            raise BskBlocked("usage_state_abnormal") from None
+        self._update(mutate)
         return outcome
 
 
@@ -822,9 +980,11 @@ def bsk_status(context) -> dict:
     risk = guard.status()
     usage = BskUsage(context)
     usage_abnormal = False
+    login_status = "not_checked"
     try:
         used = usage.loads()
         batch_remaining = usage.batch_cooldown_remaining(config.min_batch_interval_s, now)
+        login_status = usage.snapshot().get("login_status") or "not_checked"
     except BskBlocked:
         used = 0
         batch_remaining = 0
@@ -866,7 +1026,7 @@ def bsk_status(context) -> dict:
         "reason": reason,
         "missing_keys": [],
         "synthetic": False,
-        "login_status": "not_checked",
+        "login_status": login_status,
         "login_guide": (
             "使用隔离 BSK_HOME 与专属浏览器/作用域；如遇未登录、验证码、限流或受限页面，"
             "运行立即停止并触发人工处置，不绕过、不改用其他浏览器。"
@@ -1129,6 +1289,7 @@ class BskCliRunner:
         self._clock = clock or time.monotonic
         self._sleep = sleep_fn or time.sleep
         self._last_call: float | None = None
+        self.before_exec = None
         bsk_bin = config.bsk_bin
         if os.path.sep not in bsk_bin and not (
             os.path.altsep and os.path.altsep in bsk_bin
@@ -1261,6 +1422,8 @@ class BskCliRunner:
     def invoke(self, argv: list[str]) -> dict:
         self._validate(argv)
         self._throttle()
+        if callable(self.before_exec):
+            self.before_exec()
         env = build_child_env(self.context, self.config)
         try:
             completed = self._exec(
@@ -1543,6 +1706,22 @@ def _url_human_signal(value) -> str | None:
     return None
 
 
+def _signed_out_signal(payload) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("logged_in") is False:
+        return "login_required"
+    title = payload.get("title")
+    if isinstance(title, str):
+        compact = " ".join(title.split())
+        folded = compact.casefold()
+        if folded in _SIGNED_OUT_TITLES:
+            return "login_required"
+        if "未登录" in compact and len(compact) <= 16:
+            return "login_required"
+    return None
+
+
 def _note_id_from_path(value, *, allow_relative: bool = True) -> str | None:
     path = _safe_official_path(value, allow_relative=allow_relative)
     if path is None:
@@ -1661,6 +1840,7 @@ class BskDriver:
         self._scope_fingerprint = _scope_fingerprint(self.config)
         self._lease = _BrowserLease(self.config.home, self.config.browser)
         self._lease_acquired = False
+        self.runner.before_exec = self._pre_exec_check
 
     def __repr__(self) -> str:
         return "BskDriver(configured=True, loads_used=%d)" % self.loads_used
@@ -1723,6 +1903,7 @@ class BskDriver:
 
     def _ensure_browser_lease(self) -> None:
         if not self._lease_acquired:
+            _claim_home_owner(self.context, self.config.home)
             self._lease.acquire()
             self._lease_acquired = True
 
@@ -1736,10 +1917,13 @@ class BskDriver:
                 pass
             self._check_before_call()
 
+    def _pre_exec_check(self) -> None:
+        self._check_before_call()
+        self.requests_made += 1
+
     def _invoke(self, fn):
         self._ensure_browser_lease()
         self._check_before_call()
-        self.requests_made += 1
         return fn()
 
     def _with_human_wall(self, fn):
@@ -1750,12 +1934,27 @@ class BskDriver:
                 self.env_guard.record_human_required(error.reason)
             except Exception:
                 pass
+            if error.reason == "login_required":
+                try:
+                    self.usage.record_login_status("login_required")
+                except Exception:
+                    pass
             raise
 
-    def _parse_session(self, payload: dict) -> tuple[str, str, str | None, str | None]:
+    def _record_success(self) -> None:
+        try:
+            self.env_guard.record_success()
+        except Exception:
+            pass
+
+    def _parse_session(
+        self, payload: dict, *, require_identity: bool = False
+    ) -> tuple[str, str, str | None, str | None]:
         if not isinstance(payload, dict):
             raise BskCliError("bsk_output_invalid")
         signal = _payload_human_signal(payload)
+        if not signal:
+            signal = _signed_out_signal(payload)
         if signal:
             raise BskHumanRequired(signal)
         error_text = _payload_error_text(payload)
@@ -1780,12 +1979,78 @@ class BskDriver:
             raise BskCliError("bsk_output_invalid")
         if not isinstance(observation_id, str) or not _SAFE_ID.match(observation_id):
             raise BskCliError("bsk_output_invalid")
-        session_id = payload.get("session_id") if isinstance(payload.get("session_id"), str) else None
-        tab_id = payload.get("tab_id") if isinstance(payload.get("tab_id"), str) else None
+        session_id = (
+            payload.get("session_id")
+            if isinstance(payload.get("session_id"), str) and payload.get("session_id")
+            else None
+        )
+        tab_id = (
+            payload.get("tab_id")
+            if isinstance(payload.get("tab_id"), str) and payload.get("tab_id")
+            else None
+        )
+        if session_id is not None and not _SAFE_ID.match(session_id):
+            raise BskCliError("bsk_session_invalid")
+        if tab_id is not None and not _SAFE_ID.match(tab_id):
+            raise BskCliError("bsk_session_invalid")
+        if require_identity and (not session_id or not tab_id):
+            raise BskHumanRequired("session_identity_missing")
         return context_id, observation_id, session_id, tab_id
 
-    def _refresh_session(self, payload: dict) -> None:
-        context_id, observation_id, session_id, tab_id = self._parse_session(payload)
+    def _checked_identity(
+        self, payload: dict, *, require: bool = False, check_stored: bool = True
+    ) -> tuple[str | None, str | None]:
+        if not isinstance(payload, dict):
+            raise BskCliError("bsk_output_invalid")
+        has_any = "session_id" in payload or "tab_id" in payload
+        session_id = (
+            payload.get("session_id")
+            if isinstance(payload.get("session_id"), str) and payload.get("session_id")
+            else None
+        )
+        tab_id = (
+            payload.get("tab_id")
+            if isinstance(payload.get("tab_id"), str) and payload.get("tab_id")
+            else None
+        )
+        if require:
+            if session_id is None or tab_id is None:
+                raise BskHumanRequired("session_identity_missing")
+        elif has_any and (session_id is None or tab_id is None):
+            raise BskHumanRequired("session_identity_missing")
+        if session_id is None and tab_id is None:
+            return None, None
+        if self._session_id and session_id != self._session_id:
+            raise BskHumanRequired("session_identity_changed")
+        if self._tab_id and tab_id != self._tab_id:
+            raise BskHumanRequired("session_identity_changed")
+        if check_stored:
+            try:
+                record = self.usage.session_record()
+            except BskBlocked:
+                raise
+            if record and record.get("scope_fingerprint") == self._scope_fingerprint:
+                stored_session = record.get("session_id")
+                stored_tab = record.get("tab_id")
+                if stored_session and session_id != stored_session:
+                    raise BskHumanRequired("session_identity_changed")
+                if stored_tab and tab_id != stored_tab:
+                    raise BskHumanRequired("session_identity_changed")
+        return session_id, tab_id
+
+    def _refresh_session(
+        self,
+        payload: dict,
+        *,
+        require_identity: bool = False,
+        check_stored: bool = True,
+    ) -> None:
+        context_id, observation_id, session_id, tab_id = self._parse_session(
+            payload, require_identity=require_identity
+        )
+        self._checked_identity(
+            payload, require=require_identity, check_stored=check_stored
+        )
         self._context_id = context_id
         self._observation_id = observation_id
         if session_id is not None:
@@ -1799,11 +2064,19 @@ class BskDriver:
             raise BskHumanRequired("unowned_session")
         stored_session = record.get("session_id")
         stored_tab = record.get("tab_id")
+        if not isinstance(stored_session, str) or not stored_session:
+            raise BskHumanRequired("session_identity_missing")
+        if not isinstance(stored_tab, str) or not stored_tab:
+            raise BskHumanRequired("session_identity_missing")
         session_id = payload.get("session_id") if isinstance(payload, dict) else None
         tab_id = payload.get("tab_id") if isinstance(payload, dict) else None
-        if isinstance(session_id, str) and stored_session and session_id != stored_session:
+        if not isinstance(session_id, str) or not session_id:
+            raise BskHumanRequired("session_identity_missing")
+        if not isinstance(tab_id, str) or not tab_id:
+            raise BskHumanRequired("session_identity_missing")
+        if session_id != stored_session:
             raise BskHumanRequired("session_identity_changed")
-        if isinstance(tab_id, str) and stored_tab and tab_id != stored_tab:
+        if tab_id != stored_tab:
             raise BskHumanRequired("session_identity_changed")
 
     def _record_open_session(self) -> None:
@@ -1822,6 +2095,9 @@ class BskDriver:
         signal = _payload_human_signal(payload)
         if signal:
             raise BskHumanRequired(signal)
+        signed_out = _signed_out_signal(payload)
+        if signed_out:
+            raise BskHumanRequired(signed_out)
         marker_text = _collect_marker_text(payload)
         marker = _detect_human_required(marker_text)
         if marker:
@@ -1895,6 +2171,8 @@ class BskDriver:
         if not isinstance(payload, dict):
             raise BskCliError("bsk_output_invalid")
         signal = _payload_human_signal(payload)
+        if not signal:
+            signal = _signed_out_signal(payload)
         if signal:
             raise BskHumanRequired(signal)
         if _payload_missing_session(payload):
@@ -1915,8 +2193,17 @@ class BskDriver:
             if _looks_like_missing_session(error_text):
                 return None
             raise BskEnvironmentError("bsk_page_error")
+        url = payload.get("url")
+        if isinstance(url, str) and url.strip():
+            path = _safe_official_path(url, allow_relative=False)
+            if path is None:
+                raise BskEnvironmentError("unexpected_host")
+            marker = _url_human_signal(url)
+            if marker:
+                raise BskHumanRequired(marker)
         if not payload.get("context_id") or not payload.get("observation_id"):
-            return None
+            raise BskHumanRequired("session_unverified")
+        self._checked_identity(payload, require=True, check_stored=True)
         return payload
 
     def _sync_existing(self, *, allow_pending_detail: bool = False) -> dict:
@@ -1927,7 +2214,11 @@ class BskDriver:
             self._page_note_id,
             allow_pending_detail=allow_pending_detail,
         )
-        self._refresh_session(payload)
+        self._refresh_session(payload, require_identity=True, check_stored=True)
+        try:
+            self.usage.record_login_status("session_active")
+        except Exception:
+            pass
         return payload
 
     def preflight(self) -> dict:
@@ -1960,7 +2251,35 @@ class BskDriver:
                 match = entry
                 break
         if match is None:
+            try:
+                self.usage.record_login_status("browser_unavailable")
+            except Exception:
+                pass
             raise BskEnvironmentError("configured_browser_not_connected")
+        ws_port = match.get("ws_port")
+        if isinstance(ws_port, str) and ws_port.strip().isdigit():
+            ws_port = int(ws_port.strip())
+        if (
+            isinstance(ws_port, bool)
+            or not isinstance(ws_port, int)
+            or not (1 <= ws_port <= 65535)
+        ):
+            try:
+                self.usage.record_login_status("browser_unavailable")
+            except Exception:
+                pass
+            raise BskEnvironmentError("browser_endpoint_unavailable")
+        try:
+            if isinstance(match.get("logged_in"), bool):
+                self.usage.record_login_status(
+                    "session_active" if match.get("logged_in") else "login_required"
+                )
+            elif match.get("logged_in") is False:
+                self.usage.record_login_status("login_required")
+            else:
+                self.usage.record_login_status("connected")
+        except Exception:
+            pass
         self._preflight_ok = True
         return {
             "ok": True,
@@ -1996,18 +2315,24 @@ class BskDriver:
         self.preflight()
         existing = self._probe_sync()
         if existing is not None:
-            self._refresh_session(existing)
             self._validate_owned_session(existing)
+            self._refresh_session(existing, require_identity=True, check_stored=True)
             self._check_before_call()
             self._consume_load(kind)
             payload = self._invoke(
                 lambda: self.runner.navigate(url, self._context_id, self._observation_id)
             )
             signal = _payload_human_signal(payload)
+            if not signal:
+                signal = _signed_out_signal(payload)
             if signal:
                 raise BskHumanRequired(signal)
             self._validate_final_url(payload, kind, expected_note_id)
             self._validate_page(payload, kind, expected_note_id)
+            if payload.get("context_id") and payload.get("observation_id"):
+                self._refresh_session(
+                    payload, require_identity=False, check_stored=True
+                )
             self._page_kind = kind
             self._page_note_id = expected_note_id
             fresh = self._sync_existing(allow_pending_detail=(kind == "detail"))
@@ -2022,11 +2347,17 @@ class BskDriver:
         self._consume_load(kind)
         payload = self._invoke(lambda: self.runner.open(url))
         signal = _payload_human_signal(payload)
+        if not signal:
+            signal = _signed_out_signal(payload)
         if signal:
             raise BskHumanRequired(signal)
         self._validate_page(payload, kind, expected_note_id)
-        self._refresh_session(payload)
+        self._refresh_session(payload, require_identity=True, check_stored=False)
         self._record_open_session()
+        try:
+            self.usage.record_login_status("session_active")
+        except Exception:
+            pass
         self._page_kind = kind
         self._page_note_id = expected_note_id
         return payload
@@ -2059,6 +2390,8 @@ class BskDriver:
             marker = _url_human_signal(page_url)
             if marker:
                 raise BskHumanRequired(marker)
+            if path != "/search_result":
+                raise BskHumanRequired("page_identity_changed")
         items = payload.get("items")
         if not isinstance(items, list) or not items:
             return None
@@ -2129,9 +2462,11 @@ class BskDriver:
         return notes
 
     def search_notes(self, keyword: str, *, page: int = 1) -> list[dict]:
-        return self._with_human_wall(
+        result = self._with_human_wall(
             lambda: self._search_notes_unwrapped(keyword, page=page)
         )
+        self._record_success()
+        return result
 
     def _search_notes_unwrapped(self, keyword: str, *, page: int = 1) -> list[dict]:
         if isinstance(page, bool) or not isinstance(page, int) or page != 1:
@@ -2280,6 +2615,7 @@ class BskDriver:
             if marker:
                 raise BskHumanRequired(marker)
             return "", ""
+        self._validate_read_page(payload)
         items = payload.get("items")
         ids: set[str] = set()
         if isinstance(items, list):
@@ -2326,6 +2662,7 @@ class BskDriver:
             if marker:
                 raise BskHumanRequired(marker)
             raise BskEnvironmentError("comments_unparseable")
+        self._validate_read_page(payload, expected_note_id=note_id)
         items = payload.get("items")
         if not isinstance(items, list):
             return []
@@ -2357,6 +2694,28 @@ class BskDriver:
                 }
             )
         return comments
+
+    def _validate_read_page(
+        self, payload: dict, *, expected_note_id: str | None = None
+    ) -> None:
+        if not isinstance(payload, dict):
+            return
+        if payload.get("logged_in") is False:
+            raise BskHumanRequired("login_required")
+        page_url = payload.get("page_url")
+        if not isinstance(page_url, str) or not page_url.strip():
+            return
+        path = _safe_official_path(page_url, allow_relative=True)
+        if path is None:
+            raise BskEnvironmentError("unexpected_host")
+        marker = _url_human_signal(page_url)
+        if marker:
+            raise BskHumanRequired(marker)
+        note_id = expected_note_id or self._page_note_id
+        if note_id is not None:
+            found = _note_id_from_path(page_url, allow_relative=True)
+            if not found or found != note_id:
+                raise BskHumanRequired("page_identity_changed")
 
     def _resolve_cover_text(self, note: dict) -> str:
         cover = note.get("cover_text") or ""
@@ -2444,11 +2803,13 @@ class BskDriver:
     def fetch_note(
         self, note_id: str, *, include_comments: bool = True, comment_limit: int = 20
     ) -> dict:
-        return self._with_human_wall(
+        result = self._with_human_wall(
             lambda: self._fetch_note_unwrapped(
                 note_id, include_comments=include_comments, comment_limit=comment_limit
             )
         )
+        self._record_success()
+        return result
 
     def _fetch_note_unwrapped(
         self, note_id: str, *, include_comments: bool = True, comment_limit: int = 20

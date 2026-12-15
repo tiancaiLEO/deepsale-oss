@@ -1825,11 +1825,18 @@ def configure_source_payload(state: _State, payload: dict) -> dict:
     provided_budget, cents = _parse_budget_payload(payload)
     gate = EgressGate(state.context)
     before = gate.budget.snapshot()
+    if before.get("abnormal"):
+        raise ApiError(409, "budget_state_abnormal", "budget_state_abnormal")
     resulting_budget = cents if provided_budget else int(before["budget"])
     if enabled and resulting_budget <= 0:
         raise ApiError(400, "budget_required")
     if provided_budget:
-        gate.budget.set_budget(int(cents))
+        try:
+            gate.budget.set_budget(int(cents))
+        except GateError as error:
+            code = getattr(error, "code", None) or "budget_state_abnormal"
+            detail = str(error) if "abnormal" in str(error) else "budget_state_abnormal"
+            raise ApiError(409, "budget_state_abnormal", detail) from None
     if enabled:
         gate.open()
     else:

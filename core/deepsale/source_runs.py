@@ -297,6 +297,7 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
             judge_client = llm_judge.build_judge_client_from_workspace(
                 context,
                 opener=getattr(state.settings, "llm_opener", None),
+                should_stop=should_stop,
             )
         except llm_judge.LLMConfigError as error:
             _finish(
@@ -692,6 +693,9 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                         runs_module.update_run(store, run_id, workspace, counts=counts)
                     finally:
                         store.close()
+                if should_stop():
+                    stopped_reason = "stopped"
+                    break
 
         refresh_driver_stats()
         try:

@@ -20,6 +20,9 @@ from __future__ import annotations
 
 import secrets
 import re
+import os
+import threading
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 
 from .state import StateError, StateStore
@@ -59,6 +62,83 @@ def _seed_missing(**defaults):
     return mutate
 
 
+# One process-wide lock per persisted egress ledger. ``open``/``close`` and the
+# final commit of one outbound call take it, so closing the gate cannot complete
+# while a call is being admitted, and no call can be admitted after it closes.
+_EGRESS_LOCKS_GUARD = threading.Lock()
+_EGRESS_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _egress_lock(path) -> threading.RLock:
+    key = os.path.normcase(os.path.abspath(os.fspath(path)))
+    with _EGRESS_LOCKS_GUARD:
+        lock = _EGRESS_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _EGRESS_LOCKS[key] = lock
+        return lock
+
+
+def _int_field(data: dict, key: str, *, default: int = 0, minimum: int = 0) -> int:
+    if key not in data:
+        return default
+    value = data.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(key)
+    return value
+
+
+def _validate_budget_state(data) -> tuple[bool, dict]:
+    """Strict shape and book-consistency check for the paid budget ledger."""
+    if not isinstance(data, dict):
+        return False, {}
+    try:
+        budget = _int_field(data, "budget")
+        reserved = _int_field(data, "reserved")
+        spent = _int_field(data, "spent")
+        raw_reservations = data.get("reservations", {})
+        if "reservations" in data and not isinstance(raw_reservations, dict):
+            return False, {}
+        reservations: dict[str, int] = {}
+        for key, value in (raw_reservations or {}).items():
+            if not isinstance(key, str) or not key:
+                return False, {}
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                return False, {}
+            reservations[key] = value
+        if sum(reservations.values()) != reserved:
+            return False, {}
+    except (TypeError, ValueError):
+        return False, {}
+    return True, {
+        "budget": budget,
+        "reserved": reserved,
+        "spent": spent,
+        "reservations": reservations,
+    }
+
+
+def _abnormal_budget_snapshot(data) -> dict:
+    budget = reserved = spent = 0
+    if isinstance(data, dict):
+        for key in ("budget", "reserved", "spent"):
+            value = data.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                if key == "budget":
+                    budget = value
+                elif key == "reserved":
+                    reserved = value
+                else:
+                    spent = value
+    return {
+        "budget": budget,
+        "reserved": reserved,
+        "spent": spent,
+        "available": 0,
+        "abnormal": True,
+    }
+
+
 class BudgetLedger:
     """Atomic per-workspace budget: reserve before spend, reconcile after restart.
 
@@ -70,22 +150,53 @@ class BudgetLedger:
     def __init__(self, context: WorkspaceContext) -> None:
         self.state = StateStore(context.base_dir / "run" / "budget.json")
 
+    def _validated(self, data) -> dict:
+        ok, normalized = _validate_budget_state(data)
+        if not ok:
+            raise BudgetExceeded("budget_state_abnormal")
+        return normalized
+
+    def _update(self, mutate):
+        try:
+            return self.state.update(mutate, strict=True)
+        except BudgetExceeded:
+            raise
+        except StateError:
+            raise BudgetExceeded("budget_state_abnormal") from None
+
     def set_budget(self, amount: int) -> None:
         if isinstance(amount, bool) or not isinstance(amount, int) or amount < 0:
             raise BudgetExceeded("budget_must_be_non_negative")
-        self.state.update(lambda d: {**d, "budget": amount, "reserved": int(d.get("reserved", 0)), "spent": int(d.get("spent", 0))})
+
+        def mutate(d: dict) -> dict:
+            normalized = self._validated(d)
+            d["budget"] = amount
+            d["reserved"] = normalized["reserved"]
+            d["spent"] = normalized["spent"]
+            d["reservations"] = dict(normalized["reservations"])
+            return d
+
+        self._update(mutate)
 
     def snapshot(self) -> dict:
-        data = self.state.read()
-        budget = int(data.get("budget", 0))
-        reserved = int(data.get("reserved", 0))
-        spent = int(data.get("spent", 0))
+        probe = self.state.inspect()
+        if not probe["valid"]:
+            return _abnormal_budget_snapshot(probe["data"])
+        ok, data = _validate_budget_state(probe["data"])
+        if not ok:
+            return _abnormal_budget_snapshot(probe["data"])
+        budget = data["budget"]
+        reserved = data["reserved"]
+        spent = data["spent"]
         return {
             "budget": budget,
             "reserved": reserved,
             "spent": spent,
             "available": budget - spent - reserved,
         }
+
+    def is_abnormal(self) -> bool:
+        return bool(self.snapshot().get("abnormal"))
 
     def reserve(self, amount: int) -> str:
         """Atomically reserve ``amount``; raises before any spend on shortfall."""
@@ -94,32 +205,48 @@ class BudgetLedger:
         reservation_id = secrets.token_hex(8)
 
         def mutate(data: dict) -> dict:
-            budget = int(data.get("budget", 0))
-            reserved = int(data.get("reserved", 0))
-            spent = int(data.get("spent", 0))
+            normalized = self._validated(data)
+            budget = normalized["budget"]
+            reserved = normalized["reserved"]
+            spent = normalized["spent"]
             available = budget - spent - reserved
             if amount > available:
                 raise BudgetExceeded("budget_insufficient")
             data["reserved"] = reserved + amount
-            data.setdefault("reservations", {})[reservation_id] = amount
+            data["reservations"] = {
+                **normalized["reservations"],
+                reservation_id: amount,
+            }
+            data["budget"] = budget
+            data["spent"] = spent
             return data
 
-        self.state.update(mutate)
+        self._update(mutate)
         return reservation_id
 
     def settle(self, reservation_id: str) -> int:
         """Move a reservation to spent; returns the settled amount."""
+        if not isinstance(reservation_id, str) or not reservation_id:
+            raise BudgetExceeded("reservation_invalid")
         settled = {"amount": 0}
 
         def mutate(data: dict) -> dict:
-            reservations = data.get("reservations", {})
+            normalized = self._validated(data)
+            reservations = dict(normalized["reservations"])
             amount = int(reservations.pop(reservation_id, 0))
+            if amount <= 0:
+                # Unknown/already closed reservation: never mutate the ledger
+                # into an inconsistent negative balance.
+                settled["amount"] = 0
+                return data
             settled["amount"] = amount
-            data["reserved"] = max(0, int(data.get("reserved", 0)) - amount)
-            data["spent"] = int(data.get("spent", 0)) + amount
+            data["budget"] = normalized["budget"]
+            data["reserved"] = normalized["reserved"] - amount
+            data["spent"] = normalized["spent"] + amount
+            data["reservations"] = reservations
             return data
 
-        self.state.update(mutate)
+        self._update(mutate)
         return settled["amount"]
 
     def release(self, reservation_id: str) -> int:
@@ -128,16 +255,25 @@ class BudgetLedger:
         This is the rollback path: a reservation that never became an outbound
         call must go back to ``available`` and must not appear in ``spent``.
         """
+        if not isinstance(reservation_id, str) or not reservation_id:
+            raise BudgetExceeded("reservation_invalid")
         released = {"amount": 0}
 
         def mutate(data: dict) -> dict:
-            reservations = data.get("reservations", {})
+            normalized = self._validated(data)
+            reservations = dict(normalized["reservations"])
             amount = int(reservations.pop(reservation_id, 0))
+            if amount <= 0:
+                released["amount"] = 0
+                return data
             released["amount"] = amount
-            data["reserved"] = max(0, int(data.get("reserved", 0)) - amount)
+            data["budget"] = normalized["budget"]
+            data["reserved"] = normalized["reserved"] - amount
+            data["spent"] = normalized["spent"]
+            data["reservations"] = reservations
             return data
 
-        self.state.update(mutate)
+        self._update(mutate)
         return released["amount"]
 
     def reconcile_outstanding(self) -> int:
@@ -151,24 +287,24 @@ class BudgetLedger:
         settled = {"total": 0}
 
         def mutate(data: dict) -> dict:
-            reservations = data.get("reservations", {}) or {}
-            total = 0
-            if isinstance(reservations, dict):
-                for value in reservations.values():
-                    if isinstance(value, bool):
-                        continue
-                    try:
-                        total += max(0, int(value))
-                    except (TypeError, ValueError):
-                        continue
+            normalized = self._validated(data)
+            total = sum(normalized["reservations"].values())
+            data["budget"] = normalized["budget"]
             data["reserved"] = 0
             data["reservations"] = {}
             if total:
-                data["spent"] = int(data.get("spent", 0)) + total
+                data["spent"] = normalized["spent"] + total
+            else:
+                data["spent"] = normalized["spent"]
             settled["total"] = total
             return data
 
-        self.state.update(mutate)
+        try:
+            self._update(mutate)
+        except BudgetExceeded:
+            # Preserve an abnormal ledger exactly as found; callers see it as
+            # locked/abnormal rather than silently resetting it.
+            return 0
         return settled["total"]
 
 
@@ -179,20 +315,26 @@ class EgressGate:
         self.context = context
         self.ledger = StateStore(context.base_dir / "run" / "egress.json")
         self.budget = BudgetLedger(context)
+        self._lock = _egress_lock(self.ledger.path)
 
     def open(self) -> None:
-        self.ledger.update(lambda d: {**d, "enabled": True})
+        with self._lock:
+            self.ledger.update(lambda d: {**d, "enabled": True})
 
     def close(self) -> None:
-        self.ledger.update(lambda d: {**d, "enabled": False})
+        with self._lock:
+            self.ledger.update(lambda d: {**d, "enabled": False})
 
     def is_open(self) -> bool:
-        return bool(self.ledger.read().get("enabled"))
+        return self.ledger.read().get("enabled") is True
 
     def outbound_count(self) -> int:
-        return int(self.ledger.read().get("outbound", 0))
+        value = self.ledger.read().get("outbound", 0)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise GateError("egress_state_abnormal")
+        return value
 
-    def check(self, *, paid: bool = False, amount: int = 0) -> str | None:
+    def check(self, *, paid: bool = False, amount: int = 0, pre_send=None) -> str | None:
         """Gate one outbound call; returns a reservation id for a paid call."""
         if not self.is_open():
             raise EgressBlocked("egress_closed")
@@ -200,17 +342,67 @@ class EgressGate:
         if paid:
             reservation_id = self.budget.reserve(amount)
         try:
-            self.ledger.update(lambda d: {**d, "outbound": int(d.get("outbound", 0)) + 1})
+            with self._lock:
+                if not self.is_open():
+                    raise EgressBlocked("egress_closed")
+                if callable(pre_send):
+                    pre_send()
+                self.ledger.update(
+                    lambda d: {**d, "outbound": self._safe_outbound(d) + 1}
+                )
         except BaseException:
             # The outbound was never counted, so the reservation must not stay
             # claimed: release it before surfacing the failure.
             if reservation_id is not None:
                 try:
                     self.budget.release(reservation_id)
-                except StateError:
+                except (StateError, GateError):
                     pass
             raise
         return reservation_id
+
+    @staticmethod
+    def _safe_outbound(data) -> int:
+        value = data.get("outbound", 0)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise GateError("egress_state_abnormal")
+        return value
+
+    @contextmanager
+    def guard_send(
+        self, *, paid: bool = False, amount: int = 0, pre_send=None
+    ):
+        """Admit one outbound call and hold the gate while it is in flight.
+
+        ``close()`` takes the same lock, so it cannot return while a send is
+        being admitted or is in flight. A reservation is released when the
+        final check fails before any transport call; once the transport call is
+        entered the reservation is the caller's to settle conservatively.
+        """
+        if not self.is_open():
+            raise EgressBlocked("egress_closed")
+        reservation_id = None
+        if paid:
+            reservation_id = self.budget.reserve(amount)
+        committed = False
+        try:
+            with self._lock:
+                if not self.is_open():
+                    raise EgressBlocked("egress_closed")
+                if callable(pre_send):
+                    pre_send()
+                self.ledger.update(
+                    lambda d: {**d, "outbound": self._safe_outbound(d) + 1}
+                )
+                committed = True
+                yield reservation_id
+        except BaseException:
+            if reservation_id is not None and not committed:
+                try:
+                    self.budget.release(reservation_id)
+                except (StateError, GateError):
+                    pass
+            raise
 
 
 class RiskGuard:
