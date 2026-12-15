@@ -89,12 +89,19 @@ def _items(store, *, task_id=None, object_keys=None) -> list[dict]:
         if selected is not None and object_key not in selected:
             continue
         extended = json.loads(row["extended_json"])
+        batch_id = row["decision_batch"]
+        if not batch_id or not store.batch_belongs_to_lead(
+            batch_id, int(row["lead_id"]), int(row["content_id"])
+        ):
+            batch_id = store.matching_batch_for_lead(
+                int(row["lead_id"]), int(row["content_id"])
+            )
         items.append(
             {
                 "lead_ref": row["code"],
                 "lead_code": row["code"],
                 "object_key": object_key,
-                "batch_id": row["decision_batch"] or row["first_batch_id"],
+                "batch_id": batch_id,
                 "object_type": row["object_type"],
                 "platform": row["platform"],
                 "quote": row["text"],

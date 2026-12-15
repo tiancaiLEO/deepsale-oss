@@ -19,7 +19,8 @@ same check-then-record methods.
 from __future__ import annotations
 
 import secrets
-from datetime import datetime, timedelta
+import re
+from datetime import date, datetime, timedelta
 
 from .state import StateError, StateStore
 from .workspace import WorkspaceContext
@@ -218,12 +219,25 @@ class RiskGuard:
             return False, {}
         if data.get("wall_reason") is not None and not isinstance(data.get("wall_reason"), str):
             return False, {}
-        if data.get("day") is not None and not isinstance(data.get("day"), str):
-            return False, {}
+        if data.get("day") is not None:
+            day_value = data.get("day")
+            if not isinstance(day_value, str) or not re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}", day_value
+            ):
+                return False, {}
+            try:
+                date.fromisoformat(day_value)
+            except ValueError:
+                return False, {}
         if data.get("resumed_by") is not None and not isinstance(data.get("resumed_by"), str):
             return False, {}
         if data.get("resumed_at") is not None and not isinstance(data.get("resumed_at"), str):
             return False, {}
+        if data.get("resumed_at") not in (None, ""):
+            try:
+                _as_datetime(data["resumed_at"])
+            except (TypeError, ValueError):
+                return False, {}
         if data.get("last_round_at") not in (None, ""):
             try:
                 _as_datetime(data["last_round_at"])

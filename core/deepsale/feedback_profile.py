@@ -805,26 +805,26 @@ def build_feedback_profile(
         ):
             suppressed_services.append(category)
 
-    pending_suggestions: list[dict] = []
     ordered_labels = sorted(
         reason_label_counts.items(),
         key=lambda item: (-item[1][1], item[0]),
     )
+    pending_suggestions: list[dict] = []
+    suggestion_catalog: dict[str, dict] = {}
     for normalized, (original, count) in ordered_labels:
-        if len(pending_suggestions) >= 8:
-            break
-        if count < min_hint_count or _is_hint_noise(original):
+        if _is_hint_noise(original):
             continue
-        pending_suggestions.append(
-            {
-                "suggestion_id": "sug_%s"
-                % hashlib.sha1(normalized.encode("utf-8")).hexdigest()[:12],
-                "label": original,
-                "count": count,
-                "apply_mode": "explicit_only",
-                "hint_text": _explicit_only_hint(original, count),
-            }
-        )
+        suggestion = {
+            "suggestion_id": "sug_%s"
+            % hashlib.sha1(normalized.encode("utf-8")).hexdigest()[:12],
+            "label": original,
+            "count": count,
+            "apply_mode": "explicit_only",
+            "hint_text": _explicit_only_hint(original, count),
+        }
+        suggestion_catalog[normalized] = dict(suggestion)
+        if count >= min_hint_count and len(pending_suggestions) < 8:
+            pending_suggestions.append(dict(suggestion))
 
     screening_hints: list[str] = [
         suggestion["hint_text"] for suggestion in pending_suggestions
@@ -849,6 +849,7 @@ def build_feedback_profile(
         "suppressed_services": suppressed_services,
         "candidate_exclude": candidate_exclude,
         "pending_suggestions": pending_suggestions,
+        "suggestion_catalog": suggestion_catalog,
         "screening_hints": screening_hints,
         "reject_reason_histogram": reject_reason_histogram,
         "per_service": per_service,
@@ -1086,6 +1087,7 @@ def _merge_hints_with_selected(
     incoming_hints,
     selected_entries,
     *,
+    profile=None,
     limit: int = 8,
 ):
     """Merge/de-dupe suggestions by stable identity, baseline-first, count desc.
@@ -1116,6 +1118,7 @@ def _merge_hints_with_selected(
             "hint_text": hint,
             "order": previous["order"] if previous is not None else order,
         }
+        entry = _refresh_existing_suggestion_entry(entry, profile)
         if previous is None:
             order += 1
         if previous is None or entry["count"] >= previous["count"]:
@@ -1160,7 +1163,40 @@ def _merge_hints_with_selected(
     return terms, applied, unapplied
 
 
-def _compose_onboarding_hints(compiled, base_hints, *, limit: int = 8) -> list[str]:
+def _refresh_existing_suggestion_entry(entry: dict, profile) -> dict:
+    """Refresh a confirmed suggestion's count/hint from current valid stats."""
+    if not isinstance(profile, Mapping):
+        return entry
+    catalog = profile.get("suggestion_catalog")
+    if not isinstance(catalog, Mapping):
+        return entry
+    current = catalog.get(entry["identity"])
+    if not isinstance(current, Mapping):
+        return entry
+    label = current.get("label")
+    count = current.get("count")
+    hint_text = current.get("hint_text")
+    if (
+        isinstance(label, str)
+        and label
+        and isinstance(count, int)
+        and not isinstance(count, bool)
+        and count >= 0
+        and isinstance(hint_text, str)
+        and hint_text
+    ):
+        return {
+            **entry,
+            "label": label,
+            "count": int(count),
+            "hint_text": hint_text,
+        }
+    return entry
+
+
+def _compose_onboarding_hints(
+    compiled, base_hints, *, profile=None, limit: int = 8
+) -> list[str]:
     """Keep compiled baseline hints first; rank any suggestion hints by count."""
     manual: list[str] = []
     suggestions: dict[str, dict] = {}
@@ -1183,6 +1219,7 @@ def _compose_onboarding_hints(compiled, base_hints, *, limit: int = 8) -> list[s
             "hint_text": hint,
             "order": previous["order"] if previous is not None else order,
         }
+        entry = _refresh_existing_suggestion_entry(entry, profile)
         if previous is None:
             order += 1
         if previous is None or entry["count"] >= previous["count"]:
@@ -1288,6 +1325,7 @@ def apply_feedback_calibration(
                 existing_hints,
                 incoming_hints,
                 selected_entries,
+                profile=profile,
             )
         )
     else:
@@ -1349,6 +1387,7 @@ def apply_onboarding_preferences(
     extra_exclusions=(),
     clear: bool = False,
     merge_existing: bool = True,
+    profile: dict | None = None,
 ) -> dict:
     """Preview or atomically apply the 5-item onboarding client bottom line."""
     if actor != "human":
@@ -1383,7 +1422,7 @@ def apply_onboarding_preferences(
     else:
         base_exclude = []
         base_hints = []
-    terms_hints = _compose_onboarding_hints(compiled, base_hints)
+    terms_hints = _compose_onboarding_hints(compiled, base_hints, profile=profile)
     terms_exclude = _validated_terms(base_exclude, "feedback_exclude")
     target = context.require_owned(_override_path(context, name))
     if confirm is not True:

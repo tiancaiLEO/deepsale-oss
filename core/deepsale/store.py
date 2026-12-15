@@ -1340,16 +1340,65 @@ class Store:
         ).fetchone()
         return dict(row) if row is not None else None
 
+    def matching_batch_for_lead(
+        self, lead_id: int, content_id: int | None = None, *, connection=None
+    ) -> str | None:
+        """Latest batch whose observation carries this lead's task/source/content."""
+        db = connection if connection is not None else self._connection
+        lead = db.execute(
+            "SELECT task_id, client, source_id, content_id FROM leads WHERE lead_id = ?",
+            (int(lead_id),),
+        ).fetchone()
+        if lead is None:
+            return None
+        chosen_content = int(content_id if content_id is not None else lead["content_id"])
+        row = db.execute(
+            "SELECT b.batch_id FROM batches b JOIN observations o ON o.batch_id = b.batch_id "
+            "WHERE b.task_id = ? AND b.client = ? AND o.source_id = ? AND o.content_id = ? "
+            "ORDER BY b.created_at DESC, b.rowid DESC LIMIT 1",
+            (lead["task_id"], lead["client"], lead["source_id"], chosen_content),
+        ).fetchone()
+        return row["batch_id"] if row is not None else None
+
+    def batch_belongs_to_lead(
+        self,
+        batch_id: str,
+        lead_id: int,
+        content_id: int | None = None,
+        *,
+        connection=None,
+    ) -> bool:
+        """True only when the batch observed this exact lead task/source/content."""
+        if not isinstance(batch_id, str) or not batch_id:
+            return False
+        db = connection if connection is not None else self._connection
+        lead = db.execute(
+            "SELECT task_id, client, source_id, content_id FROM leads WHERE lead_id = ?",
+            (int(lead_id),),
+        ).fetchone()
+        if lead is None:
+            return False
+        chosen_content = int(content_id if content_id is not None else lead["content_id"])
+        row = db.execute(
+            "SELECT 1 FROM batches b JOIN observations o ON o.batch_id = b.batch_id "
+            "WHERE b.batch_id = ? AND b.task_id = ? AND b.client = ? "
+            "AND o.source_id = ? AND o.content_id = ? LIMIT 1",
+            (batch_id, lead["task_id"], lead["client"], lead["source_id"], chosen_content),
+        ).fetchone()
+        return row is not None
+
     def delivery_task_row(self, task_ref) -> dict | None:
-        task_id = task_ref
         if isinstance(task_ref, str):
-            text = task_ref.strip()
-            if text.startswith("task-"):
-                text = text[5:]
-            try:
-                task_id = int(text)
-            except ValueError:
+            if not task_ref.startswith("task-"):
                 return None
+            tail = task_ref[5:]
+            if not tail.isdigit() or (len(tail) > 1 and tail.startswith("0")):
+                return None
+            task_id = int(tail)
+        elif isinstance(task_ref, int) and not isinstance(task_ref, bool):
+            task_id = task_ref
+        else:
+            return None
         row = self._connection.execute(
             "SELECT * FROM delivery_tasks WHERE delivery_task_id = ?", (task_id,)
         ).fetchone()

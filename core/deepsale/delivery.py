@@ -157,8 +157,23 @@ def _queue_task(connection, store, authorization, *, message_id, batch_id):
         if message_id is None:
             message_id = "MSG-%s" % authorization["authorization_id"]
         if batch_id is None:
-            lead = _lead_row(connection, authorization["lead_id"])
-            batch_id = lead["first_batch_id"] if lead is not None else None
+            decision = _decision_row(
+                connection, authorization["lead_id"], authorization["content_id"]
+            )
+            candidate = decision["batch_id"] if decision is not None else None
+            if candidate and store.batch_belongs_to_lead(
+                candidate,
+                authorization["lead_id"],
+                authorization["content_id"],
+                connection=connection,
+            ):
+                batch_id = candidate
+            else:
+                batch_id = store.matching_batch_for_lead(
+                    authorization["lead_id"],
+                    authorization["content_id"],
+                    connection=connection,
+                )
     elif scope == WRITE_TABLE_ONLY:
         table = "table_outbox"
     else:
@@ -585,7 +600,10 @@ def _claim_and_validate(
                 "object_key": store._lead_document(lead)["object_key"],
                 "lead_ref": lead["code"],
                 "lead_code": lead["code"],
-                "batch_id": task["batch_id"] or lead["first_batch_id"],
+                "batch_id": task["batch_id"]
+                or store.matching_batch_for_lead(
+                    task["lead_id"], task["content_id"], connection=connection
+                ),
                 "object_type": lead["object_type"],
                 "platform": lead["platform"],
                 "quote": content["text"],

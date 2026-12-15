@@ -637,3 +637,19 @@ def recovery_replies_for_task(store, task_id: str, workspace: str) -> dict | Non
     except (TypeError, ValueError):
         return None
     return payload if isinstance(payload, dict) else None
+
+
+def recovery_replies_for_batch(store, batch_id: str, workspace: str) -> dict | None:
+    """Recovery material keyed by the original observed batch, not last task run."""
+    row = store._connection.execute(
+        "SELECT recovery_replies_json FROM runs WHERE batch_id = ? AND workspace_id = ? "
+        "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        (batch_id, workspace),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        payload = json.loads(row["recovery_replies_json"])
+    except (TypeError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None

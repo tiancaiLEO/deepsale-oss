@@ -1316,12 +1316,32 @@ def export_report(state: _State, payload: dict) -> dict:
                 )
         finally:
             store.close()
+    applied_filters = {}
+    if task_id is not None:
+        applied_filters["task_id"] = task_id
+    if object_keys is not None:
+        applied_filters["object_keys"] = list(object_keys)
+    if applied_filters:
+        parts = []
+        if task_id is not None:
+            parts.append("task_id=%s" % task_id)
+        if object_keys is not None:
+            parts.append("object_keys=%d" % len(object_keys))
+        export_scope = "filtered"
+        export_scope_notice = (
+            "导出仅包含指定筛选范围（%s）内实际匹配的已通过项，不代表全工作区。"
+            % "，".join(parts)
+        )
+    else:
+        export_scope = "workspace_all_approved"
+        export_scope_notice = "导出包含当前工作区全部已通过项，不受线索库界面筛选影响。"
     return {
         "ok": True,
         "exports": results,
         "execution_card_delta": 0,
-        "scope": "workspace_all_approved",
-        "scope_notice": "导出包含当前工作区全部已通过项，不受线索库界面筛选影响。",
+        "scope": export_scope,
+        "scope_notice": export_scope_notice,
+        "filters": applied_filters,
     }
 
 
@@ -2164,10 +2184,13 @@ def rejudge_run_payload(state: _State, payload: dict) -> dict:
     extra = [key for key in payload if key not in REJUDGE_PAYLOAD_FIELDS and key != "task_id"]
     if extra:
         raise ApiError(400, "field_not_allowed", ",".join(sorted(extra)[:6]))
-    requested_task = _text_field(payload.get("task_id"), "task_id", limit=80)
-    if requested_task is not None:
+    requested_task = None
+    if "task_id" in payload:
+        raw_task = payload.get("task_id")
+        if not isinstance(raw_task, str) or not raw_task.strip():
+            raise ApiError(400, "invalid_task_id")
         try:
-            requested_task = validate_identifier(requested_task, "task_id")
+            requested_task = validate_identifier(raw_task.strip(), "task_id")
         except ValueError as error:
             raise ApiError(400, "invalid_task_id", str(error)) from None
     override = payload.get("replies")
@@ -2220,9 +2243,19 @@ def rejudge_run_payload(state: _State, payload: dict) -> dict:
                     if override is not None:
                         replies = override
                     else:
-                        recovery = runs_module.recovery_replies_for_task(
-                            store, lead_row["task_id"] if lead_row is not None else "", workspace
+                        original_batch = store.matching_batch_for_lead(
+                            int(item["lead_id"]), int(item["content_id"])
                         )
+                        if original_batch is not None:
+                            recovery = runs_module.recovery_replies_for_batch(
+                                store, original_batch, workspace
+                            )
+                        else:
+                            recovery = runs_module.recovery_replies_for_task(
+                                store,
+                                lead_row["task_id"] if lead_row is not None else "",
+                                workspace,
+                            )
                         if recovery is not None:
                             replies = recovery
                         elif state.settings.replies is not None:
@@ -2393,7 +2426,12 @@ def _delivery_items(store) -> list:
         task_ref = "task-%d" % int(task["delivery_task_id"]) if task is not None else None
         target = task["target"] if task is not None else None
         simulated_target = target in SIMULATED_TARGET_IDS if target else False
-        batch_id = row["decision_batch_id"] or lead["first_batch_id"]
+        batch_id = _resolved_delivery_batch(
+            store,
+            lead_id,
+            content_id,
+            {"batch_id": row["decision_batch_id"]},
+        )
         item = {
             "id": task_ref or lead["code"],
             "lead_code": lead["code"],
@@ -2507,10 +2545,20 @@ def _delivery_preview_for_lead(store, lead_id: int) -> dict | None:
     if lead is None:
         return None
     decision = store.decision_row(lead_id, lead["content_id"])
-    batch_id = (
-        decision.get("batch_id") if isinstance(decision, dict) else None
-    ) or lead["first_batch_id"]
+    batch_id = _resolved_delivery_batch(
+        store, lead_id, int(lead["content_id"]), decision
+    )
     return _delivery_preview(lead, target=None, batch_id=batch_id)
+
+
+def _resolved_delivery_batch(store, lead_id: int, content_id: int, decision=None) -> str | None:
+    """Reuse the decision's persisted batch only when it matches current content."""
+    candidate = (
+        decision.get("batch_id") if isinstance(decision, dict) else None
+    )
+    if candidate and store.batch_belongs_to_lead(candidate, lead_id, content_id):
+        return candidate
+    return store.matching_batch_for_lead(lead_id, content_id)
 
 
 def _delivery_record_for(store, *, lead_id: int, content_id: int, target: str) -> dict | None:
@@ -2598,6 +2646,9 @@ def authorize_delivery_payload(state: _State, payload: dict) -> dict:
             if not decision or decision.get("decision") != "pass" or decision.get("actor") != "human":
                 raise ApiError(409, "human_approval_required", "需先人工审核通过（普通通过仅进入待推送）")
             try:
+                effective_batch = _resolved_delivery_batch(
+                    store, lead_id, content_id, decision
+                )
                 authorization = authorize_delivery(
                     store,
                     actor="human",
@@ -2609,14 +2660,19 @@ def authorize_delivery_payload(state: _State, payload: dict) -> dict:
                     content_id=content_id,
                     content_revision=content_revision,
                     payload_hash=payload_hash,
-                    batch_id=decision.get("batch_id") if isinstance(decision, dict) else None,
+                    batch_id=effective_batch,
                 )
             except DeliveryRefused as error:
                 if "already_delivered" in str(error):
                     existing = _delivery_record_for(
                         store, lead_id=lead_id, content_id=content_id, target=target
                     )
-                    preview = _delivery_preview(lead, target=target, batch_id=lead["first_batch_id"])
+                    duplicate_batch = _resolved_delivery_batch(
+                        store, lead_id, content_id, decision
+                    )
+                    preview = _delivery_preview(
+                        lead, target=target, batch_id=duplicate_batch
+                    )
                     existing_ref = (
                         existing["delivery_ref"]
                         or ("delivery-%d" % int(existing["delivery_id"]))
@@ -2643,7 +2699,13 @@ def authorize_delivery_payload(state: _State, payload: dict) -> dict:
                         "notice": SIMULATED_NOTICE,
                     }
                 raise
-            preview = _delivery_preview(lead, target=target, batch_id=authorization.get("batch_id") or lead["first_batch_id"])
+            preview = _delivery_preview(
+                lead,
+                target=target,
+                batch_id=_resolved_delivery_batch(
+                    store, lead_id, content_id, decision
+                ),
+            )
             if not execute:
                 return {
                     "ok": True,
@@ -2757,6 +2819,8 @@ def _resolve_delivery_action(store, raw: str) -> dict:
     if not isinstance(raw, str) or not DELIVERY_ID_PATTERN.match(raw):
         raise ApiError(400, "invalid_delivery_id")
     if raw.startswith("task-"):
+        if not re.fullmatch(r"task-[1-9][0-9]*", raw):
+            raise ApiError(400, "invalid_delivery_id")
         task = store.delivery_task_row(raw)
         if task is None:
             raise ApiError(404, "delivery_not_found", raw)
@@ -3249,6 +3313,7 @@ def save_pack_preferences(state: _State, pack_name: str, payload: dict, version=
                         extra_exclusions=fields["extra_exclusions"],
                         clear=clear,
                         merge_existing=True,
+                        profile=profile,
                     )
                 elif selection:
                     result = apply_feedback_calibration(

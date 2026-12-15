@@ -132,7 +132,9 @@ def _entry(store, lead: dict) -> dict:
         "quote": lead["quote"],
         "platform": lead["platform"],
         "object_type": lead["object_type"],
-        "batch_id": lead["first_batch_id"],
+        "batch_id": store.matching_batch_for_lead(
+            int(lead["lead_id"]), int(lead["content_id"])
+        ),
         "workspace_id": lead["workspace_id"],
     }
 
@@ -401,11 +403,27 @@ class ReviewChannel:
             current_label = revision_label(int(lead["revision"]))
             if content_revision is not None and revision_label(content_revision) != current_label:
                 raise ReviewRejected("content_revision_stale")
-            if batch_id is not None and not _batch_contains(connection, lead, batch_id):
-                raise ReviewRejected("batch_not_associated_with_lead")
+            if batch_id is not None:
+                if not _batch_contains(connection, lead, batch_id):
+                    raise ReviewRejected("batch_not_associated_with_lead")
+                chosen_batch = batch_id
+            else:
+                # Bind the actual observation batch for the current revision
+                # inside this transaction; never fall back to first_batch_id.
+                chosen_batch = self.store.matching_batch_for_lead(
+                    chosen_lead_id, int(lead["content_id"]), connection=connection
+                )
             existing = _decision_row(
                 connection, chosen_lead_id, int(lead["content_id"])
             )
+            if (
+                existing is not None
+                and existing["batch_id"]
+                and _batch_contains(connection, lead, existing["batch_id"])
+            ):
+                # A persisted batch that still holds this exact task/source/
+                # content is the stable origin for every later delivery/export.
+                chosen_batch = existing["batch_id"]
             if existing is not None and existing["decision"] != chosen_decision:
                 raise ReviewConflict(
                     "decision_conflict: existing=%s requested=%s"
@@ -416,6 +434,12 @@ class ReviewChannel:
                 and existing["decision"] == chosen_decision
                 and chosen_scope == REVIEW_ONLY
             ):
+                if existing["batch_id"] != chosen_batch and chosen_batch is not None:
+                    connection.execute(
+                        "UPDATE decisions SET batch_id = ? "
+                        "WHERE lead_id = ? AND content_id = ?",
+                        (chosen_batch, chosen_lead_id, int(lead["content_id"])),
+                    )
                 return {
                     "lead_id": chosen_lead_id,
                     "content_id": int(lead["content_id"]),
@@ -423,6 +447,7 @@ class ReviewChannel:
                     "decision": chosen_decision,
                     "scope": existing["scope"] or REVIEW_ONLY,
                     "authorization_id": None,
+                    "batch_id": chosen_batch,
                     "created": False,
                     "idempotent": True,
                 }
@@ -441,7 +466,7 @@ class ReviewChannel:
                         HUMAN,
                         reason_code,
                         reason_text,
-                        batch_id,
+                        chosen_batch,
                         current_label,
                         decision_ref,
                     ),
@@ -449,14 +474,14 @@ class ReviewChannel:
             else:
                 connection.execute(
                     "UPDATE decisions SET scope = ?, actor = ?, reason_code = ?, "
-                    "reason_text = ?, batch_id = COALESCE(?, batch_id), decision_ref = ? "
+                    "reason_text = ?, batch_id = ?, decision_ref = ? "
                     "WHERE lead_id = ? AND content_id = ?",
                     (
                         chosen_scope,
                         HUMAN,
                         reason_code,
                         reason_text,
-                        batch_id,
+                        chosen_batch,
                         decision_ref,
                         chosen_lead_id,
                         int(lead["content_id"]),
@@ -470,6 +495,7 @@ class ReviewChannel:
                 "scope": chosen_scope,
                 "actor": HUMAN,
                 "authorization_id": None,
+                "batch_id": chosen_batch,
                 "created": existing is None,
                 "idempotent": existing is not None,
             }
@@ -555,7 +581,7 @@ class ReviewChannel:
                     payload_hash=chosen_hash,
                     actor=HUMAN,
                     authorization_id=chosen_auth_id,
-                    batch_id=batch_id,
+                    batch_id=chosen_batch,
                     message_id=message_id,
                 )
                 connection.execute(
