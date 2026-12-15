@@ -251,7 +251,7 @@ def test_bsk_identity_and_page_signals_stop_and_wall_on_first_signal(tmp_path) -
             was_opened = fake.session_opened
             result = fake(argv, *args)
             if name == "empty_sync" and argv[1] == "sync" and not was_opened:
-                return fake._ok({"session_id": "unproven", "tab_id": "other"})
+                return fake._ok({"session_id": "unproven", "tab_id": 99})
             if result.returncode:
                 return result
             data = json.loads(result.stdout)
@@ -260,7 +260,7 @@ def test_bsk_identity_and_page_signals_stop_and_wall_on_first_signal(tmp_path) -
                     return result
                 if name == "settle" and fake.page_kind != "search":
                     return result
-                data.update(session_id="other", tab_id="other")
+                data.update(session_id="other", tab_id=2)
             if name == "login" and ".author-container a" in argv:
                 data["page_url"] = "https://www.xiaohongshu.com/login"
             if name == "comment" and ".comments-container .comment-item" in argv:
@@ -321,7 +321,7 @@ def test_bsk_identity_and_page_signals_stop_and_wall_on_first_signal(tmp_path) -
 
 def test_bsk_missing_ws_port_blocks_preflight_and_updates_status(tmp_path) -> None:
     context, _ = _ws(tmp_path / "port")
-    fake = FakeBsk(browsers=[{"instance_id": "b-1"}])
+    fake = FakeBsk(ws_port=None)
     driver = _driver(context, fake)
     with pytest.raises(bsk.BskEnvironmentError) as caught:
         driver.search_notes("本地")
@@ -1154,4 +1154,3 @@ def test_query_planner_task_pack_scope_actual_queries_and_mismatch(tmp_path) -> 
         assert "task_pack_mismatch" in str(caught.value)
     finally:
         handle.stop()
-

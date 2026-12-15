@@ -17,7 +17,7 @@
 |---|---|---|
 | `DEEPSALE_LLM_BASE_URL` / `DEEPSALE_LLM_API_KEY` / `DEEPSALE_LLM_MODEL` | 真实判官 | 标准 OpenAI 兼容接口；Magpie `DeepSeek V4.1 Flash` 由总控在真机环境配置。可选 `DEEPSALE_LLM_FALLBACK_MODELS`、`DEEPSALE_LLM_TIMEOUT_S` 等既有键。 |
 | `DEEPSALE_BSK_HOME` | BSK 免费线 | 绝对路径、已存在的独立 BSK 数据目录；不得为默认 `~/.bsk`、不得位于其他工作区目录；外部目录首次使用会原子绑定归属标记，已被其他工作区绑定时拒绝且不写租约。 |
-| `DEEPSALE_BSK_BROWSER` | BSK 免费线 | 已确认专属的浏览器 `instance_id`（来自 `bsk status --json` 的 `browsers[].instance_id`），不自动取第一个。 |
+| `DEEPSALE_BSK_BROWSER` | BSK 免费线 | 已确认专属的浏览器 `instance_id`（来自 `bsk status --json` 的 `browsers[].instance_id`），必须按该字段唯一匹配且 `version_skew=false`、`unresponsive=false`，不自动取第一个。 |
 | `DEEPSALE_BSK_SCOPE` | BSK 免费线 | 本工作区专属 scope 名称。 |
 | `DEEPSALE_BSK_DEDICATED` | BSK 免费线 | 必须为 `1`/`true`/`yes`/`on`，显式确认浏览器与 scope 专属。 |
 | `DEEPSALE_BSK_MAX_TOTAL_LOADS` | BSK 免费线 | 工作区持久化加载总上限（搜索/详情/验活页面加载计数；默认 2；重启、切包不重置）。 |
@@ -35,14 +35,14 @@
 
 ### 3.1 真实 CLI 0.6.0 契约
 
-- `status --json`：核对 `browsers[].instance_id` 与有效 `ws_port`；配置的浏览器不在列表或缺少/非法端口即拒绝，不发起 open；登录体检状态按最近观测持久化（`not_checked`/`connected`/`session_active`/`login_required`/`browser_unavailable`）。
+- `status --json`：顶层 `ws_port` 必须为 1–65535 的整数（`browsers[i]` 没有 `ws_port`，严格忽略其中同名字段，拒绝 bool/字符串/浮点等非法类型）；`browsers[i]` 必须含字符串 `instance_id`、布尔 `version_skew` 与 `unresponsive`，按配置的 `instance_id` 唯一匹配，缺失、重复匹配、版本偏移、无响应或字段类型非法即拒绝，不发起 open；登录体检状态按最近观测持久化（`not_checked`/`connected`/`session_active`/`login_required`/`browser_unavailable`）。
 - 已有 scope：先 `sync --scope <scope> --json`（**不带 `--browser`**）取最新 `context_id`、`observation_id`，再 `navigate <白名单公开 URL> --scope <scope> --context ... --observation ... --json`，校验 `reached === true` 与 `final_url`（同域白名单 + 路径/笔记 ID 匹配），再有界 `sync`。`sync` 的 `url` 可为空，不据此报错。空 scope 的 `sync` 返回顶层 `code=not_found`、`message=no active session in scope ...`（或等价无活动会话输出）时视为无会话，再执行首次 `open`。不会对同一 scope 反复 `open`。
 - 首次无会话：`open <URL> --browser <专属> --scope <专属> --no-focus --json`；仅接受官方域名的公开搜索 URL 或规范详情 `/explore/<24位ID>`。
-- **专属会话所有权**：报告/工作区持久化 `run/bsk_usage.json` 中 `session`（配置指纹 + `session_id`/`tab_id`；仅当前工作区 open 成功后写入）。open/sync 必须带齐且匹配当前会话/标签身份；存在 scope 会话但本工作区无所有权记录、目录/配置指纹变化、身份缺失或变化、页面出现 `/login`/“未登录”标题、错误页、作者或评论页父帖身份不匹配时一律立即停止并挂人工墙，不复用未知/其他用户会话；同一专属浏览器的并发驱动通过 `BSK_HOME` 内非阻塞租约互斥，进程异常退出由操作系统释放。
-- 搜索：从 VOM/observation 文本解析形如 `@e315 link "标题"` 的引用；逐个用 `read --ref @e315 --fields-json [{"key":"href","read":"attribute","attribute":"href"}] --json` 读取相对/同域 href，仅接受 `/search_result/<24位ID>` 或 `/explore/<24位ID>` 且精确同域的链接；查询令牌（如 `xsec_token`）只在内存中校验，**绝不入库、不记录、不输出**。
+- **专属会话所有权与身份规范化**：报告/工作区持久化 `run/bsk_usage.json` 中 `session`（配置指纹 + `session_id` 字符串 + `tab_id` 正整数；仅当前工作区 open 成功后写入）。open/sync 必须带齐且匹配当前会话/标签身份；`read` 不带 `session_id` 但必须返回正整数 `tab_id`、`scope`、`page_url`、`frame_url`、`items`；`click` 返回正整数 `tab_id` 与 `used_ref`；所有身份入口统一严格规范化，bool、字符串数字、0/负数、浮点、空值或非法类型一律拒绝。存在 scope 会话但本工作区无所有权记录、目录/配置指纹变化、身份缺失或变化、页面出现 `/login`/“未登录”标题、错误页、作者或评论页父帖身份不匹配时一律立即停止并挂人工墙，不复用未知/其他用户会话；同一专属浏览器的并发驱动通过 `BSK_HOME` 内非阻塞租约互斥，进程异常退出由操作系统释放。
+- 搜索：从 VOM/observation 文本解析形如 `@e315 link "标题"` 的引用；逐个用 `read --ref @e315 --fields-json [{"key":"href","read":"attribute","attribute":"href"}] --scope <scope> --context <最新context> --json`（**read 不接受 `--observation`**）读取相对/同域 href，校验返回的 `tab_id` 与所有权一致、`scope` 与配置一致、`page_url` 为同域搜索结果页；仅接受 `/search_result/<24位ID>` 或 `/explore/<24位ID>` 且精确同域的链接；查询令牌（如 `xsec_token`）只在内存中校验，**绝不入库、不记录、不输出**。
 - **本页只读等待（硬上限）**：搜索 `open` 初屏可能只有导航/通用页脚链接（跳过通用标签），详情 `click` 后可能尚未渲染；只允许在同一页用有上限的只读 `sync` 重取最新观察与目标核验（默认最多 2 步、0–4 可配），搜索/详情读空时重取最新观察与重读 body，绝不增加线上加载、点击、翻页、重新导航或重试；一旦出现登录/验证/限流/风控/接管标记、错误页、不同笔记 ID/会话身份变化立即停止，不使用通用页脚或普通正文中的“登录/验证码/风控/限流”等单词误报；错误页、空页、`page_url` 不匹配均不得误放为有效笔记。
-- 详情：仅对刚核验的同一观察/文档中的引用执行 `click <ref> --context ... --observation ... --scope ... --json`，并校验 `used_ref` 完全一致；随后 `sync` 与有界 `read`。只允许：
-  - `read --selector body --max-nodes 1` 读取 `#detail-title`、`#detail-desc`、`.note-content .date` 的 text；`read.page_url` 必须验证为请求的笔记 ID，不匹配即失败；
+- 详情：仅对刚核验的同一观察/文档中的引用执行 `click <ref> --context ... --observation ... --scope ... --json`（`navigate`/`click` 保留 context+observation，合法点击前后 `session_id`/`tab_id` 必须稳定、`context_id` 可变化），并校验 `used_ref` 与正整数 `tab_id`；随后 `sync` 取最新 context/observation，`read` 只带最新 `--context`（不带 `--observation`）并核对返回 `scope`/`tab_id`/`page_url` 后再解析。只允许：
+- `read --selector body --max-nodes 1 --scope <scope> --context <最新context> --json` 读取 `#detail-title`、`#detail-desc`、`.note-content .date` 的 text；`read.page_url` 必须验证为请求的笔记 ID，不匹配即失败；
   - 作者只读 `.author-container a` 的 href，且仅当唯一作者 ID 时采用，歧义则匿名；
   - 首屏评论只读 `--selector ".comments-container .comment-item" --max-nodes 4` 的 `id` 属性（`comment-` + 24 位 ID）、`.content`、`.date`、`.author a` 的 href；禁止点击展开。
 - 只允许 `status`、`sync`、`open`、`navigate`、`read`、`click` 六类只读子命令/动作；模块内不存在 daemon、evaluate、fill、focus、坐标点击、点赞、评论、关注、私信或外部写调用。不自动 `close` scope，以复用会话避免反复 `open`。

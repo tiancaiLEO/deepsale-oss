@@ -190,6 +190,13 @@ def test_bsk_search_detail_real_cli_contract_and_token_isolation(tmp_path, monke
     assert click_call["argv"][1] == "@e315"
     assert "--context" in click_call["argv"] and "--observation" in click_call["argv"]
     assert "--selector" not in click_call["argv"]
+    for call in fake.calls:
+        argv = call["argv"]
+        if argv[0] == "read":
+            assert "--observation" not in argv
+            assert "--context" in argv and "--scope" in argv
+        if argv[0] in ("navigate", "click"):
+            assert "--context" in argv and "--observation" in argv
 
     read_ref = [c for c in fake.calls if c["argv"][0] == "read" and "--ref" in c["argv"]]
     assert read_ref and all(c["argv"][2] == "@e315" or c["argv"][2] == "@e316" for c in read_ref)
@@ -578,12 +585,13 @@ def test_bsk_allowlist_rejects_forbidden_cli_usage(tmp_path) -> None:
         ["close", "--scope", "scope-1"],
         ["click", "@e1", "--selector", "#x", "--context", "c", "--observation", "o", "--scope", "scope-1", "--json"],
         ["navigate", "https://evil.example/x", "--scope", "scope-1", "--context", "c", "--observation", "o", "--json"],
-        ["read", "--selector", ".evil", "--fields-json", "[]", "--scope", "scope-1", "--context", "c", "--observation", "o", "--json"],
+        ["read", "--selector", ".evil", "--fields-json", "[]", "--scope", "scope-1", "--context", "c", "--json"],
+        ["read", "--selector", "body", "--scope", "scope-1", "--context", "c", "--observation", "o", "--json"],
     ):
         with pytest.raises(bsk.BskCliError):
             runner.invoke(argv)
     with pytest.raises(bsk.BskCliError):
-        runner.read(context_id="c", observation_id="o", ref="@e1; rm")
+        runner.read(context_id="c", ref="@e1; rm")
     with pytest.raises(bsk.BskCliError):
         runner.click("e315", "c", "o")
     assert calls == []
@@ -865,7 +873,7 @@ def test_bsk_unowned_session_refused_and_identity_changes_stop(tmp_path) -> None
     ) + "\n"
     context3.secrets_path.write_text(secret_lines, encoding="utf-8")
     other.secrets_path.write_text(secret_lines, encoding="utf-8")
-    shared_fake = FakeBsk()
+    shared_fake = FakeBsk(scope="shared-scope")
     owner = _driver(context3, shared_fake)
     owner.search_notes("设计")
     owner.close_session()
@@ -891,8 +899,8 @@ def test_bsk_browser_lease_blocks_concurrent_browser_and_releases(tmp_path) -> N
     )
     started = threading.Event()
     finished = threading.Event()
-    fake_a = FakeBsk(delay_on={"open": 0.25})
-    fake_b = FakeBsk()
+    fake_a = FakeBsk(delay_on={"open": 0.25}, scope="scope-a")
+    fake_b = FakeBsk(scope="scope-a")
     results = {}
 
     def hold_browser():

@@ -83,6 +83,8 @@ _FORBIDDEN_FLAGS = frozenset(
 )
 _SAFE_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
+_MAX_TAB_ID = (1 << 53) - 1
 _REF_RE = re.compile(r"^@e[0-9]{1,6}$")
 _LINK_LINE_RE = re.compile(r"(@e[0-9]{1,6})\s+link\s+[\"']([^\"']*)[\"']", re.IGNORECASE)
 _NOTE_PATH_RE = re.compile(r"^/(?:search_result|explore)/([A-Za-z0-9_-]{24})$")
@@ -790,13 +792,10 @@ class BskUsage:
             fingerprint = raw_session.get("scope_fingerprint")
             if not isinstance(fingerprint, str) or not fingerprint:
                 raise ValueError("usage_session_invalid")
-            sid_value = raw_session.get("session_id")
-            tid_value = raw_session.get("tab_id")
-            session_id = sid_value
-            tab_id = tid_value
-            for value in (session_id, tab_id):
-                if value is not None and not isinstance(value, str):
-                    raise ValueError("usage_session_invalid")
+            sid_value = _strict_session_id(raw_session.get("session_id"))
+            tid_value = _strict_tab_id(raw_session.get("tab_id"))
+            if sid_value is None or tid_value is None:
+                raise ValueError("usage_session_invalid")
             owned_at = raw_session.get("owned_at")
             if owned_at is not None and (
                 not isinstance(owned_at, str) or _parse_time(owned_at) is None
@@ -804,8 +803,8 @@ class BskUsage:
                 raise ValueError("usage_session_invalid")
             session = {
                 "scope_fingerprint": fingerprint,
-                "session_id": session_id,
-                "tab_id": tab_id,
+                "session_id": sid_value,
+                "tab_id": tid_value,
                 "owned_at": owned_at,
             }
         login_status = raw.get("login_status")
@@ -869,12 +868,16 @@ class BskUsage:
     def record_session(self, fingerprint: str, session_id=None, tab_id=None) -> None:
         if not isinstance(fingerprint, str) or not fingerprint:
             return
+        normalized_session = _strict_session_id(session_id)
+        normalized_tab = _strict_tab_id(tab_id)
+        if normalized_session is None or normalized_tab is None:
+            raise ValueError("usage_session_invalid")
 
         def mutate(data: dict) -> dict:
             data["session"] = {
                 "scope_fingerprint": fingerprint,
-                "session_id": session_id if isinstance(session_id, str) else None,
-                "tab_id": tab_id if isinstance(tab_id, str) else None,
+                "session_id": normalized_session,
+                "tab_id": normalized_tab,
                 "owned_at": _now_local().isoformat(timespec="seconds"),
             }
             return data
@@ -1366,7 +1369,6 @@ class BskCliRunner:
             "--fields-json",
             "--scope",
             "--context",
-            "--observation",
             "--json",
         }
         options: dict[str, str | None] = {}
@@ -1388,8 +1390,6 @@ class BskCliRunner:
         if options.get("--scope") != self.config.scope:
             raise BskCliError("bsk_argument_invalid")
         if not _SAFE_ID.match(options.get("--context", "")):
-            raise BskCliError("bsk_session_invalid")
-        if not _SAFE_ID.match(options.get("--observation", "")):
             raise BskCliError("bsk_session_invalid")
         has_ref = "--ref" in options
         has_selector = "--selector" in options
@@ -1502,7 +1502,6 @@ class BskCliRunner:
         self,
         *,
         context_id: str,
-        observation_id: str,
         ref: str | None = None,
         selector: str | None = None,
         max_nodes: int | None = None,
@@ -1520,7 +1519,7 @@ class BskCliRunner:
             ".comments-container .comment-item",
         ):
             raise BskCliError("bsk_read_selector_forbidden")
-        if not _SAFE_ID.match(str(context_id)) or not _SAFE_ID.match(str(observation_id)):
+        if not _SAFE_ID.match(str(context_id)):
             raise BskCliError("bsk_session_invalid")
         argv = ["read"]
         if ref is not None:
@@ -1537,8 +1536,6 @@ class BskCliRunner:
                 self.config.scope,
                 "--context",
                 context_id,
-                "--observation",
-                observation_id,
                 "--json",
             ]
         )
@@ -1722,6 +1719,63 @@ def _signed_out_signal(payload) -> str | None:
         if "未登录" in compact and len(compact) <= 16:
             return "login_required"
     return None
+
+
+def _strict_session_id(value) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    if not _SESSION_ID_RE.match(value):
+        return None
+    return value
+
+
+def _strict_tab_id(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value <= 0 or value > _MAX_TAB_ID:
+        return None
+    return value
+
+
+def _strict_id_string(value) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    if not _SAFE_ID.match(value):
+        return None
+    return value
+
+
+def _normalize_session_field(value, *, required: bool = True) -> str | None:
+    if value is None:
+        if required:
+            raise BskHumanRequired("session_identity_missing")
+        return None
+    normalized = _strict_session_id(value)
+    if normalized is None:
+        raise BskHumanRequired("session_identity_invalid")
+    return normalized
+
+
+def _normalize_tab_field(value, *, required: bool = True) -> int | None:
+    if value is None:
+        if required:
+            raise BskHumanRequired("session_identity_missing")
+        return None
+    normalized = _strict_tab_id(value)
+    if normalized is None:
+        raise BskHumanRequired("session_identity_invalid")
+    return normalized
+
+
+def _normalize_id_field(value, *, required: bool = True) -> str | None:
+    if value is None:
+        if required:
+            raise BskHumanRequired("session_identity_missing")
+        return None
+    normalized = _strict_id_string(value)
+    if normalized is None:
+        raise BskHumanRequired("session_identity_invalid")
+    return normalized
 
 
 def _note_id_from_path(value, *, allow_relative: bool = True) -> str | None:
@@ -1951,7 +2005,7 @@ class BskDriver:
 
     def _parse_session(
         self, payload: dict, *, require_identity: bool = False
-    ) -> tuple[str, str, str | None, str | None]:
+    ) -> tuple[str, str, str | None, int | None]:
         if not isinstance(payload, dict):
             raise BskCliError("bsk_output_invalid")
         signal = _payload_human_signal(payload)
@@ -1967,64 +2021,50 @@ class BskDriver:
             if _looks_like_missing_session(error_text) or _payload_missing_session(payload):
                 raise BskCliError("bsk_cli_exit", session_missing=True)
             raise BskEnvironmentError("bsk_page_error")
-        context_id = payload.get("context_id")
-        observation_id = payload.get("observation_id")
-        if not isinstance(context_id, str) and isinstance(payload.get("context"), str):
-            candidate = payload.get("context")
-            if _SAFE_ID.match(candidate):
-                context_id = candidate
-        if not isinstance(observation_id, str) and isinstance(payload.get("observation"), str):
-            candidate = payload.get("observation")
-            if _SAFE_ID.match(candidate):
-                observation_id = candidate
-        if not isinstance(context_id, str) or not _SAFE_ID.match(context_id):
-            raise BskCliError("bsk_output_invalid")
-        if not isinstance(observation_id, str) or not _SAFE_ID.match(observation_id):
-            raise BskCliError("bsk_output_invalid")
-        session_id = (
-            payload.get("session_id")
-            if isinstance(payload.get("session_id"), str) and payload.get("session_id")
-            else None
+        context_id = _normalize_id_field(payload.get("context_id"), required=True)
+        observation_id = _normalize_id_field(
+            payload.get("observation_id"), required=True
         )
-        tab_id = (
-            payload.get("tab_id")
-            if isinstance(payload.get("tab_id"), str) and payload.get("tab_id")
-            else None
+        sid_value = _normalize_session_field(
+            payload.get("session_id"), required=require_identity
         )
-        if session_id is not None and not _SAFE_ID.match(session_id):
-            raise BskCliError("bsk_session_invalid")
-        if tab_id is not None and not _SAFE_ID.match(tab_id):
-            raise BskCliError("bsk_session_invalid")
-        if require_identity and (not session_id or not tab_id):
+        tid_value = _normalize_tab_field(
+            payload.get("tab_id"), required=require_identity
+        )
+        if require_identity and (not sid_value or not tid_value):
             raise BskHumanRequired("session_identity_missing")
-        return context_id, observation_id, session_id, tab_id
+        return context_id, observation_id, sid_value, tid_value
 
     def _checked_identity(
         self, payload: dict, *, require: bool = False, check_stored: bool = True
-    ) -> tuple[str | None, str | None]:
+    ) -> tuple[str | None, int | None]:
         if not isinstance(payload, dict):
             raise BskCliError("bsk_output_invalid")
         has_any = "session_id" in payload or "tab_id" in payload
-        session_id = (
-            payload.get("session_id")
-            if isinstance(payload.get("session_id"), str) and payload.get("session_id")
+        sid_value = (
+            _normalize_session_field(payload.get("session_id"), required=False)
+            if "session_id" in payload
             else None
         )
-        tab_id = (
-            payload.get("tab_id")
-            if isinstance(payload.get("tab_id"), str) and payload.get("tab_id")
+        tid_value = (
+            _normalize_tab_field(payload.get("tab_id"), required=False)
+            if "tab_id" in payload
             else None
         )
         if require:
-            if session_id is None or tab_id is None:
+            if sid_value is None or tid_value is None:
                 raise BskHumanRequired("session_identity_missing")
-        elif has_any and (session_id is None or tab_id is None):
-            raise BskHumanRequired("session_identity_missing")
-        if session_id is None and tab_id is None:
+        elif not has_any:
             return None, None
-        if self._session_id and session_id != self._session_id:
+        if sid_value is None and tid_value is None:
+            return None, None
+        if (
+            sid_value is not None
+            and self._session_id
+            and sid_value != self._session_id
+        ):
             raise BskHumanRequired("session_identity_changed")
-        if self._tab_id and tab_id != self._tab_id:
+        if tid_value is not None and self._tab_id and tid_value != self._tab_id:
             raise BskHumanRequired("session_identity_changed")
         if check_stored:
             try:
@@ -2032,13 +2072,17 @@ class BskDriver:
             except BskBlocked:
                 raise
             if record and record.get("scope_fingerprint") == self._scope_fingerprint:
-                stored_session = record.get("session_id")
-                stored_tab = record.get("tab_id")
-                if stored_session and session_id != stored_session:
+                stored_session = _strict_session_id(record.get("session_id"))
+                stored_tab = _strict_tab_id(record.get("tab_id"))
+                if sid_value is not None and (
+                    stored_session is None or sid_value != stored_session
+                ):
                     raise BskHumanRequired("session_identity_changed")
-                if stored_tab and tab_id != stored_tab:
+                if tid_value is not None and (
+                    stored_tab is None or tid_value != stored_tab
+                ):
                     raise BskHumanRequired("session_identity_changed")
-        return session_id, tab_id
+        return sid_value, tid_value
 
     def _refresh_session(
         self,
@@ -2064,22 +2108,104 @@ class BskDriver:
         record = self.usage.session_record()
         if not record or record.get("scope_fingerprint") != self._scope_fingerprint:
             raise BskHumanRequired("unowned_session")
-        stored_session = record.get("session_id")
-        stored_tab = record.get("tab_id")
-        if not isinstance(stored_session, str) or not stored_session:
+        stored_session = _strict_session_id(record.get("session_id"))
+        stored_tab = _strict_tab_id(record.get("tab_id"))
+        if stored_session is None:
             raise BskHumanRequired("session_identity_missing")
-        if not isinstance(stored_tab, str) or not stored_tab:
+        if stored_tab is None:
             raise BskHumanRequired("session_identity_missing")
-        session_id = payload.get("session_id") if isinstance(payload, dict) else None
-        tab_id = payload.get("tab_id") if isinstance(payload, dict) else None
-        if not isinstance(session_id, str) or not session_id:
+        if not isinstance(payload, dict):
+            raise BskCliError("bsk_output_invalid")
+        sid_value = _normalize_session_field(
+            payload.get("session_id"), required=True
+        )
+        tid_value = _normalize_tab_field(payload.get("tab_id"), required=True)
+        if sid_value is None:
             raise BskHumanRequired("session_identity_missing")
-        if not isinstance(tab_id, str) or not tab_id:
+        if tid_value is None:
             raise BskHumanRequired("session_identity_missing")
-        if session_id != stored_session:
+        if sid_value != stored_session:
             raise BskHumanRequired("session_identity_changed")
+        if tid_value != stored_tab:
+            raise BskHumanRequired("session_identity_changed")
+
+    def _validate_click_identity(self, payload: dict) -> int:
+        if not isinstance(payload, dict):
+            raise BskCliError("bsk_output_invalid")
+        tab_id = _normalize_tab_field(payload.get("tab_id"), required=True)
+        record = self.usage.session_record()
+        if not record or record.get("scope_fingerprint") != self._scope_fingerprint:
+            raise BskHumanRequired("unowned_session")
+        stored_tab = _strict_tab_id(record.get("tab_id"))
+        if stored_tab is None:
+            raise BskHumanRequired("session_identity_missing")
         if tab_id != stored_tab:
             raise BskHumanRequired("session_identity_changed")
+        if self._tab_id is not None and tab_id != self._tab_id:
+            raise BskHumanRequired("session_identity_changed")
+        if "session_id" in payload:
+            sid_value = _normalize_session_field(
+                payload.get("session_id"), required=True
+            )
+            stored_session = _strict_session_id(record.get("session_id"))
+            if stored_session is None:
+                raise BskHumanRequired("session_identity_missing")
+            if sid_value != stored_session:
+                raise BskHumanRequired("session_identity_changed")
+            if self._session_id is not None and sid_value != self._session_id:
+                raise BskHumanRequired("session_identity_changed")
+        for key in ("context_id", "observation_id"):
+            if key in payload:
+                _normalize_id_field(payload.get(key), required=True)
+        return tab_id
+
+    def _validate_read_identity(self, payload: dict) -> int:
+        if not isinstance(payload, dict):
+            raise BskCliError("bsk_output_invalid")
+        tab_id = _normalize_tab_field(payload.get("tab_id"), required=True)
+        record = self.usage.session_record()
+        if not record or record.get("scope_fingerprint") != self._scope_fingerprint:
+            raise BskHumanRequired("unowned_session")
+        stored_tab = _strict_tab_id(record.get("tab_id"))
+        if stored_tab is None:
+            raise BskHumanRequired("session_identity_missing")
+        if tab_id != stored_tab:
+            raise BskHumanRequired("session_identity_changed")
+        if self._tab_id is not None and tab_id != self._tab_id:
+            raise BskHumanRequired("session_identity_changed")
+        if "session_id" in payload:
+            sid_value = _normalize_session_field(
+                payload.get("session_id"), required=True
+            )
+            stored_session = _strict_session_id(record.get("session_id"))
+            if stored_session is None:
+                raise BskHumanRequired("session_identity_missing")
+            if sid_value != stored_session or (
+                self._session_id is not None and sid_value != self._session_id
+            ):
+                raise BskHumanRequired("session_identity_changed")
+        scope = payload.get("scope")
+        if not isinstance(scope, str) or not scope.strip():
+            raise BskHumanRequired("scope_mismatch")
+        if scope != self.config.scope:
+            raise BskHumanRequired("scope_mismatch")
+        if "frame_url" in payload:
+            frame_url = payload.get("frame_url")
+            if not isinstance(frame_url, str):
+                raise BskHumanRequired("page_identity_changed")
+            if frame_url.strip():
+                if _safe_official_path(frame_url, allow_relative=True) is None:
+                    raise BskEnvironmentError("unexpected_host")
+                marker = _url_human_signal(frame_url)
+                if marker:
+                    raise BskHumanRequired(marker)
+        if "page_url" in payload and payload.get("page_url") is not None and not isinstance(
+            payload.get("page_url"), str
+        ):
+            raise BskHumanRequired("page_identity_changed")
+        if "items" in payload and not isinstance(payload.get("items"), list):
+            raise BskCliError("bsk_output_invalid")
+        return tab_id
 
     def _record_open_session(self) -> None:
         self.usage.record_session(
@@ -2203,8 +2329,10 @@ class BskDriver:
             marker = _url_human_signal(url)
             if marker:
                 raise BskHumanRequired(marker)
-        if not payload.get("context_id") or not payload.get("observation_id"):
+        if "context_id" not in payload or "observation_id" not in payload:
             raise BskHumanRequired("session_unverified")
+        _normalize_id_field(payload.get("context_id"), required=True)
+        _normalize_id_field(payload.get("observation_id"), required=True)
         self._checked_identity(payload, require=True, check_stored=True)
         return payload
 
@@ -2243,24 +2371,51 @@ class BskDriver:
                 raise BskHumanRequired(signal)
             raise BskEnvironmentError("browser_list_unavailable")
         browsers = payload.get("browsers")
-        if isinstance(payload, list):
-            browsers = payload
         if not isinstance(browsers, list):
             raise BskEnvironmentError("browser_list_unavailable")
-        match = None
+        matches = []
         for entry in browsers:
-            if isinstance(entry, dict) and entry.get("instance_id") == self.config.browser:
-                match = entry
-                break
-        if match is None:
+            if not isinstance(entry, dict):
+                raise BskEnvironmentError("browser_list_unavailable")
+            instance_id = _strict_id_string(entry.get("instance_id"))
+            if instance_id is None:
+                raise BskEnvironmentError("browser_list_unavailable")
+            if instance_id == self.config.browser:
+                matches.append(entry)
+        if not matches:
             try:
                 self.usage.record_login_status("browser_unavailable")
             except Exception:
                 pass
             raise BskEnvironmentError("configured_browser_not_connected")
-        ws_port = match.get("ws_port")
-        if isinstance(ws_port, str) and ws_port.strip().isdigit():
-            ws_port = int(ws_port.strip())
+        if len(matches) > 1:
+            try:
+                self.usage.record_login_status("browser_unavailable")
+            except Exception:
+                pass
+            raise BskEnvironmentError("browser_identity_ambiguous")
+        match = matches[0]
+        version_skew = match.get("version_skew")
+        unresponsive = match.get("unresponsive")
+        if not isinstance(version_skew, bool) or not isinstance(unresponsive, bool):
+            try:
+                self.usage.record_login_status("browser_unavailable")
+            except Exception:
+                pass
+            raise BskEnvironmentError("browser_state_invalid")
+        if unresponsive:
+            try:
+                self.usage.record_login_status("browser_unavailable")
+            except Exception:
+                pass
+            raise BskEnvironmentError("browser_unresponsive")
+        if version_skew:
+            try:
+                self.usage.record_login_status("browser_unavailable")
+            except Exception:
+                pass
+            raise BskEnvironmentError("browser_version_skew")
+        ws_port = payload.get("ws_port")
         if (
             isinstance(ws_port, bool)
             or not isinstance(ws_port, int)
@@ -2272,14 +2427,16 @@ class BskDriver:
                 pass
             raise BskEnvironmentError("browser_endpoint_unavailable")
         try:
+            if "logged_in" in match and not isinstance(match.get("logged_in"), bool):
+                raise BskEnvironmentError("browser_state_invalid")
             if isinstance(match.get("logged_in"), bool):
                 self.usage.record_login_status(
                     "session_active" if match.get("logged_in") else "login_required"
                 )
-            elif match.get("logged_in") is False:
-                self.usage.record_login_status("login_required")
             else:
                 self.usage.record_login_status("connected")
+        except BskEnvironmentError:
+            raise
         except Exception:
             pass
         self._preflight_ok = True
@@ -2331,7 +2488,7 @@ class BskDriver:
                 raise BskHumanRequired(signal)
             self._validate_final_url(payload, kind, expected_note_id)
             self._validate_page(payload, kind, expected_note_id)
-            if payload.get("context_id") and payload.get("observation_id"):
+            if "context_id" in payload or "observation_id" in payload:
                 self._refresh_session(
                     payload, require_identity=False, check_stored=True
                 )
@@ -2368,7 +2525,6 @@ class BskDriver:
         payload = self._invoke(
             lambda: self.runner.read(
                 context_id=self._context_id,
-                observation_id=self._observation_id,
                 ref=ref,
                 fields=[{"key": "href", "read": "attribute", "attribute": "href"}],
             )
@@ -2384,16 +2540,18 @@ class BskDriver:
             if signal:
                 raise BskHumanRequired(signal)
             return None
+        self._validate_read_identity(payload)
         page_url = payload.get("page_url")
-        if isinstance(page_url, str) and page_url.strip():
-            path = _safe_official_path(page_url, allow_relative=True)
-            if path is None:
-                raise BskEnvironmentError("unexpected_host")
-            marker = _url_human_signal(page_url)
-            if marker:
-                raise BskHumanRequired(marker)
-            if path != "/search_result":
-                raise BskHumanRequired("page_identity_changed")
+        if not isinstance(page_url, str) or not page_url.strip():
+            raise BskHumanRequired("page_identity_changed")
+        path = _safe_official_path(page_url, allow_relative=True)
+        if path is None:
+            raise BskEnvironmentError("unexpected_host")
+        marker = _url_human_signal(page_url)
+        if marker:
+            raise BskHumanRequired(marker)
+        if path != "/search_result":
+            raise BskHumanRequired("page_identity_changed")
         items = payload.get("items")
         if not isinstance(items, list) or not items:
             return None
@@ -2517,7 +2675,6 @@ class BskDriver:
         payload = self._invoke(
             lambda: self.runner.read(
                 context_id=self._context_id,
-                observation_id=self._observation_id,
                 selector="body",
                 max_nodes=1,
                 fields=[
@@ -2538,6 +2695,7 @@ class BskDriver:
             if marker:
                 raise BskHumanRequired(marker)
             raise BskEnvironmentError("detail_unparseable")
+        self._validate_read_identity(payload)
         page_url = payload.get("page_url")
         if not isinstance(page_url, str) or not page_url.strip():
             raise BskRenderPending("page_url_missing")
@@ -2601,7 +2759,6 @@ class BskDriver:
         payload = self._invoke(
             lambda: self.runner.read(
                 context_id=self._context_id,
-                observation_id=self._observation_id,
                 selector=".author-container a",
                 fields=[{"key": "href", "read": "attribute", "attribute": "href"}],
             )
@@ -2617,6 +2774,7 @@ class BskDriver:
             if marker:
                 raise BskHumanRequired(marker)
             return "", ""
+        self._validate_read_identity(payload)
         self._validate_read_page(payload)
         items = payload.get("items")
         ids: set[str] = set()
@@ -2642,7 +2800,6 @@ class BskDriver:
         payload = self._invoke(
             lambda: self.runner.read(
                 context_id=self._context_id,
-                observation_id=self._observation_id,
                 selector=".comments-container .comment-item",
                 max_nodes=4,
                 fields=[
@@ -2664,6 +2821,7 @@ class BskDriver:
             if marker:
                 raise BskHumanRequired(marker)
             raise BskEnvironmentError("comments_unparseable")
+        self._validate_read_identity(payload)
         self._validate_read_page(payload, expected_note_id=note_id)
         items = payload.get("items")
         if not isinstance(items, list):
@@ -2701,12 +2859,12 @@ class BskDriver:
         self, payload: dict, *, expected_note_id: str | None = None
     ) -> None:
         if not isinstance(payload, dict):
-            return
+            raise BskCliError("bsk_output_invalid")
         if payload.get("logged_in") is False:
             raise BskHumanRequired("login_required")
         page_url = payload.get("page_url")
         if not isinstance(page_url, str) or not page_url.strip():
-            return
+            raise BskHumanRequired("page_identity_changed")
         path = _safe_official_path(page_url, allow_relative=True)
         if path is None:
             raise BskEnvironmentError("unexpected_host")
@@ -2795,6 +2953,7 @@ class BskDriver:
         used_ref = payload.get("used_ref")
         if used_ref != ref:
             raise BskEnvironmentError("click_ref_mismatch")
+        self._validate_click_identity(payload)
         self._page_kind = "detail"
         self._page_note_id = note_id
         self._sync_existing(allow_pending_detail=True)
