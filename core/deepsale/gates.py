@@ -37,6 +37,10 @@ class EgressBlocked(GateError):
     code = "egress_blocked"
 
 
+class EgressLimitExceeded(GateError):
+    code = "egress_limit_exceeded"
+
+
 class BudgetExceeded(GateError):
     code = "budget_exceeded"
 
@@ -319,23 +323,63 @@ class EgressGate:
 
     def open(self) -> None:
         with self._lock:
-            self.ledger.update(lambda d: {**d, "enabled": True})
+            try:
+                self.ledger.update(
+                    lambda d: (
+                        self._safe_outbound(d),
+                        {**d, "enabled": True},
+                    )[1],
+                    strict=True,
+                )
+            except StateError:
+                raise GateError("egress_state_abnormal") from None
 
     def close(self) -> None:
         with self._lock:
-            self.ledger.update(lambda d: {**d, "enabled": False})
+            try:
+                self.ledger.update(
+                    lambda d: (
+                        self._safe_outbound(d),
+                        {**d, "enabled": False},
+                    )[1],
+                    strict=True,
+                )
+            except StateError:
+                raise GateError("egress_state_abnormal") from None
 
     def is_open(self) -> bool:
         return self.ledger.read().get("enabled") is True
 
     def outbound_count(self) -> int:
-        value = self.ledger.read().get("outbound", 0)
+        probe = self.ledger.inspect()
+        if not probe["valid"]:
+            raise GateError("egress_state_abnormal")
+        return self._safe_outbound(probe["data"])
+
+    @staticmethod
+    def _normalize_max_outbound(value) -> int | None:
+        if value is None:
+            return None
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise GateError("egress_state_abnormal")
         return value
 
-    def check(self, *, paid: bool = False, amount: int = 0, pre_send=None) -> str | None:
+    def _bump_outbound(self, data: dict, max_outbound: int | None) -> dict:
+        current = self._safe_outbound(data)
+        if max_outbound is not None and current >= max_outbound:
+            raise EgressLimitExceeded("outbound_limit_reached")
+        return {**data, "outbound": current + 1}
+
+    def check(
+        self,
+        *,
+        paid: bool = False,
+        amount: int = 0,
+        pre_send=None,
+        max_outbound: int | None = None,
+    ) -> str | None:
         """Gate one outbound call; returns a reservation id for a paid call."""
+        outbound_limit = self._normalize_max_outbound(max_outbound)
         if not self.is_open():
             raise EgressBlocked("egress_closed")
         reservation_id = None
@@ -347,9 +391,16 @@ class EgressGate:
                     raise EgressBlocked("egress_closed")
                 if callable(pre_send):
                     pre_send()
-                self.ledger.update(
-                    lambda d: {**d, "outbound": self._safe_outbound(d) + 1}
-                )
+                probe = self.ledger.inspect()
+                if not probe["valid"]:
+                    raise GateError("egress_state_abnormal")
+                self._safe_outbound(probe["data"])
+                try:
+                    self.ledger.update(
+                        lambda d: self._bump_outbound(d, outbound_limit)
+                    )
+                except StateError:
+                    raise GateError("egress_state_abnormal") from None
         except BaseException:
             # The outbound was never counted, so the reservation must not stay
             # claimed: release it before surfacing the failure.
@@ -370,7 +421,12 @@ class EgressGate:
 
     @contextmanager
     def guard_send(
-        self, *, paid: bool = False, amount: int = 0, pre_send=None
+        self,
+        *,
+        paid: bool = False,
+        amount: int = 0,
+        pre_send=None,
+        max_outbound: int | None = None,
     ):
         """Admit one outbound call and hold the gate while it is in flight.
 
@@ -379,6 +435,7 @@ class EgressGate:
         final check fails before any transport call; once the transport call is
         entered the reservation is the caller's to settle conservatively.
         """
+        outbound_limit = self._normalize_max_outbound(max_outbound)
         if not self.is_open():
             raise EgressBlocked("egress_closed")
         reservation_id = None
@@ -391,9 +448,14 @@ class EgressGate:
                     raise EgressBlocked("egress_closed")
                 if callable(pre_send):
                     pre_send()
-                self.ledger.update(
-                    lambda d: {**d, "outbound": self._safe_outbound(d) + 1}
-                )
+                probe = self.ledger.inspect()
+                if not probe["valid"]:
+                    raise GateError("egress_state_abnormal")
+                self._safe_outbound(probe["data"])
+                try:
+                    self.ledger.update(lambda d: self._bump_outbound(d, outbound_limit))
+                except StateError:
+                    raise GateError("egress_state_abnormal") from None
                 committed = True
                 yield reservation_id
         except BaseException:

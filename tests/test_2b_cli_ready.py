@@ -383,9 +383,11 @@ def test_positive_click_changes_context_read_uses_latest_without_observation(
     for argv in before_reads:
         assert "--observation" not in argv
         assert argv[argv.index("--context") + 1] == "ctx-1"
+        assert argv[argv.index("--scope") + 1] == "scope-1"
     for argv in after_reads:
         assert "--observation" not in argv
         assert argv[argv.index("--context") + 1] == "ctx-2"
+        assert argv[argv.index("--scope") + 1] == "scope-1"
     sync_calls = [call for call in fake.calls if call["argv"][0] == "sync"]
     assert len(sync_calls) >= 2
     assert fake.tab_id == 1 and fake.session_id == "sess-1"
@@ -400,6 +402,7 @@ def test_positive_click_changes_context_read_uses_latest_without_observation(
         ({"tab_id": "1"}, bsk.BskHumanRequired, "session_identity_invalid"),
         ({"tab_id": 2}, bsk.BskHumanRequired, "session_identity_changed"),
         ({"scope": "other-scope"}, bsk.BskHumanRequired, "scope_mismatch"),
+        ({"scope": "scope-1"}, bsk.BskHumanRequired, "scope_mismatch"),
         ({"scope": None}, bsk.BskHumanRequired, "scope_mismatch"),
         ({"page_url": None}, bsk.BskHumanRequired, "page_identity_changed"),
         (
@@ -419,6 +422,7 @@ def test_positive_click_changes_context_read_uses_latest_without_observation(
             "unexpected_host",
         ),
         ({"items": "bad"}, bsk.BskCliError, "bsk_output_invalid"),
+        ({"truncated": "no"}, bsk.BskCliError, "bsk_output_invalid"),
         ({"session_id": "sess-other"}, bsk.BskHumanRequired, "session_identity_changed"),
         ({"session_id": True}, bsk.BskHumanRequired, "session_identity_invalid"),
     ],
@@ -509,3 +513,103 @@ def test_detail_author_and_comment_reads_validate_identity_and_page(
             driver.fetch_note(NOTE_A, include_comments=True)
     assert caught.value.reason == reason
     assert RiskGuard(context).walled() is True
+
+
+def test_read_contract_full_current_dom_shape_and_no_session_id(tmp_path) -> None:
+    context, _ = _workspace(tmp_path / "shape")
+    fake = FakeBsk()
+    reads = []
+    clicks = []
+
+    def exec_fn(argv, *args):
+        result = fake(argv, *args)
+        if result.returncode:
+            return result
+        payload = json.loads(result.stdout)
+        if argv[1] == "read":
+            reads.append((argv, payload))
+        elif argv[1] == "click":
+            clicks.append((argv, payload))
+        return result
+
+    with _driver(context, exec_fn) as driver:
+        assert [n["note_id"] for n in driver.search_notes("设计")] == [NOTE_A]
+        fetched = driver.fetch_note(NOTE_A, include_comments=True)
+        assert fetched["note"]["title"] == "设计需求"
+        driver.close_session()
+    assert reads and clicks
+    required = {
+        "tab_id",
+        "page_url",
+        "frame_url",
+        "frame_id",
+        "title",
+        "captured_at",
+        "items",
+        "truncated",
+        "scope",
+    }
+    for argv, payload in reads:
+        assert required <= set(payload), payload.keys()
+        assert payload["scope"] == "current_dom"
+        assert payload["frame_url"] == payload["page_url"]
+        assert "session_id" not in payload
+        assert argv[argv.index("--scope") + 1] == "scope-1"
+    for argv, payload in clicks:
+        assert "--context" in argv and "--observation" in argv
+        assert set(payload) == {"tab_id", "used_ref", "x", "y"}
+
+
+def test_read_command_scope_confirmation_stays_on_configured_session_scope(
+    tmp_path,
+) -> None:
+    context, _ = _workspace(tmp_path / "command-scope")
+    cfg = bsk.BskConfig.from_workspace(context)
+    calls = []
+    runner = bsk.BskCliRunner(
+        context,
+        cfg,
+        exec_fn=lambda *args: calls.append(args),
+        clock=lambda: 0.0,
+        sleep_fn=lambda seconds: None,
+    )
+    fields = json.dumps(
+        [{"key": "href", "read": "attribute", "attribute": "href"}]
+    )
+    with pytest.raises(bsk.BskCliError):
+        runner.invoke(
+            [
+                "read",
+                "--ref",
+                "@e1",
+                "--fields-json",
+                fields,
+                "--scope",
+                "other-scope",
+                "--context",
+                "ctx-1",
+                "--json",
+            ]
+        )
+    assert calls == []
+    # A read carrying the configured custom scope builds argv without
+    # --observation and reaches the transport (fake returns None -> no JSON).
+    with pytest.raises(bsk.BskCliError):
+        runner.invoke(
+            [
+                "read",
+                "--ref",
+                "@e1",
+                "--fields-json",
+                fields,
+                "--scope",
+                "scope-1",
+                "--context",
+                "ctx-1",
+                "--json",
+            ]
+        )
+    assert len(calls) == 1
+    sent = calls[0][0][1:]
+    assert sent[0] == "read" and "--observation" not in sent
+    assert sent[sent.index("--scope") + 1] == "scope-1"

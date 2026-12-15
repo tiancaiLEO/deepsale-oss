@@ -23,7 +23,7 @@ from p2b_harness import (
 )
 
 
-def test_tikhub_lifetime_42_request_cap_spans_driver_instances(tmp_path) -> None:
+def test_tikhub_trial_42_request_cap_spans_driver_instances(tmp_path) -> None:
     context = WorkspaceContext.open(
         tmp_path / "cap" / "inst", mode="self-hosted", client="default", create=True
     )
@@ -33,6 +33,10 @@ def test_tikhub_lifetime_42_request_cap_spans_driver_instances(tmp_path) -> None
     gate = EgressGate(context)
     gate.budget.set_budget(100)
     gate.open()
+    trial = tikhub.ensure_trial_setting(
+        context, max_requests=42, budget_cents=42
+    )
+    assert trial["max_requests"] == 42 and trial["budget_cents"] == 42
     fake = FakeTikHub(
         handler=lambda *args: {
             "status": 200,

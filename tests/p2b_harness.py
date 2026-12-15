@@ -135,6 +135,7 @@ class FakeBsk:
         self._context_seq = 1
         self.session_id = "sess-1"
         self.tab_id = 1
+        self.captured_at = "2026-12-16T00:00:00+08:00"
         self._obs = 0
         self.observation_id = "obs-0"
         self.page_kind = None
@@ -177,13 +178,17 @@ class FakeBsk:
     def _ok(self, payload: dict):
         return FakeCompleted(0, json.dumps(payload, ensure_ascii=False), "")
 
-    def _read_payload(self, page_url: str, items: list, scope: str | None = None) -> dict:
+    def _read_payload(self, page_url: str, items: list) -> dict:
         return {
             "tab_id": self.tab_id,
-            "scope": scope if scope is not None else self.scope,
             "page_url": page_url,
             "frame_url": page_url,
+            "frame_id": "frame-1",
+            "title": self.title,
+            "captured_at": self.captured_at,
             "items": items,
+            "truncated": False,
+            "scope": "current_dom",
         }
 
     def __call__(self, argv, env, timeout, creationflags, cwd):
@@ -312,7 +317,9 @@ class FakeBsk:
             self.context_id = "ctx-%d" % self._context_seq
             self._pending_detail_syncs = self.detail_sync_pending
             self._pending_detail_reads = self.detail_read_pending
-            return self._ok({"used_ref": used, "tab_id": self.tab_id})
+            return self._ok(
+                {"tab_id": self.tab_id, "used_ref": used, "x": 12, "y": 34}
+            )
         if command == "read":
             if "--observation" in argv:
                 return FakeCompleted(
@@ -326,7 +333,6 @@ class FakeBsk:
                 return FakeCompleted(2, "", "invalid_params: stale context")
             if "--scope" not in argv:
                 return FakeCompleted(2, "", "invalid_params: missing scope")
-            request_scope = argv[argv.index("--scope") + 1]
             if "--ref" in argv:
                 ref = argv[argv.index("--ref") + 1]
                 href = self._href_for_ref(ref)
@@ -334,7 +340,6 @@ class FakeBsk:
                     self._read_payload(
                         "https://www.xiaohongshu.com/search_result?keyword=test",
                         [{"values": {"href": href}}],
-                        request_scope,
                     )
                 )
             selector = argv[argv.index("--selector") + 1]
@@ -342,7 +347,7 @@ class FakeBsk:
                 if self._pending_detail_reads > 0:
                     self._pending_detail_reads -= 1
                     return self._ok(
-                        self._read_payload(self.search_url(), [], request_scope)
+                        self._read_payload(self.search_url(), [])
                     )
                 page_url = self.page_url_override or self.detail_url()
                 return self._ok(
@@ -357,7 +362,6 @@ class FakeBsk:
                                 }
                             }
                         ],
-                        request_scope,
                     )
                 )
             if selector == ".author-container a":
@@ -376,7 +380,7 @@ class FakeBsk:
                 ]
                 return self._ok(
                     self._read_payload(
-                        self.page_url or self.detail_url(), items, request_scope
+                        self.page_url or self.detail_url(), items
                     )
                 )
             if selector == ".comments-container .comment-item":
@@ -394,7 +398,7 @@ class FakeBsk:
                     )
                 return self._ok(
                     self._read_payload(
-                        self.page_url or self.detail_url(), items, request_scope
+                        self.page_url or self.detail_url(), items
                     )
                 )
         raise AssertionError("unexpected bsk argv: %r" % (argv,))

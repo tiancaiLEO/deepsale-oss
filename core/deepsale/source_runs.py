@@ -79,7 +79,7 @@ SOURCE_BOUNDS = {
         "max_notes": (1, 20),
         "max_pages": (1, 1),
         "max_comments": (0, 100),
-        "max_requests": (1, 42),
+        "max_requests": (1, 200),
         "max_retries": (0, 3),
     },
 }

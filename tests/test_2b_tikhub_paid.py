@@ -373,7 +373,7 @@ def test_tikhub_api_contract_no_pagination_and_budget_debited_per_call(tmp_path)
     assert TOKEN_MARK not in json.dumps(records, ensure_ascii=False)
 
 
-def test_tikhub_plan_two_runs_42_requests_0_42_usd_hard_cap(tmp_path) -> None:
+def test_tikhub_normal_product_budget_accumulates_beyond_42(tmp_path) -> None:
     context = _workspace(tmp_path)
     _open_with_budget(context, 42)
     ids = ["%024x" % (index + 1) for index in range(10)]
@@ -393,18 +393,28 @@ def test_tikhub_plan_two_runs_42_requests_0_42_usd_hard_cap(tmp_path) -> None:
     assert caught.value.reason == "budget_exhausted"
     assert len(fake.calls) == 42
 
-    # Even with a larger wallet, one driver instance is capped at 42 requests.
+    # Normal products have no lifetime 42-request cap: explicit budget and the
+    # per-batch max_requests option are the limits.
     context2 = _workspace(tmp_path / "cap")
     _open_with_budget(context2, 100)
     fake2 = FakeTikHub(note_ids=[NOTE_A])
     driver2 = tikhub.TikHubDriver(context2, transport=fake2)
-    for _ in range(42):
+    for _ in range(50):
         driver2.search_notes("设计")
-    assert len(fake2.calls) == 42
+    assert len(fake2.calls) == 50
+    snapshot2 = EgressGate(context2).budget.snapshot()
+    assert snapshot2 == {"budget": 100, "reserved": 0, "spent": 50, "available": 50}
+
+    # A per-batch max_requests ceiling still stops the next driver instance.
+    batch_driver = tikhub.TikHubDriver(
+        context2, transport=fake2, max_requests=3
+    )
+    for _ in range(3):
+        batch_driver.search_notes("设计")
     with pytest.raises(tikhub.TikHubBlocked) as caught:
-        driver2.search_notes("设计")
+        batch_driver.search_notes("设计")
     assert caught.value.reason == "request_limit_reached"
-    assert len(fake2.calls) == 42
+    assert len(fake2.calls) == 53
 
 
 def test_tikhub_retry_is_billed_and_timeout_conservatively_settled(tmp_path) -> None:

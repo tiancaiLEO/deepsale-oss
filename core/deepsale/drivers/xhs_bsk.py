@@ -85,6 +85,7 @@ _SAFE_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
 _MAX_TAB_ID = (1 << 53) - 1
+_READ_DOM_SCOPE = "current_dom"
 _REF_RE = re.compile(r"^@e[0-9]{1,6}$")
 _LINK_LINE_RE = re.compile(r"(@e[0-9]{1,6})\s+link\s+[\"']([^\"']*)[\"']", re.IGNORECASE)
 _NOTE_PATH_RE = re.compile(r"^/(?:search_result|explore)/([A-Za-z0-9_-]{24})$")
@@ -2185,9 +2186,7 @@ class BskDriver:
             ):
                 raise BskHumanRequired("session_identity_changed")
         scope = payload.get("scope")
-        if not isinstance(scope, str) or not scope.strip():
-            raise BskHumanRequired("scope_mismatch")
-        if scope != self.config.scope:
+        if not isinstance(scope, str) or scope != _READ_DOM_SCOPE:
             raise BskHumanRequired("scope_mismatch")
         if "frame_url" in payload:
             frame_url = payload.get("frame_url")
@@ -2204,6 +2203,8 @@ class BskDriver:
         ):
             raise BskHumanRequired("page_identity_changed")
         if "items" in payload and not isinstance(payload.get("items"), list):
+            raise BskCliError("bsk_output_invalid")
+        if "truncated" in payload and not isinstance(payload.get("truncated"), bool):
             raise BskCliError("bsk_output_invalid")
         return tab_id
 

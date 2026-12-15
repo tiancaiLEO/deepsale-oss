@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from p2b_harness import bsk_secrets_lines, llm_secrets_lines, make_bsk_home
+
 REPO = Path(__file__).resolve().parent.parent
 TOOL = REPO / "tools" / "first_trial.py"
 
@@ -203,3 +205,99 @@ def test_trial_redaction_helper_drops_unexpected_fields() -> None:
     assert cleaned["sources"][1]["budget"] == {"budget_cents": 42}
     assert "home" not in cleaned["sources"][0]
     assert "credential" not in cleaned["sources"][0]
+
+
+def test_trial_tikhub_requires_exact_042_and_keeps_explicit_trial_cap(tmp_path) -> None:
+    root = tmp_path / "trial-tikhub"
+    assert _run("--prepare", "--root", str(root)).returncode == 0
+    home = make_bsk_home(tmp_path, name="bsk-trial-home")
+    secrets_path = root / "workspaces" / "default" / "secrets.env"
+    secrets_path.write_text(
+        "\n".join(
+            bsk_secrets_lines(home)
+            + llm_secrets_lines()
+            + ["DEEPSALE_TIKHUB_API_KEY=fake-tikhub-key-0000"]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    trial_path = root / "workspaces" / "default" / "run" / "tikhub_trial.json"
+
+    wrong = _run(
+        "--root",
+        str(root),
+        "--status-only",
+        "--source",
+        "tikhub",
+        "--enable-paid",
+        "--confirm-paid",
+        "--budget-usd",
+        "0.43",
+    )
+    assert wrong.returncode == 2
+    assert json.loads(wrong.stdout)["error"] == "trial_budget_must_equal_0.42"
+    assert not trial_path.exists()
+    assert "fake-tikhub-key-0000" not in wrong.stdout
+
+    ok = _run(
+        "--root",
+        str(root),
+        "--status-only",
+        "--source",
+        "tikhub",
+        "--enable-paid",
+        "--confirm-paid",
+        "--budget-usd",
+        "0.42",
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    summary = json.loads(ok.stdout)
+    assert summary["ok"] is True
+    trial = json.loads(trial_path.read_text(encoding="utf-8"))
+    assert trial["version"] == 1
+    assert trial["max_requests"] == 42 and trial["budget_cents"] == 42
+    assert summary["paid_source"]["trial"]["max_requests"] == 42
+    assert summary["paid_source"]["trial"]["budget_cents"] == 42
+    assert summary["paid_source"]["budget"]["budget_cents"] == 42
+    assert "fake-tikhub-key-0000" not in ok.stdout
+
+    # A pre-existing lower explicit cap is never auto-raised by the tool.
+    lowered = dict(trial)
+    lowered["max_requests"] = 30
+    lowered["budget_cents"] = 30
+    trial_path.write_text(json.dumps(lowered), encoding="utf-8")
+    before = trial_path.read_bytes()
+    kept = _run(
+        "--root",
+        str(root),
+        "--status-only",
+        "--source",
+        "tikhub",
+        "--enable-paid",
+        "--confirm-paid",
+        "--budget-usd",
+        "0.42",
+    )
+    assert kept.returncode == 0, kept.stdout + kept.stderr
+    kept_summary = json.loads(kept.stdout)
+    assert kept_summary["paid_source"]["trial"]["max_requests"] == 30
+    assert kept_summary["paid_source"]["trial"]["budget_cents"] == 30
+    assert kept_summary["paid_source"]["budget"]["budget_cents"] == 30
+    assert trial_path.read_bytes() == before
+
+    trial_path.write_text("{broken", encoding="utf-8")
+    broken_before = trial_path.read_bytes()
+    broken = _run(
+        "--root",
+        str(root),
+        "--status-only",
+        "--source",
+        "tikhub",
+        "--enable-paid",
+        "--confirm-paid",
+        "--budget-usd",
+        "0.42",
+    )
+    assert broken.returncode == 2
+    assert json.loads(broken.stdout)["error"] == "trial_state_abnormal"
+    assert trial_path.read_bytes() == broken_before

@@ -45,6 +45,7 @@ from ..gates import (
     BudgetExceeded,
     EgressBlocked,
     EgressGate,
+    EgressLimitExceeded,
     GateError,
     RiskGuard,
 )
@@ -60,7 +61,10 @@ COMMENTS_PATH = "/api/v1/xiaohongshu/app_v2/get_note_comments"
 ALLOWED_PATHS = frozenset({SEARCH_PATH, DETAIL_PATH, COMMENTS_PATH})
 DEFAULT_COST_CENTS = 1
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
-ABSOLUTE_MAX_REQUESTS = 42
+TRIAL_SETTING_FILENAME = "tikhub_trial.json"
+TRIAL_SETTING_VERSION = 1
+TRIAL_MAX_REQUESTS = 42
+TRIAL_BUDGET_CENTS = 42
 
 
 class TikHubConfigError(RuntimeError):
@@ -98,6 +102,114 @@ class TikHubRequestError(RuntimeError):
         self.http_status = int(http_status or 0)
         self.fatal = bool(fatal)
         super().__init__(reason)
+
+
+class TikHubTrialError(RuntimeError):
+    code = "tikhub_trial_error"
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+def _trial_setting_path(context):
+    return context.base_dir / "run" / TRIAL_SETTING_FILENAME
+
+
+def _validate_trial_setting(data) -> dict:
+    if not isinstance(data, dict):
+        raise TikHubTrialError("trial_state_abnormal")
+    allowed = {"version", "max_requests", "budget_cents", "created_at"}
+    if set(data) - allowed:
+        raise TikHubTrialError("trial_state_abnormal")
+    version = data.get("version")
+    if isinstance(version, bool) or version != TRIAL_SETTING_VERSION:
+        raise TikHubTrialError("trial_state_abnormal")
+    max_requests = data.get("max_requests")
+    budget_cents = data.get("budget_cents")
+    for value in (max_requests, budget_cents):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value <= 0
+            or value > TRIAL_MAX_REQUESTS
+        ):
+            raise TikHubTrialError("trial_state_abnormal")
+    created_at = data.get("created_at")
+    if created_at is not None and (
+        not isinstance(created_at, str) or not created_at.strip()
+    ):
+        raise TikHubTrialError("trial_state_abnormal")
+    normalized = {
+        "version": TRIAL_SETTING_VERSION,
+        "max_requests": int(max_requests),
+        "budget_cents": int(budget_cents),
+    }
+    if created_at is not None:
+        normalized["created_at"] = created_at
+    return normalized
+
+
+def read_trial_setting(context) -> dict | None:
+    """Read the optional workspace trial cap without modifying the file."""
+    probe = StateStore(_trial_setting_path(context)).inspect()
+    if not probe["exists"]:
+        return None
+    if not probe["valid"]:
+        raise TikHubTrialError("trial_state_abnormal")
+    return _validate_trial_setting(probe["data"])
+
+
+def ensure_trial_setting(
+    context,
+    *,
+    max_requests: int = TRIAL_MAX_REQUESTS,
+    budget_cents: int = TRIAL_BUDGET_CENTS,
+) -> dict:
+    """Create the explicit trial setting once; never raise an existing cap."""
+    requested_requests = max_requests
+    requested_budget = budget_cents
+    if (
+        isinstance(requested_requests, bool)
+        or not isinstance(requested_requests, int)
+        or requested_requests <= 0
+        or requested_requests > TRIAL_MAX_REQUESTS
+        or isinstance(requested_budget, bool)
+        or not isinstance(requested_budget, int)
+        or requested_budget <= 0
+        or requested_budget > TRIAL_BUDGET_CENTS
+    ):
+        raise TikHubTrialError("trial_cap_invalid")
+    path = _trial_setting_path(context)
+    effective: dict = {}
+
+    def mutate(data: dict) -> dict:
+        if not path.exists():
+            created = {
+                "version": TRIAL_SETTING_VERSION,
+                "max_requests": requested_requests,
+                "budget_cents": requested_budget,
+                "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            }
+            effective.update(created)
+            return created
+        try:
+            existing = _validate_trial_setting(data)
+        except TikHubTrialError:
+            raise ValueError("trial_state_abnormal") from None
+        if (
+            existing["max_requests"] > requested_requests
+            or existing["budget_cents"] > requested_budget
+        ):
+            raise ValueError("trial_state_abnormal")
+        effective.update(existing)
+        return data
+
+    try:
+        StateStore(path).update(mutate, strict=True)
+    except (StateError, ValueError):
+        raise TikHubTrialError("trial_state_abnormal") from None
+    return dict(effective)
 
 
 def cents_to_usd(cents: int) -> str:
@@ -183,11 +295,46 @@ def tikhub_status(context) -> dict:
     reserved = int(snapshot["reserved"])
     spent = int(snapshot["spent"])
     available = int(snapshot["available"])
+    outbound = None
+    egress_abnormal = False
+    try:
+        outbound = int(gate.outbound_count())
+    except GateError:
+        egress_abnormal = True
+    trial = None
+    trial_abnormal = False
+    try:
+        trial = read_trial_setting(context)
+    except TikHubTrialError:
+        trial_abnormal = True
+    effective_available = available
+    trial_view = None
+    if trial is not None:
+        trial_budget_remaining = max(
+            0, int(trial["budget_cents"]) - spent - reserved
+        )
+        effective_available = min(effective_available, trial_budget_remaining)
+        trial_view = {
+            "active": True,
+            "max_requests": int(trial["max_requests"]),
+            "budget_cents": int(trial["budget_cents"]),
+            "requests_used": outbound if outbound is not None else 0,
+            "requests_remaining": max(
+                0, int(trial["max_requests"]) - (outbound or 0)
+            ),
+            "budget_remaining_cents": trial_budget_remaining,
+        }
     reason = None
     status = "ready"
     if budget_abnormal:
         status = "state_abnormal"
         reason = "budget_state_abnormal"
+    elif egress_abnormal:
+        status = "state_abnormal"
+        reason = "egress_state_abnormal"
+    elif trial_abnormal:
+        status = "state_abnormal"
+        reason = "trial_state_abnormal"
     elif not enabled:
         status = "disabled"
         reason = "egress_closed"
@@ -200,7 +347,14 @@ def tikhub_status(context) -> dict:
     elif budget <= 0:
         status = "budget_missing"
         reason = "budget_missing"
-    elif available < cost_cents:
+    elif (
+        trial is not None
+        and outbound is not None
+        and outbound >= int(trial["max_requests"])
+    ):
+        status = "request_limit_reached"
+        reason = "request_limit_reached"
+    elif effective_available < cost_cents:
         status = "budget_below_unit_cost"
         reason = "budget_below_unit_cost"
     return {
@@ -219,11 +373,11 @@ def tikhub_status(context) -> dict:
             "budget_cents": budget,
             "spent_cents": spent,
             "reserved_cents": reserved,
-            "available_cents": available,
+            "available_cents": effective_available,
             "budget_usd": cents_to_usd(budget),
             "spent_usd": cents_to_usd(spent),
             "reserved_usd": cents_to_usd(reserved),
-            "available_usd": cents_to_usd(available),
+            "available_usd": cents_to_usd(effective_available),
         },
         "endpoints": {
             "mode": "app_v2_get_only",
@@ -234,15 +388,17 @@ def tikhub_status(context) -> dict:
             "pagination_default_pages": 1,
         },
         "limits": {
-            "max_requests": ABSOLUTE_MAX_REQUESTS,
+            "max_requests": None,
+            "batch_max_requests": 200,
             "max_retries_default": 0,
             "pagination": False,
-            "planned_budget_usd": cents_to_usd(ABSOLUTE_MAX_REQUESTS * DEFAULT_COST_CENTS),
+            "planned_budget_usd": None,
         },
+        "trial": trial_view,
         "detail": (
             "默认锁闭：需人工显式开闸、选择付费来源、配置本工作区凭据并设置正数预算上限后才会发起请求。"
             if not (status == "ready")
-            else "已就绪：仅 App V2 只读 GET，逐请求原子预留并扣减预算。"
+            else "已就绪：仅 App V2 只读 GET，逐请求原子预留并扣减预算，按显式预算累计消耗与单批请求上限执行。"
         ),
     }
 
@@ -669,6 +825,12 @@ class TikHubDriver:
         value = note.get("note_id")
         return value if isinstance(value, str) else None
 
+    def _trial_setting(self) -> dict | None:
+        try:
+            return read_trial_setting(self.context)
+        except TikHubTrialError:
+            raise TikHubBlocked("trial_state_abnormal") from None
+
     def _check_before_attempt(self) -> None:
         if callable(self.should_stop) and self.should_stop():
             raise TikHubBlocked("stopped")
@@ -676,14 +838,48 @@ class TikHubDriver:
             raise TikHubBlocked("risk_wall")
         if self.max_requests is not None and self.requests_made >= int(self.max_requests):
             raise TikHubBlocked("request_limit_reached")
-    def _pre_send_check(self) -> None:
-        self._check_before_attempt()
         try:
             outbound = self.gate.outbound_count()
         except GateError:
             raise TikHubBlocked("egress_state_abnormal") from None
-        if outbound >= ABSOLUTE_MAX_REQUESTS:
+        trial = self._trial_setting()
+        if trial is not None:
+            if outbound >= int(trial["max_requests"]):
+                raise TikHubBlocked("request_limit_reached")
+            snapshot = self.gate.budget.snapshot()
+            if snapshot.get("abnormal"):
+                raise TikHubBlocked("budget_state_abnormal")
+            if (
+                int(snapshot["spent"])
+                + int(snapshot["reserved"])
+                + int(self.config.cost_cents)
+                > int(trial["budget_cents"])
+            ):
+                raise TikHubBlocked("budget_exhausted")
+
+    def _pre_send_check(self) -> None:
+        if callable(self.should_stop) and self.should_stop():
+            raise TikHubBlocked("stopped")
+        if RiskGuard(self.context).walled():
+            raise TikHubBlocked("risk_wall")
+        if self.max_requests is not None and self.requests_made >= int(self.max_requests):
             raise TikHubBlocked("request_limit_reached")
+        trial = self._trial_setting()
+        try:
+            outbound = self.gate.outbound_count()
+        except GateError:
+            raise TikHubBlocked("egress_state_abnormal") from None
+        if trial is not None:
+            if outbound >= int(trial["max_requests"]):
+                raise TikHubBlocked("request_limit_reached")
+            snapshot = self.gate.budget.snapshot()
+            if snapshot.get("abnormal"):
+                raise TikHubBlocked("budget_state_abnormal")
+            if (
+                int(snapshot["spent"]) + int(snapshot["reserved"])
+                > int(trial["budget_cents"])
+            ):
+                raise TikHubBlocked("budget_exhausted")
 
     def _settle(self, reservation_id: str) -> int:
         amount = int(self.gate.budget.settle(reservation_id))
@@ -701,18 +897,18 @@ class TikHubDriver:
         attempts = self.max_retries + 1
         last_reason = "transient_failed"
         with self._request_lock:
-            hard_limit = min(
-                int(self.max_requests)
-                if self.max_requests is not None
-                else ABSOLUTE_MAX_REQUESTS,
-                ABSOLUTE_MAX_REQUESTS,
-            )
-            if hard_limit <= 0:
+            if self.max_requests is not None and int(self.max_requests) <= 0:
                 raise TikHubBlocked("request_limit_reached")
             for attempt in range(attempts):
                 self._check_before_attempt()
-                if self.requests_made >= hard_limit:
+                if self.max_requests is not None and self.requests_made >= int(
+                    self.max_requests
+                ):
                     raise TikHubBlocked("request_limit_reached")
+                trial = self._trial_setting()
+                max_outbound = (
+                    int(trial["max_requests"]) if trial is not None else None
+                )
                 holder: dict = {}
                 transport_error = False
                 result = None
@@ -721,6 +917,7 @@ class TikHubDriver:
                         paid=True,
                         amount=self.config.cost_cents,
                         pre_send=self._pre_send_check,
+                        max_outbound=max_outbound,
                     ) as reservation:
                         holder["reservation"] = reservation
                         self.requests_made += 1
@@ -738,6 +935,8 @@ class TikHubDriver:
                     if "abnormal" in str(error):
                         raise TikHubBlocked("budget_state_abnormal") from None
                     raise TikHubBlocked("budget_exhausted") from None
+                except EgressLimitExceeded:
+                    raise TikHubBlocked("request_limit_reached") from None
                 except GateError:
                     raise TikHubBlocked("egress_state_abnormal") from None
                 reservation = holder.get("reservation")

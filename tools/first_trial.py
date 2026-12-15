@@ -30,6 +30,7 @@ import os
 import re
 import sys
 import time
+from decimal import Decimal, InvalidOperation
 from datetime import datetime
 from pathlib import Path
 
@@ -123,12 +124,30 @@ TIKHUB_OPTIONS = {
     "max_requests": 21,
     "max_retries": 0,
 }
+TRIAL_BUDGET_USD = "0.42"
+TRIAL_BUDGET_CENTS = 42
+TRIAL_MAX_REQUESTS = 42
 
 
 class TrialError(RuntimeError):
     def __init__(self, reason: str) -> None:
         self.reason = reason
         super().__init__(reason)
+
+
+def _validated_trial_budget(raw) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise TrialError("trial_budget_must_equal_0.42")
+    try:
+        amount = Decimal(raw.strip())
+    except (InvalidOperation, ValueError):
+        raise TrialError("trial_budget_must_equal_0.42") from None
+    if (
+        not amount.is_finite()
+        or amount != Decimal(TRIAL_BUDGET_USD)
+    ):
+        raise TrialError("trial_budget_must_equal_0.42")
+    return TRIAL_BUDGET_USD
 
 
 def _safe_text(value) -> str | None:
@@ -251,12 +270,29 @@ def _redacted_readiness(readiness: dict) -> dict:
                     "failure_threshold",
                     "max_settle_steps",
                     "max_requests",
+                    "batch_max_requests",
+                    "trial_max_requests",
+                    "trial_budget_cents",
                     "max_retries_default",
                 )
                 if key in limits
             }
             if "max_requests" in limits:
                 entry["limits"].setdefault("max_requests", limits["max_requests"])
+        trial = item.get("trial")
+        if isinstance(trial, dict):
+            entry["trial"] = {
+                key: trial.get(key)
+                for key in (
+                    "active",
+                    "max_requests",
+                    "budget_cents",
+                    "requests_used",
+                    "requests_remaining",
+                    "budget_remaining_cents",
+                )
+                if key in trial
+            }
         budget = item.get("budget")
         if isinstance(budget, dict):
             entry["budget"] = {
@@ -542,6 +578,38 @@ def main(argv=None) -> int:
         )
         return 2
 
+    budget_usd = TRIAL_BUDGET_USD
+    if args.source == "tikhub":
+        try:
+            budget_usd = _validated_trial_budget(args.budget_usd)
+        except TrialError as error:
+            print(
+                json.dumps(
+                    {"ok": False, "error": error.reason},
+                    ensure_ascii=False,
+                )
+            )
+            return 2
+        from deepsale.drivers import xhs_tikhub
+
+        try:
+            effective_trial = xhs_tikhub.ensure_trial_setting(
+                context,
+                max_requests=TRIAL_MAX_REQUESTS,
+                budget_cents=TRIAL_BUDGET_CENTS,
+            )
+            budget_usd = xhs_tikhub.cents_to_usd(
+                int(effective_trial["budget_cents"])
+            )
+        except xhs_tikhub.TikHubTrialError as error:
+            print(
+                json.dumps(
+                    {"ok": False, "error": _safe_text(error.reason)},
+                    ensure_ascii=False,
+                )
+            )
+            return 2
+
     packs = [item.strip() for item in args.packs.split(",") if item.strip()] if args.packs else (
         [] if args.status_only else list(SAFE_PACKS)
     )
@@ -584,17 +652,43 @@ def main(argv=None) -> int:
                         "confirm": True,
                         "source": "tikhub",
                         "enabled": True,
-                        "budget_usd": args.budget_usd,
+                        "budget_usd": budget_usd,
                     }
                 )
+                redacted_source = _redacted_readiness(
+                    {
+                        "sources": [
+                            {
+                                "id": "tikhub",
+                                "budget": answer.get("budget"),
+                                "cost_cents": answer.get("cost_cents"),
+                            }
+                        ]
+                    }
+                )["sources"][0]
                 paid_state = {
                     "enabled": bool(answer.get("enabled")),
                     "configured": bool(answer.get("configured")),
                     "available": bool(answer.get("available")),
                     "status": _safe_text(answer.get("status")),
                     "reason": _safe_text(answer.get("reason")),
-                    "budget": _redacted_readiness({"sources": [{"id": "tikhub", "budget": answer.get("budget"), "cost_cents": answer.get("cost_cents")}]})["sources"][0],
+                    "budget": redacted_source.get("budget"),
+                    "cost_cents": redacted_source.get("cost_cents"),
                 }
+                trial_view = answer.get("trial")
+                if isinstance(trial_view, dict):
+                    paid_state["trial"] = {
+                        key: trial_view.get(key)
+                        for key in (
+                            "active",
+                            "max_requests",
+                            "budget_cents",
+                            "requests_used",
+                            "requests_remaining",
+                            "budget_remaining_cents",
+                        )
+                        if key in trial_view
+                    }
             except Exception as error:
                 blocked = "paid_configuration_failed:%s" % _safe_text(getattr(error, "code", type(error).__name__))
                 paid_state = {"enabled": False, "error": _safe_text(getattr(error, "code", type(error).__name__))}

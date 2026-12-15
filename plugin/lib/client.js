@@ -2047,8 +2047,17 @@ function InsightsView(props) {
                     String(source.budget.available_usd || '0.00') +
                     '；单次 $' +
                     String(source.cost_usd || '0.01') +
-                    '；单实例请求上限 ' +
-                    String((source.limits && source.limits.max_requests) || 42) +
+                    '；单批请求上限 ≤' +
+                    String((source.limits && source.limits.batch_max_requests) || '—') +
+                    (source.trial && source.trial.active
+                      ? '；本次试跑累计 ' +
+                        String(source.trial.requests_used || 0) +
+                        '/' +
+                        String(source.trial.max_requests || 0) +
+                        ' 次，试跑预算 ' +
+                        String(source.trial.budget_cents || 0) +
+                        ' 美分'
+                      : '；累计按显式预算') +
                     '，不翻页',
                 )
               : null,

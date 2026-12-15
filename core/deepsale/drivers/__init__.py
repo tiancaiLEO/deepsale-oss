@@ -25,6 +25,14 @@ class DriverBuildError(RuntimeError):
         super().__init__(reason)
 
 
+class TrialSettingError(RuntimeError):
+    code = "trial_setting_error"
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
 def _registry() -> dict:
     if not _MODULES:
         for info in pkgutil.iter_modules(__path__):
@@ -60,6 +68,21 @@ def source_ready(source: str, context) -> tuple[bool, str | None]:
     if status.get("available"):
         return True, None
     return False, str(status.get("reason") or status.get("status") or "source_not_ready")
+
+
+def read_trial_setting(source: str, context):
+    """Read a source's optional explicit workspace trial cap generically."""
+    module = _module(source)
+    reader = getattr(module, "read_trial_setting", None)
+    if not callable(reader):
+        return None
+    try:
+        return reader(context)
+    except Exception as error:
+        reason = getattr(error, "reason", None)
+        if isinstance(reason, str) and reason:
+            raise TrialSettingError(reason) from None
+        raise
 
 
 def build_driver(

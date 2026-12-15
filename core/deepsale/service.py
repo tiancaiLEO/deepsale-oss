@@ -1827,6 +1827,16 @@ def configure_source_payload(state: _State, payload: dict) -> dict:
     before = gate.budget.snapshot()
     if before.get("abnormal"):
         raise ApiError(409, "budget_state_abnormal", "budget_state_abnormal")
+    try:
+        trial = drivers_module.read_trial_setting("tikhub", state.context)
+    except drivers_module.TrialSettingError:
+        raise ApiError(409, "trial_state_abnormal", "trial_state_abnormal") from None
+    if (
+        trial is not None
+        and provided_budget
+        and int(cents) > int(trial["budget_cents"])
+    ):
+        raise ApiError(400, "trial_budget_exceeded", "trial_budget_exceeded")
     resulting_budget = cents if provided_budget else int(before["budget"])
     if enabled and resulting_budget <= 0:
         raise ApiError(400, "budget_required")
@@ -1838,9 +1848,15 @@ def configure_source_payload(state: _State, payload: dict) -> dict:
             detail = str(error) if "abnormal" in str(error) else "budget_state_abnormal"
             raise ApiError(409, "budget_state_abnormal", detail) from None
     if enabled:
-        gate.open()
+        try:
+            gate.open()
+        except GateError:
+            raise ApiError(409, "egress_state_abnormal", "egress_state_abnormal") from None
     else:
-        gate.close()
+        try:
+            gate.close()
+        except GateError:
+            raise ApiError(409, "egress_state_abnormal", "egress_state_abnormal") from None
     gate.ledger.update(
         lambda data: {
             **data,
@@ -1859,6 +1875,7 @@ def configure_source_payload(state: _State, payload: dict) -> dict:
         "available": bool(status.get("available")),
         "status": status.get("status"),
         "reason": status.get("reason"),
+        "trial": status.get("trial"),
         "notice": "付费来源仅在本工作区设置开关与预算；本次操作不发起任何外部请求。",
     }
 
