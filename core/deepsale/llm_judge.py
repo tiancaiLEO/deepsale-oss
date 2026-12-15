@@ -579,15 +579,36 @@ class OpenAICompatibleJudgeClient:
             thinking = {"type": "disabled"}
         return magpie_or_deepseek, response_format, temperature, thinking
 
-    def build_request_body(self, spec, signal, model: str | None = None) -> dict:
+    def build_request_body(
+        self,
+        spec,
+        signal,
+        model: str | None = None,
+        *,
+        strict_json_reminder: bool = False,
+    ) -> dict:
         """Build the OpenAI-compatible request body for one judge call."""
         chosen = model or self.config.model
         _, response_format, temperature, thinking = self._model_quirks(chosen)
+        messages = build_judge_messages(
+            spec, signal, feedback_hints=self._feedback_hints
+        )
+        if strict_json_reminder:
+            messages = [
+                *messages,
+                {
+                    "role": "user",
+                    "content": (
+                        "上一次回复不是合法 JSON。请严格只输出一个合法的 8 字段 JSON 对象，"
+                        "不要 Markdown 代码块、不要任何解释或多余文字："
+                        "task_match, classification, side, window, worth_following, "
+                        "confidence, evidence_quote, reason，可选 missing_fields。"
+                    ),
+                },
+            ]
         body: dict = {
             "model": chosen,
-            "messages": build_judge_messages(
-                spec, signal, feedback_hints=self._feedback_hints
-            ),
+            "messages": messages,
             "max_tokens": 1200,
             "n": 1,
         }
@@ -710,6 +731,7 @@ class OpenAICompatibleJudgeClient:
             if skip_remaining_models:
                 break
             attempts_for_model = 0
+            invalid_json_retries = 0
             while attempts_for_model < self.config.max_attempts:
                 remaining = deadline - self._clock()
                 if remaining <= 0:
@@ -722,7 +744,12 @@ class OpenAICompatibleJudgeClient:
                 total_attempts += 1
                 if model not in tried:
                     tried.append(model)
-                body = self.build_request_body(spec, signal, model)
+                body = self.build_request_body(
+                    spec,
+                    signal,
+                    model,
+                    strict_json_reminder=invalid_json_retries > 0,
+                )
                 try:
                     parsed = self._perform_http(body, max(0.001, remaining))
                 except _AttemptFailure as failure:
@@ -732,6 +759,14 @@ class OpenAICompatibleJudgeClient:
                     if kind == "invalid_response":
                         last_failure = ("invalid_response", "INVALID_JSON")
                         pin_allowed = False
+                        remaining = deadline - self._clock()
+                        if (
+                            invalid_json_retries < 1
+                            and attempts_for_model < self.config.max_attempts
+                            and remaining > 0
+                        ):
+                            invalid_json_retries += 1
+                            continue
                         break
                     if kind == "hard_http":
                         last_failure = ("http_error", code)

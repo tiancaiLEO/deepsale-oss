@@ -13,6 +13,7 @@ all five hard DONE gates and writes a secret-free JSON receipt.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -498,8 +499,6 @@ def _overall_metrics(per_pack: dict[str, dict]) -> dict:
 
 def _baseline_report(packs: dict, datasets: dict) -> dict:
     per_pack = {}
-    all_cases: list[dict] = []
-    all_predictions: dict[str, str] = {}
     for name in PACK_NAMES:
         held = datasets[name]["held_out"]
         predictions = {
@@ -507,10 +506,6 @@ def _baseline_report(packs: dict, datasets: dict) -> dict:
             for case in held["cases"]
         }
         per_pack[name] = compute_confusion(held["cases"], predictions)
-        for case in held["cases"]:
-            key = "%s:%s" % (name, case["id"])
-            all_cases.append(case)
-            all_predictions[case["id"]] = predictions[case["id"]]
         per_pack[name]["_predictions"] = predictions
     # Overall is computed directly over the flattened case/prediction pairs.
     tp = fp = tn = fn = 0
@@ -783,14 +778,8 @@ def run_pack_judge(
             disposition = entry["disposition"]
             predictions[case["id"]] = disposition
             reject_reason = entry.get("reject_reason") or {}
-            details[case["id"]] = {
-                "object_key": object_key,
-                "disposition": disposition,
-                "reject_code": reject_reason.get("code"),
-                "model_calls": entry.get("model_calls", 0),
-                "from_cache": bool(entry.get("from_cache")),
-            }
             lead = store.resolve_lead(spec.task_id, object_key)
+            judgment = None
             if lead is not None:
                 judgment = store.judgment_for(
                     lead["lead_id"],
@@ -798,10 +787,29 @@ def run_pack_judge(
                     spec.rules_fingerprint,
                     judge_client.version,
                 )
+            evidence = (judgment or {}).get("evidence") or {}
+            if not isinstance(evidence, dict):
+                evidence = {}
+            details[case["id"]] = {
+                "object_key": object_key,
+                "disposition": disposition,
+                "reject_code": reject_reason.get("code"),
+                "model_calls": entry.get("model_calls", 0),
+                "from_cache": bool(entry.get("from_cache")),
+                "evidence_quote": evidence.get("evidence_quote"),
+                "reason": evidence.get("reason"),
+                "confidence": evidence.get("confidence"),
+                "classification": evidence.get("classification"),
+                "window": evidence.get("window"),
+                "side": evidence.get("side"),
+                "missing_fields": evidence.get("missing_fields"),
+                "error_code": (judgment or {}).get("error_code")
+                or entry.get("error_code"),
+            }
+            if lead is not None and judgment is not None:
                 if judgment is not None and judgment.get("error_code") == "MATERIAL_UNVERIFIABLE":
                     fabricated_blocked += 1
                 if disposition == "pending_review":
-                    evidence = (judgment or {}).get("evidence") or {}
                     quote = evidence.get("evidence_quote") if isinstance(evidence, dict) else None
                     if isinstance(evidence, dict) and evidence.get("schema") == "high_ticket_v1":
                         author_text = extract_signal_parts(
@@ -837,36 +845,36 @@ def run_pack_judge(
             store.close()
 
 
-def _prompt_hashes(packs: dict, datasets: dict, packs_dir: Path, workspace_root: Path) -> dict:
-    context, store = _open_store(workspace_root)
-    try:
-        registry = PackRegistry(context, builtin_packs_dir=packs_dir)
-        hashes = {}
-        spec_fingerprints = {}
-        pack_fingerprints = {}
-        for name in PACK_NAMES:
-            pack = registry.load(name, PACK_VERSION)
-            held = datasets[name]["held_out"]
-            task = _internal_task(held, name)
-            spec = extract_task_spec(
-                task,
-                pack,
-                clock=datetime.fromisoformat(held["frozen_now"]),
-            )
-            import hashlib
-
-            hashes[name] = hashlib.sha256(
-                build_judge_system_prompt(spec).encode("utf-8")
-            ).hexdigest()
-            spec_fingerprints[name] = spec.rules_fingerprint
-            pack_fingerprints[name] = pack.rules_fingerprint
-        return {
-            "prompt_sha256": hashes,
-            "spec_fingerprints": spec_fingerprints,
-            "pack_fingerprints": pack_fingerprints,
-        }
-    finally:
-        store.close()
+def _prompt_hashes(
+    packs: dict,
+    datasets: dict,
+    packs_dir: Path = PACKS_DIR,
+    workspace_root: Path | None = None,
+) -> dict:
+    """Hash prompts and fingerprints from the provided (override-merged) packs."""
+    del packs_dir, workspace_root
+    hashes = {}
+    spec_fingerprints = {}
+    pack_fingerprints = {}
+    for name in PACK_NAMES:
+        pack = packs[name]
+        held = datasets[name]["held_out"]
+        task = _internal_task(held, name)
+        spec = extract_task_spec(
+            task,
+            pack,
+            clock=datetime.fromisoformat(held["frozen_now"]),
+        )
+        hashes[name] = hashlib.sha256(
+            build_judge_system_prompt(spec).encode("utf-8")
+        ).hexdigest()
+        spec_fingerprints[name] = spec.rules_fingerprint
+        pack_fingerprints[name] = pack.rules_fingerprint
+    return {
+        "prompt_sha256": hashes,
+        "spec_fingerprints": spec_fingerprints,
+        "pack_fingerprints": pack_fingerprints,
+    }
 
 
 def _test_a_and_b(
@@ -1017,6 +1025,7 @@ def _test_a_and_b(
         "cache_prefilter_rejects": cache_prefilter_rejects,
         "cache_predictions_identical": cache_predictions_identical,
         "run1_predictions": {name: run1[name]["predictions"] for name in PACK_NAMES},
+        "run2_predictions": {name: run2[name]["predictions"] for name in PACK_NAMES},
         "run1_details": {name: run1[name]["details"] for name in PACK_NAMES},
         "run3_predictions": {name: run3[name]["predictions"] for name in PACK_NAMES},
     }
@@ -1326,6 +1335,7 @@ def run_live_suite(
             if k not in ("run1_predictions", "run1_details", "run3_predictions")
         },
         "test_b_run1_predictions": test_b["run1_predictions"],
+        "test_b_run2_predictions": test_b["run2_predictions"],
         "test_b_run1_details": test_b["run1_details"],
         "test_b_run3_predictions": test_b["run3_predictions"],
         "test_c": {

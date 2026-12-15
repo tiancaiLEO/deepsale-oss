@@ -358,6 +358,24 @@ def test_eval_judge_mocked_end_to_end_protocol(eval_module) -> None:
     assert report["test_b"]["cache_hits"] == report["test_a_model_calls"]
     assert report["test_b"]["cache_hits"] > 0
     assert report["test_b"]["cache_predictions_identical"] is True
+    assert report["test_b_run2_predictions"] == report["test_b_run1_predictions"]
+    assert set(report["test_b_run2_predictions"]) == set(PACK_NAMES)
+
+    # Full per-case audit detail is persisted for Test B Run 1.
+    design_details = report["test_b_run1_details"]["design"]
+    pending_detail = next(
+        detail
+        for detail in design_details.values()
+        if detail["disposition"] == "pending_review"
+    )
+    assert pending_detail["evidence_quote"]
+    assert pending_detail["reason"] == "mock buyer_active"
+    assert pending_detail["confidence"] == 0.95
+    assert pending_detail["classification"] == "buyer_active"
+    assert pending_detail["window"] == "open"
+    assert pending_detail["side"] == "client"
+    assert isinstance(pending_detail["missing_fields"], list)
+    assert pending_detail["error_code"] is None
 
     # Two-round human calibration on design reduces FP on unseen held-out.
     test_c = report["test_c"]

@@ -628,7 +628,11 @@ def test_reasoning_content_trap_marks_needs_rejudge_without_cache(tmp_path) -> N
         entry = result["objects"]["xiaohongshu|post|SRC-P11B-1"]
         assert entry["error_code"] == "INVALID_JSON"
         assert entry["retryable"] is True
-        assert len(server.requests) == 1
+        # Phase 1.1.1: invalid JSON retries once on the same model with a
+        # strict-JSON reminder before giving up (max_attempts=2 => 2 calls).
+        assert len(server.requests) == 2
+        assert len(server.requests[0]["body"]["messages"]) == 2
+        assert len(server.requests[1]["body"]["messages"]) == 3
         assert client._retired_models == set()
         assert client.selected_model is None
         cache_count = store._connection.execute(
@@ -892,7 +896,9 @@ def test_single_item_bad_json_fails_over_without_retiring_primary(
     def responder(body, index):
         if body.get("model") == "primary-model":
             primary_calls[0] += 1
-            if primary_calls[0] == 1:
+            # Phase 1.1.1: the first invalid JSON is retried once on primary;
+            # both attempts fail here so the client still fails over cleanly.
+            if primary_calls[0] <= 2:
                 return _chat_payload("not a valid json object")
             return _chat_payload(_semantic_content())
         return _chat_payload(_semantic_content())
@@ -918,7 +924,7 @@ def test_single_item_bad_json_fails_over_without_retiring_primary(
         first = client.judge(signals[0], spec)
         assert first["transport"]["outcome"] == "ok"
         assert first["transport"]["model"] == "fallback-model"
-        assert first["transport"]["attempts"] == 2
+        assert first["transport"]["attempts"] == 3
         assert first["transport"]["models_tried"] == [
             "primary-model",
             "fallback-model",
@@ -932,7 +938,12 @@ def test_single_item_bad_json_fails_over_without_retiring_primary(
         assert client._retired_models == set()
         assert client.selected_model == "primary-model"
         models_seen = [record["body"].get("model") for record in server.requests]
-        assert models_seen == ["primary-model", "fallback-model", "primary-model"]
+        assert models_seen == [
+            "primary-model",
+            "primary-model",
+            "fallback-model",
+            "primary-model",
+        ]
         store.close()
 
 
@@ -1269,9 +1280,11 @@ def test_feedback_cd_and_human_review_scoring_and_positive_protection(
     }
     assert profile["service_scores"]["operations"] == 5
     assert profile["service_scores"]["strategy"] == -1
-    assert profile["service_scores"]["paid_ads"] == -5
+    # Phase 1.1.1: the structural ad_like rejection no longer penalizes
+    # paid_ads; only the C feedback (-3) applies.
+    assert profile["service_scores"]["paid_ads"] == -3
     assert profile["preferred_services"] == ["operations"]
-    assert "paid_ads" in profile["suppressed_services"]
+    assert profile["suppressed_services"] == []
     assert "strategy" not in profile["suppressed_services"]
     excludes = profile["candidate_exclude"]
     assert "低价" in excludes
@@ -1286,7 +1299,6 @@ def test_feedback_cd_and_human_review_scoring_and_positive_protection(
     joined = " ".join(hints)
     assert "ad_like" in joined
     assert "peer_only" in joined
-    assert "paid_ads" in joined
     assert "不感兴趣" in joined
 
     strict = build_feedback_profile(store, pack, min_exclude_count=3)

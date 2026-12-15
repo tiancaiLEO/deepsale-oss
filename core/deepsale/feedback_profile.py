@@ -27,6 +27,67 @@ from .packs.registry import _validated
 _EXPLICIT_EXCLUDE_RE = re.compile(r"(?i)(?:exclude|排除)\s*[:：]\s*([^\n;；]+)")
 _EXPLICIT_SPLIT_RE = re.compile(r"[,，、;；|]+")
 _UNCATEGORIZED = "uncategorized"
+_STRUCTURAL_ASCII_TOKENS = (
+    "seller_ad",
+    "middleman",
+    "agency",
+    "headhunter",
+    "author_closed",
+    "closed",
+    "expired",
+    "stale",
+    "deleted",
+    "duplicate",
+    "onsite",
+    "low_ticket",
+    "budget",
+    "qualification",
+    "region",
+)
+_STRUCTURAL_CUES = (
+    "过期",
+    "打不开",
+    "已删",
+    "重复",
+    "非远程",
+    "坐班",
+    "公对公",
+    "只和公司",
+    "年龄",
+    "年限",
+    "经验",
+    "大厂",
+    "报价太低",
+    "客单价",
+    "预算",
+    "竞争",
+    "地域",
+    "中介",
+    "同行",
+    "自荐",
+    "广告",
+)
+_LIFECYCLE_CUES = (
+    "过期",
+    "打不开",
+    "已删",
+    "已删除",
+    "重复",
+    "expired",
+    "stale",
+    "deleted",
+    "duplicate",
+)
+_BARE_NOISE_REASONS = frozenset(
+    {"n", "y", "unspecified", "none", "null", "无", "未写原因", "-", "—", "/"}
+)
+_GENERIC_REASON_CODES = frozenset(
+    {"human_reject", "human_pass", "reject", "pass", "agent_only", "unspecified"}
+)
+_NO_REASON_NOTE_RE = re.compile(
+    r"^人工(?:不通过|驳回)[（(](?:[ny]|未写原因|[ny][，,]未写原因)[）)]$"
+)
+_SENTENCE_PUNCT = frozenset("，。！？；：,.!?;:、\n\r\t…—")
 _RESERVED_WINDOWS_NAMES = frozenset(
     {"con", "prn", "aux", "nul"}
     | {"com%d" % index for index in range(1, 10)}
@@ -192,6 +253,75 @@ def _normalized_phrase(text: str) -> str:
     return " ".join(text.strip().split()).casefold()
 
 
+def _is_lifecycle_noise(text) -> bool:
+    """Return True for post-lifecycle or bare no-reason rejection noise."""
+    if not isinstance(text, str):
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return False
+    folded = " ".join(stripped.split()).casefold()
+    if folded in _BARE_NOISE_REASONS:
+        return True
+    compact = "".join(folded.split())
+    if compact in _BARE_NOISE_REASONS:
+        return True
+    if _NO_REASON_NOTE_RE.match(compact):
+        return True
+    return any(cue in folded for cue in _LIFECYCLE_CUES)
+
+
+def _is_structural_reason(reason_code, reason_text, note) -> bool:
+    """Classify structural/lifecycle/constraint rejections that must not
+    penalize a post's matched service categories."""
+    fields = [
+        value.strip()
+        for value in (reason_code, reason_text, note)
+        if isinstance(value, str) and value.strip()
+    ]
+    if not fields:
+        return False
+    if all(_is_lifecycle_noise(value) for value in fields):
+        return True
+    combined = " ".join(fields).casefold()
+    if any(token in combined for token in _STRUCTURAL_ASCII_TOKENS):
+        return True
+    if any(cue in combined for cue in _STRUCTURAL_CUES):
+        return True
+    return any(_is_lifecycle_noise(value) for value in fields)
+
+
+def _is_excludable_keyword(token) -> bool:
+    if not isinstance(token, str):
+        return False
+    cleaned = token.strip()
+    if not cleaned or len(cleaned) > 12:
+        return False
+    if any(ch in _SENTENCE_PUNCT for ch in cleaned):
+        return False
+    if _is_lifecycle_noise(cleaned):
+        return False
+    return True
+
+
+def _is_generic_reason_code(value) -> bool:
+    return isinstance(value, str) and value.strip().casefold() in _GENERIC_REASON_CODES
+
+
+def _screening_reason_label(reason_code, reason_text, note) -> str:
+    if (
+        isinstance(reason_code, str)
+        and reason_code.strip()
+        and not _is_generic_reason_code(reason_code)
+        and not _is_lifecycle_noise(reason_code)
+    ):
+        return reason_code.strip()
+    for value in (reason_text, note):
+        if isinstance(value, str) and value.strip() and not _is_lifecycle_noise(value):
+            return value.strip()
+    return _first_text(reason_code, reason_text, note) or "unspecified"
+
+
 def build_feedback_profile(store, pack, *, min_exclude_count: int = 2) -> dict:
     """Aggregate one pack's feedback inside the current workspace store."""
     if isinstance(min_exclude_count, bool) or not isinstance(min_exclude_count, int):
@@ -222,6 +352,7 @@ def build_feedback_profile(store, pack, *, min_exclude_count: int = 2) -> dict:
         "feedback_d_deal": 0,
     }
     reject_reason_histogram: dict[str, int] = {}
+    screening_reason_counts: dict[str, int] = {}
     candidate_tokens: dict[str, str] = {}
     phrase_counts: dict[str, list] = {}
     positive_texts: list[str] = []
@@ -271,33 +402,63 @@ def build_feedback_profile(store, pack, *, min_exclude_count: int = 2) -> dict:
                 positive_texts.append(author_text)
         elif decision == "reject":
             counts["human_reject"] += 1
-            for category in categories_hit:
-                score_category(category, -2)
-                stats_for(category)["rejected"] += 1
-            reason = _first_text(row["reason_code"], row["reason_text"], row["note"])
+            reason_code = row["reason_code"]
+            reason_text = row["reason_text"]
+            note = row["note"]
+            structural = _is_structural_reason(reason_code, reason_text, note)
+            if not structural:
+                for category in categories_hit:
+                    score_category(category, -2)
+                    stats_for(category)["rejected"] += 1
+            reason = _first_text(reason_code, reason_text, note)
             if not reason:
                 reason = "unspecified"
             reject_reason_histogram[reason] = reject_reason_histogram.get(reason, 0) + 1
-            for field_value in (row["reason_text"], row["note"]):
+            reason_fields = [
+                value.strip()
+                for value in (reason_text, note)
+                if isinstance(value, str) and value.strip()
+            ]
+            if reason_fields:
+                hint_eligible = not all(
+                    _is_lifecycle_noise(value) for value in reason_fields
+                )
+            else:
+                hint_eligible = bool(
+                    isinstance(reason_code, str)
+                    and reason_code.strip()
+                    and not _is_generic_reason_code(reason_code)
+                    and not _is_lifecycle_noise(reason_code)
+                )
+            if hint_eligible:
+                label = _screening_reason_label(reason_code, reason_text, note)
+                screening_reason_counts[label] = (
+                    screening_reason_counts.get(label, 0) + 1
+                )
+            for field_value in (reason_text, note):
                 for token in _explicit_exclude_tokens(field_value):
                     add_candidate(token)
             phrase_sources = [
                 value
-                for value in (row["reason_text"], row["note"])
+                for value in (reason_text, note)
                 if isinstance(value, str) and value.strip()
             ]
             if (
                 not phrase_sources
-                and isinstance(row["reason_code"], str)
-                and row["reason_code"].strip()
+                and isinstance(reason_code, str)
+                and reason_code.strip()
+                and not _is_lifecycle_noise(reason_code)
+                and not _is_generic_reason_code(reason_code)
             ):
-                phrase_sources = [row["reason_code"]]
+                phrase_sources = [reason_code]
             row_phrases: list[tuple[str, str]] = []
             seen_row_phrases: set[str] = set()
             for field_value in phrase_sources:
                 for line in field_value.splitlines():
                     stripped = line.strip()
                     if not stripped or _EXPLICIT_EXCLUDE_RE.search(stripped):
+                        continue
+                    if _is_lifecycle_noise(stripped):
                         continue
                     normalized = _normalized_phrase(stripped)
                     if not normalized or normalized in seen_row_phrases:
@@ -309,7 +470,7 @@ def build_feedback_profile(store, pack, *, min_exclude_count: int = 2) -> dict:
                 entry[1] += 1
 
     for normalized, (original, count) in phrase_counts.items():
-        if count >= min_exclude_count:
+        if count >= min_exclude_count and _is_excludable_keyword(original):
             add_candidate(original)
 
     feedback_rows = connection.execute(
@@ -354,6 +515,8 @@ def build_feedback_profile(store, pack, *, min_exclude_count: int = 2) -> dict:
     folded_positive = [positive.casefold() for positive in positive_texts]
     candidate_exclude: list[str] = []
     for token in candidate_tokens.values():
+        if _is_lifecycle_noise(token):
+            continue
         folded = token.casefold()
         compact = "".join(folded.split())
         if any(
@@ -378,13 +541,29 @@ def build_feedback_profile(store, pack, *, min_exclude_count: int = 2) -> dict:
             suppressed_services.append(category)
 
     screening_hints: list[str] = []
-    if reject_reason_histogram:
+    if screening_reason_counts:
         ordered_reasons = sorted(
-            reject_reason_histogram.items(),
+            screening_reason_counts.items(),
             key=lambda item: (-item[1], item[0]),
         )
         for reason, count in ordered_reasons:
             screening_hints.append("人工驳回原因「%s」出现 %d 次" % (reason, count))
+    if phrase_counts:
+        ordered_phrases = sorted(
+            phrase_counts.items(),
+            key=lambda item: (-item[1][1], item[0]),
+        )
+        added = 0
+        for _normalized, (original, count) in ordered_phrases:
+            if added >= 12:
+                break
+            if _is_lifecycle_noise(original):
+                continue
+            screening_hints.append(
+                "客户历史明确拒收偏好（需严格排查）：「%s」（出现 %d 次）"
+                % (original, count)
+            )
+            added += 1
     if suppressed_services:
         screening_hints.append(
             "以下服务被持续负反馈抑制：%s" % "、".join(suppressed_services)
@@ -574,7 +753,8 @@ def apply_feedback_calibration(
         "confirmed_at": confirmed_at,
     }
     temp_path = context.require_owned(
-        owned_dir / (".%s.%d.%d.tmp" % (name, os.getpid(), time.time_ns()))
+        owned_dir
+        / (".fb.%x.%x.tmp" % (os.getpid(), time.time_ns() & 0xFFFFFFFF))
     )
     try:
         temp_path.write_text(
