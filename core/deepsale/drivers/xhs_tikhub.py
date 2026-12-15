@@ -19,12 +19,14 @@ attempt is refunded.
 from __future__ import annotations
 
 import json
+import hashlib
 import socket
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 from dataclasses import dataclass, field
 
 from ..adapters.xiaohongshu import (
@@ -32,9 +34,11 @@ from ..adapters.xiaohongshu import (
     XiaohongshuAdapter,
     build_comment_records,
     build_post_record,
+    declared_note_id,
     extract_comments_from_payload,
     extract_note_and_comments,
     extract_notes_from_payload,
+    payload_data,
     validate_note_id,
 )
 from ..gates import (
@@ -44,6 +48,7 @@ from ..gates import (
     GateError,
     RiskGuard,
 )
+from ..state import StateError, StateStore
 
 DRIVER_ID = "tikhub-paid"
 SOURCE_ID = "tikhub"
@@ -80,10 +85,18 @@ class TikHubBlocked(RuntimeError):
 class TikHubRequestError(RuntimeError):
     code = "tikhub_request_error"
 
-    def __init__(self, reason: str, *, retryable: bool = False, http_status: int = 0) -> None:
+    def __init__(
+        self,
+        reason: str,
+        *,
+        retryable: bool = False,
+        http_status: int = 0,
+        fatal: bool = False,
+    ) -> None:
         self.reason = reason
         self.retryable = bool(retryable)
         self.http_status = int(http_status or 0)
+        self.fatal = bool(fatal)
         super().__init__(reason)
 
 
@@ -281,6 +294,218 @@ def _contains_note_identity(payload, note_id: str, depth: int = 0) -> bool:
     return False
 
 
+def _declared_note_ids(node, depth: int = 0) -> set[str]:
+    found: set[str] = set()
+    if depth > 6:
+        return found
+    if isinstance(node, dict):
+        declared = declared_note_id(node)
+        if declared:
+            found.add(declared)
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                found.update(_declared_note_ids(value, depth + 1))
+    elif isinstance(node, list):
+        for item in node[:200]:
+            if isinstance(item, (dict, list)):
+                found.update(_declared_note_ids(item, depth + 1))
+    return found
+
+
+def _business_error(payload) -> str | None:
+    """Validate an API envelope code without echoing provider text."""
+    if not isinstance(payload, dict):
+        return "invalid_response"
+    if payload.get("error"):
+        return "api_error"
+    if "code" not in payload:
+        return None
+    raw = payload.get("code")
+    if isinstance(raw, bool):
+        return "invalid_response"
+    if isinstance(raw, str):
+        text = raw.strip().casefold()
+        if text in ("", "0", "200", "ok", "success"):
+            return None if text else "invalid_response"
+        if text.isdigit():
+            code = int(text)
+        else:
+            return "api_error"
+    elif isinstance(raw, int):
+        code = raw
+    else:
+        return "invalid_response"
+    if code in (0, 200):
+        return None
+    if code in (401, 403):
+        return "auth_failed"
+    if code == 429:
+        return "rate_limited"
+    if 300 <= code < 400:
+        return "redirect_forbidden"
+    if code == 404:
+        return "not_found"
+    return "api_error"
+
+
+def _copy(value):
+    return json.loads(json.dumps(value, ensure_ascii=False))
+
+
+class _PaidCache:
+    """Per-workspace, per-task paid fetch cache to avoid paying twice.
+
+    Only this workspace's owned ``cache/tikhub_paid`` directory is used. The
+    cache stores already-paid search/detail results together with the comments
+    fetch state so a budget-interrupted run can backfill comments without
+    paying for the search/detail again. A malformed cache fails closed rather
+    than silently triggering another paid fetch.
+    """
+
+    _COMMENT_STATES = frozenset({"ok", "disabled", "budget_exhausted", "error"})
+
+    def __init__(self, context, task_id: str) -> None:
+        digest = hashlib.sha1(task_id.encode("utf-8")).hexdigest()[:24]
+        self.task_id = task_id
+        self.state = StateStore(
+            context.base_dir / "cache" / "tikhub_paid" / ("%s.json" % digest)
+        )
+
+    def _normalize(self, raw) -> dict:
+        if not isinstance(raw, dict):
+            raise ValueError("cache_not_object")
+        if not raw:
+            return {
+                "version": 1,
+                "task_id": self.task_id,
+                "queries": {},
+                "notes": {},
+            }
+        if raw.get("version") != 1 or raw.get("task_id") != self.task_id:
+            raise ValueError("cache_identity_invalid")
+        raw_queries = raw.get("queries")
+        raw_notes = raw.get("notes")
+        if not isinstance(raw_queries, dict) or not isinstance(raw_notes, dict):
+            raise ValueError("cache_shape_invalid")
+        queries: dict[str, list] = {}
+        for keyword, notes in raw_queries.items():
+            if not isinstance(keyword, str) or not keyword:
+                raise ValueError("cache_query_invalid")
+            if not isinstance(notes, list) or not all(
+                isinstance(item, dict) for item in notes
+            ):
+                raise ValueError("cache_query_invalid")
+            queries[keyword] = _copy(notes)
+        notes_out: dict[str, dict] = {}
+        for note_id, entry in raw_notes.items():
+            if not isinstance(note_id, str) or not note_id or not isinstance(entry, dict):
+                raise ValueError("cache_note_invalid")
+            note = entry.get("note")
+            comments = entry.get("comments", [])
+            state = entry.get("comments_state", "disabled")
+            failure = entry.get("comments_error")
+            fetched_at = entry.get("detail_fetched_at")
+            if not isinstance(note, dict) or not isinstance(comments, list):
+                raise ValueError("cache_note_invalid")
+            if not all(isinstance(item, dict) for item in comments):
+                raise ValueError("cache_note_invalid")
+            if state not in self._COMMENT_STATES:
+                raise ValueError("cache_note_invalid")
+            if failure is not None and not isinstance(failure, str):
+                raise ValueError("cache_note_invalid")
+            if fetched_at is not None and not isinstance(fetched_at, str):
+                raise ValueError("cache_note_invalid")
+            notes_out[note_id] = {
+                "note": _copy(note),
+                "comments": _copy(comments),
+                "comments_state": state,
+                "comments_error": failure,
+                "detail_fetched_at": fetched_at,
+            }
+        return {
+            "version": 1,
+            "task_id": self.task_id,
+            "queries": queries,
+            "notes": notes_out,
+        }
+
+    def _load(self) -> dict:
+        probe = self.state.inspect()
+        if not probe["exists"]:
+            return self._normalize({})
+        if not probe["valid"]:
+            raise TikHubRequestError("cache_state_abnormal", fatal=True)
+        try:
+            return self._normalize(probe["data"])
+        except ValueError:
+            raise TikHubRequestError("cache_state_abnormal", fatal=True) from None
+
+    def _update(self, mutate):
+        def apply(data: dict) -> dict:
+            try:
+                normalized = self._normalize(data)
+            except ValueError:
+                raise TikHubRequestError("cache_state_abnormal", fatal=True) from None
+            return mutate(normalized)
+
+        try:
+            self.state.update(apply, strict=True)
+        except TikHubRequestError:
+            raise
+        except StateError:
+            raise TikHubRequestError("cache_state_abnormal", fatal=True) from None
+
+    def cached_search(self, keyword: str):
+        data = self._load()
+        if keyword not in data["queries"]:
+            return None
+        return _copy(data["queries"][keyword])
+
+    def store_search(self, keyword: str, notes: list) -> None:
+        def mutate(data: dict) -> dict:
+            data["queries"][keyword] = _copy(notes)
+            return data
+
+        self._update(mutate)
+
+    def cached_note(self, note_id: str):
+        data = self._load()
+        entry = data["notes"].get(note_id)
+        return _copy(entry) if entry is not None else None
+
+    def store_detail(self, note_id: str, note: dict, fetched_at: str) -> None:
+        def mutate(data: dict) -> dict:
+            existing = data["notes"].get(note_id) or {}
+            data["notes"][note_id] = {
+                "note": _copy(note),
+                "comments": list(existing.get("comments") or []),
+                "comments_state": "disabled",
+                "comments_error": None,
+                "detail_fetched_at": fetched_at,
+            }
+            return data
+
+        self._update(mutate)
+
+    def store_comments(
+        self,
+        note_id: str,
+        comments: list,
+        state: str,
+        error: str | None = None,
+    ) -> None:
+        def mutate(data: dict) -> dict:
+            entry = data["notes"].get(note_id)
+            if entry is None:
+                return data
+            entry["comments"] = _copy(comments)
+            entry["comments_state"] = state
+            entry["comments_error"] = error
+            return data
+
+        self._update(mutate)
+
+
 class UrllibTikHubTransport:
     """Real HTTP GET transport, fixed host/path allowlist, no redirects/proxies."""
 
@@ -367,6 +592,7 @@ class TikHubDriver:
         max_requests: int | None = None,
         max_retries: int = 0,
         retry_backoff_s: float = 0.2,
+        refresh: bool = False,
     ) -> None:
         self.context = context
         self.config = config or TikHubConfig.from_workspace(context)
@@ -377,12 +603,19 @@ class TikHubDriver:
         self.max_requests = max_requests
         self.max_retries = max(0, min(int(max_retries), 3))
         self.retry_backoff_s = max(0.0, float(retry_backoff_s))
+        self.refresh = bool(refresh)
+        self.task_id: str | None = None
+        self._cache: _PaidCache | None = None
         self._clock = clock or time.monotonic
         self._sleep = sleep_fn or time.sleep
         self.requests_made = 0
         self.billable_requests = 0
         self.success_requests = 0
         self.failed_requests = 0
+        self.reused_searches = 0
+        self.reused_details = 0
+        self.reused_comments = 0
+        self.comment_backfills = 0
         self.cost_cents = 0
         self.last_failure = None
         self._request_lock = threading.Lock()
@@ -396,6 +629,7 @@ class TikHubDriver:
         max_requests: int | None = None,
         max_retries: int | None = None,
         should_stop=None,
+        refresh: bool | None = None,
     ) -> None:
         if max_requests is not None:
             self.max_requests = int(max_requests)
@@ -403,6 +637,17 @@ class TikHubDriver:
             self.max_retries = max(0, min(int(max_retries), 3))
         if should_stop is not None:
             self.should_stop = should_stop
+        if refresh is not None:
+            self.refresh = bool(refresh)
+
+    def bind_task_scope(self, task_id: str | None, *, refresh: bool | None = None) -> None:
+        if refresh is not None:
+            self.refresh = bool(refresh)
+        self.task_id = task_id if isinstance(task_id, str) and task_id.strip() else None
+        if self.task_id is None:
+            self._cache = None
+        else:
+            self._cache = _PaidCache(self.context, self.task_id)
 
     def stats(self) -> dict:
         return {
@@ -412,6 +657,10 @@ class TikHubDriver:
             "failed_requests": self.failed_requests,
             "cost_cents": self.cost_cents,
             "cost_usd": cents_to_usd(self.cost_cents),
+            "reused_searches": self.reused_searches,
+            "reused_details": self.reused_details,
+            "reused_comments": self.reused_comments,
+            "comment_backfills": self.comment_backfills,
         }
 
     def candidate_id(self, note) -> str | None:
@@ -526,7 +775,17 @@ class TikHubDriver:
                     status = 0
                 payload = result.get("json")
                 error = result.get("error")
-                if 200 <= status < 300 and isinstance(payload, dict) and not error:
+                business_error = (
+                    _business_error(payload)
+                    if 200 <= status < 300 and isinstance(payload, dict) and not error
+                    else None
+                )
+                if (
+                    200 <= status < 300
+                    and isinstance(payload, dict)
+                    and not error
+                    and business_error is None
+                ):
                     if reservation is not None:
                         self._settle(reservation)
                     self.success_requests += 1
@@ -537,11 +796,22 @@ class TikHubDriver:
                 if reservation is not None:
                     self._settle(reservation)
                 self.failed_requests += 1
+                if business_error is not None:
+                    self.last_failure = business_error
+                    raise TikHubRequestError(
+                        business_error,
+                        retryable=False,
+                        http_status=status,
+                        fatal=True,
+                    )
                 if 400 <= status < 500 and not error:
                     if status in (401, 403):
                         self.last_failure = "auth_failed"
                         raise TikHubRequestError(
-                            "auth_failed", retryable=False, http_status=status
+                            "auth_failed",
+                            retryable=False,
+                            http_status=status,
+                            fatal=True,
                         )
                     if status == 429:
                         last_reason = "rate_limited"
@@ -553,7 +823,10 @@ class TikHubDriver:
                             continue
                         self.last_failure = last_reason
                         raise TikHubRequestError(
-                            last_reason, retryable=False, http_status=status
+                            last_reason,
+                            retryable=False,
+                            http_status=status,
+                            fatal=True,
                         )
                     if status == 404:
                         self.last_failure = "not_found"
@@ -570,6 +843,7 @@ class TikHubDriver:
                         "redirect_forbidden",
                         retryable=False,
                         http_status=status,
+                        fatal=True,
                     )
                 if error == "redirect_forbidden":
                     self.last_failure = "redirect_forbidden"
@@ -577,6 +851,7 @@ class TikHubDriver:
                         "redirect_forbidden",
                         retryable=False,
                         http_status=status,
+                        fatal=True,
                     )
                 if status >= 500:
                     last_reason = "http_%d" % status
@@ -610,45 +885,139 @@ class TikHubDriver:
             raise TikHubRequestError("sort_type_invalid")
         if isinstance(page, bool) or not isinstance(page, int) or page != 1:
             raise TikHubRequestError("page_invalid")
+        if self._cache is not None and not self.refresh:
+            cached = self._cache.cached_search(cleaned)
+            if cached is not None:
+                self.reused_searches += 1
+                return cached
         payload = self._request(
             SEARCH_PATH,
             {"keyword": cleaned, "page": page, "sort_type": "general"},
         )
-        return extract_notes_from_payload(payload)
+        data = payload_data(payload)
+        valid_items = isinstance(data, list) or (
+            isinstance(data, dict)
+            and any(isinstance(data.get(key), list) for key in ("items", "notes", "list", "results", "note_list"))
+        )
+        if not valid_items:
+            raise TikHubRequestError("search_unparseable", fatal=True)
+        notes = extract_notes_from_payload(payload)
+        if self._cache is not None:
+            self._cache.store_search(cleaned, notes)
+        return notes
 
     def fetch_note(
         self, note_id: str, *, include_comments: bool = True, comment_limit: int = 20
     ) -> dict:
         note_id = validate_note_id(note_id)
-        detail_payload = self._request(DETAIL_PATH, {"note_id": note_id})
-        if not _contains_note_identity(detail_payload, note_id):
-            raise TikHubRequestError("note_identity_mismatch")
-        note, comments = extract_note_and_comments(detail_payload, note_id)
-        if note is None:
-            raise TikHubRequestError("detail_unparseable")
-        if include_comments:
-            try:
-                comment_payload = self._request(
-                    COMMENTS_PATH,
-                    {"note_id": note_id, "cursor": "", "index": 0},
+        try:
+            limit = int(comment_limit)
+        except (TypeError, ValueError):
+            limit = 20
+        limit = max(0, min(limit, 100))
+        if not include_comments:
+            limit = 0
+        entry = None
+        if self._cache is not None and not self.refresh:
+            entry = self._cache.cached_note(note_id)
+        if entry is not None and isinstance(entry.get("note"), dict):
+            note = _copy(entry["note"])
+            note["note_id"] = note_id
+            self.reused_details += 1
+        else:
+            detail_payload = self._request(DETAIL_PATH, {"note_id": note_id})
+            detail_data = payload_data(detail_payload)
+            declared_ids = _declared_note_ids(detail_data)
+            if not declared_ids or note_id not in declared_ids or any(
+                value != note_id for value in declared_ids
+            ):
+                raise TikHubRequestError("note_identity_mismatch", fatal=True)
+            extracted, _embedded = extract_note_and_comments(
+                detail_payload, note_id
+            )
+            if extracted is None:
+                raise TikHubRequestError("detail_unparseable", fatal=True)
+            note = dict(extracted)
+            note["note_id"] = note_id
+            entry = {
+                "note": _copy(note),
+                "comments": [],
+                "comments_state": "disabled",
+            }
+            if self._cache is not None:
+                self._cache.store_detail(
+                    note_id,
+                    note,
+                    datetime.now().astimezone().isoformat(timespec="seconds"),
                 )
-                api_comments = extract_comments_from_payload(comment_payload)
-                comments = api_comments
-            except TikHubBlocked:
+        if not include_comments or limit <= 0:
+            return {"note": note, "comments": []}
+        if entry is not None and entry.get("comments_state") == "ok":
+            comments = list(entry.get("comments") or [])
+            self.reused_comments += 1
+            return {"note": note, "comments": comments[:limit]}
+        if entry is not None:
+            self.comment_backfills += 1
+        try:
+            comment_payload = self._request(
+                COMMENTS_PATH,
+                {"note_id": note_id, "cursor": "", "index": 0},
+            )
+            comment_data = payload_data(comment_payload)
+            comment_ids = _declared_note_ids(comment_data)
+            if any(value != note_id for value in comment_ids):
+                raise TikHubRequestError(
+                    "comment_identity_mismatch", fatal=True
+                )
+            api_comments = extract_comments_from_payload(comment_payload)
+            for comment_entry in api_comments:
+                if isinstance(comment_entry, dict):
+                    entry_note = declared_note_id(comment_entry)
+                    if entry_note is not None and entry_note != note_id:
+                        raise TikHubRequestError(
+                            "comment_identity_mismatch", fatal=True
+                        )
+            if self._cache is not None:
+                self._cache.store_comments(note_id, api_comments, "ok")
+            return {"note": note, "comments": list(api_comments)[:limit]}
+        except TikHubBlocked as blocked:
+            if blocked.reason == "budget_exhausted":
+                if self._cache is not None:
+                    self._cache.store_comments(
+                        note_id, [], "budget_exhausted", "budget_exhausted"
+                    )
+                return {
+                    "note": note,
+                    "comments": [],
+                    "_comments_blocked": "budget_exhausted",
+                }
+            raise
+        except TikHubRequestError as error:
+            if error.reason in (
+                "auth_failed",
+                "rate_limited",
+                "redirect_forbidden",
+                "comment_identity_mismatch",
+                "api_error",
+                "cache_state_abnormal",
+            ):
+                if self._cache is not None:
+                    try:
+                        self._cache.store_comments(
+                            note_id, [], "error", error.reason
+                        )
+                    except Exception:
+                        pass
                 raise
-            except TikHubRequestError as error:
-                if error.reason == "auth_failed":
-                    raise
-                # The parent detail was paid for and is still usable; surface a
-                # comment technical failure to the caller via note metadata.
-                note = dict(note)
-                note["_comment_error"] = True
-        note = dict(note)
-        note["note_id"] = note_id
-        consumed = list(comments or []) if include_comments else []
-        if comment_limit:
-            consumed = consumed[: int(comment_limit)]
-        return {"note": note, "comments": consumed}
+            # The paid detail stays usable; comment failure is a technical
+            # failure surfaced to the caller and retried as a backfill later.
+            if self._cache is not None:
+                self._cache.store_comments(
+                    note_id, [], "error", error.reason
+                )
+            failed_note = dict(note)
+            failed_note["_comment_error"] = True
+            return {"note": failed_note, "comments": []}
 
     def to_records(
         self,
@@ -698,6 +1067,7 @@ def build_source(
     transport=None,
     max_retries=0,
     retry_backoff_s=0.2,
+    refresh=False,
 ):
     del exec_fn, ocr_fn
     config = TikHubConfig.from_workspace(context)
@@ -709,6 +1079,7 @@ def build_source(
         max_requests=max_requests,
         max_retries=max_retries,
         retry_backoff_s=retry_backoff_s,
+        refresh=refresh,
     )
 
 

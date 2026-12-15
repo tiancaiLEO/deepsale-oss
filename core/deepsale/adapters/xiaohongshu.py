@@ -316,6 +316,27 @@ def iter_dicts(value):
             yield from iter_dicts(item)
 
 
+def payload_data(payload):
+    """Return the ``data`` node of an API envelope, or the payload itself."""
+    if isinstance(payload, dict) and "data" in payload:
+        return payload.get("data")
+    return payload
+
+
+def declared_note_id(mapping) -> str | None:
+    """Only an explicit note identity field counts; never an echoed request."""
+    if not isinstance(mapping, dict):
+        return None
+    for key in ("note_id", "noteId", "noteID"):
+        candidate = mapping.get(key)
+        if isinstance(candidate, str) and candidate.strip():
+            try:
+                return validate_note_id(candidate)
+            except ValueError:
+                return None
+    return None
+
+
 def normalize_note_mapping(mapping, *, fallback_id: str | None = None) -> dict | None:
     if not isinstance(mapping, dict):
         return None
@@ -404,9 +425,33 @@ def normalize_note_mapping(mapping, *, fallback_id: str | None = None) -> dict |
 
 
 def extract_notes_from_payload(payload) -> list[dict]:
+    data = payload_data(payload)
+    items = None
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        for key in ("items", "notes", "list", "results", "note_list"):
+            value = data.get(key)
+            if isinstance(value, list):
+                items = value
+                break
+    if not isinstance(items, list):
+        return []
     notes: list[dict] = []
     seen: set[str] = set()
-    for candidate in iter_dicts(payload):
+    for candidate in items:
+        if not isinstance(candidate, dict):
+            continue
+        # A search item must carry its own note identity at the item level;
+        # nested author/user objects are never treated as notes.
+        if declared_note_id(candidate) is None and not (
+            isinstance(candidate.get("id"), str)
+            and any(
+                isinstance(candidate.get(key), str) and candidate.get(key).strip()
+                for key in ("title", "display_title", "desc", "content", "body")
+            )
+        ):
+            continue
         normalized = normalize_note_mapping(candidate)
         if normalized is None:
             continue
@@ -419,10 +464,13 @@ def extract_notes_from_payload(payload) -> list[dict]:
 
 def extract_note_and_comments(payload, note_id: str) -> tuple[dict | None, list]:
     note_id = validate_note_id(note_id)
+    data = payload_data(payload)
     best: dict | None = None
     best_score = -1
     comments: list = []
-    for candidate in iter_dicts(payload):
+    for candidate in iter_dicts(data):
+        if not isinstance(candidate, dict):
+            continue
         normalized = normalize_note_mapping(candidate)
         if normalized is not None and normalized["note_id"] == note_id:
             score = sum(1 for key in ("title", "body", "cover_text", "published_at") if normalized.get(key))
@@ -432,7 +480,7 @@ def extract_note_and_comments(payload, note_id: str) -> tuple[dict | None, list]
             if normalized.get("comments"):
                 comments = list(normalized["comments"])
     if best is None:
-        for candidate in iter_dicts(payload):
+        for candidate in iter_dicts(data):
             keys = set(candidate.keys())
             if keys & {"title", "display_title", "desc", "content", "body"} and keys & {
                 "user",
@@ -447,7 +495,7 @@ def extract_note_and_comments(payload, note_id: str) -> tuple[dict | None, list]
                         comments = list(normalized["comments"])
                     break
     if not comments:
-        for candidate in iter_dicts(payload):
+        for candidate in iter_dicts(data):
             for key in ("comments", "comment_list", "commentList", "comment_data"):
                 value = candidate.get(key)
                 if isinstance(value, list) and value:
@@ -460,6 +508,7 @@ def extract_note_and_comments(payload, note_id: str) -> tuple[dict | None, list]
 
 def extract_comments_from_payload(payload) -> list:
     """Collect comment-shaped objects from a response without assuming a wrapper."""
+    payload = payload_data(payload)
     found: list = []
     seen: set[str] = set()
 

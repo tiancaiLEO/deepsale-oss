@@ -445,6 +445,7 @@ function TasksView(props) {
   const [goal, setGoal] = React.useState('')
   const [city, setCity] = React.useState('')
   const [marker, setMarker] = React.useState('')
+  const [taskId, setTaskId] = React.useState('')
   const [source, setSource] = React.useState('sample')
   const readiness = data.readiness || {}
   const readinessSources = readiness.sources || []
@@ -465,6 +466,7 @@ function TasksView(props) {
     const payload = { pack: { name: selected.name, version: selected.version }, source }
     if (goal.trim()) payload.goal = goal.trim()
     if (city.trim()) payload.city = city.trim()
+    if (taskId.trim()) payload.task_id = taskId.trim()
     if (!realSource && marker.trim()) payload.marker = marker.trim()
     props.act(
       () => requestJson(API + '/runs', { method: 'POST', body: payload }),
@@ -564,6 +566,16 @@ function TasksView(props) {
                 'data-testid': 'city-input',
                 placeholder: '目标城市（选填）',
                 onChange: (event) => setCity(event.target.value),
+              }),
+            ),
+            h(
+              'div',
+              { className: 'ds-row' },
+              h('input', {
+                value: taskId,
+                'data-testid': 'task-id-input',
+                placeholder: '沿用任务编号（选填，跨源对照延续同任务去重）',
+                onChange: (event) => setTaskId(event.target.value),
               }),
             ),
             h(

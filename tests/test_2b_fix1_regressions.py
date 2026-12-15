@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -16,20 +17,29 @@ from pathlib import Path
 import pytest
 
 from deepsale import llm_judge
+from deepsale import query_planner
 from deepsale.drivers import xhs_bsk as bsk
 from deepsale.drivers import xhs_tikhub as tikhub
+from deepsale.evidence import MaterialInvalid, build_evidence_packet
 from deepsale.gates import EgressGate, RiskGuard
+from deepsale.models import LeadSignal, SourceLocator
 from deepsale.workspace import WorkspaceContext
+from p2a_harness import raw as raw_http
+from p2a_harness import settings as service_settings
+from p2a_harness import start_single
 from p2b_harness import (
     AUTHOR_A,
     AUTHOR_B,
     NOTE_A,
     NOTE_B,
     FakeBsk,
+    FakeLLM,
     FakeLLMResponse,
     FakeTikHub,
     bsk_secrets_lines,
+    llm_secrets_lines,
     make_bsk_home,
+    recent_date,
     rewind_bsk_batch_clock,
 )
 
@@ -123,7 +133,7 @@ def test_llm_probe_and_judge_never_follow_cross_port_redirect() -> None:
         try:
             cfg = llm_judge.LLMJudgeConfig(
                 base_url="http://127.0.0.1:%d/v1" % source.port,
-                api_key="SYNTHETIC-AUTH-MARKER",
+                api_key="fake-marker-value",
                 model="offline",
             )
             probe = llm_judge.probe_connectivity(cfg, timeout_s=2)
@@ -131,7 +141,7 @@ def test_llm_probe_and_judge_never_follow_cross_port_redirect() -> None:
             assert probe["error_code"] == "redirect_forbidden"
             assert other.requests == []
             assert all(
-                request["authorization"] != "Bearer SYNTHETIC-AUTH-MARKER"
+                request["authorization"] != "Bearer fake-marker-value"
                 for request in other.requests
             )
 
@@ -510,3 +520,638 @@ def test_bsk_history_keeps_subsecond_precision_and_usage_error_counts_once(tmp_p
     assert caught.value.reason == "batch_cooldown"
     after_ready = start + __import__("datetime").timedelta(seconds=2400)
     assert bsk.BskUsage(context).begin_batch(cfg, now=after_ready)["started"] is True
+
+
+def test_bsk_second_run_missing_owned_identity_is_not_reused(tmp_path) -> None:
+    context, _ = _ws(tmp_path / "missing")
+    fake = FakeBsk()
+    with bsk.BskDriver(context, exec_fn=fake) as driver:
+        driver.search_notes("设计")
+        driver.close_session()
+    rewind_bsk_batch_clock(context)
+    before = len(fake.calls)
+
+    def strip_identity(argv, *args):
+        result = fake(argv, *args)
+        if result.returncode:
+            return result
+        payload = json.loads(result.stdout)
+        payload.pop("session_id", None)
+        payload.pop("tab_id", None)
+        return fake._ok(payload)
+
+    with pytest.raises(bsk.BskHumanRequired) as caught:
+        with bsk.BskDriver(context, exec_fn=strip_identity) as driver:
+            driver.search_notes("设计")
+    assert caught.value.reason == "session_identity_missing"
+    commands = [call["argv"][0] for call in fake.calls[before:]]
+    assert commands == ["status", "sync"]
+    assert "navigate" not in commands and "read" not in commands
+    assert RiskGuard(context).walled() is True
+
+
+# --- P1: paid identity, reuse/backfill/refresh, and response errors --------
+
+
+def _paid_workspace(root: Path, *, budget: int = 10):
+    context = WorkspaceContext.open(
+        root / "inst", mode="self-hosted", client="default", create=True
+    )
+    context.secrets_path.write_text(
+        "DEEPSALE_TIKHUB_API_KEY=synthetic\n", encoding="utf-8"
+    )
+    gate = EgressGate(context)
+    gate.budget.set_budget(budget)
+    gate.open()
+    return context, gate
+
+
+def test_tikhub_identity_limited_to_data_node_and_comments_parent(tmp_path) -> None:
+    context, gate = _paid_workspace(tmp_path / "identity")
+    seen_paths = []
+
+    def handle(path, params, headers, timeout):
+        seen_paths.append(path.rsplit("/", 1)[-1])
+        if path == tikhub.SEARCH_PATH:
+            return {
+                "status": 200,
+                "json": {
+                    "code": 200,
+                    "data": [
+                        {
+                            "note_id": NOTE_A,
+                            "title": "A",
+                            "user": {"id": NOTE_B, "name": "also user"},
+                        }
+                    ],
+                },
+                "error": None,
+            }
+        if path == tikhub.DETAIL_PATH:
+            return {
+                "status": 200,
+                "json": {
+                    "params": {"note_id": NOTE_A},
+                    "data": {
+                        "note_id": NOTE_B,
+                        "title": "B",
+                        "desc": "B-only",
+                        "user": {"user_id": "synth"},
+                    },
+                },
+                "error": None,
+            }
+        return {
+            "status": 200,
+            "json": {
+                "data": {
+                    "note_id": NOTE_B,
+                    "comments": [{"id": "c" * 24, "content": "B-comment"}],
+                }
+            },
+            "error": None,
+        }
+
+    driver = tikhub.TikHubDriver(
+        context, transport=FakeTikHub(handler=handle)
+    )
+    notes = driver.search_notes("本地")
+    assert [note["note_id"] for note in notes] == [NOTE_A]
+    with pytest.raises(tikhub.TikHubRequestError) as caught:
+        driver.fetch_note(NOTE_A)
+    assert caught.value.reason == "note_identity_mismatch"
+    assert caught.value.fatal is True
+    assert seen_paths == ["search_notes", "get_note_detail"]
+    assert gate.budget.snapshot()["spent"] == 2
+    assert gate.budget.snapshot()["reserved"] == 0
+
+    # Detail is real, but the comments payload belongs to another note.
+    context2, gate2 = _paid_workspace(tmp_path / "comments")
+
+    def comments_other(path, params, headers, timeout):
+        if path == tikhub.DETAIL_PATH:
+            return {
+                "status": 200,
+                "json": {
+                    "code": 200,
+                    "data": {
+                        "note_id": NOTE_A,
+                        "title": "A",
+                        "desc": "A-body",
+                        "user": {"user_id": "synth"},
+                    },
+                },
+                "error": None,
+            }
+        return {
+            "status": 200,
+            "json": {
+                "code": 200,
+                "data": {
+                    "note_id": NOTE_B,
+                    "comments": [{"id": "c" * 24, "content": "B-comment"}],
+                },
+            },
+            "error": None,
+        }
+
+    driver2 = tikhub.TikHubDriver(
+        context2, transport=FakeTikHub(handler=comments_other)
+    )
+    with pytest.raises(tikhub.TikHubRequestError) as caught:
+        driver2.fetch_note(NOTE_A)
+    assert caught.value.reason == "comment_identity_mismatch"
+    assert gate2.budget.snapshot()["spent"] == 2
+
+    # Business-code auth errors and malformed search envelopes stop safely.
+    context3, gate3 = _paid_workspace(tmp_path / "business")
+    driver3 = tikhub.TikHubDriver(
+        context3,
+        transport=FakeTikHub(
+            handler=lambda *args: {
+                "status": 200,
+                "json": {"code": 401, "message": "synthetic denial"},
+                "error": None,
+            }
+        ),
+    )
+    with pytest.raises(tikhub.TikHubRequestError) as caught:
+        driver3.search_notes("本地")
+    assert caught.value.reason == "auth_failed" and caught.value.fatal is True
+    assert gate3.budget.snapshot()["spent"] == 1
+    assert gate3.budget.snapshot()["reserved"] == 0
+
+
+def test_tikhub_paid_result_reuse_backfill_refresh_and_zero_comments(tmp_path) -> None:
+    context, gate = _paid_workspace(tmp_path / "reuse", budget=2)
+    fake = FakeTikHub(note_ids=[NOTE_A], comments_per_note=1)
+    driver = tikhub.TikHubDriver(context, transport=fake)
+    driver.bind_task_scope("task-1")
+    notes = driver.search_notes("设计")
+    assert [n["note_id"] for n in notes] == [NOTE_A]
+    partial = driver.fetch_note(NOTE_A, include_comments=True, comment_limit=4)
+    assert partial["note"]["note_id"] == NOTE_A
+    assert partial["comments"] == []
+    assert partial.get("_comments_blocked") == "budget_exhausted"
+    assert len(fake.calls) == 2
+    assert gate.budget.snapshot()["spent"] == 2
+
+    gate.budget.set_budget(10)
+    calls_before = len(fake.calls)
+    driver2 = tikhub.TikHubDriver(context, transport=fake)
+    driver2.bind_task_scope("task-1")
+    assert [n["note_id"] for n in driver2.search_notes("设计")] == [NOTE_A]
+    backfilled = driver2.fetch_note(NOTE_A, include_comments=True, comment_limit=4)
+    assert len(backfilled["comments"]) == 1
+    assert len(fake.calls) == calls_before + 1
+    assert fake.calls[-1]["path"] == tikhub.COMMENTS_PATH
+    assert driver2.reused_searches == 1 and driver2.reused_details == 1
+    assert driver2.comment_backfills == 1
+    assert gate.budget.snapshot()["spent"] == 3
+
+    driver3 = tikhub.TikHubDriver(context, transport=fake, refresh=True)
+    driver3.bind_task_scope("task-1", refresh=True)
+    driver3.search_notes("设计")
+    refreshed = driver3.fetch_note(NOTE_A, include_comments=True, comment_limit=4)
+    assert len(refreshed["comments"]) == 1
+    assert len(fake.calls) == calls_before + 4  # 1 backfill + 3 refresh requests
+    assert driver3.reused_searches == 0 and driver3.reused_details == 0
+
+    context2, gate2 = _paid_workspace(tmp_path / "zero", budget=10)
+    fake2 = FakeTikHub(note_ids=[NOTE_A])
+    driver4 = tikhub.TikHubDriver(context2, transport=fake2)
+    driver4.bind_task_scope("task-zero")
+    driver4.search_notes("设计")
+    fetched = driver4.fetch_note(NOTE_A, include_comments=True, comment_limit=0)
+    assert fetched["comments"] == []
+    assert [call["path"] for call in fake2.calls] == [
+        tikhub.SEARCH_PATH,
+        tikhub.DETAIL_PATH,
+    ]
+    assert gate2.budget.snapshot()["spent"] == 2
+
+
+# --- P1: judge material, error safety, failure accumulation, concurrency ---
+
+
+def test_judge_material_contract_and_claim_error_sanitization() -> None:
+    signal = LeadSignal(
+        locator=SourceLocator("xiaohongshu", "post", "note-1"),
+        canonical_url="https://www.xiaohongshu.com/explore/note-1",
+        text="想找靠谱团队做方案",
+        author_id="a",
+        author_display="a",
+        published_at="2026-12-10T10:00:00+08:00",
+        observed_at="2026-12-11T10:00:00+08:00",
+        city=None,
+        parent_stable_source_id=None,
+        extended={},
+        driver_id="bsk-readonly",
+        observation_id="obs-1",
+    )
+    with pytest.raises(MaterialInvalid) as caught:
+        build_evidence_packet(signal, {})
+    assert "material_contract_missing" in str(caught.value)
+    marker = "SYNTHETIC_MODEL_CLAIM_MARKER"
+    with pytest.raises(MaterialInvalid) as caught:
+        build_evidence_packet(
+            signal,
+            {
+                "claims": [
+                    {
+                        "claim_id": marker,
+                        "kind": "need_evidence",
+                        "value": "x",
+                        "quote": "不在原文中的伪造引用",
+                        "evidence_basis": "text",
+                    }
+                ]
+            },
+        )
+    assert marker not in str(caught.value)
+    assert "quote_not_in_source#1" in str(caught.value)
+    packet = build_evidence_packet(
+        signal,
+        {
+            "claims": [
+                {
+                    "claim_id": marker,
+                    "kind": "need_evidence",
+                    "value": "x",
+                    "quote": "想找靠谱团队做方案",
+                    "evidence_basis": "text",
+                    "extra": marker,
+                }
+            ]
+        },
+    )
+    assert packet["claims"][0]["claim_id"] == "claim-1"
+    assert packet["claims"][0]["status"] == "VERIFIED"
+    assert marker not in json.dumps(packet, ensure_ascii=False)
+
+
+def test_judge_concurrent_rejudge_claims_once(tmp_path) -> None:
+    fake_model = FakeLLM(timeout_times=100)
+    slow = {"on": False}
+    calls = []
+
+    def opener(*args, **kwargs):
+        if slow["on"]:
+            calls.append(1)
+            time.sleep(0.15)
+        return fake_model(*args, **kwargs)
+
+    handle = start_single(
+        tmp_path / "concurrent",
+        settings=service_settings(
+            bsk_exec_fn=FakeBsk(),
+            llm_opener=opener,
+            tikhub_transport=FakeTikHub(),
+        ),
+    )
+    try:
+        context = handle.context
+        home = make_bsk_home(tmp_path, name="bsk-home")
+        context.secrets_path.write_text(
+            "\n".join(
+                bsk_secrets_lines(home) + llm_secrets_lines()
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        client = handle.client()
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "bsk",
+                "options": {"include_comments": False},
+            }
+        )
+        deadline = time.monotonic() + 8
+        run = None
+        while time.monotonic() < deadline:
+            run = client.v1_run(started["run_id"])["run"]
+            if run["status"] in ("completed", "failed", "stopped"):
+                break
+            time.sleep(0.02)
+        assert run and run["counts"]["needs_rejudge"] == 1
+        assert client.v1_rejudge_queue()["count"] == 1
+        fake_model.timeout_times = 0
+        slow["on"] = True
+        results = []
+
+        def go():
+            status, doc = raw_http(
+                handle.port,
+                "POST",
+                "/api/v1/rejudge/run",
+                {"actor": "human"},
+                credential=handle.credential(),
+            )
+            results.append((status, doc))
+
+        threads = [threading.Thread(target=go) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(8)
+        assert len(results) == 2
+        statuses = sorted(
+            item.get("status")
+            for _, doc in results
+            for item in (doc.get("results") or [])
+        )
+        assert statuses == ["rewritten", "skipped"]
+        assert len(calls) == 1
+        assert client.v1_rejudge_queue()["count"] == 0
+    finally:
+        handle.stop()
+
+
+# --- P1: stopped run resumes local pending item, verify, planner ------------
+
+
+def test_stopped_bsk_run_resumes_pending_idempotent_judgement(tmp_path) -> None:
+    waiting = threading.Event()
+    go = threading.Event()
+    fake_bsk = FakeBsk()
+
+    def blocking_exec(argv, *args):
+        if ".author-container a" in argv:
+            waiting.set()
+            assert go.wait(6)
+        return fake_bsk(argv, *args)
+
+    handle = start_single(
+        tmp_path / "resume",
+        settings=service_settings(
+            bsk_exec_fn=blocking_exec,
+            llm_opener=FakeLLM(),
+            tikhub_transport=FakeTikHub(),
+        ),
+    )
+    try:
+        context = handle.context
+        home = make_bsk_home(tmp_path, name="bsk-home")
+        context.secrets_path.write_text(
+            "\n".join(bsk_secrets_lines(home) + llm_secrets_lines()) + "\n",
+            encoding="utf-8",
+        )
+        client = handle.client()
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "bsk",
+                "options": {"include_comments": False},
+            }
+        )
+        assert waiting.wait(6)
+        stop = client.v1_stop_run(started["run_id"])
+        go.set()
+        first = client.v1_run(started["run_id"])["run"]
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and first["status"] not in (
+            "stopped",
+            "completed",
+            "failed",
+        ):
+            time.sleep(0.02)
+            first = client.v1_run(started["run_id"])["run"]
+        assert stop["stop_requested"] is True
+        assert first["status"] == "stopped"
+        assert first["counts"]["judged_total"] == 0
+        rewind_bsk_batch_clock(handle)
+        second = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "bsk",
+                "task_id": first["task_id"],
+                "options": {"include_comments": False},
+            }
+        )
+        deadline = time.monotonic() + 8
+        second_run = None
+        while time.monotonic() < deadline:
+            second_run = client.v1_run(second["run_id"])["run"]
+            if second_run["status"] in ("completed", "failed", "stopped"):
+                break
+            time.sleep(0.02)
+        assert second_run["status"] == "completed"
+        assert second_run["counts"]["judged_total"] == 1
+        assert second_run["counts"]["model_calls"] == 1
+        assert client.v1_rejudge_queue()["count"] == 0
+        lead = client.v1_leads()["leads"][0]
+        assert lead["state"] == "pending_review"
+    finally:
+        handle.stop()
+
+
+def test_verify_lead_checks_time_window_author_and_comment_unsupported(tmp_path) -> None:
+    fake_bsk = FakeBsk()
+    fake_transport = FakeTikHub()
+    handle = start_single(
+        tmp_path / "verify",
+        settings=service_settings(
+            bsk_exec_fn=fake_bsk,
+            llm_opener=FakeLLM(),
+            tikhub_transport=fake_transport,
+        ),
+    )
+    try:
+        context = handle.context
+        home = make_bsk_home(tmp_path, name="bsk-home")
+        context.secrets_path.write_text(
+            "\n".join(
+                bsk_secrets_lines(home)
+                + llm_secrets_lines()
+                + ["DEEPSALE_TIKHUB_API_KEY=synthetic"]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        client = handle.client()
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "bsk",
+                "options": {"include_comments": True},
+            }
+        )
+        deadline = time.monotonic() + 8
+        run = None
+        while time.monotonic() < deadline:
+            run = client.v1_run(started["run_id"])["run"]
+            if run["status"] in ("completed", "failed", "stopped"):
+                break
+            time.sleep(0.02)
+        assert run and run["status"] == "completed"
+        leads = client.v1_leads()["leads"]
+        post = next(lead for lead in leads if lead["object_type"] == "post")
+        comment = next(lead for lead in leads if lead["object_type"] == "comment")
+
+        fake_bsk.date = recent_date(400)
+        stale = client.v1_verify_lead(post["lead_code"], {})
+        assert stale["allowed"] is False
+        assert stale["verification"]["status"] == "expired"
+        assert stale["verification"]["reason"] == "outside_time_window"
+
+        fake_bsk.date = recent_date()
+        fake_bsk.author_id = AUTHOR_B
+        changed = client.v1_verify_lead(post["lead_code"], {})
+        assert changed["allowed"] is False
+        assert changed["verification"]["status"] == "changed"
+        assert changed["verification"]["reason"] == "author_changed"
+
+        comment_verify = client.v1_verify_lead(comment["lead_code"], {})
+        assert comment_verify["allowed"] is False
+        assert (
+            comment_verify["verification"]["reason"]
+            == "comment_verification_unsupported"
+        )
+        assert fake_transport.calls == []
+    finally:
+        handle.stop()
+
+
+def test_query_planner_task_pack_scope_actual_queries_and_mismatch(tmp_path) -> None:
+    context = WorkspaceContext.open(
+        tmp_path / "planner", mode="self-hosted", client="default", create=True
+    )
+    from deepsale.packs.registry import PackRegistry
+
+    packs_dir = Path(__file__).resolve().parent.parent / "packs"
+    registry = PackRegistry(context, builtin_packs_dir=packs_dir)
+    design = registry.load("design", "1.0.0")
+    travel = registry.load("travel", "1.0.0")
+    q_design_a = query_planner.build_base_queries(
+        design, {"goal": "海报设计", "task_id": "t-a"}, max_queries=1
+    )
+    q_design_b = query_planner.build_base_queries(
+        design, {"goal": "包装定制", "task_id": "t-b"}, max_queries=1
+    )
+    assert q_design_a != q_design_b
+    query_planner.record_run(
+        context,
+        design,
+        task_id="t-a",
+        outcomes={"海报设计": {"discovered": 1, "fetched": 1, "kept": 0, "rejected": 1}},
+    )
+    query_planner.record_run(
+        context,
+        design,
+        task_id="t-a",
+        outcomes={"海报设计": {"discovered": 1, "fetched": 1, "kept": 0, "rejected": 1}},
+    )
+    same_task = query_planner.build_plan(
+        context, design, {"task_id": "t-a", "goal": "海报设计"}, histogram={}, max_queries=4
+    )
+    other_task = query_planner.build_plan(
+        context, design, {"task_id": "t-b", "goal": "包装定制"}, histogram={}, max_queries=4
+    )
+    assert "海报设计" in same_task["word_audit"]["suggested_drops"]
+    assert "海报设计" not in other_task["word_audit"]["suggested_drops"]
+    # A different pack never sees another pack's task state.
+    travel_plan = query_planner.build_plan(
+        context, travel, {"task_id": "t-a", "goal": "新疆包车"}, histogram={}, max_queries=4
+    )
+    assert travel_plan["word_audit"]["suggested_drops"] == []
+
+    handle = start_single(
+        tmp_path / "planner-service",
+        settings=service_settings(
+            bsk_exec_fn=FakeBsk(),
+            llm_opener=FakeLLM(),
+            tikhub_transport=FakeTikHub(
+                handler=lambda *args: {
+                    "status": 200,
+                    "json": {"code": 200, "data": {"items": []}},
+                    "error": None,
+                }
+            ),
+        ),
+    )
+    try:
+        service_context = handle.context
+        home = make_bsk_home(tmp_path, name="bsk-planner")
+        service_context.secrets_path.write_text(
+            "\n".join(
+                bsk_secrets_lines(home)
+                + llm_secrets_lines()
+                + ["DEEPSALE_TIKHUB_API_KEY=synthetic"]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        client = handle.client()
+        client.v1_configure_source(
+            {"actor": "human", "source": "tikhub", "enabled": True, "confirm": True, "budget_cents": 20}
+        )
+        task_id = "task-qp"
+        sample = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "sample",
+                "task_id": task_id,
+            }
+        )
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            run = client.v1_run(sample["run_id"])["run"]
+            if run["status"] in ("completed", "failed", "stopped"):
+                break
+            time.sleep(0.02)
+        assert run["status"] == "completed"
+        planned = list(
+            client.v1_query_plan(
+                pack="design",
+                version="1.0.0",
+                task_id=task_id,
+                max_queries=2,
+            )["plan"]["queries"]
+        )
+        assert len(planned) == 2
+        for _ in range(2):
+            payload = {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": task_id,
+                "options": {
+                    "include_comments": False,
+                    "max_queries": 2,
+                    "refresh": _ > 0,
+                },
+            }
+            started = client.v1_start_run(payload)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                run = client.v1_run(started["run_id"])["run"]
+                if run["status"] in ("completed", "failed", "stopped"):
+                    break
+                time.sleep(0.02)
+            assert run["status"] == "completed"
+        preview = client.v1_query_plan(
+            pack="design", version="1.0.0", task_id=task_id, max_queries=2
+        )["plan"]
+        assert preview["word_audit"]["suggested_drops"] == [planned[0]]
+
+        # Previewing a pack against a task frozen under another pack is refused.
+        design_run = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "sample",
+            }
+        )
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            design_doc = client.v1_run(design_run["run_id"])["run"]
+            if design_doc["status"] in ("completed", "failed", "stopped"):
+                break
+            time.sleep(0.02)
+        with pytest.raises(Exception) as caught:
+            client.v1_query_plan(
+                pack="travel", version="1.0.0", task_id=design_doc["task_id"]
+            )
+        assert "task_pack_mismatch" in str(caught.value)
+    finally:
+        handle.stop()
+

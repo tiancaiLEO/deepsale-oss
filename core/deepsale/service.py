@@ -32,7 +32,7 @@ import socketserver
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -1899,6 +1899,29 @@ def query_plan_payload(state: _State, fields: dict) -> dict:
         if snapshot is None:
             raise ApiError(404, "task_not_found", task_id)
         task = snapshot
+        snap_pack = task.get("pack") if isinstance(task, dict) else None
+        snap_name = None
+        snap_version = None
+        if isinstance(snap_pack, dict):
+            snap_name = snap_pack.get("name")
+            snap_version = snap_pack.get("version")
+        elif isinstance(snap_pack, str) and "@" in snap_pack:
+            snap_name, _, snap_version = snap_pack.partition("@")
+        if isinstance(snap_name, str) and snap_name.strip():
+            if (
+                snap_name.strip() != pack.name
+                or (
+                    isinstance(snap_version, str)
+                    and snap_version.strip()
+                    and snap_version.strip() != pack.version
+                )
+            ):
+                raise ApiError(
+                    400,
+                    "task_pack_mismatch",
+                    "%s@%s != %s@%s"
+                    % (snap_name.strip(), snap_version, pack.name, pack.version),
+                )
     else:
         task = {"goal": goal, "city": city, "task_id": task_id or "query-plan-preview"}
     with state.db_lock:
@@ -1916,13 +1939,30 @@ def verify_lead_payload(state: _State, raw_ref: str, payload: dict) -> dict:
     unknown = sorted(key for key in payload if key not in VERIFY_PAYLOAD_FIELDS)
     if unknown:
         raise ApiError(400, "field_not_allowed", ",".join(unknown[:6]))
+    policy = {"time_window_days": None}
     with state.db_lock:
         store = Store.open(state.context)
         try:
             lead = _resolve_lead_reference(store, raw_ref, None)
+            task_id = lead.get("task_id")
+            if isinstance(task_id, str) and task_id:
+                snapshot_task = _task_snapshot(store, task_id)
+                if isinstance(snapshot_task, dict):
+                    twd = snapshot_task.get("time_window_days")
+                    if (
+                        isinstance(twd, int)
+                        and not isinstance(twd, bool)
+                        and twd > 0
+                    ):
+                        policy["time_window_days"] = twd
+                    else:
+                        name, version = _pack_reference(snapshot_task, {})
+                        pack = _try_load_pack(state, name, version)
+                        if pack is not None:
+                            policy["time_window_days"] = int(pack.time_window_days)
         finally:
             store.close()
-    verification = source_runs.verify_lead(state, lead)
+    verification = source_runs.verify_lead(state, lead, policy=policy)
     return {
         "ok": True,
         "lead_code": lead.get("code"),
@@ -2627,6 +2667,32 @@ def _resolve_rejudge_spec(state: _State, store, item: dict, now: datetime) -> tu
     return fallback_spec, fallback_task
 
 
+def _rejudge_apply_claimed(store, item: dict, spec, judge_client) -> dict:
+    judgment_id = int(item["judgment_id"])
+    claim_id = "rejudge-%s" % secrets.token_hex(8)
+    moment = datetime.now().astimezone()
+    claimed = store.claim_rejudge_item(
+        judgment_id,
+        claim_id,
+        moment.isoformat(timespec="seconds"),
+        (moment - timedelta(minutes=5)).isoformat(timespec="seconds"),
+    )
+    if not claimed:
+        return {
+            "judgment_id": judgment_id,
+            "status": "skipped",
+            "model_calls": 0,
+            "reason": "rejudge_in_progress",
+        }
+    try:
+        return rejudge_module.apply(store, item, spec, judge_client)
+    finally:
+        try:
+            store.release_rejudge_claim(judgment_id, claim_id)
+        except Exception:
+            pass
+
+
 def rejudge_run_payload(state: _State, payload: dict) -> dict:
     extra = [key for key in payload if key not in REJUDGE_PAYLOAD_FIELDS and key != "task_id"]
     if extra:
@@ -2717,7 +2783,7 @@ def rejudge_run_payload(state: _State, payload: dict) -> dict:
                             "reason": "judge_not_configured",
                         }
                     else:
-                        outcome = rejudge_module.apply(
+                        outcome = _rejudge_apply_claimed(
                             store, item, spec, real_client
                         )
                 else:
@@ -2744,7 +2810,9 @@ def rejudge_run_payload(state: _State, payload: dict) -> dict:
                         else:
                             replies = sample.sample_replies()
                     judge_client = sample.ReplayJudge(replies)
-                    outcome = rejudge_module.apply(store, item, spec, judge_client)
+                    outcome = _rejudge_apply_claimed(
+                        store, item, spec, judge_client
+                    )
                 total_calls += int(outcome.get("model_calls", 0) or 0)
                 enriched = dict(outcome)
                 enriched["lead_code"] = lead_row["code"] if lead_row is not None else None

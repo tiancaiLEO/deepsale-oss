@@ -41,7 +41,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -790,8 +790,10 @@ class BskUsage:
             fingerprint = raw_session.get("scope_fingerprint")
             if not isinstance(fingerprint, str) or not fingerprint:
                 raise ValueError("usage_session_invalid")
-            session_id = raw_session.get("session_id")
-            tab_id = raw_session.get("tab_id")
+            sid_value = raw_session.get("session_id")
+            tid_value = raw_session.get("tab_id")
+            session_id = sid_value
+            tab_id = tid_value
             for value in (session_id, tab_id):
                 if value is not None and not isinstance(value, str):
                     raise ValueError("usage_session_invalid")
@@ -2886,6 +2888,14 @@ class BskDriver:
         paid-source fallback here.
         """
         checked_at = self._now().isoformat(timespec="seconds")
+        if isinstance(expected, dict) and expected.get("object_type") == "comment":
+            return {
+                "ok": False,
+                "status": "not_applicable",
+                "reason": "comment_verification_unsupported",
+                "source": self.driver_id,
+                "checked_at": checked_at,
+            }
         try:
             note_id = validate_note_id(note_id)
         except ValueError:
@@ -2960,6 +2970,74 @@ class BskDriver:
                         "status": "changed",
                         "reason": "%s_changed" % key,
                     }
+        expected_author = (
+            expected.get("author_id") if isinstance(expected, dict) else None
+        )
+        if isinstance(expected_author, str) and expected_author.strip():
+            current_author = note.get("author_id") or ""
+            if not isinstance(current_author, str) or not current_author.strip():
+                return {
+                    **base,
+                    "ok": False,
+                    "status": "unconfirmed",
+                    "reason": "author_unverified",
+                }
+            if current_author != expected_author:
+                return {
+                    **base,
+                    "ok": False,
+                    "status": "changed",
+                    "reason": "author_changed",
+                }
+        expected_window = (
+            expected.get("time_window_days") if isinstance(expected, dict) else None
+        )
+        current_published = current.get("published_at")
+        if (
+            isinstance(expected_window, int)
+            and not isinstance(expected_window, bool)
+            and expected_window > 0
+        ):
+            if not current_published:
+                return {
+                    **base,
+                    "ok": False,
+                    "status": "unconfirmed",
+                    "reason": "published_at_unverified",
+                }
+            try:
+                published_dt = datetime.fromisoformat(current_published)
+            except ValueError:
+                return {
+                    **base,
+                    "ok": False,
+                    "status": "unconfirmed",
+                    "reason": "published_at_unverified",
+                }
+            if published_dt.tzinfo is None:
+                published_dt = published_dt.replace(tzinfo=self._now().tzinfo)
+            if self._now() - published_dt > timedelta(days=int(expected_window)):
+                return {
+                    **base,
+                    "ok": False,
+                    "status": "expired",
+                    "reason": "outside_time_window",
+                }
+        expected_published = (
+            expected.get("published_at") if isinstance(expected, dict) else None
+        )
+        if isinstance(expected_published, str) and expected_published.strip():
+            normalized_expected = (
+                normalize_timestamp(expected_published) or expected_published.strip()
+            )
+            if current_published != normalized_expected:
+                return {
+                    **base,
+                    "ok": False,
+                    "status": "changed",
+                    "reason": "published_at_changed",
+                }
+        self._record_success()
         return {**base, "ok": True, "status": "live", "reason": None}
 
     def close_session(self) -> dict:
@@ -3013,8 +3091,9 @@ def build_source(
     transport=None,
     max_retries=0,
     retry_backoff_s=0.0,
+    refresh=False,
 ):
-    del transport, max_retries, retry_backoff_s
+    del transport, max_retries, retry_backoff_s, refresh
     config = BskConfig.from_workspace(context)
     return BskDriver(
         context,

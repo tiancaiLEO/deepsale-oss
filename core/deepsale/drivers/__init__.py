@@ -84,6 +84,7 @@ def build_driver(
             retry_backoff_s=(
                 0.0 if getattr(settings, "tikhub_transport", None) else 0.2
             ),
+            refresh=bool(options.get("refresh", False)),
         )
     except module.CONFIG_ERROR as error:
         raise DriverBuildError(error.reason) from None
@@ -111,7 +112,7 @@ def candidate_id(driver, note) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def verify_lead_live(context, lead: dict, *, settings=None) -> dict:
+def verify_lead_live(context, lead: dict, *, settings=None, policy=None) -> dict:
     from datetime import datetime
 
     verifier = _module("bsk")
@@ -123,6 +124,14 @@ def verify_lead_live(context, lead: dict, *, settings=None) -> dict:
             "reason": "source_not_supported",
             "checked_at": checked_at,
         }
+    if lead.get("object_type") == "comment":
+        return {
+            "ok": False,
+            "status": "not_applicable",
+            "reason": "comment_verification_unsupported",
+            "source": getattr(verifier, "DRIVER_ID", None),
+            "checked_at": checked_at,
+        }
     source_id = lead.get("stable_source_id")
     if not isinstance(source_id, str):
         return {
@@ -131,10 +140,20 @@ def verify_lead_live(context, lead: dict, *, settings=None) -> dict:
             "reason": "source_id_missing",
             "checked_at": checked_at,
         }
+    expected = {
+        "text": lead.get("text"),
+        "extended": lead.get("extended") or {},
+        "published_at": lead.get("published_at"),
+        "author_id": lead.get("author_id"),
+        "object_type": lead.get("object_type"),
+        "time_window_days": (
+            policy.get("time_window_days") if isinstance(policy, dict) else None
+        ),
+    }
     return verifier.verify_source(
         context,
         source_id,
-        {"text": lead.get("text"), "extended": lead.get("extended") or {}},
+        expected,
         exec_fn=getattr(settings, "bsk_exec_fn", None),
     )
 

@@ -481,10 +481,20 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
         reply = judge_client.judge(signal, spec)
         transport = reply.get("transport") or {}
         outcome = transport.get("outcome")
+        previous_failure = store.judgment_for(
+            lead_id, content_id, spec.rules_fingerprint, judge_client.version
+        )
+        previous_count = (
+            int(previous_failure.get("failure_count") or 0)
+            if previous_failure is not None
+            and previous_failure.get("disposition") == "needs_rejudge"
+            else 0
+        )
         if outcome != "ok":
             failure_count_delta += 1
             error_code = transport.get("error_code") or "JUDGE_ERROR"
             failure_at = spec.now.isoformat(timespec="seconds")
+            failure_count = previous_count + 1
             store.record_judgment(
                 lead_id=lead_id,
                 content_id=content_id,
@@ -497,9 +507,9 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
                 attempts=transport.get("attempts"),
                 failure_reason="transport: %s" % outcome,
                 retryable=True,
-                failure_count=1,
+                failure_count=failure_count,
                 last_failure_at=failure_at,
-                next_retry_at=compute_next_retry_at(1, spec.now),
+                next_retry_at=compute_next_retry_at(failure_count, spec.now),
             )
             objects[object_key] = {
                 "code": code,
@@ -511,6 +521,7 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
                 "error_code": error_code,
                 "attempts": transport.get("attempts"),
                 "failure_reason": "transport: %s" % outcome,
+                "failure_count": failure_count,
                 "retryable": True,
             }
             continue
@@ -520,6 +531,7 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
         except MaterialInvalid as failure:
             failure_count_delta += 1
             failure_at = spec.now.isoformat(timespec="seconds")
+            failure_count = previous_count + 1
             store.record_judgment(
                 lead_id=lead_id,
                 content_id=content_id,
@@ -532,9 +544,9 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
                 attempts=transport.get("attempts"),
                 failure_reason=str(failure),
                 retryable=True,
-                failure_count=1,
+                failure_count=failure_count,
                 last_failure_at=failure_at,
-                next_retry_at=compute_next_retry_at(1, spec.now),
+                next_retry_at=compute_next_retry_at(failure_count, spec.now),
             )
             objects[object_key] = {
                 "code": code,
@@ -546,6 +558,7 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
                 "error_code": "MATERIAL_UNVERIFIABLE",
                 "attempts": transport.get("attempts"),
                 "failure_reason": str(failure),
+                "failure_count": failure_count,
                 "retryable": True,
             }
             continue

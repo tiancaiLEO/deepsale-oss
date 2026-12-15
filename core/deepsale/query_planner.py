@@ -140,15 +140,20 @@ def build_base_queries(pack, task: dict, *, max_queries: int = DEFAULT_MAX_QUERI
         _clean_text(getattr(pack, "city_terms", ())[0]) if getattr(pack, "city_terms", ()) else ""
     )
     candidates: list[str] = []
-    for seed in getattr(pack, "search_seeds", ()) or ():
-        rendered = _render_seed(seed, city)
-        if rendered:
-            candidates.append(rendered)
-    goal_terms = split_terms(task.get("goal") or "")
+    raw_goal = task.get("goal") or ""
+    if isinstance(raw_goal, str) and "「" in raw_goal and "」" in raw_goal:
+        quoted = _clean_text(raw_goal.split("「", 1)[1].split("」", 1)[0])
+        goal_terms = [quoted] if quoted else split_terms(raw_goal)
+    else:
+        goal_terms = split_terms(raw_goal)
     for term in goal_terms:
         candidates.append(term)
         if city and city.casefold() not in term.casefold():
             candidates.append("%s %s" % (city, term))
+    for seed in getattr(pack, "search_seeds", ()) or ():
+        rendered = _render_seed(seed, city)
+        if rendered:
+            candidates.append(rendered)
     if len(candidates) < 2:
         taxonomy = getattr(pack, "service_taxonomy", {}) or {}
         for key in list(taxonomy.keys())[:3]:
@@ -165,7 +170,12 @@ def reject_histogram(store, pack, *, task_id: str | None = None) -> dict:
         return {}
     histogram: dict[str, int] = {}
     try:
-        profile = build_feedback_profile(store, pack)
+        profile = build_feedback_profile(
+            store,
+            pack,
+            task_id=task_id,
+            pack_version=getattr(pack, "version", None),
+        )
         for key, value in (profile.get("reject_reason_histogram") or {}).items():
             if isinstance(key, str) and key.strip() and isinstance(value, int) and value > 0:
                 histogram[key.strip()] = histogram.get(key.strip(), 0) + value
@@ -173,8 +183,11 @@ def reject_histogram(store, pack, *, task_id: str | None = None) -> dict:
         pass
     try:
         query = (
-            "SELECT j.reject_code AS code, COUNT(*) AS n FROM judgments j "
-            "JOIN leads l ON l.lead_id = j.lead_id WHERE j.reject_code IS NOT NULL "
+            "SELECT j.reject_code AS code, COUNT(*) AS n, "
+            "b.snapshot_json AS snapshot_json FROM judgments j "
+            "JOIN leads l ON l.lead_id = j.lead_id "
+            "JOIN batches b ON b.batch_id = l.first_batch_id "
+            "WHERE j.reject_code IS NOT NULL "
         )
         params: list = []
         if task_id is not None:
@@ -183,6 +196,14 @@ def reject_histogram(store, pack, *, task_id: str | None = None) -> dict:
         query += "GROUP BY j.reject_code"
         for row in store._connection.execute(query, params).fetchall():
             code = str(row["code"] or "").strip()
+            if not code:
+                continue
+            try:
+                snapshot = json.loads(row["snapshot_json"])
+            except (TypeError, ValueError):
+                continue
+            if not _snapshot_matches_pack(snapshot, pack):
+                continue
             if code:
                 histogram[code] = histogram.get(code, 0) + int(row["n"] or 0)
     except Exception:
@@ -193,6 +214,50 @@ def reject_histogram(store, pack, *, task_id: str | None = None) -> dict:
 def _marker_hit(code: str, markers) -> bool:
     folded = code.casefold()
     return any(marker.casefold() in folded for marker in markers)
+
+
+def _snapshot_matches_pack(snapshot, pack) -> bool:
+    name = getattr(pack, "name", None)
+    version = getattr(pack, "version", None)
+    if not isinstance(snapshot, dict):
+        return False
+    stack = [snapshot]
+    seen = 0
+    while stack and seen < 200:
+        seen += 1
+        current = stack.pop()
+        if isinstance(current, dict):
+            for key in ("pack", "pack_name"):
+                if key not in current:
+                    continue
+                value = current.get(key)
+                found_name = None
+                found_version = None
+                if isinstance(value, dict):
+                    found_name = value.get("name")
+                    found_version = value.get("version")
+                elif isinstance(value, str) and value.strip():
+                    text = value.strip()
+                    if "@" in text:
+                        found_name, _, found_version = text.partition("@")
+                    else:
+                        found_name = text
+                if isinstance(found_name, str) and found_name.strip() == name:
+                    if version in (None, ""):
+                        return True
+                    if (
+                        found_version is not None
+                        and str(found_version).strip() == str(version)
+                    ):
+                        return True
+            for value in current.values():
+                if isinstance(value, (dict, list)):
+                    stack.append(value)
+        elif isinstance(current, list):
+            for item in current:
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+    return False
 
 
 def _tuning_terms(code: str, pack, query: str, city: str | None) -> tuple[str, list[str], str]:
@@ -264,14 +329,24 @@ def tune_queries(
     return tuned, tuning
 
 
-def _plan_state_path(context, pack):
+def _plan_state_path(context, pack, task_id=None):
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", "%s@%s" % (pack.name, pack.version))
-    return context.base_dir / "config" / "query_plans" / ("%s.json" % safe_name)
+    safe_task = (
+        re.sub(r"[^A-Za-z0-9._-]", "_", str(task_id).strip())[:80]
+        if isinstance(task_id, str) and task_id.strip()
+        else "_default"
+    )
+    return (
+        context.base_dir
+        / "config"
+        / "query_plans"
+        / ("%s__%s.json" % (safe_name, safe_task))
+    )
 
 
-def _load_plan_state(context, pack) -> dict:
+def _load_plan_state(context, pack, task_id=None) -> dict:
     try:
-        path = _plan_state_path(context, pack)
+        path = _plan_state_path(context, pack, task_id)
         owned = context.require_owned(path)
         if not owned.exists():
             return {}
@@ -343,7 +418,14 @@ def build_plan(
     chosen_max = max(1, min(chosen_max, 10))
     city = _clean_text((task or {}).get("city") if isinstance(task, dict) else None) or None
     base = build_base_queries(pack, task if isinstance(task, dict) else {}, max_queries=chosen_max)
-    hist = histogram if isinstance(histogram, dict) else reject_histogram(store, pack)
+    task_id = (
+        (task or {}).get("task_id") if isinstance(task, dict) else None
+    )
+    hist = (
+        histogram
+        if isinstance(histogram, dict)
+        else reject_histogram(store, pack, task_id=task_id)
+    )
     tuned, tuning = tune_queries(
         base,
         hist,
@@ -352,7 +434,7 @@ def build_plan(
         max_queries=chosen_max,
         min_tuning_count=min_tuning_count,
     )
-    state = _load_plan_state(context, pack)
+    state = _load_plan_state(context, pack, task_id)
     active, audit = _reconcile_queries(tuned, state, chosen_max)
     return {
         "pack": {"name": pack.name, "version": pack.version},
@@ -374,18 +456,19 @@ def record_run(
     *,
     outcomes: dict,
     now: datetime | None = None,
+    task_id: str | None = None,
 ) -> dict:
     """Update the per-workspace/per-pack query audit state after a real run."""
     if not isinstance(outcomes, dict):
         return {}
     stamp = (now or datetime.now().astimezone()).isoformat(timespec="seconds")
-    path = _plan_state_path(context, pack)
+    path = _plan_state_path(context, pack, task_id)
     directory = path.parent
     base_real = os.path.realpath(context.base_dir)
     directory.mkdir(parents=True, exist_ok=True)
     if not os.path.realpath(directory).startswith(base_real + os.sep) and os.path.realpath(directory) != base_real:
         raise ValueError("query_plan_directory_outside_workspace")
-    state = _load_plan_state(context, pack)
+    state = _load_plan_state(context, pack, task_id)
     for query, stats in outcomes.items():
         cleaned = _clean_text(query, 64)
         if not cleaned or not isinstance(stats, dict):

@@ -329,6 +329,8 @@ _ADDED_COLUMNS = (
     ("judgments", "failure_count", "INTEGER"),
     ("judgments", "last_failure_at", "TEXT"),
     ("judgments", "next_retry_at", "TEXT"),
+    ("judgments", "rejudge_claim_id", "TEXT"),
+    ("judgments", "rejudge_claimed_at", "TEXT"),
 )
 
 # Indexes that reference an added column must run after the ALTER statements, so
@@ -1023,6 +1025,7 @@ class Store:
                 "attempts = excluded.attempts, failure_reason = excluded.failure_reason, "
                 "retryable = excluded.retryable, failure_count = excluded.failure_count, "
                 "last_failure_at = excluded.last_failure_at, next_retry_at = excluded.next_retry_at, "
+                "rejudge_claim_id = NULL, rejudge_claimed_at = NULL, "
                 "judged_at = excluded.judged_at",
                 (
                     lead_id,
@@ -1200,8 +1203,51 @@ class Store:
                 "UPDATE judgments SET disposition = ?, reject_code = ?, reject_text = ?, "
                 "timeval_status = ?, evidence_json = ?, error_code = NULL, attempts = NULL, "
                 "failure_reason = NULL, retryable = 0, failure_count = 0, "
-                "last_failure_at = NULL, next_retry_at = NULL, judged_at = ? WHERE judgment_id = ?",
+                "last_failure_at = NULL, next_retry_at = NULL, "
+                "rejudge_claim_id = NULL, rejudge_claimed_at = NULL, "
+                "judged_at = ? WHERE judgment_id = ?",
                 (disposition, reject_code, reject_text, timeval_status, payload, _now(), judgment_id),
+            )
+
+    def claim_rejudge_item(
+        self,
+        judgment_id: int,
+        claim_id: str,
+        claimed_at: str,
+        stale_before: str,
+    ) -> bool:
+        """Atomically claim one queued failure before a model call."""
+        if not isinstance(claim_id, str) or not claim_id:
+            return False
+        with self._transaction() as connection:
+            row = connection.execute(
+                "SELECT disposition, rejudge_claim_id, rejudge_claimed_at "
+                "FROM judgments WHERE judgment_id = ?",
+                (judgment_id,),
+            ).fetchone()
+            if row is None or row["disposition"] != "needs_rejudge":
+                return False
+            existing = row["rejudge_claim_id"]
+            claimed = row["rejudge_claimed_at"]
+            if existing and existing != claim_id:
+                if not isinstance(claimed, str) or claimed >= stale_before:
+                    return False
+            cursor = connection.execute(
+                "UPDATE judgments SET rejudge_claim_id = ?, rejudge_claimed_at = ? "
+                "WHERE judgment_id = ? AND disposition = 'needs_rejudge' "
+                "AND (rejudge_claim_id IS NULL OR rejudge_claim_id = '' "
+                "OR rejudge_claim_id = ? OR rejudge_claimed_at IS NULL "
+                "OR rejudge_claimed_at < ?)",
+                (claim_id, claimed_at, judgment_id, claim_id, stale_before),
+            )
+            return cursor.rowcount == 1
+
+    def release_rejudge_claim(self, judgment_id: int, claim_id: str) -> None:
+        with self._transaction() as connection:
+            connection.execute(
+                "UPDATE judgments SET rejudge_claim_id = NULL, rejudge_claimed_at = NULL "
+                "WHERE judgment_id = ? AND rejudge_claim_id = ?",
+                (judgment_id, claim_id),
             )
 
     def has_human_decision(self, lead_id: int, content_id: int) -> bool:
@@ -1517,7 +1563,8 @@ class Store:
                 "UPDATE judgments SET attempts = ?, failure_reason = ?, error_code = ?, "
                 "evidence_json = COALESCE(?, evidence_json), retryable = 1, "
                 "failure_count = ?, last_failure_at = COALESCE(?, last_failure_at), "
-                "next_retry_at = COALESCE(?, next_retry_at), judged_at = ? "
+                "next_retry_at = COALESCE(?, next_retry_at), "
+                "rejudge_claim_id = NULL, rejudge_claimed_at = NULL, judged_at = ? "
                 "WHERE judgment_id = ? AND disposition = 'needs_rejudge'",
                 (
                     attempts,

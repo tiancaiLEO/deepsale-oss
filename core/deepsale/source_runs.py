@@ -33,6 +33,7 @@ DEFAULTS = {
     "max_comments": 20,
     "max_requests": 21,
     "max_retries": 0,
+    "refresh": False,
 }
 SOURCE_DEFAULTS = {
     "bsk": {
@@ -43,6 +44,7 @@ SOURCE_DEFAULTS = {
         "max_comments": 4,
         "max_requests": 40,
         "max_retries": 0,
+        "refresh": False,
     },
     "tikhub": {
         "max_queries": 1,
@@ -52,6 +54,7 @@ SOURCE_DEFAULTS = {
         "max_comments": 20,
         "max_requests": 21,
         "max_retries": 0,
+        "refresh": False,
     },
 }
 _INT_BOUNDS = {
@@ -98,9 +101,9 @@ def parse_options(raw, source: str | None = None) -> dict:
     if unknown:
         raise OptionsError("unknown_options:%s" % ",".join(unknown[:6]))
     for key, value in raw.items():
-        if key == "include_comments":
+        if key in ("include_comments", "refresh"):
             if not isinstance(value, bool):
-                raise OptionsError("include_comments_must_be_boolean")
+                raise OptionsError("%s_must_be_boolean" % key)
             options[key] = value
             continue
         low, high = bounds[key]
@@ -328,6 +331,13 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
             )
             return
 
+        binder = getattr(driver, "bind_task_scope", None)
+        if callable(binder):
+            binder(
+                task.get("task_id") if isinstance(task, dict) else None,
+                refresh=bool(options.get("refresh", False)),
+            )
+
         queries = [q for q in (plan.get("queries") or []) if isinstance(q, str) and q.strip()]
         early_stop = plan.get("early_stop") if isinstance(plan.get("early_stop"), dict) else {}
         max_notes = int(options.get("max_notes", DEFAULTS["max_notes"]))
@@ -338,6 +348,7 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
             query: {"discovered": 0, "fetched": 0, "kept": 0, "rejected": 0}
             for query in queries
         }
+        executed_queries: list[str] = []
         note_query: dict[str, str] = {}
         records: list[dict] = []
         seen_notes: set[str] = set()
@@ -411,6 +422,14 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
             for key in ("loads_used", "searches_made", "details_made"):
                 if key in stats:
                     counts[key] = int(stats.get(key) or 0)
+            for key in (
+                "reused_searches",
+                "reused_details",
+                "reused_comments",
+                "comment_backfills",
+            ):
+                if key in stats:
+                    counts[key] = int(stats.get(key) or 0)
 
         for query in queries:
             if checkpoint():
@@ -424,6 +443,7 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                 if checkpoint():
                     stopped_reason = "stopped"
                     break
+                requests_before = int(getattr(driver, "requests_made", 0) or 0)
                 try:
                     page_notes = driver.search_notes(query, page=page)
                 except Exception as error:
@@ -449,6 +469,9 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                         error_text = _safe_error(error)
                     search_failed = True
                     break
+                if int(getattr(driver, "requests_made", 0) or 0) > requests_before:
+                    if query not in executed_queries:
+                        executed_queries.append(query)
                 if page_notes:
                     notes.extend(page_notes)
                 elif page > 1:
@@ -536,9 +559,15 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                         break
                     if kind in ("bsk_note_unavailable", "tikhub_request_error"):
                         counts["technical_failures"] += 1
-                        if kind == "tikhub_request_error" and reason == "auth_failed":
-                            error_text = "tikhub_auth_failed"
-                            break
+                        if kind == "tikhub_request_error":
+                            if reason == "auth_failed":
+                                error_text = "tikhub_auth_failed"
+                                break
+                            if getattr(error, "fatal", False):
+                                error_text = "tikhub_detail_failed: %s" % (
+                                    reason or "error"
+                                )
+                                break
                         continue
                     if kind == "bsk_config_error":
                         error_text = "bsk_config_error: %s" % (reason or "invalid")
@@ -585,6 +614,15 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                     fetched_notes += 1
                 refresh_driver_stats()
                 _update_run(state, run_id, counts=counts)
+                comments_blocked = fetched.get("_comments_blocked")
+                if isinstance(comments_blocked, str) and comments_blocked:
+                    if comments_blocked == "budget_exhausted":
+                        counts["budget_exhausted"] = True
+                        stopped_reason = "budget_exhausted"
+                        error_text = "budget_exhausted"
+                    else:
+                        error_text = "tikhub_comments_blocked: %s" % comments_blocked
+                    break
                 if fetched_notes >= max_notes:
                     break
             if notes_skipped and fetched_notes == 0:
@@ -616,6 +654,38 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
             },
         }
         signals = _records_to_signals(records, driver) if records else []
+        pending_signals: list = []
+        if not stopped_reason and not circuit_reason and not error_text:
+            with lock:
+                store = Store.open(context)
+                try:
+                    rows = store._connection.execute(
+                        "SELECT l.lead_id, l.content_id FROM leads l "
+                        "JOIN sources s ON s.source_id = l.source_id "
+                        "WHERE l.task_id = ? AND l.client = ? AND s.platform = ? "
+                        "AND NOT EXISTS (SELECT 1 FROM judgments j "
+                        "WHERE j.lead_id = l.lead_id AND j.content_id = l.content_id) "
+                        "AND NOT EXISTS (SELECT 1 FROM decisions d "
+                        "WHERE d.lead_id = l.lead_id AND d.content_id = l.content_id) "
+                        "AND NOT EXISTS (SELECT 1 FROM deliveries v "
+                        "WHERE v.lead_id = l.lead_id AND v.content_id = l.content_id) "
+                        "ORDER BY l.lead_id",
+                        (
+                            task.get("task_id") if isinstance(task, dict) else None,
+                            context.client,
+                            driver.platform,
+                        ),
+                    ).fetchall()
+                    for row in rows:
+                        stored_signal = store.signal_for_lead(
+                            int(row["lead_id"]), int(row["content_id"])
+                        )
+                        if stored_signal is not None and (
+                            stored_signal.locator.platform == driver.platform
+                        ):
+                            pending_signals.append(stored_signal)
+                finally:
+                    store.close()
         if records:
             with lock:
                 store = Store.open(context)
@@ -647,7 +717,7 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
             proxy = _ReleasingJudgeClient(judge_client, lock)
             unique_signals = []
             seen_keys = set()
-            for signal in signals:
+            for signal in [*signals, *pending_signals]:
                 if signal.object_key in seen_keys:
                     continue
                 seen_keys.add(signal.object_key)
@@ -699,8 +769,15 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
 
         refresh_driver_stats()
         try:
-            if per_query:
-                query_planner.record_run(context, pack, outcomes=per_query)
+            if executed_queries:
+                query_planner.record_run(
+                    context,
+                    pack,
+                    outcomes={
+                        query: per_query[query] for query in executed_queries
+                    },
+                    task_id=task.get("task_id") if isinstance(task, dict) else None,
+                )
         except Exception:
             pass
 
@@ -769,7 +846,10 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
         state.release_run(run_id)
 
 
-def verify_lead(state, lead: dict) -> dict:
+def verify_lead(state, lead: dict, *, policy: dict | None = None) -> dict:
     return drivers_module.verify_lead_live(
-        state.context, lead, settings=getattr(state, "settings", None)
+        state.context,
+        lead,
+        settings=getattr(state, "settings", None),
+        policy=policy,
     )

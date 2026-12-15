@@ -691,6 +691,10 @@ class OpenAICompatibleJudgeClient:
 
     def _sleep_briefly(self, seconds: float) -> bool:
         """Sleep at most ``seconds`` while watching for a stop request."""
+        if self._should_stop is None:
+            if seconds > 0:
+                self._sleep(seconds)
+            return False
         deadline = self._clock() + max(0.0, seconds)
         while True:
             if self._stop_requested():

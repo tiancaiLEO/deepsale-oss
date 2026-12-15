@@ -280,6 +280,62 @@ def _row_pack_names(snapshot_json) -> set[str]:
     return _snapshot_pack_names(snapshot)
 
 
+def _snapshot_pack_pairs(snapshot) -> set[tuple[str, str | None]]:
+    pairs: set[tuple[str, str | None]] = set()
+    stack = [(snapshot, 0)]
+    while stack:
+        current, level = stack.pop()
+        if level > 6:
+            continue
+        if isinstance(current, Mapping):
+            for key in ("pack", "pack_name"):
+                if key not in current:
+                    continue
+                value = current.get(key)
+                if isinstance(value, Mapping):
+                    name = value.get("name")
+                    version = value.get("version")
+                    if isinstance(name, str) and name.strip():
+                        pairs.add(
+                            (
+                                name.strip(),
+                                str(version).strip() if version is not None else None,
+                            )
+                        )
+                elif isinstance(value, str) and value.strip():
+                    text = value.strip()
+                    if "@" in text:
+                        name, _, version = text.partition("@")
+                        pairs.add((name.strip(), version.strip() or None))
+                    else:
+                        pairs.add((text, None))
+            for value in current.values():
+                if isinstance(value, (Mapping, list, tuple)):
+                    stack.append((value, level + 1))
+        elif isinstance(current, (list, tuple)):
+            for item in current:
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((item, level + 1))
+    return pairs
+
+
+def _row_matches_pack(
+    snapshot_json, pack_name: str, pack_version: str | None
+) -> bool:
+    if not isinstance(snapshot_json, str) or not snapshot_json.strip():
+        return False
+    try:
+        snapshot = json.loads(snapshot_json)
+    except (ValueError, TypeError):
+        return False
+    if not pack_version:
+        return pack_name in _snapshot_pack_names(snapshot)
+    for name, version in _snapshot_pack_pairs(snapshot):
+        if name == pack_name and version == str(pack_version):
+            return True
+    return False
+
+
 def _first_text(*values) -> str:
     for value in values:
         if isinstance(value, str) and value.strip():
@@ -589,6 +645,8 @@ def build_feedback_profile(
     *,
     min_exclude_count: int = 2,
     min_hint_count: int = 2,
+    task_id: str | None = None,
+    pack_version: str | None = None,
 ) -> dict:
     """Aggregate one pack's feedback inside the current workspace store."""
     if isinstance(min_exclude_count, bool) or not isinstance(min_exclude_count, int):
@@ -646,6 +704,7 @@ def build_feedback_profile(
 
     decision_rows = connection.execute(
         "SELECT d.decision, d.reason_code, d.reason_text, d.note, "
+        "l.task_id AS lead_task_id, "
         "c.text AS text, c.extended_json AS extended_json, "
         "b.snapshot_json AS snapshot_json "
         "FROM decisions d "
@@ -653,12 +712,13 @@ def build_feedback_profile(
         "JOIN contents c ON c.content_id = d.content_id "
         "JOIN batches b ON b.batch_id = COALESCE(d.batch_id, l.first_batch_id) "
         "WHERE d.actor = 'human' AND l.client = ? AND b.client = ? "
-        "ORDER BY d.lead_id, d.content_id",
-        (client, client),
+        + ("AND l.task_id = ? " if task_id is not None else "")
+        + "ORDER BY d.lead_id, d.content_id",
+        (client, client) + ((str(task_id),) if task_id is not None else ()),
     ).fetchall()
 
     for row in decision_rows:
-        if pack_name not in _row_pack_names(row["snapshot_json"]):
+        if not _row_matches_pack(row["snapshot_json"], pack_name, pack_version):
             continue
         decision = row["decision"]
         author_text = _author_text_from_row(row["text"], row["extended_json"])
@@ -721,7 +781,7 @@ def build_feedback_profile(
                 entry[1] += 1
 
     feedback_rows = connection.execute(
-        "SELECT fe.state AS state, c.text AS text, "
+        "SELECT fe.state AS state, l.task_id AS lead_task_id, c.text AS text, "
         "c.extended_json AS extended_json, b.snapshot_json AS snapshot_json "
         "FROM feedback_events fe "
         "JOIN deliveries d ON d.delivery_id = fe.delivery_row_id "
@@ -729,12 +789,13 @@ def build_feedback_profile(
         "JOIN contents c ON c.content_id = d.content_id "
         "JOIN batches b ON b.batch_id = COALESCE(fe.batch_id, d.batch_id, l.first_batch_id) "
         "WHERE fe.client_id = ? AND l.client = ? AND b.client = ? "
-        "ORDER BY fe.event_id",
-        (client, client, client),
+        + ("AND l.task_id = ? " if task_id is not None else "")
+        + "ORDER BY fe.event_id",
+        (client, client, client) + ((str(task_id),) if task_id is not None else ()),
     ).fetchall()
 
     for row in feedback_rows:
-        if pack_name not in _row_pack_names(row["snapshot_json"]):
+        if not _row_matches_pack(row["snapshot_json"], pack_name, pack_version):
             continue
         state = row["state"]
         author_text = _author_text_from_row(row["text"], row["extended_json"])
