@@ -17,6 +17,7 @@ import os
 import re
 import stat
 import time
+import hashlib
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -27,6 +28,39 @@ from .packs.registry import _validated
 _EXPLICIT_EXCLUDE_RE = re.compile(r"(?i)(?:exclude|排除)\s*[:：]\s*([^\n;；]+)")
 _EXPLICIT_SPLIT_RE = re.compile(r"[,，、;；|]+")
 _UNCATEGORIZED = "uncategorized"
+_CLIENT_PREF_EXPLICIT_PREFIX = "客户私有偏好（显式命中才排除）："
+_EXPLICIT_ONLY_TAIL = (
+    "仅当作者本人原文明确写出该条件时排除；若作者未提及，绝不拒单，"
+    "仅标入 missing_fields 提醒人工复核；严禁以路人评论数量多、竞争激烈"
+    "或路人发言为由拒单。"
+)
+_HUMAN_PREFIX_RE = re.compile(
+    r"(?i)^\s*human\s*[:：]\s*[yn]\b[\s:：,，;；|\-–—]*"
+)
+_METADATA_REASONS = frozenset(
+    {
+        "人工审核：拒绝",
+        "人工审核:拒绝",
+        "人工审核拒绝",
+        "人工不通过",
+        "人工通过",
+        "unspecified",
+        "n",
+        "y",
+    }
+)
+_COMPETITION_PHRASES = (
+    "竞争太激烈",
+    "竞争激烈",
+    "竞争太大",
+    "竞争大",
+    "太多人留言",
+    "留言太多",
+    "同行太多",
+    "太多同行",
+    "太卷了",
+    "太卷",
+)
 _STRUCTURAL_ASCII_TOKENS = (
     "seller_ad",
     "middleman",
@@ -69,7 +103,9 @@ _STRUCTURAL_CUES = (
 )
 _LIFECYCLE_CUES = (
     "过期",
+    "过时",
     "打不开",
+    "找不到了",
     "已删",
     "已删除",
     "重复",
@@ -260,8 +296,15 @@ def _is_lifecycle_noise(text) -> bool:
     stripped = text.strip()
     if not stripped:
         return False
+    if not _HUMAN_PREFIX_RE.sub("", stripped).strip():
+        return True
     folded = " ".join(stripped.split()).casefold()
     if folded in _BARE_NOISE_REASONS:
+        return True
+    if folded in _METADATA_REASONS:
+        return True
+    cleaned_folded = _HUMAN_PREFIX_RE.sub("", folded).strip()
+    if cleaned_folded in _METADATA_REASONS or cleaned_folded in _BARE_NOISE_REASONS:
         return True
     compact = "".join(folded.split())
     if compact in _BARE_NOISE_REASONS:
@@ -269,6 +312,204 @@ def _is_lifecycle_noise(text) -> bool:
     if _NO_REASON_NOTE_RE.match(compact):
         return True
     return any(cue in folded for cue in _LIFECYCLE_CUES)
+
+
+def _is_competition_noise(text) -> bool:
+    """Return True only for pure competitor/comment-count emotional noise."""
+    if not isinstance(text, str):
+        return False
+    compact = re.sub(
+        r"[\s，。！？；：,.!?;:、…\-–—（）()\[\]【】]+", "", text
+    ).casefold()
+    if not compact:
+        return False
+    for filler in ("真的", "实在", "现在", "这边", "了", "的", "啊", "呀", "吧", "呢"):
+        compact = compact.replace(filler, "")
+    for phrase in _COMPETITION_PHRASES:
+        compact = compact.replace(phrase, "")
+    return compact == ""
+
+
+def _is_metadata_noise(text) -> bool:
+    if not isinstance(text, str):
+        return False
+    stripped = _HUMAN_PREFIX_RE.sub("", text.strip()).strip()
+    if not stripped:
+        return True
+    folded = " ".join(stripped.split()).casefold()
+    compact = "".join(folded.split())
+    if folded in _METADATA_REASONS or compact in _METADATA_REASONS:
+        return True
+    return bool(_NO_REASON_NOTE_RE.match(compact))
+
+
+def _is_hint_noise(text) -> bool:
+    return (
+        _is_lifecycle_noise(text)
+        or _is_metadata_noise(text)
+        or _is_competition_noise(text)
+    )
+
+
+def _clean_reason_lines(value) -> list[str]:
+    if not isinstance(value, str) or not value.strip():
+        return []
+    stripped = _HUMAN_PREFIX_RE.sub("", value.strip())
+    lines: list[str] = []
+    for raw_line in stripped.splitlines():
+        line = raw_line.strip().strip("，,。；;、|")
+        if not line or _EXPLICIT_EXCLUDE_RE.search(line) or _is_hint_noise(line):
+            continue
+        lines.append(line)
+    return lines
+
+
+def _explicit_only_hint(label: str, count: int) -> str:
+    return (
+        "客户历史明确拒收偏好（显式命中才排除）：「%s」（出现 %d 次）。%s"
+        % (label, count, _EXPLICIT_ONLY_TAIL)
+    )
+
+
+def _empty_client_preferences() -> dict:
+    return {
+        "work_mode": "any",
+        "contract_entity": "any",
+        "excluded_subtypes": [],
+        "min_budget_note": "",
+        "extra_exclusions": [],
+    }
+
+
+def _client_preferences_active(preferences: Mapping) -> bool:
+    return bool(
+        preferences.get("work_mode", "any") != "any"
+        or preferences.get("contract_entity", "any") != "any"
+        or preferences.get("excluded_subtypes")
+        or preferences.get("min_budget_note")
+        or preferences.get("extra_exclusions")
+    )
+
+
+def _normalize_client_preferences(
+    *,
+    work_mode="any",
+    contract_entity="any",
+    excluded_subtypes=(),
+    min_budget_note="",
+    extra_exclusions=(),
+) -> dict:
+    if not isinstance(work_mode, str) or work_mode.strip() not in (
+        "any",
+        "remote_only",
+    ):
+        raise FeedbackCalibrationError("invalid_work_mode")
+    if not isinstance(contract_entity, str) or contract_entity.strip() not in (
+        "any",
+        "individual_only",
+        "company_only",
+    ):
+        raise FeedbackCalibrationError("invalid_contract_entity")
+    if min_budget_note is None:
+        budget = ""
+    elif not isinstance(min_budget_note, str):
+        raise FeedbackCalibrationError("invalid_min_budget_note")
+    else:
+        budget = " ".join(min_budget_note.strip().split())
+    return {
+        "work_mode": work_mode.strip(),
+        "contract_entity": contract_entity.strip(),
+        "excluded_subtypes": _validated_terms(
+            excluded_subtypes, "excluded_subtypes"
+        ),
+        "min_budget_note": budget,
+        "extra_exclusions": _validated_terms(
+            extra_exclusions, "extra_exclusions"
+        ),
+    }
+
+
+def _compile_client_preference_hints(preferences: Mapping) -> list[str]:
+    hints: list[str] = []
+    work_mode = preferences.get("work_mode", "any")
+    if work_mode == "remote_only":
+        hints.append(
+            _CLIENT_PREF_EXPLICIT_PREFIX
+            + "仅接远程：仅当作者本人原文明确写出必须坐班/驻场/线下办公/"
+            "仅限本地线下时排除；若作者未提及办公方式，绝不拒单，仅标入 "
+            "missing_fields（工作方式/是否远程未知）提醒人工复核。"
+            + _EXPLICIT_ONLY_TAIL
+        )
+    entity = preferences.get("contract_entity", "any")
+    if entity == "individual_only":
+        hints.append(
+            _CLIENT_PREF_EXPLICIT_PREFIX
+            + "仅个人接单：仅当作者本人原文明确写出必须公对公/只和公司合作/"
+            "不接个人时排除；若作者未提及签约或开票主体，绝不拒单，仅标入 "
+            "missing_fields（是否要求公对公未知）提醒人工复核。"
+            + _EXPLICIT_ONLY_TAIL
+        )
+    elif entity == "company_only":
+        hints.append(
+            _CLIENT_PREF_EXPLICIT_PREFIX
+            + "仅公司主体对接：仅当作者本人原文明确写出只要个人不找公司时排除；"
+            "若作者未提及签约或开票主体，绝不拒单，仅标入 missing_fields"
+            "（签约主体未知）提醒人工复核。"
+            + _EXPLICIT_ONLY_TAIL
+        )
+    for subtype in preferences.get("excluded_subtypes", ()):
+        hints.append(
+            _CLIENT_PREF_EXPLICIT_PREFIX
+            + "明确不接细分品类或服务形态「%s」：仅当作者本人原文明确求购该"
+            "细分项时排除；若作者未明确提及，绝不拒单，仅标入 missing_fields"
+            "提醒人工复核。" % subtype
+            + _EXPLICIT_ONLY_TAIL
+        )
+    budget = preferences.get("min_budget_note", "")
+    if budget:
+        hints.append(
+            _CLIENT_PREF_EXPLICIT_PREFIX
+            + "最低客单价红线「%s」：仅当作者本人原文明确写出低于该预算时排除；"
+            "若作者未写预算，绝不拒单，仅标入 missing_fields（预算未知）"
+            "提醒人工复核。" % budget
+            + _EXPLICIT_ONLY_TAIL
+        )
+    for exclusion in preferences.get("extra_exclusions", ()):
+        hints.append(
+            _CLIENT_PREF_EXPLICIT_PREFIX
+            + "额外硬性资质或地域红线「%s」：仅当作者本人原文明确写出该条件时"
+            "排除；若作者未提及，绝不拒单，仅标入 missing_fields 提醒人工复核。"
+            % exclusion
+            + _EXPLICIT_ONLY_TAIL
+        )
+    return hints
+
+
+def build_onboarding_preferences(
+    *,
+    work_mode="any",
+    contract_entity="any",
+    excluded_subtypes=(),
+    min_budget_note="",
+    extra_exclusions=(),
+) -> dict:
+    """Build the normalized 5-item onboarding client preference card."""
+    preferences = _normalize_client_preferences(
+        work_mode=work_mode,
+        contract_entity=contract_entity,
+        excluded_subtypes=excluded_subtypes,
+        min_budget_note=min_budget_note,
+        extra_exclusions=extra_exclusions,
+    )
+    hints = _compile_client_preference_hints(preferences)
+    active = _client_preferences_active(preferences)
+    return {
+        "client_preferences": preferences,
+        "feedback_exclude": [],
+        "feedback_hints": hints,
+        "active": active,
+        "empty": not active,
+    }
 
 
 def _is_structural_reason(reason_code, reason_text, note) -> bool:
@@ -322,12 +563,22 @@ def _screening_reason_label(reason_code, reason_text, note) -> str:
     return _first_text(reason_code, reason_text, note) or "unspecified"
 
 
-def build_feedback_profile(store, pack, *, min_exclude_count: int = 2) -> dict:
+def build_feedback_profile(
+    store,
+    pack,
+    *,
+    min_exclude_count: int = 2,
+    min_hint_count: int = 2,
+) -> dict:
     """Aggregate one pack's feedback inside the current workspace store."""
     if isinstance(min_exclude_count, bool) or not isinstance(min_exclude_count, int):
         raise FeedbackCalibrationError("invalid_min_exclude_count")
     if min_exclude_count < 1:
         raise FeedbackCalibrationError("invalid_min_exclude_count")
+    if isinstance(min_hint_count, bool) or not isinstance(min_hint_count, int):
+        raise FeedbackCalibrationError("invalid_min_hint_count")
+    if min_hint_count < 1:
+        raise FeedbackCalibrationError("invalid_min_hint_count")
     context = store.context
     client = context.client
     connection = store._connection
@@ -352,9 +603,8 @@ def build_feedback_profile(store, pack, *, min_exclude_count: int = 2) -> dict:
         "feedback_d_deal": 0,
     }
     reject_reason_histogram: dict[str, int] = {}
-    screening_reason_counts: dict[str, int] = {}
+    reason_label_counts: dict[str, list] = {}
     candidate_tokens: dict[str, str] = {}
-    phrase_counts: dict[str, list] = {}
     positive_texts: list[str] = []
 
     def stats_for(category: str) -> dict:
@@ -396,6 +646,8 @@ def build_feedback_profile(store, pack, *, min_exclude_count: int = 2) -> dict:
         if decision == "pass":
             counts["human_pass"] += 1
             for category in categories_hit:
+                if category == _UNCATEGORIZED:
+                    continue
                 score_category(category, 2)
                 stats_for(category)["approved"] += 1
             if author_text:
@@ -408,70 +660,38 @@ def build_feedback_profile(store, pack, *, min_exclude_count: int = 2) -> dict:
             structural = _is_structural_reason(reason_code, reason_text, note)
             if not structural:
                 for category in categories_hit:
+                    if category == _UNCATEGORIZED:
+                        continue
                     score_category(category, -2)
                     stats_for(category)["rejected"] += 1
             reason = _first_text(reason_code, reason_text, note)
             if not reason:
                 reason = "unspecified"
             reject_reason_histogram[reason] = reject_reason_histogram.get(reason, 0) + 1
-            reason_fields = [
-                value.strip()
-                for value in (reason_text, note)
-                if isinstance(value, str) and value.strip()
-            ]
-            if reason_fields:
-                hint_eligible = not all(
-                    _is_lifecycle_noise(value) for value in reason_fields
-                )
-            else:
-                hint_eligible = bool(
-                    isinstance(reason_code, str)
-                    and reason_code.strip()
-                    and not _is_generic_reason_code(reason_code)
-                    and not _is_lifecycle_noise(reason_code)
-                )
-            if hint_eligible:
-                label = _screening_reason_label(reason_code, reason_text, note)
-                screening_reason_counts[label] = (
-                    screening_reason_counts.get(label, 0) + 1
-                )
             for field_value in (reason_text, note):
                 for token in _explicit_exclude_tokens(field_value):
                     add_candidate(token)
-            phrase_sources = [
-                value
-                for value in (reason_text, note)
-                if isinstance(value, str) and value.strip()
-            ]
+            row_labels: list[tuple[str, str]] = []
+            seen_row_labels: set[str] = set()
+            for field_value in (reason_text, note):
+                for line in _clean_reason_lines(field_value):
+                    normalized = _normalized_phrase(line)
+                    if not normalized or normalized in seen_row_labels:
+                        continue
+                    seen_row_labels.add(normalized)
+                    row_labels.append((normalized, line))
             if (
-                not phrase_sources
+                not row_labels
                 and isinstance(reason_code, str)
                 and reason_code.strip()
-                and not _is_lifecycle_noise(reason_code)
                 and not _is_generic_reason_code(reason_code)
+                and not _is_hint_noise(reason_code)
             ):
-                phrase_sources = [reason_code]
-            row_phrases: list[tuple[str, str]] = []
-            seen_row_phrases: set[str] = set()
-            for field_value in phrase_sources:
-                for line in field_value.splitlines():
-                    stripped = line.strip()
-                    if not stripped or _EXPLICIT_EXCLUDE_RE.search(stripped):
-                        continue
-                    if _is_lifecycle_noise(stripped):
-                        continue
-                    normalized = _normalized_phrase(stripped)
-                    if not normalized or normalized in seen_row_phrases:
-                        continue
-                    seen_row_phrases.add(normalized)
-                    row_phrases.append((normalized, stripped))
-            for normalized, stripped in row_phrases:
-                entry = phrase_counts.setdefault(normalized, [stripped, 0])
+                code_text = reason_code.strip()
+                row_labels.append((_normalized_phrase(code_text), code_text))
+            for normalized, stripped in row_labels:
+                entry = reason_label_counts.setdefault(normalized, [stripped, 0])
                 entry[1] += 1
-
-    for normalized, (original, count) in phrase_counts.items():
-        if count >= min_exclude_count and _is_excludable_keyword(original):
-            add_candidate(original)
 
     feedback_rows = connection.execute(
         "SELECT fe.state AS state, c.text AS text, "
@@ -494,23 +714,35 @@ def build_feedback_profile(store, pack, *, min_exclude_count: int = 2) -> dict:
         if state == "contacted":
             counts["feedback_a_contacted"] += 1
             for category in match_service_categories(author_text, taxonomy):
+                if category == _UNCATEGORIZED:
+                    continue
                 stats_for(category)["contacted"] += 1
         elif state == "not_contacted":
             counts["feedback_b_not_contacted"] += 1
             for category in match_service_categories(author_text, taxonomy):
+                if category == _UNCATEGORIZED:
+                    continue
                 stats_for(category)["not_contacted"] += 1
         elif state == "not_interested":
             counts["feedback_c_not_interested"] += 1
             for category in match_service_categories(author_text, taxonomy):
+                if category == _UNCATEGORIZED:
+                    continue
                 score_category(category, -3)
                 stats_for(category)["not_interested"] += 1
         elif state == "deal":
             counts["feedback_d_deal"] += 1
             for category in match_service_categories(author_text, taxonomy):
+                if category == _UNCATEGORIZED:
+                    continue
                 score_category(category, 5)
                 stats_for(category)["deal"] += 1
             if author_text:
                 positive_texts.append(author_text)
+
+    for normalized, (original, count) in reason_label_counts.items():
+        if count >= min_exclude_count and _is_excludable_keyword(original):
+            add_candidate(original)
 
     folded_positive = [positive.casefold() for positive in positive_texts]
     candidate_exclude: list[str] = []
@@ -529,6 +761,8 @@ def build_feedback_profile(store, pack, *, min_exclude_count: int = 2) -> dict:
     preferred_services: list[str] = []
     suppressed_services: list[str] = []
     for category, score in service_scores.items():
+        if category == _UNCATEGORIZED:
+            continue
         stats = stats_for(category)
         if score > 0:
             preferred_services.append(category)
@@ -540,30 +774,30 @@ def build_feedback_profile(store, pack, *, min_exclude_count: int = 2) -> dict:
         ):
             suppressed_services.append(category)
 
-    screening_hints: list[str] = []
-    if screening_reason_counts:
-        ordered_reasons = sorted(
-            screening_reason_counts.items(),
-            key=lambda item: (-item[1], item[0]),
+    pending_suggestions: list[dict] = []
+    ordered_labels = sorted(
+        reason_label_counts.items(),
+        key=lambda item: (-item[1][1], item[0]),
+    )
+    for normalized, (original, count) in ordered_labels:
+        if len(pending_suggestions) >= 8:
+            break
+        if count < min_hint_count or _is_hint_noise(original):
+            continue
+        pending_suggestions.append(
+            {
+                "suggestion_id": "sug_%s"
+                % hashlib.sha1(normalized.encode("utf-8")).hexdigest()[:12],
+                "label": original,
+                "count": count,
+                "apply_mode": "explicit_only",
+                "hint_text": _explicit_only_hint(original, count),
+            }
         )
-        for reason, count in ordered_reasons:
-            screening_hints.append("人工驳回原因「%s」出现 %d 次" % (reason, count))
-    if phrase_counts:
-        ordered_phrases = sorted(
-            phrase_counts.items(),
-            key=lambda item: (-item[1][1], item[0]),
-        )
-        added = 0
-        for _normalized, (original, count) in ordered_phrases:
-            if added >= 12:
-                break
-            if _is_lifecycle_noise(original):
-                continue
-            screening_hints.append(
-                "客户历史明确拒收偏好（需严格排查）：「%s」（出现 %d 次）"
-                % (original, count)
-            )
-            added += 1
+
+    screening_hints: list[str] = [
+        suggestion["hint_text"] for suggestion in pending_suggestions
+    ]
     if suppressed_services:
         screening_hints.append(
             "以下服务被持续负反馈抑制：%s" % "、".join(suppressed_services)
@@ -583,10 +817,12 @@ def build_feedback_profile(store, pack, *, min_exclude_count: int = 2) -> dict:
         "preferred_services": preferred_services,
         "suppressed_services": suppressed_services,
         "candidate_exclude": candidate_exclude,
+        "pending_suggestions": pending_suggestions,
         "screening_hints": screening_hints,
         "reject_reason_histogram": reject_reason_histogram,
         "per_service": per_service,
         "min_exclude_count": min_exclude_count,
+        "min_hint_count": min_hint_count,
     }
 
 
@@ -656,11 +892,13 @@ def load_feedback_override(context, pack_name: str) -> dict:
     name = _validated_pack_name(pack_name)
     path = _override_path(context, name)
     owned = context.require_owned(path)
+    default_prefs = _empty_client_preferences()
     empty = {
         "pack_name": name,
         "workspace": context.workspace,
         "feedback_exclude": [],
         "feedback_hints": [],
+        "client_preferences": default_prefs,
     }
     if not owned.exists():
         return empty
@@ -674,17 +912,123 @@ def load_feedback_override(context, pack_name: str) -> dict:
     hints = payload.get("feedback_hints", [])
     if not isinstance(exclude, (list, tuple)) or not isinstance(hints, (list, tuple)):
         raise FeedbackCalibrationError("feedback_override_invalid")
+    prefs = default_prefs
+    raw_prefs = payload.get("client_preferences")
+    if raw_prefs is not None:
+        if not isinstance(raw_prefs, Mapping):
+            raise FeedbackCalibrationError("feedback_override_invalid")
+        try:
+            prefs = _normalize_client_preferences(
+                work_mode=raw_prefs.get("work_mode", "any"),
+                contract_entity=raw_prefs.get("contract_entity", "any"),
+                excluded_subtypes=raw_prefs.get("excluded_subtypes", ()),
+                min_budget_note=raw_prefs.get("min_budget_note", ""),
+                extra_exclusions=raw_prefs.get("extra_exclusions", ()),
+            )
+        except FeedbackCalibrationError:
+            raise FeedbackCalibrationError("feedback_override_invalid") from None
     result = {
         "pack_name": name,
         "workspace": context.workspace,
         "feedback_exclude": _validated_terms(exclude, "feedback_overrides_exclude"),
         "feedback_hints": _validated_terms(hints, "feedback_overrides_hints"),
+        "client_preferences": prefs,
     }
     if isinstance(payload.get("confirmed_by"), str):
         result["confirmed_by"] = payload["confirmed_by"]
     if isinstance(payload.get("confirmed_at"), str):
         result["confirmed_at"] = payload["confirmed_at"]
     return result
+
+
+def _is_compiled_onboarding_hint(hint) -> bool:
+    return isinstance(hint, str) and hint.startswith(_CLIENT_PREF_EXPLICIT_PREFIX)
+
+
+def _write_override(
+    context,
+    name: str,
+    *,
+    feedback_exclude: Sequence[str],
+    feedback_hints: Sequence[str],
+    client_preferences: Mapping | None,
+) -> tuple[Path, str]:
+    owned_dir = _prepare_override_dir(context)
+    target = context.require_owned(_override_path(context, name))
+    if target.exists() and not target.is_file():
+        raise FeedbackCalibrationError("feedback_override_target_invalid")
+    confirmed_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    payload = {
+        "pack_name": name,
+        "workspace": context.workspace,
+        "feedback_exclude": list(feedback_exclude),
+        "feedback_hints": list(feedback_hints),
+        "confirmed_by": "human",
+        "confirmed_at": confirmed_at,
+    }
+    if client_preferences is not None:
+        payload["client_preferences"] = dict(client_preferences)
+    temp_path = context.require_owned(
+        owned_dir
+        / (".fb.%x.%x.tmp" % (os.getpid(), time.time_ns() & 0xFFFFFFFF))
+    )
+    try:
+        temp_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temp_path, target)
+    except Exception:
+        try:
+            if temp_path.exists():
+                temp_path.unlink()
+        except OSError:
+            pass
+        raise FeedbackCalibrationError("feedback_override_write_failed") from None
+    return target, confirmed_at
+
+
+def _resolve_selected_suggestions(profile, selected) -> list[str]:
+    if profile is None or not isinstance(profile, Mapping):
+        raise FeedbackCalibrationError("selected_suggestions_require_profile")
+    if isinstance(selected, (str, bytes)) or not isinstance(selected, Sequence):
+        raise FeedbackCalibrationError("invalid_selected_suggestions")
+    suggestions = profile.get("pending_suggestions", ())
+    if not isinstance(suggestions, Sequence) or isinstance(suggestions, (str, bytes)):
+        raise FeedbackCalibrationError("invalid_selected_suggestions")
+    by_id: dict[str, Mapping] = {}
+    by_label: dict[str, Mapping] = {}
+    for suggestion in suggestions:
+        if not isinstance(suggestion, Mapping):
+            continue
+        sid = suggestion.get("suggestion_id")
+        label = suggestion.get("label")
+        if isinstance(sid, str):
+            by_id[sid.casefold()] = suggestion
+        if isinstance(label, str):
+            by_label[_normalized_phrase(label)] = suggestion
+    resolved: list[str] = []
+    for token in selected:
+        if not isinstance(token, str) or not token.strip():
+            raise FeedbackCalibrationError("invalid_selected_suggestions")
+        key = token.strip().casefold()
+        match = by_id.get(key) or by_label.get(_normalized_phrase(token))
+        if match is None or not isinstance(match.get("hint_text"), str):
+            raise FeedbackCalibrationError("unknown_selected_suggestion")
+        resolved.append(match["hint_text"])
+    return resolved
+
+
+def _preferences_from_mapping(value) -> dict:
+    if not isinstance(value, Mapping):
+        raise FeedbackCalibrationError("invalid_client_preferences")
+    return _normalize_client_preferences(
+        work_mode=value.get("work_mode", "any"),
+        contract_entity=value.get("contract_entity", "any"),
+        excluded_subtypes=value.get("excluded_subtypes", ()),
+        min_budget_note=value.get("min_budget_note", ""),
+        extra_exclusions=value.get("extra_exclusions", ()),
+    )
 
 
 def apply_feedback_calibration(
@@ -697,6 +1041,8 @@ def apply_feedback_calibration(
     feedback_hints: Sequence[str] = (),
     profile: dict | None = None,
     merge_existing: bool = True,
+    selected_suggestions: Sequence[str] | None = None,
+    client_preferences: Mapping | None = None,
 ) -> dict:
     """Preview or atomically apply one human-confirmed pack override."""
     if actor != "human":
@@ -716,14 +1062,24 @@ def apply_feedback_calibration(
             raise FeedbackCalibrationError("profile_scope_mismatch")
     exclude_source = feedback_exclude
     hints_source = feedback_hints
-    if not exclude_source and isinstance(profile, Mapping):
+    if selected_suggestions is not None:
+        selected_hints = _resolve_selected_suggestions(profile, selected_suggestions)
+        hints_source = [*hints_source, *selected_hints]
+    elif not exclude_source and isinstance(profile, Mapping):
         exclude_source = profile.get("candidate_exclude", ())
-    if not hints_source and isinstance(profile, Mapping):
+    if selected_suggestions is None and not hints_source and isinstance(profile, Mapping):
         hints_source = profile.get("screening_hints", ())
     terms_exclude = _validated_terms(exclude_source, "feedback_exclude")
     terms_hints = _validated_terms(hints_source, "feedback_hints")
+    preferences = None
+    if client_preferences is not None:
+        preferences = _preferences_from_mapping(client_preferences)
+        compiled = _compile_client_preference_hints(preferences)
+        terms_hints = _validated_terms(
+            [*terms_hints, *compiled], "feedback_hints"
+        )
     if confirm is not True:
-        return {
+        result = {
             "applied": False,
             "preview": True,
             "pack_name": name,
@@ -731,49 +1087,160 @@ def apply_feedback_calibration(
             "feedback_exclude": terms_exclude,
             "feedback_hints": terms_hints,
         }
+        if client_preferences is not None:
+            result["client_preferences"] = preferences
+        return result
     if merge_existing:
         existing = load_feedback_override(context, name)
         terms_exclude = _validated_terms(
             [*existing["feedback_exclude"], *terms_exclude], "feedback_exclude"
         )
+        existing_hints = existing["feedback_hints"]
+        if client_preferences is not None:
+            existing_hints = [
+                hint
+                for hint in existing_hints
+                if not _is_compiled_onboarding_hint(hint)
+            ]
+        if preferences is None and _client_preferences_active(
+            existing["client_preferences"]
+        ):
+            preferences = existing["client_preferences"]
         terms_hints = _validated_terms(
-            [*existing["feedback_hints"], *terms_hints], "feedback_hints"
+            [*existing_hints, *terms_hints], "feedback_hints"
         )
-    owned_dir = _prepare_override_dir(context)
-    target = context.require_owned(_override_path(context, name))
-    if target.exists() and not target.is_file():
-        raise FeedbackCalibrationError("feedback_override_target_invalid")
-    confirmed_at = datetime.now().astimezone().isoformat(timespec="seconds")
-    payload = {
+    elif preferences is None:
+        preferences = None
+    terms_hints = terms_hints[:8]
+    target, confirmed_at = _write_override(
+        context,
+        name,
+        feedback_exclude=terms_exclude,
+        feedback_hints=terms_hints,
+        client_preferences=preferences,
+    )
+    result = {
+        "applied": True,
         "pack_name": name,
         "workspace": context.workspace,
+        "path": str(target),
         "feedback_exclude": terms_exclude,
         "feedback_hints": terms_hints,
         "confirmed_by": "human",
         "confirmed_at": confirmed_at,
     }
-    temp_path = context.require_owned(
-        owned_dir
-        / (".fb.%x.%x.tmp" % (os.getpid(), time.time_ns() & 0xFFFFFFFF))
+    if preferences is not None:
+        result["client_preferences"] = preferences
+    return result
+
+
+def apply_onboarding_preferences(
+    store,
+    pack_name: str,
+    *,
+    actor: str = "human",
+    confirm: bool = False,
+    work_mode="any",
+    contract_entity="any",
+    excluded_subtypes=(),
+    min_budget_note="",
+    extra_exclusions=(),
+    clear: bool = False,
+    merge_existing: bool = True,
+) -> dict:
+    """Preview or atomically apply the 5-item onboarding client bottom line."""
+    if actor != "human":
+        raise FeedbackCalibrationDenied("human_actor_required")
+    if not isinstance(confirm, bool):
+        raise FeedbackCalibrationDenied("confirm_must_be_bool")
+    name = _validated_pack_name(pack_name)
+    context = store.context
+    if clear:
+        work_mode = "any"
+        contract_entity = "any"
+        excluded_subtypes = ()
+        min_budget_note = ""
+        extra_exclusions = ()
+    built = build_onboarding_preferences(
+        work_mode=work_mode,
+        contract_entity=contract_entity,
+        excluded_subtypes=excluded_subtypes,
+        min_budget_note=min_budget_note,
+        extra_exclusions=extra_exclusions,
     )
-    try:
-        temp_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(temp_path, target)
-    except Exception:
-        try:
-            if temp_path.exists():
-                temp_path.unlink()
-        except OSError:
-            pass
-        raise FeedbackCalibrationError("feedback_override_write_failed") from None
+    preferences = built["client_preferences"]
+    compiled = list(built["feedback_hints"])
+    existing = load_feedback_override(context, name)
+    if merge_existing:
+        base_exclude = list(existing["feedback_exclude"])
+        base_hints = [
+            hint
+            for hint in existing["feedback_hints"]
+            if not _is_compiled_onboarding_hint(hint)
+        ]
+    else:
+        base_exclude = []
+        base_hints = []
+    terms_hints = _validated_terms(
+        [*base_hints, *compiled], "feedback_hints"
+    )[:8]
+    terms_exclude = _validated_terms(base_exclude, "feedback_exclude")
+    target = context.require_owned(_override_path(context, name))
+    if confirm is not True:
+        return {
+            "applied": False,
+            "preview": True,
+            "pack_name": name,
+            "workspace": context.workspace,
+            "client_preferences": preferences,
+            "feedback_exclude": terms_exclude,
+            "feedback_hints": terms_hints,
+            "active": built["active"],
+        }
+    if not built["active"] and not terms_exclude and not terms_hints:
+        if target.exists():
+            _prepare_override_dir(context)
+            if target.exists() and not target.is_file():
+                raise FeedbackCalibrationError("feedback_override_target_invalid")
+            try:
+                target.unlink()
+            except OSError:
+                raise FeedbackCalibrationError("feedback_override_write_failed") from None
+            return {
+                "applied": True,
+                "cleared": True,
+                "pack_name": name,
+                "workspace": context.workspace,
+                "path": str(target),
+                "client_preferences": preferences,
+                "feedback_exclude": [],
+                "feedback_hints": [],
+                "confirmed_by": "human",
+                "confirmed_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            }
+        return {
+            "applied": False,
+            "no_op": True,
+            "pack_name": name,
+            "workspace": context.workspace,
+            "path": str(target),
+            "client_preferences": preferences,
+            "feedback_exclude": terms_exclude,
+            "feedback_hints": terms_hints,
+        }
+    target, confirmed_at = _write_override(
+        context,
+        name,
+        feedback_exclude=terms_exclude,
+        feedback_hints=terms_hints,
+        client_preferences=preferences,
+    )
     return {
         "applied": True,
         "pack_name": name,
         "workspace": context.workspace,
         "path": str(target),
+        "client_preferences": preferences,
         "feedback_exclude": terms_exclude,
         "feedback_hints": terms_hints,
         "confirmed_by": "human",

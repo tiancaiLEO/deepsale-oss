@@ -594,18 +594,19 @@ class OpenAICompatibleJudgeClient:
             spec, signal, feedback_hints=self._feedback_hints
         )
         if strict_json_reminder:
-            messages = [
-                *messages,
-                {
-                    "role": "user",
-                    "content": (
-                        "上一次回复不是合法 JSON。请严格只输出一个合法的 8 字段 JSON 对象，"
-                        "不要 Markdown 代码块、不要任何解释或多余文字："
-                        "task_match, classification, side, window, worth_following, "
-                        "confidence, evidence_quote, reason，可选 missing_fields。"
-                    ),
-                },
-            ]
+            reminder = (
+                "上一次回复不是合法 JSON。请严格只输出一个合法的 8 字段 JSON 对象，"
+                "不要 Markdown 代码块、不要任何解释或多余文字："
+                "task_match, classification, side, window, worth_following, "
+                "confidence, evidence_quote, reason，可选 missing_fields。"
+            )
+            for index in range(len(messages) - 1, -1, -1):
+                if messages[index].get("role") == "user":
+                    messages[index] = {
+                        **messages[index],
+                        "content": messages[index]["content"] + "\n\n" + reminder,
+                    }
+                    break
         body: dict = {
             "model": chosen,
             "messages": messages,

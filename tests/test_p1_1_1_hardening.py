@@ -104,9 +104,13 @@ def test_invalid_json_retries_once_with_strict_reminder_and_no_pin(tmp_path) -> 
         second_body = server.requests[1]["body"]
         assert first_body["max_tokens"] >= 1200
         assert len(first_body["messages"]) == 2
-        assert len(second_body["messages"]) == 3
-        assert second_body["messages"][:-1] == first_body["messages"]
-        reminder = second_body["messages"][-1]["content"]
+        assert len(second_body["messages"]) == 2
+        assert second_body["messages"][0] == first_body["messages"][0]
+        assert second_body["messages"][1]["role"] == "user"
+        original_user = first_body["messages"][1]["content"]
+        retry_user = second_body["messages"][1]["content"]
+        assert retry_user.startswith(original_user)
+        reminder = retry_user[len(original_user):]
         assert "JSON" in reminder and "Markdown" in reminder
         store.close()
 
@@ -143,8 +147,10 @@ def test_invalid_json_twice_falls_over_to_fallback_without_pinning(tmp_path) -> 
         models = [request["body"]["model"] for request in server.requests]
         assert models == ["primary-model", "primary-model", "fallback-model"]
         # One retry only on primary (even with max_attempts=3); fallback starts clean.
-        assert len(server.requests[1]["body"]["messages"]) == 3
+        assert len(server.requests[1]["body"]["messages"]) == 2
         assert len(server.requests[2]["body"]["messages"]) == 2
+        assert "上一次回复不是合法 JSON" in server.requests[1]["body"]["messages"][1]["content"]
+        assert "上一次回复不是合法 JSON" not in server.requests[2]["body"]["messages"][1]["content"]
         store.close()
 
     # No fallback model: both invalid responses exhaust the retry cleanly.
@@ -246,7 +252,7 @@ def test_travel_pack_negations_and_feedback_hints() -> None:
         "不接受拼团",
         "独立成团",
         "单独包车",
-        "单包",
+        "单包车",
         "不拼房",
         "不想找搭子",
         "不要搭子",
@@ -254,7 +260,9 @@ def test_travel_pack_negations_and_feedback_hints() -> None:
     assert carpool_negations <= set(rules["companion_carpool"]["unless_any"])
     anti_middleman = {
         "不要过来",
-        "别来",
+        "中介别来",
+        "旅行社别来",
+        "代理别来",
         "别找我",
         "怕转包",
         "拒绝转包",
@@ -264,7 +272,8 @@ def test_travel_pack_negations_and_feedback_hints() -> None:
         "拒绝中介",
         "中介别",
         "无中介",
-        "直客",
+        "我是直客",
+        "只要直客",
     }
     assert anti_middleman <= set(rules["middleman_dispatch"]["unless_any"])
     assert anti_middleman <= set(rules["trade_wholesale"]["unless_any"])
@@ -330,7 +339,9 @@ def test_aivideo_pack_remote_buyers_new_taxonomy_and_guards() -> None:
     rules = {rule["id"]: rule for rule in document["hard_rules"]}
     anti_middleman = {
         "不要过来",
-        "别来",
+        "中介别来",
+        "旅行社别来",
+        "代理别来",
         "怕转包",
         "拒绝转包",
         "不要中介",
@@ -369,7 +380,9 @@ def test_design_pack_remote_buyer_clarification_and_guards() -> None:
     rules = {rule["id"]: rule for rule in document["hard_rules"]}
     anti_middleman = {
         "不要过来",
-        "别来",
+        "中介别来",
+        "旅行社别来",
+        "代理别来",
         "怕转包",
         "拒绝转包",
         "不要中介",
@@ -437,7 +450,8 @@ def test_structural_rejections_record_reason_but_do_not_penalize_services(
         "human_reject": 1,
     }
     joined_hints = " ".join(profile["screening_hints"])
-    assert "只和公司合作" in joined_hints
+    assert profile["pending_suggestions"] == []
+    assert "只和公司合作" not in joined_hints
     assert "原帖打不开" not in joined_hints
     assert "过期" not in joined_hints
     assert profile["candidate_exclude"] == []
@@ -533,8 +547,15 @@ def test_natural_language_preferences_filter_noise_and_bound_candidates(
     assert "人工不通过（N，未写原因）" not in excludes
     hints = profile["screening_hints"]
     joined = " ".join(hints)
-    assert "客户历史明确拒收偏好（需严格排查）：「需要公对公」（出现 1 次）" in hints
-    assert "客户历史明确拒收偏好（需严格排查）：「只和公司合作」（出现 2 次）" in hints
+    assert "需要公对公" not in joined
+    assert any("「只和公司合作」（出现 2 次）" in hint for hint in hints)
+    matching = [
+        item for item in profile["pending_suggestions"]
+        if item["label"] == "只和公司合作"
+    ]
+    assert len(matching) == 1
+    assert matching[0]["count"] == 2
+    assert matching[0]["apply_mode"] == "explicit_only"
     assert "原帖打不开" not in joined
     assert "「过期」" not in joined
     assert "「N」" not in joined
@@ -542,12 +563,11 @@ def test_natural_language_preferences_filter_noise_and_bound_candidates(
     preference_hints = [
         hint
         for hint in hints
-        if hint.startswith("客户历史明确拒收偏好（需严格排查）")
+        if hint.startswith("客户历史明确拒收偏好（显式命中才排除）")
     ]
-    assert len(preference_hints) == 12
+    assert len(preference_hints) == 2
     # Top frequency comes first and ties are deterministic.
-    assert preference_hints[0].endswith("（出现 2 次）")
-    assert preference_hints[1].endswith("（出现 2 次）")
+    assert all("（出现 2 次）" in hint for hint in preference_hints)
     store.close()
 
 

@@ -1332,7 +1332,12 @@ def run_live_suite(
         "test_a_prefilter_rejects": test_a["prefilter_rejects"],
         "test_b": {
             k: v for k, v in test_b.items()
-            if k not in ("run1_predictions", "run1_details", "run3_predictions")
+            if k not in (
+                "run1_predictions",
+                "run2_predictions",
+                "run1_details",
+                "run3_predictions",
+            )
         },
         "test_b_run1_predictions": test_b["run1_predictions"],
         "test_b_run2_predictions": test_b["run2_predictions"],

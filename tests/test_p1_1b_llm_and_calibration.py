@@ -632,7 +632,11 @@ def test_reasoning_content_trap_marks_needs_rejudge_without_cache(tmp_path) -> N
         # strict-JSON reminder before giving up (max_attempts=2 => 2 calls).
         assert len(server.requests) == 2
         assert len(server.requests[0]["body"]["messages"]) == 2
-        assert len(server.requests[1]["body"]["messages"]) == 3
+        assert len(server.requests[1]["body"]["messages"]) == 2
+        assert (
+            "上一次回复不是合法 JSON"
+            in server.requests[1]["body"]["messages"][1]["content"]
+        )
         assert client._retired_models == set()
         assert client.selected_model is None
         cache_count = store._connection.execute(
@@ -1297,8 +1301,9 @@ def test_feedback_cd_and_human_review_scoring_and_positive_protection(
     hints = profile["screening_hints"]
     assert hints
     joined = " ".join(hints)
-    assert "ad_like" in joined
-    assert "peer_only" in joined
+    assert "只接同行" in joined
+    assert "ad_like" not in joined
+    assert "peer_only" not in joined
     assert "不感兴趣" in joined
 
     strict = build_feedback_profile(store, pack, min_exclude_count=3)
