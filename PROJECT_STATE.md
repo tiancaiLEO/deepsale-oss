@@ -11,6 +11,16 @@
 - 2D 验收双入口与八工具。2E 在已有四包之外现场孵化带城市限制的第五个高客单行业，避开 dental。2F 验收设计、旅游、新行业三包真机闭环。
 - 本期由 Codex 总控，DSH 负责编码、测试与真机首测。每包新开隔离的 Codex Extra 6.3 只读审查会话，总控在干净副本独立复验五条不变量后才合并。子工作树按父子关系挂在本期工作树下，不含本地私有参考说明。仅在子工作树或干净克隆运行守护验证。禁用保留端口与原有宿主环境。同一阻塞连续两次失败按 Lock 4 记录并升级。
 
+#### 2A 首轮退回与 Lock 4 上报（2026-12-15）
+
+独立 Codex 6.3 Extra high 审查退回 `4b5f0b0`。发现导出历史越界读取元数据、重判任务范围错误、审核版本与批次未绑定、逆序交付回执归属错误、异常熔断恢复、并发启动误中断及偏好去噪和确认缺陷。虽然守护 515 项、隐私与防硬编码 45 项、Node 121 项和隔离宿主 66 项通过，该版本禁止放行。
+
+按 Lock 4 向产品负责人上报独立审查的浏览器启动阻塞。隔离 Chrome 首次在 Browser.getVersion 管道握手超时，第二次未生成 DevToolsActivePort 文件，均在进入页面前退出 1。已停止这一启动方式，两个测试进程已关闭，更底层原因未证实。另一次总控浏览器实测已进入隔离宿主，但首次引导遮罩拦截点击，需按页面状态等待后重新验收。后续以单独的 Playwright 隔离配置及新候选实测为准。
+
+#### 2A 通过，转入 2B（2026-12-16）
+
+复审退回 `244e1ce` 的七个新变体，DSH 返修至 `477d127`。独立 Codex 6.3 Extra high 第三轮审查通过，总控干净克隆验证 536 项、隐私与硬编码 45 项、定向反例 43 项、Node 122 项、真宿主 66 项、Playwright 50 项均通过。浏览器阻塞已由全新隔离 Playwright 配置及按状态处理首次引导解决。[2A 中文回执](docs/verification/2A.md)记录原始证据与边界。2B 先接独立 BSK 只读免费链路与真判官，TikHub 未获单独预算批准前保持零请求。
+
 ### 历史阶段与交接记录
 - **Phase 0: Repository Foundation** — Completed (`main` initialized, public GitHub repo created, governance & plan committed).
 - **Phase 1 approved** — The owner approved [v7](phase1_design.md) on 2026-12-13. [Product decisions](EXECUTION_PLAN.md#decisions) and [packages 1A–1F](PHASE1_TASKS.md#packages) govern this phase.
