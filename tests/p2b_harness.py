@@ -62,6 +62,11 @@ class FakeBsk:
         abort_on: dict | None = None,
         delay_on: dict | None = None,
         sync_missing_json: dict | None = None,
+        open_search_links: list | None = None,
+        detail_sync_pending: int = 0,
+        detail_read_pending: int = 0,
+        detail_sync_human_marker: str | None = None,
+        detail_sync_url_override: str | None = None,
     ) -> None:
         self.browser = browser
         self.scope = scope
@@ -106,6 +111,15 @@ class FakeBsk:
         self.abort_on = dict(abort_on or {})
         self.delay_on = dict(delay_on or {})
         self.sync_missing_json = sync_missing_json
+        self.open_search_links = (
+            list(open_search_links) if open_search_links is not None else None
+        )
+        self.detail_sync_pending = int(detail_sync_pending or 0)
+        self.detail_read_pending = int(detail_read_pending or 0)
+        self.detail_sync_human_marker = detail_sync_human_marker
+        self.detail_sync_url_override = detail_sync_url_override
+        self._pending_detail_syncs = 0
+        self._pending_detail_reads = 0
         self.calls: list[dict] = []
         self.session_opened = False
         self.session_opened = bool(session_exists)
@@ -132,13 +146,12 @@ class FakeBsk:
         return "https://www.xiaohongshu.com/explore/%s?%s=1" % (target, self.token)
 
     def search_vom_text(self) -> str:
+        return self._vom_text_for(self.search_links)
+
+    def _vom_text_for(self, links: list) -> str:
         lines = []
-        for ref, label in self.search_links:
-            if ref == "@e316" and self.search_links and len(self.search_links) > 1:
-                fline = '%s link "%s"' % (ref, label)
-            else:
-                fline = '%s link "%s"' % (ref, label)
-            lines.append(fline)
+        for ref, label in links:
+            lines.append('%s link "%s"' % (ref, label))
         return "\n".join(lines)
 
     def _href_for_ref(self, ref: str) -> str:
@@ -192,6 +205,18 @@ class FakeBsk:
                 }
                 payload[self.vom_key] = {"text": self.search_vom_text()}
                 return self._ok(payload)
+            if self._pending_detail_syncs > 0:
+                self._pending_detail_syncs -= 1
+                payload = {
+                    "context_id": self.context_id,
+                    "observation_id": self.observation_id,
+                    "session_id": self.session_id,
+                    "tab_id": self.tab_id,
+                    "title": "搜索",
+                    "url": self.detail_sync_url_override or self.search_url(),
+                    "text": "",
+                }
+                return self._ok(payload)
             payload = {
                 "context_id": self.context_id,
                 "observation_id": self.observation_id,
@@ -201,6 +226,8 @@ class FakeBsk:
                 "url": self.page_url or self.detail_url(),
                 "text": "",
             }
+            if self.detail_sync_human_marker:
+                payload["text"] = self.detail_sync_human_marker
             if self.sync_missing_json is not None:
                 payload.update(self.sync_missing_json)
                 payload["context_id"] = self.context_id
@@ -233,6 +260,10 @@ class FakeBsk:
                 "url": url,
             }
             payload[self.vom_key] = {"text": self.search_vom_text()}
+            if self.open_search_links is not None:
+                payload[self.vom_key] = {
+                    "text": self._vom_text_for(self.open_search_links)
+                }
             return self._ok(payload)
         if command == "navigate":
             url = argv[2]
@@ -255,6 +286,8 @@ class FakeBsk:
             self.page_kind = "detail"
             self.page_url = self.detail_url()
             self._next_observation()
+            self._pending_detail_syncs = self.detail_sync_pending
+            self._pending_detail_reads = self.detail_read_pending
             return self._ok({"used_ref": used, "context_id": self.context_id, "observation_id": self.observation_id})
         if command == "read":
             if "--ref" in argv:
@@ -268,6 +301,14 @@ class FakeBsk:
                 )
             selector = argv[argv.index("--selector") + 1]
             if selector == "body":
+                if self._pending_detail_reads > 0:
+                    self._pending_detail_reads -= 1
+                    return self._ok(
+                        {
+                            "page_url": self.search_url(),
+                            "items": [],
+                        }
+                    )
                 page_url = self.page_url_override or self.detail_url()
                 return self._ok(
                     {
@@ -513,6 +554,7 @@ def bsk_secrets_lines(
         "DEEPSALE_BSK_DEDICATED=" + dedicated,
         "DEEPSALE_BSK_MIN_INTERVAL_S=" + min_interval,
         "DEEPSALE_BSK_MAX_TOTAL_LOADS=" + str(max_total_loads),
+        "DEEPSALE_BSK_SETTLE_DELAY_S=0",
     ]
     if extra:
         lines.extend(extra)

@@ -11,15 +11,14 @@ The documented unit price for this endpoint family is 0.01 USD per successful
 request (1 cent). ``DEEPSALE_TIKHUB_CALL_COST_CENTS`` may raise that ceiling,
 but never lower it below one cent. Only the three read-only App V2 GET routes
 are reachable, by note id/keyword only; no URL, share link or redirect is
-followed. A retry is a separate reservation and is billed as a separate
-attempt. Ambiguous transport outcomes are conservatively settled as spent;
-only a definite 4xx refusal is released.
+followed. Every attempt that reaches the transport reserves and settles its
+own cost before any retry; no failed, timed-out, redirected or ambiguous
+attempt is refunded.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import socket
 import threading
 import time
@@ -41,6 +40,7 @@ from ..adapters.xiaohongshu import (
 from ..gates import BudgetExceeded, EgressBlocked, EgressGate, RiskGuard
 
 DRIVER_ID = "tikhub-paid"
+SOURCE_ID = "tikhub"
 API_HOST = "api.tikhub.io"
 API_BASE = "https://%s" % API_HOST
 SEARCH_PATH = "/api/v1/xiaohongshu/app_v2/search_notes"
@@ -58,6 +58,9 @@ class TikHubConfigError(RuntimeError):
     def __init__(self, reason: str) -> None:
         self.reason = reason
         super().__init__(reason)
+
+
+CONFIG_ERROR = TikHubConfigError
 
 
 class TikHubBlocked(RuntimeError):
@@ -241,26 +244,73 @@ def _parse_json_bytes(raw: bytes):
     return parsed if isinstance(parsed, dict) else None
 
 
+def _contains_note_identity(payload, note_id: str, depth: int = 0) -> bool:
+    if depth > 6:
+        return False
+    if isinstance(payload, dict):
+        for key in ("note_id", "noteId", "noteID"):
+            value = payload.get(key)
+            if isinstance(value, str) and value == note_id:
+                return True
+        value = payload.get("id")
+        if (
+            isinstance(value, str)
+            and value == note_id
+            and any(key in payload for key in ("title", "display_title", "desc", "content", "body"))
+        ):
+            return True
+        for child in payload.values():
+            if _contains_note_identity(child, note_id, depth + 1):
+                return True
+        return False
+    if isinstance(payload, list):
+        return any(
+            _contains_note_identity(child, note_id, depth + 1)
+            for child in payload[:50]
+        )
+    return False
+
+
 class UrllibTikHubTransport:
     """Real HTTP GET transport, fixed host/path allowlist, no redirects/proxies."""
 
-    def get(self, path: str, params: dict, headers: dict, timeout_s: float) -> dict:
+    @staticmethod
+    def build_request(path: str, params: dict, headers: dict):
         if path not in ALLOWED_PATHS:
-            return {"status": 0, "json": None, "error": "path_forbidden"}
+            return None
         query = urllib.parse.urlencode(params or {}, doseq=False)
         url = API_BASE + path + (("?" + query) if query else "")
-        if urllib.parse.urlsplit(url).hostname != API_HOST:
-            return {"status": 0, "json": None, "error": "host_forbidden"}
-        request = urllib.request.Request(
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme != "https" or parts.hostname != API_HOST or parts.port is not None:
+            return None
+        return urllib.request.Request(
             url,
-            headers=dict(headers),
+            headers=dict(headers or {}),
+            data=None,
             method="GET",
         )
+
+    def get(self, path: str, params: dict, headers: dict, timeout_s: float) -> dict:
+        request = self.build_request(path, params, headers)
+        if request is None:
+            return {"status": 0, "json": None, "error": "path_forbidden"}
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _NoRedirect()
         )
         try:
             with opener.open(request, timeout=timeout_s) as response:
+                final_url = getattr(response, "geturl", lambda: request.full_url)()
+                final_parts = urllib.parse.urlsplit(str(final_url or ""))
+                if (
+                    final_parts.scheme != "https"
+                    or final_parts.hostname != API_HOST
+                    or final_parts.port is not None
+                ):
+                    return {
+                        "status": 0,
+                        "json": None,
+                        "error": "redirect_forbidden",
+                    }
                 status = int(getattr(response, "status", None) or response.getcode() or 0)
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as error:
@@ -322,7 +372,6 @@ class TikHubDriver:
         self.requests_made = 0
         self.billable_requests = 0
         self.success_requests = 0
-        self.released_requests = 0
         self.failed_requests = 0
         self.cost_cents = 0
         self.last_failure = None
@@ -350,11 +399,16 @@ class TikHubDriver:
             "requests_made": self.requests_made,
             "billable_requests": self.billable_requests,
             "success_requests": self.success_requests,
-            "released_requests": self.released_requests,
             "failed_requests": self.failed_requests,
             "cost_cents": self.cost_cents,
             "cost_usd": cents_to_usd(self.cost_cents),
         }
+
+    def candidate_id(self, note) -> str | None:
+        if not isinstance(note, dict):
+            return None
+        value = note.get("note_id")
+        return value if isinstance(value, str) else None
 
     def _check_before_attempt(self) -> None:
         if callable(self.should_stop) and self.should_stop():
@@ -368,11 +422,6 @@ class TikHubDriver:
         amount = int(self.gate.budget.settle(reservation_id))
         self.billable_requests += 1
         self.cost_cents += amount
-        return amount
-
-    def _release(self, reservation_id: str) -> int:
-        amount = int(self.gate.budget.release(reservation_id))
-        self.released_requests += 1
         return amount
 
     def _request(self, path: str, params: dict) -> dict:
@@ -472,6 +521,20 @@ class TikHubDriver:
                     raise TikHubRequestError(
                         self.last_failure, retryable=False, http_status=status
                     )
+                if 300 <= status < 400:
+                    self.last_failure = "redirect_forbidden"
+                    raise TikHubRequestError(
+                        "redirect_forbidden",
+                        retryable=False,
+                        http_status=status,
+                    )
+                if error == "redirect_forbidden":
+                    self.last_failure = "redirect_forbidden"
+                    raise TikHubRequestError(
+                        "redirect_forbidden",
+                        retryable=False,
+                        http_status=status,
+                    )
                 if status >= 500:
                     last_reason = "http_%d" % status
                 elif error == "invalid_json":
@@ -513,6 +576,8 @@ class TikHubDriver:
     ) -> dict:
         note_id = validate_note_id(note_id)
         detail_payload = self._request(DETAIL_PATH, {"note_id": note_id})
+        if not _contains_note_identity(detail_payload, note_id):
+            raise TikHubRequestError("note_identity_mismatch")
         note, comments = extract_note_and_comments(detail_payload, note_id)
         if note is None:
             raise TikHubRequestError("detail_unparseable")
@@ -568,3 +633,48 @@ class TikHubDriver:
                 )
             )
         return records
+
+
+def platform_name() -> str:
+    return PLATFORM
+
+
+def status(context) -> dict:
+    return tikhub_status(context)
+
+
+def build_source(
+    context,
+    *,
+    exec_fn=None,
+    ocr_fn=None,
+    should_stop=None,
+    max_requests=None,
+    transport=None,
+    max_retries=0,
+    retry_backoff_s=0.2,
+):
+    del exec_fn, ocr_fn
+    config = TikHubConfig.from_workspace(context)
+    return TikHubDriver(
+        context,
+        config,
+        transport=transport,
+        should_stop=should_stop,
+        max_requests=max_requests,
+        max_retries=max_retries,
+        retry_backoff_s=retry_backoff_s,
+    )
+
+
+def verify_source(context, source_id: str, expected: dict, *, exec_fn=None) -> dict:
+    del context, source_id, expected, exec_fn
+    return {
+        "ok": False,
+        "status": "not_applicable",
+        "reason": "source_not_supported",
+    }
+
+
+def reconcile_startup(context) -> int:
+    return reconcile_on_startup(context)

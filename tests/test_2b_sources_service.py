@@ -824,7 +824,11 @@ def test_bsk_zero_output_batch_cooldown_and_load_cap_status(tmp_path) -> None:
         assert run["counts"]["early_stopped"] is True
         assert run["counts"]["loads_used"] == 1
         assert run["counts"]["details_made"] == 0
-        assert fake_bsk.commands() == ["status", "sync", "open"]
+        commands = fake_bsk.commands()
+        assert commands[:3] == ["status", "sync", "open"]
+        assert commands.count("open") == 1
+        assert "click" not in commands and "read" not in commands
+        assert commands.count("sync") <= 1 + 2
         calls_before = len(fake_bsk.calls)
         status, answer = _post(
             handle,
@@ -855,5 +859,77 @@ def test_bsk_zero_output_batch_cooldown_and_load_cap_status(tmp_path) -> None:
         bsk_view = next(s for s in readiness["sources"] if s["id"] == "bsk")
         assert bsk_view["available"] is False
         assert bsk_view["status"] == "load_cap_reached"
+    finally:
+        handle.stop()
+
+
+def test_real_judge_material_fields_fabricated_quote_queue_and_manual_rejudge(
+    tmp_path,
+) -> None:
+    fake_llm = FakeLLM(quote="正文中不存在的伪造引用")
+    fake_bsk = FakeBsk()
+    handle, _ = _bsk_service(tmp_path, fake_bsk, fake_llm)
+    try:
+        client = handle.client()
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "bsk",
+                "options": {"include_comments": False},
+            }
+        )
+        run = wait_run(client, started["run_id"], timeout=15)
+        assert run["status"] == "completed", run
+        counts = run["counts"]
+        assert counts["needs_rejudge"] == 1
+        assert counts["technical_failures"] >= 1
+        assert counts["pending_review"] == 0
+        assert counts["rejected"] == 0
+        assert counts["judged_total"] == 1
+        assert fake_llm.calls == 1
+
+        lead = client.v1_leads()["leads"][0]
+        assert lead["state"] == "needs_rejudge"
+        assert lead["decision_actor"] is None
+        assert lead["error_code"] == "MATERIAL_UNVERIFIABLE"
+        assert lead["failure_count"] == 1
+        assert lead["next_retry_at"]
+        assert not lead.get("claims") or not lead["claims"].get("claims")
+
+        queue = client.v1_rejudge_queue()
+        assert queue["count"] == 1
+        item = queue["queue"][0]
+        assert item["error_code"] == "MATERIAL_UNVERIFIABLE"
+        assert item["failure_count"] == 1
+        assert item["judge_version"].startswith("llm:")
+
+        status, answer = _post(
+            handle,
+            "/api/v1/rejudge/run",
+            {"actor": "human", "replies": {"object": "forged"}},
+        )
+        assert status == 400 and answer["error"] == "replies_not_allowed_for_real_judge"
+        assert fake_llm.calls == 1
+
+        status, answer = _post(handle, "/api/v1/rejudge/run", {"actor": "human"})
+        assert status == 200 and answer["processed"] == 1
+        assert answer["results"][0]["status"] != "rewritten"
+        assert client.v1_rejudge_queue()["count"] == 1
+        assert client.v1_leads()["leads"][0]["failure_count"] >= 2
+        calls_before = fake_llm.calls
+
+        fake_llm.quote = "想找靠谱团队做方案"
+        status, answer = _post(handle, "/api/v1/rejudge/run", {"actor": "human"})
+        assert status == 200 and answer["processed"] == 1
+        assert answer["results"][0]["status"] == "rewritten"
+        assert answer["model_calls"] == 1
+        assert fake_llm.calls == calls_before + 1
+        refreshed = client.v1_leads()["leads"][0]
+        assert refreshed["state"] == "pending_review"
+        assert refreshed["error_code"] is None
+        assert refreshed["claims"]["claims"]
+        assert "想找靠谱团队做方案" in json.dumps(refreshed, ensure_ascii=False)
+        assert "正文中不存在的伪造引用" not in json.dumps(refreshed, ensure_ascii=False)
+        assert client.v1_rejudge_queue()["count"] == 0
     finally:
         handle.stop()

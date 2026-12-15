@@ -15,7 +15,6 @@ import secrets
 from datetime import datetime
 
 from .feedback_profile import build_feedback_profile
-from .workspace import require_private_entry
 
 _SPLIT_RE = re.compile(r"[，,。；;、/\\|\n\r\t]+")
 _WS_RE = re.compile(r"\s+")

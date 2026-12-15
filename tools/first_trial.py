@@ -62,6 +62,8 @@ OPTIONAL_SECRET_KEYS = (
     "DEEPSALE_BSK_MAX_LINK_READS",
     "DEEPSALE_BSK_MIN_INTERVAL_S",
     "DEEPSALE_BSK_COOLDOWN_S",
+    "DEEPSALE_BSK_MAX_SETTLE_STEPS",
+    "DEEPSALE_BSK_SETTLE_DELAY_S",
     "DEEPSALE_LLM_TIMEOUT_S",
 )
 SAFE_TEXT = re.compile(r"^[A-Za-z0-9_.:,\-+= ]{0,160}$")
@@ -243,6 +245,7 @@ def _redacted_readiness(readiness: dict) -> dict:
                     "cooldown_remaining_s",
                     "failure_streak",
                     "failure_threshold",
+                    "max_settle_steps",
                     "max_requests",
                     "max_retries_default",
                 )

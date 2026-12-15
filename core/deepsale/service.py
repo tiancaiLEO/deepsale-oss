@@ -2675,7 +2675,6 @@ def rejudge_run_payload(state: _State, payload: dict) -> dict:
             if override is not None and real_items:
                 raise ApiError(400, "replies_not_allowed_for_real_judge")
             real_client = None
-            real_client_error = None
             if real_items:
                 try:
                     real_client = build_judge_client_from_workspace(
@@ -2685,8 +2684,8 @@ def rejudge_run_payload(state: _State, payload: dict) -> dict:
                     real_client = source_runs._ReleasingJudgeClient(
                         real_client, state.db_lock
                     )
-                except LLMConfigError as error:
-                    real_client_error = error.reason
+                except LLMConfigError:
+                    real_client = None
             for item in items:
                 lead_row = store._connection.execute(
                     "SELECT code, task_id FROM leads WHERE lead_id = ?",

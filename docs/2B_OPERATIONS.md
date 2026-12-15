@@ -23,6 +23,8 @@
 | `DEEPSALE_BSK_MAX_TOTAL_LOADS` | BSK 免费线 | 工作区持久化加载总上限（搜索/详情/验活页面加载计数；默认 2；重启、切包不重置）。 |
 | `DEEPSALE_BSK_MIN_BATCH_INTERVAL_S` | BSK 免费线 | 批间最小间隔，默认/最低 2400 秒（40 分钟），只能调大不能调小。 |
 | `DEEPSALE_BSK_MAX_LINK_READS` | BSK 免费线 | 单次搜索最多读取的候选链接引用数（1–40，默认 12），避免读完全部 88 个链接。 |
+| `DEEPSALE_BSK_MAX_SETTLE_STEPS` | BSK 免费线 | 可选；本页只读等待重取观察的硬上限（0–4，默认 2），不增加加载/点击/翻页/导航/重试。 |
+| `DEEPSALE_BSK_SETTLE_DELAY_S` | BSK 免费线 | 可选；每次本页只读等待间隔秒（0–2，默认 0.2）。 |
 | `DEEPSALE_BSK_COOLDOWN_S` | BSK 免费线 | 普通环境错误后的失败冷却秒数（默认 60）。 |
 | `DEEPSALE_BSK_OCR` / `DEEPSALE_BSK_MIN_INTERVAL_S` / `DEEPSALE_BSK_TIMEOUT_S` / `DEEPSALE_BSK_BIN` | BSK 免费线 | 可选；OCR 失败自动降级不阻断；节流 0–60s；子进程超时 0–120s；`bsk` 可执行文件路径。 |
 | `DEEPSALE_TIKHUB_API_KEY` | TikHub 付费线 | 仅本工作区凭据；缺失时即使开闸也不可用。 |
@@ -34,9 +36,11 @@
 ### 3.1 真实 CLI 0.6.0 契约
 
 - `status --json`：核对 `browsers[].instance_id` 与 `ws_port`；配置的浏览器不在列表即拒绝，不发起 open。
-- 已有 scope：先 `sync --scope <scope> --json` 取最新 `context_id`、`observation_id`，再 `navigate <白名单公开 URL> --scope <scope> --context ... --observation ... --json`，校验 `reached === true` 与 `final_url`（同域白名单 + 路径/笔记 ID 匹配），再有界 `sync`。`sync` 的 `url` 可为空，不据此报错。不会对同一 scope 反复 `open`。
+- 已有 scope：先 `sync --scope <scope> --json`（**不带 `--browser`**）取最新 `context_id`、`observation_id`，再 `navigate <白名单公开 URL> --scope <scope> --context ... --observation ... --json`，校验 `reached === true` 与 `final_url`（同域白名单 + 路径/笔记 ID 匹配），再有界 `sync`。`sync` 的 `url` 可为空，不据此报错。空 scope 的 `sync` 返回顶层 `code=not_found`、`message=no active session in scope ...`（或等价无活动会话输出）时视为无会话，再执行首次 `open`。不会对同一 scope 反复 `open`。
 - 首次无会话：`open <URL> --browser <专属> --scope <专属> --no-focus --json`；仅接受官方域名的公开搜索 URL 或规范详情 `/explore/<24位ID>`。
+- **专属会话所有权**：报告/工作区持久化 `run/bsk_usage.json` 中 `session`（配置指纹 + `session_id`/`tab_id`；仅当前工作区 open 成功后写入）。存在 scope 会话但本工作区无所有权记录、配置指纹变化或 sync 返回的会话/标签身份变化时一律立即停止并挂人工墙，不复用未知/其他用户会话；同一专属浏览器的并发驱动通过 `BSK_HOME` 内非阻塞租约互斥，进程异常退出由操作系统释放。
 - 搜索：从 VOM/observation 文本解析形如 `@e315 link "标题"` 的引用；逐个用 `read --ref @e315 --fields-json [{"key":"href","read":"attribute","attribute":"href"}] --json` 读取相对/同域 href，仅接受 `/search_result/<24位ID>` 或 `/explore/<24位ID>` 且精确同域的链接；查询令牌（如 `xsec_token`）只在内存中校验，**绝不入库、不记录、不输出**。
+- **本页只读等待（硬上限）**：搜索 `open` 初屏可能只有导航/通用页脚链接（跳过通用标签），详情 `click` 后可能尚未渲染；只允许在同一页用有上限的只读 `sync` 重取最新观察与目标核验（默认最多 2 步、0–4 可配），搜索/详情读空时重取最新观察与重读 body，绝不增加线上加载、点击、翻页、重新导航或重试；一旦出现登录/验证/限流/风控/接管标记、错误页、不同笔记 ID/会话身份变化立即停止，不使用通用页脚或普通正文中的“登录/验证码/风控/限流”等单词误报；错误页、空页、`page_url` 不匹配均不得误放为有效笔记。
 - 详情：仅对刚核验的同一观察/文档中的引用执行 `click <ref> --context ... --observation ... --scope ... --json`，并校验 `used_ref` 完全一致；随后 `sync` 与有界 `read`。只允许：
   - `read --selector body --max-nodes 1` 读取 `#detail-title`、`#detail-desc`、`.note-content .date` 的 text；`read.page_url` 必须验证为请求的笔记 ID，不匹配即失败；
   - 作者只读 `.author-container a` 的 href，且仅当唯一作者 ID 时采用，歧义则匿名；
@@ -56,7 +60,7 @@
 
 ## 4. TikHub 付费只读线（默认零请求）
 
-- 仅 App V2 三个只读 GET：`/api/v1/xiaohongshu/app_v2/search_notes`（`keyword`、`page=1`、`sort_type=general`）、`/api/v1/xiaohongshu/app_v2/get_note_detail`（`note_id`）、`/api/v1/xiaohongshu/app_v2/get_note_comments`（`note_id`、`cursor=""`、`index=0`）。无分页、默认不重试、无重定向/代理，固定 `api.tikhub.io` 主机与前缀白名单。
+- 仅 App V2 三个只读 GET：`/api/v1/xiaohongshu/app_v2/search_notes`（`keyword`、`page=1`、`sort_type=general`）、`/api/v1/xiaohongshu/app_v2/get_note_detail`（`note_id`）、`/api/v1/xiaohongshu/app_v2/get_note_comments`（`note_id`、`cursor=""`、`index=0`）。无分页、默认不重试、无请求体、无重定向/代理，固定 `https://api.tikhub.io` 主机与路径白名单；3xx 或最终响应主机/Host 变化按 `redirect_forbidden` 计费一次且不重试；详情响应必须显式包含与请求匹配的 `note_id`（否则 `note_identity_mismatch` 失败），不凭无身份字段的正文兜底放行。
 - **四重门同时满足才可请求**：本工作区人工显式开闸 + 运行请求显式选择 `source="tikhub"` + 本工作区存在凭据 + 正数预算上限。默认 `EgressGate` 关闭、预算 0、凭据缺失即拒绝，健康检查/连通检测不旁路开闸，也不发起任何 TikHub 请求。
 - 配置接口 `POST /api/v1/settings/sources` 要求 `actor="human"`、`confirm=true`、`source="tikhub"`、`enabled` 布尔值；开闸时预算必须为正数（`budget`/`budget_cents` 或精确到美分的 `budget_usd`）。开闸/关闸只写本工作区状态文件，不发起网络请求。
 - **预算与成本**：文档口径 0.01 美元/请求；调用前在 `run/budget.json` 原子预留单次上界，随后无论成功、失败、超时、5xx、坏 JSON 或重试都按实际发出尝试结算扣减（重试逐次计费，宁保守不超支）。并发预留经文件锁原子化，不超支；重启时未决预留保守转为已花，不回到可用额度。

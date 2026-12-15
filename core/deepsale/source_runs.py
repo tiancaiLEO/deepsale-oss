@@ -176,20 +176,6 @@ class _ReleasingJudgeClient:
             self._lock.acquire()
 
 
-def _build_real_judge(context, settings):
-    from .llm_judge import (
-        LLMConfigError,
-        LLMJudgeConfig,
-        OpenAICompatibleJudgeClient,
-    )
-
-    config = LLMJudgeConfig.from_workspace(context)
-    opener = getattr(settings, "llm_opener", None)
-    if opener is not None:
-        return OpenAICompatibleJudgeClient(config, opener=opener)
-    return OpenAICompatibleJudgeClient(config)
-
-
 def _update_run(state, run_id: str, **fields):
     lock = state.db_lock
     workspace = state.context.workspace
@@ -308,7 +294,10 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
         from . import llm_judge
 
         try:
-            judge_client = _build_real_judge(context, state.settings)
+            judge_client = llm_judge.build_judge_client_from_workspace(
+                context,
+                opener=getattr(state.settings, "llm_opener", None),
+            )
         except llm_judge.LLMConfigError as error:
             _finish(
                 state,

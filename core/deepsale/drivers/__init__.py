@@ -1,25 +1,20 @@
-"""Read-only source drivers: synthetic plus the two Xiaohongshu source lines.
+"""Read-only source drivers: synthetic plus the two real source lines.
 
-Platform-specific modules live only in this package. The rest of the core asks
-this facade for status, readiness, a configured driver or a pre-send liveness
-check without embedding any platform literal.
+Platform-specific modules live only in this package. This facade discovers the
+platform driver modules by their declared ``SOURCE_ID`` and exposes status,
+readiness, build, liveness and reconciliation operations without embedding a
+platform name or platform field literal. The rest of the core stays neutral.
 """
+
+from __future__ import annotations
+
+import importlib
+import pkgutil
 
 from .base import FetchDriver, SourceItem, StaticDriver
 
 REAL_SOURCES = ("bsk", "tikhub")
-
-
-def _bsk():
-    from . import xhs_bsk as module
-
-    return module
-
-
-def _tikhub():
-    from . import xhs_tikhub as module
-
-    return module
+_MODULES: dict[str, object] = {}
 
 
 class DriverBuildError(RuntimeError):
@@ -30,20 +25,31 @@ class DriverBuildError(RuntimeError):
         super().__init__(reason)
 
 
+def _registry() -> dict:
+    if not _MODULES:
+        for info in pkgutil.iter_modules(__path__):
+            if info.name == "base":
+                continue
+            module = importlib.import_module("." + info.name, __package__)
+            source = getattr(module, "SOURCE_ID", None)
+            if isinstance(source, str) and source:
+                _MODULES[source] = module
+    return _MODULES
+
+
+def _module(source: str):
+    module = _registry().get(source)
+    if module is None:
+        raise DriverBuildError("unknown_source")
+    return module
+
+
 def source_platform(source: str) -> str:
-    if source == "bsk":
-        return _bsk().BskDriver.platform
-    if source == "tikhub":
-        return _tikhub().TikHubDriver.platform
-    raise DriverBuildError("unknown_source")
+    return _module(source).platform_name()
 
 
 def source_status(source: str, context) -> dict:
-    if source == "bsk":
-        return _bsk().bsk_status(context)
-    if source == "tikhub":
-        return _tikhub().tikhub_status(context)
-    raise DriverBuildError("unknown_source")
+    return _module(source).status(context)
 
 
 def source_ready(source: str, context) -> tuple[bool, str | None]:
@@ -65,37 +71,22 @@ def build_driver(
     options: dict | None = None,
 ):
     options = options if isinstance(options, dict) else {}
-    max_requests = options.get("max_requests")
-    if source == "bsk":
-        bsk_module = _bsk()
-        try:
-            config = bsk_module.BskConfig.from_workspace(context)
-        except bsk_module.BskConfigError as error:
-            raise DriverBuildError(error.reason) from None
-        return bsk_module.BskDriver(
+    module = _module(source)
+    try:
+        return module.build_source(
             context,
-            config,
             exec_fn=getattr(settings, "bsk_exec_fn", None),
             ocr_fn=getattr(settings, "bsk_ocr_fn", None),
-            should_stop=should_stop,
-            max_requests=max_requests,
-        )
-    if source == "tikhub":
-        tikhub_module = _tikhub()
-        try:
-            config = tikhub_module.TikHubConfig.from_workspace(context)
-        except tikhub_module.TikHubConfigError as error:
-            raise DriverBuildError(error.reason) from None
-        return tikhub_module.TikHubDriver(
-            context,
-            config,
             transport=getattr(settings, "tikhub_transport", None),
             should_stop=should_stop,
-            max_requests=max_requests,
+            max_requests=options.get("max_requests"),
             max_retries=int(options.get("max_retries", 0) or 0),
-            retry_backoff_s=0.0 if getattr(settings, "tikhub_transport", None) else 0.2,
+            retry_backoff_s=(
+                0.0 if getattr(settings, "tikhub_transport", None) else 0.2
+            ),
         )
-    raise DriverBuildError("unknown_source")
+    except module.CONFIG_ERROR as error:
+        raise DriverBuildError(error.reason) from None
 
 
 def driver_stats(driver) -> dict:
@@ -110,47 +101,54 @@ def driver_stats(driver) -> dict:
 
 
 def candidate_id(driver, note) -> str | None:
-    """Read one candidate's stable source id without platform keys in core."""
+    """Read one candidate's stable source id through the driver's own method."""
     if not isinstance(note, dict):
         return None
     method = getattr(driver, "candidate_id", None)
-    if callable(method):
-        value = method(note)
-        return value if isinstance(value, str) else None
-    value = note.get("note_id")
+    if not callable(method):
+        return None
+    value = method(note)
     return value if isinstance(value, str) else None
 
 
 def verify_lead_live(context, lead: dict, *, settings=None) -> dict:
     from datetime import datetime
-    bsk_module = _bsk()
 
+    verifier = _module("bsk")
     checked_at = datetime.now().astimezone().isoformat(timespec="seconds")
-    if not isinstance(lead, dict) or lead.get("platform") != bsk_module.BskDriver.platform:
+    if not isinstance(lead, dict) or lead.get("platform") != verifier.platform_name():
         return {
             "ok": False,
             "status": "not_applicable",
             "reason": "source_not_supported",
             "checked_at": checked_at,
         }
-    note_id = lead.get("stable_source_id")
-    if not isinstance(note_id, str):
+    source_id = lead.get("stable_source_id")
+    if not isinstance(source_id, str):
         return {
             "ok": False,
             "status": "unconfirmed",
-            "reason": "note_id_missing",
+            "reason": "source_id_missing",
             "checked_at": checked_at,
         }
-    return bsk_module.verify_note_live(
+    return verifier.verify_source(
         context,
-        note_id,
+        source_id,
         {"text": lead.get("text"), "extended": lead.get("extended") or {}},
         exec_fn=getattr(settings, "bsk_exec_fn", None),
     )
 
 
 def reconcile_source_state(context) -> dict:
-    return {"reconciled_cents": _tikhub().reconcile_on_startup(context)}
+    total = 0
+    for source in REAL_SOURCES:
+        try:
+            reconciled = _module(source).reconcile_startup(context)
+        except DriverBuildError:
+            continue
+        if isinstance(reconciled, int) and reconciled > 0:
+            total += reconciled
+    return {"reconciled_cents": total}
 
 
 __all__ = [

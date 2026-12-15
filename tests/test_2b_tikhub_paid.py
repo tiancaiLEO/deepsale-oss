@@ -74,6 +74,239 @@ def test_tikhub_default_closed_zero_requests_and_missing_credential(tmp_path) ->
     assert fake.calls == []
 
 
+def test_tikhub_request_builder_get_no_body_fixed_host_and_no_redirect(tmp_path, monkeypatch) -> None:
+    import urllib.request
+    import urllib.parse
+
+    request = tikhub.UrllibTikHubTransport.build_request(
+        tikhub.DETAIL_PATH,
+        {"note_id": NOTE_A, "cursor": ""},
+        {"Authorization": "Bearer " + FAKE_KEY, "Accept": "application/json"},
+    )
+    assert request is not None
+    assert request.method == "GET"
+    assert request.data is None
+    parts = urllib.parse.urlsplit(request.full_url)
+    assert parts.scheme == "https" and parts.hostname == "api.tikhub.io"
+    assert parts.path == tikhub.DETAIL_PATH
+    assert parts.query == "note_id=" + NOTE_A + "&cursor="
+    assert request.get_header("Authorization") == "Bearer " + FAKE_KEY
+    assert request.get_header("Accept") == "application/json"
+    assert tikhub.UrllibTikHubTransport.build_request(
+        "https://evil.example/collect", {}, {}
+    ) is None
+    assert tikhub._NoRedirect().redirect_request(
+        request, None, 302, "Found", {}, "https://evil.example/x"
+    ) is None
+
+    captured = {}
+
+    class _Response:
+        status = 200
+
+        def __init__(self, url):
+            self._url = url
+
+        def geturl(self):
+            return self._url
+
+        def getcode(self):
+            return self.status
+
+        def read(self, limit=None):
+            return b'{"code": 200, "data": {"ok": true}}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class _Opener:
+        def __init__(self, url):
+            self.url = url
+
+        def open(self, req, timeout=None):
+            captured["timeout"] = timeout
+            return _Response(self.url)
+
+    def fake_build_opener(*handlers):
+        captured["handlers"] = handlers
+        return _Opener("https://api.tikhub.io" + tikhub.DETAIL_PATH + "?note_id=" + NOTE_A)
+
+    monkeypatch.setattr(urllib.request, "build_opener", fake_build_opener)
+    transport = tikhub.UrllibTikHubTransport()
+    ok = transport.get(tikhub.DETAIL_PATH, {"note_id": NOTE_A}, {}, 3.5)
+    assert ok["status"] == 200 and ok["json"]["data"]["ok"] is True
+    assert captured["timeout"] == 3.5
+    assert any(isinstance(handler, tikhub._NoRedirect) for handler in captured["handlers"])
+    proxy = next(
+        h for h in captured["handlers"] if isinstance(h, urllib.request.ProxyHandler)
+    )
+    assert proxy.proxies == {}
+
+    monkeypatch.setattr(
+        urllib.request,
+        "build_opener",
+        lambda *handlers: _Opener("https://evil.example/moved"),
+    )
+    redirected = transport.get(tikhub.DETAIL_PATH, {"note_id": NOTE_A}, {}, 3.5)
+    assert redirected == {
+        "status": 0,
+        "json": None,
+        "error": "redirect_forbidden",
+    }
+
+
+def test_tikhub_payload_identity_fields_and_comment_request_shape(tmp_path) -> None:
+    context = _workspace(tmp_path)
+    _open_with_budget(context, 10)
+    fake = FakeTikHub(note_ids=[NOTE_A], comments_per_note=1)
+    driver = tikhub.TikHubDriver(context, transport=fake)
+    fetched = driver.fetch_note(NOTE_A, include_comments=True, comment_limit=4)
+    note = fetched["note"]
+    assert note["note_id"] == NOTE_A
+    assert note["title"] == "设计需求"
+    assert note["body"] == "想找靠谱团队做方案，预算充足，欢迎推荐。"
+    assert note["author_id"] == AUTHOR_A
+    assert note["published_at"]
+    assert len(fetched["comments"]) == 1
+    assert fetched["comments"][0]["content"] == "同求推荐，预算充足"
+    assert [call["path"] for call in fake.calls] == [
+        tikhub.DETAIL_PATH,
+        tikhub.COMMENTS_PATH,
+    ]
+    assert fake.calls[0]["params"] == {"note_id": NOTE_A}
+    assert fake.calls[1]["params"] == {"note_id": NOTE_A, "cursor": "", "index": 0}
+    assert all(call["headers"]["Authorization"] == "Bearer " + FAKE_KEY for call in fake.calls)
+    assert all(call["headers"]["Accept"] == "application/json" for call in fake.calls)
+
+    bad_context = _workspace(tmp_path / "wrong-id")
+    _open_with_budget(bad_context, 10)
+    wrong = FakeTikHub(
+        handler=lambda path, params, headers, timeout: (
+            {
+                "status": 200,
+                "json": {
+                    "code": 200,
+                    "data": {
+                        "note_id": NOTE_B,
+                        "title": "别的笔记",
+                        "desc": "身份不匹配",
+                    },
+                },
+                "error": None,
+            }
+            if path == tikhub.DETAIL_PATH
+            else {"status": 200, "json": {"code": 200, "data": {}}, "error": None}
+        )
+    )
+    bad_driver = tikhub.TikHubDriver(bad_context, transport=wrong)
+    with pytest.raises(tikhub.TikHubRequestError) as caught:
+        bad_driver.fetch_note(NOTE_A, include_comments=True)
+    assert caught.value.reason == "note_identity_mismatch"
+    assert len(wrong.calls) == 1
+    assert bad_driver.billable_requests == 1
+    assert EgressGate(bad_context).budget.snapshot()["spent"] == 1
+
+
+def test_tikhub_redirect_status_is_billed_once_and_never_retried(tmp_path) -> None:
+    context = _workspace(tmp_path)
+    _open_with_budget(context, 10)
+    fake = FakeTikHub(
+        handler=lambda path, params, headers, timeout: {
+            "status": 302,
+            "json": {"code": 302},
+            "error": None,
+        }
+    )
+    driver = tikhub.TikHubDriver(
+        context,
+        transport=fake,
+        max_retries=2,
+        retry_backoff_s=0,
+    )
+    with pytest.raises(tikhub.TikHubRequestError) as caught:
+        driver.search_notes("设计")
+    assert caught.value.reason == "redirect_forbidden"
+    assert fake.calls and len(fake.calls) == 1
+    assert driver.requests_made == 1 and driver.billable_requests == 1
+    assert EgressGate(context).budget.snapshot()["spent"] == 1
+
+
+def test_tikhub_retry_attempts_share_hard_limit_and_stop_blocks_next_attempt(tmp_path) -> None:
+    context = _workspace(tmp_path)
+    _open_with_budget(context, 100)
+    fake = FakeTikHub(
+        handler=lambda path, params, headers, timeout: {
+            "status": 0,
+            "json": None,
+            "error": "timeout",
+        }
+    )
+    driver = tikhub.TikHubDriver(
+        context,
+        transport=fake,
+        max_requests=3,
+        max_retries=5,
+        retry_backoff_s=0,
+    )
+    with pytest.raises(tikhub.TikHubBlocked) as caught:
+        driver.search_notes("设计")
+    assert caught.value.reason == "request_limit_reached"
+    assert len(fake.calls) == 3
+    assert driver.requests_made == 3 and driver.billable_requests == 3
+    snapshot = EgressGate(context).budget.snapshot()
+    assert snapshot["spent"] == 3 and snapshot["reserved"] == 0
+
+    context2 = _workspace(tmp_path / "stop")
+    _open_with_budget(context2, 10)
+    stop = {"flag": False}
+
+    def stop_after_first(path, params, headers, timeout):
+        stop["flag"] = True
+        return {"status": 0, "json": None, "error": "timeout"}
+
+    fake2 = FakeTikHub(handler=stop_after_first)
+    driver2 = tikhub.TikHubDriver(
+        context2,
+        transport=fake2,
+        should_stop=lambda: stop["flag"],
+        max_retries=3,
+        retry_backoff_s=0,
+    )
+    with pytest.raises(tikhub.TikHubBlocked) as stopped:
+        driver2.search_notes("设计")
+    assert stopped.value.reason == "stopped"
+    assert len(fake2.calls) == 1 and driver2.billable_requests == 1
+
+
+def test_tikhub_cost_override_and_budget_cents_exact(tmp_path) -> None:
+    context = _workspace(tmp_path)
+    with context.secrets_path.open("a", encoding="utf-8") as handle:
+        handle.write("DEEPSALE_TIKHUB_CALL_COST_CENTS=2\n")
+    config = tikhub.TikHubConfig.from_workspace(context)
+    assert config.cost_cents == 2
+    _open_with_budget(context, 5)
+    fake = FakeTikHub(note_ids=[NOTE_A])
+    driver = tikhub.TikHubDriver(context, transport=fake)
+    assert len(driver.search_notes("设计")) == 1
+    assert len(driver.search_notes("设计")) == 1
+    with pytest.raises(tikhub.TikHubBlocked) as caught:
+        driver.search_notes("设计")
+    assert caught.value.reason == "budget_exhausted"
+    assert len(fake.calls) == 2
+    assert driver.cost_cents == 4
+    snapshot = EgressGate(context).budget.snapshot()
+    assert snapshot["budget"] == 5
+    assert snapshot["spent"] == 4 and snapshot["reserved"] == 0
+
+    lower = _workspace(tmp_path / "lower")
+    with lower.secrets_path.open("a", encoding="utf-8") as handle:
+        handle.write("DEEPSALE_TIKHUB_CALL_COST_CENTS=0\n")
+    assert tikhub.TikHubConfig.from_workspace(lower).cost_cents == 1
+
+
 def test_tikhub_zero_budget_or_missing_credential_cannot_request(tmp_path) -> None:
     context = _workspace(tmp_path)
     gate = EgressGate(context)

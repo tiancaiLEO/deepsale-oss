@@ -32,10 +32,12 @@ resets them:
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -50,10 +52,7 @@ from ..adapters.xiaohongshu import (
     canonical_note_url,
     canonical_search_url,
     detect_note_unavailable,
-    extract_note_and_comments,
-    extract_notes_from_payload,
     is_official_url,
-    normalize_note_mapping,
     normalize_timestamp,
     validate_note_id,
 )
@@ -62,6 +61,7 @@ from ..gates import RiskGuard
 from ..state import StateError, StateStore
 
 DRIVER_ID = "bsk-readonly"
+SOURCE_ID = "bsk"
 _ALLOWED_SUBCOMMANDS = frozenset({"status", "open", "sync", "navigate", "read", "click"})
 _FORBIDDEN_FLAGS = frozenset(
     {
@@ -88,6 +88,35 @@ _NOTE_PATH_RE = re.compile(r"^/(?:search_result|explore)/([A-Za-z0-9_-]{24})$")
 _AUTHOR_PATH_RE = re.compile(r"^/user/profile/([A-Za-z0-9_-]{6,64})/?$")
 _COMMENT_ID_RE = re.compile(r"^(?:comment-)?([A-Za-z0-9_-]{24})$")
 _DATE_RE = re.compile(r"((?:19|20)\d{2})[-年./](\d{1,2})[-月./](\d{1,2})")
+_GENERIC_LINK_LABELS = frozenset(
+    {
+        "首页",
+        "发现",
+        "发布",
+        "登录",
+        "注册",
+        "通知",
+        "消息",
+        "我",
+        "我的",
+        "帮助",
+        "关于",
+        "隐私",
+        "设置",
+        "搜索",
+        "更多",
+        "探索",
+        "视频",
+        "直播",
+        "购物",
+        "附近",
+        "精选",
+        "推荐",
+        "反馈",
+        "客服",
+        "下载",
+    }
+)
 _SESSION_MISSING_MARKERS = (
     "no active session",
     "no session",
@@ -113,27 +142,115 @@ _SESSION_MISSING_MARKERS = (
     "未打开",
 )
 _HUMAN_MARKERS = (
-    ("user_aborted", ("user_aborted", "user aborted", "aborted_by_user", "user_cancelled", "用户中止")),
+    (
+        "user_aborted",
+        (
+            "user_aborted",
+            "user aborted",
+            "aborted_by_user",
+            "user_cancelled",
+            "用户中止",
+        ),
+    ),
     (
         "takeover_abnormal",
-        ("takeover", "taken_over", "tab_taken_over", "接管异常", "接管冲突", "control_lost", "session_lost", "cooperate_conflict"),
+        (
+            "takeover",
+            "taken_over",
+            "tab_taken_over",
+            "接管异常",
+            "接管冲突",
+            "control_lost",
+            "session_lost",
+            "cooperate_conflict",
+        ),
     ),
     (
         "login_required",
-        ("登录后查看", "请先登录", "请登录", "扫码登录", "手机号登录", "未登录", "login_required", "not_logged_in", "login wall"),
+        (
+            "登录后查看",
+            "请先登录",
+            "请登录后查看",
+            "扫码登录",
+            "手机号登录",
+            "验证码登录",
+            "登录已过期",
+            "登录失效",
+            "请完成登录",
+            "账号登录异常",
+            "login_required",
+            "not_logged_in",
+            "login wall",
+        ),
     ),
     (
         "captcha_required",
-        ("验证码", "安全验证", "滑块验证", "拖动滑块", "人机验证", "平台验证", "身份验证", "captcha", "verify_required", "verification_required", "请完成验证"),
+        (
+            "安全验证",
+            "滑块验证",
+            "拖动滑块",
+            "滑动验证",
+            "人机验证",
+            "平台验证",
+            "身份验证",
+            "安全校验",
+            "请完成验证",
+            "完成验证",
+            "验证码错误",
+            "请输入验证码",
+            "captcha_required",
+            "verify_required",
+            "verification_required",
+            "captcha",
+        ),
     ),
     (
         "rate_limited",
-        ("请求过于频繁", "访问频繁", "操作频繁", "限流", "rate_limited", "rate limit", "too_many_requests"),
+        (
+            "请求过于频繁",
+            "操作过于频繁",
+            "访问过于频繁",
+            "频繁访问",
+            "rate_limited",
+            "rate limit",
+            "too_many_requests",
+            "throttle_limited",
+        ),
     ),
     (
         "restricted_page",
-        ("风控", "风险控制", "risk_control", "访问受限", "当前页面无法访问", "restricted_page", "risk_limited", "unusual traffic"),
+        (
+            "风控拦截",
+            "账号风控",
+            "账号存在风险",
+            "当前页面无法访问",
+            "访问受限",
+            "访问异常",
+            "risk_control",
+            "restricted_page",
+            "risk_limited",
+            "account_restricted",
+            "unusual traffic",
+            "unusual activity",
+        ),
     ),
+)
+_ERROR_PAGE_MARKERS = (
+    "页面不存在",
+    "内容不存在",
+    "页面加载失败",
+    "加载失败，请重试",
+    "出错了",
+    "系统异常",
+    "服务异常",
+    "网络异常，请稍后重试",
+    "网络繁忙",
+    "访问失败",
+    "打开失败",
+    "404 not found",
+    "page not found",
+    "something went wrong",
+    "error page",
 )
 _ENV_ALLOWLIST = (
     "SYSTEMROOT",
@@ -147,9 +264,117 @@ _ENV_ALLOWLIST = (
 _MAX_LINK_READS_DEFAULT = 12
 _MAX_LINK_READS_BOUNDS = (1, 40)
 _MIN_BATCH_INTERVAL_S = 2400
-_LOAD_COUNTER_KEYS = ("search", "detail", "verify")
 _MAX_TRACKED_READS = 500
 _USAGE_FILENAME = "bsk_usage.json"
+_MAX_SETTLE_STEPS_DEFAULT = 2
+_MAX_SETTLE_STEPS_BOUNDS = (0, 4)
+_SETTLE_DELAY_DEFAULT_S = 0.2
+
+# Re-entrant so a cyclic GC finalizer releasing an older lease cannot deadlock
+# a lease acquisition running on the same thread.
+_LEASE_GUARD = threading.RLock()
+_LEASES: dict[str, dict] = {}
+
+
+def _lock_fd_nonblocking(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_fd(fd: int) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+class _BrowserLease:
+    """Process-safe, thread-reentrant lease for one dedicated browser."""
+
+    def __init__(self, home: Path, browser: str) -> None:
+        lease_suffix = hashlib.sha256(browser.encode("utf-8")).hexdigest()[:12]
+        self.path = Path(home) / (".deepsale-browser-%s.lock" % lease_suffix)
+        self.key = os.path.normcase(os.path.abspath(self.path))
+        self.held = False
+        self.fd: int | None = None
+
+    def acquire(self) -> None:
+        ident = threading.get_ident()
+        with _LEASE_GUARD:
+            entry = _LEASES.get(self.key)
+            if entry is not None:
+                if entry["thread"] == ident:
+                    entry["depth"] += 1
+                    self.held = True
+                    return
+                raise BskBlocked("browser_busy")
+            try:
+                fd = os.open(
+                    str(self.path),
+                    os.O_CREAT | os.O_RDWR,
+                    0o600,
+                )
+            except OSError:
+                raise BskBlocked("browser_lock_unavailable") from None
+            try:
+                if os.fstat(fd).st_size < 1:
+                    os.write(fd, b"\0")
+                _lock_fd_nonblocking(fd)
+            except OSError:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise BskBlocked("browser_busy") from None
+            _LEASES[self.key] = {
+                "thread": ident,
+                "depth": 1,
+                "fd": fd,
+            }
+            self.fd = fd
+            self.held = True
+
+    def release(self) -> None:
+        if not self.held:
+            return
+        self.held = False
+        with _LEASE_GUARD:
+            entry = _LEASES.get(self.key)
+            if entry is None:
+                return
+            entry["depth"] -= 1
+            if entry["depth"] > 0:
+                return
+            _LEASES.pop(self.key, None)
+            fd = entry.get("fd")
+            if isinstance(fd, int):
+                _unlock_fd(fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self.fd = None
+
+    def __del__(self) -> None:
+        try:
+            self.release()
+        except Exception:
+            pass
 
 
 class BskConfigError(RuntimeError):
@@ -158,6 +383,9 @@ class BskConfigError(RuntimeError):
     def __init__(self, reason: str) -> None:
         self.reason = reason
         super().__init__(reason)
+
+
+CONFIG_ERROR = BskConfigError
 
 
 class BskEnvironmentError(RuntimeError):
@@ -202,6 +430,13 @@ class BskNoteUnavailable(RuntimeError):
         super().__init__(reason)
 
 
+class BskRenderPending(BskEnvironmentError):
+    """Same-page snapshot is not rendered yet; bounded read-only wait allowed."""
+
+    def __init__(self, reason: str = "render_pending") -> None:
+        super().__init__(reason)
+
+
 @dataclass(frozen=True)
 class BskConfig:
     home: Path = field(repr=False)
@@ -215,6 +450,8 @@ class BskConfig:
     max_total_loads: int = 2
     min_batch_interval_s: int = _MIN_BATCH_INTERVAL_S
     max_link_reads: int = _MAX_LINK_READS_DEFAULT
+    max_settle_steps: int = _MAX_SETTLE_STEPS_DEFAULT
+    settle_delay_s: float = _SETTLE_DELAY_DEFAULT_S
 
     def __repr__(self) -> str:
         return "BskConfig(configured=True, ocr=%r, max_total_loads=%d)" % (
@@ -325,6 +562,25 @@ class BskConfig:
             low, high = _MAX_LINK_READS_BOUNDS
             if not (low <= max_link_reads <= high):
                 raise BskConfigError("invalid_max_link_reads")
+        max_settle_steps = _MAX_SETTLE_STEPS_DEFAULT
+        raw_settle = read("DEEPSALE_BSK_MAX_SETTLE_STEPS")
+        if raw_settle is not None:
+            try:
+                max_settle_steps = int(raw_settle)
+            except ValueError:
+                raise BskConfigError("invalid_max_settle_steps") from None
+            low, high = _MAX_SETTLE_STEPS_BOUNDS
+            if not (low <= max_settle_steps <= high):
+                raise BskConfigError("invalid_max_settle_steps")
+        settle_delay_s = _SETTLE_DELAY_DEFAULT_S
+        raw_delay = read("DEEPSALE_BSK_SETTLE_DELAY_S")
+        if raw_delay is not None:
+            try:
+                settle_delay_s = float(raw_delay)
+            except ValueError:
+                raise BskConfigError("invalid_settle_delay") from None
+            if not (0 <= settle_delay_s <= 2.0):
+                raise BskConfigError("invalid_settle_delay")
         return cls(
             home=resolved_home,
             browser=browser,
@@ -337,6 +593,8 @@ class BskConfig:
             max_total_loads=max_total_loads,
             min_batch_interval_s=min_batch_interval_s,
             max_link_reads=max_link_reads,
+            max_settle_steps=max_settle_steps,
+            settle_delay_s=settle_delay_s,
         )
 
 
@@ -348,6 +606,15 @@ def _now_local(now=None) -> datetime:
     if value.tzinfo is None:
         value = value.replace(tzinfo=datetime.now().astimezone().tzinfo)
     return value
+
+
+def _scope_fingerprint(config: BskConfig) -> str:
+    material = "%s\0%s\0%s" % (
+        os.path.normcase(str(config.home)),
+        config.browser,
+        config.scope,
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
 
 
 def _parse_time(value) -> datetime | None:
@@ -387,7 +654,26 @@ class BskUsage:
             for key, value in items:
                 if isinstance(key, str) and key and isinstance(value, str):
                     cleaned[key] = value
-        return {"loads": loads, "last_batch_at": last_batch_at, "read_notes": cleaned}
+        raw_session = raw.get("session")
+        session = None
+        if isinstance(raw_session, dict):
+            fingerprint = raw_session.get("scope_fingerprint")
+            if isinstance(fingerprint, str) and fingerprint:
+                session = {
+                    "scope_fingerprint": fingerprint,
+                    "session_id": raw_session.get("session_id")
+                    if isinstance(raw_session.get("session_id"), str)
+                    else None,
+                    "tab_id": raw_session.get("tab_id")
+                    if isinstance(raw_session.get("tab_id"), str)
+                    else None,
+                }
+        return {
+            "loads": loads,
+            "last_batch_at": last_batch_at,
+            "read_notes": cleaned,
+            "session": session,
+        }
 
     def snapshot(self) -> dict:
         data = self._data()
@@ -405,6 +691,27 @@ class BskUsage:
 
     def seen(self, note_id: str) -> bool:
         return isinstance(note_id, str) and note_id in self._data()["read_notes"]
+
+    def session_record(self) -> dict | None:
+        return self._data()["session"]
+
+    def record_session(self, fingerprint: str, session_id=None, tab_id=None) -> None:
+        if not isinstance(fingerprint, str) or not fingerprint:
+            return
+
+        def mutate(data: dict) -> dict:
+            data["session"] = {
+                "scope_fingerprint": fingerprint,
+                "session_id": session_id if isinstance(session_id, str) else None,
+                "tab_id": tab_id if isinstance(tab_id, str) else None,
+                "owned_at": _now_local().isoformat(timespec="seconds"),
+            }
+            return data
+
+        try:
+            self.state.update(mutate, strict=True)
+        except StateError:
+            raise BskBlocked("usage_state_abnormal") from None
 
     def mark_read(self, note_id: str, now=None) -> None:
         if not isinstance(note_id, str) or not note_id:
@@ -580,6 +887,7 @@ def bsk_status(context) -> dict:
             "cooldown_remaining_s": cooldown_remaining,
             "failure_streak": guard.status().get("streak"),
             "failure_threshold": guard.status().get("threshold"),
+            "max_settle_steps": config.max_settle_steps,
         },
         "detail": detail_map.get(status, detail_map["ready"]),
     }
@@ -685,6 +993,16 @@ def _detect_human_required(text) -> str | None:
     return None
 
 
+def _detect_error_page(text) -> str | None:
+    if not isinstance(text, str) or not text:
+        return None
+    folded = text.casefold()
+    for marker in _ERROR_PAGE_MARKERS:
+        if marker.casefold() in folded:
+            return "error_page"
+    return None
+
+
 def _looks_like_missing_session(text) -> bool:
     if not isinstance(text, str):
         return False
@@ -753,7 +1071,44 @@ def _payload_error_text(payload) -> str:
         value = payload.get(key)
         if isinstance(value, str) and value.strip():
             parts.append(value.strip())
+    if not parts:
+        code = payload.get("code")
+        if isinstance(code, str) and code.strip():
+            folded = code.strip().casefold()
+            if folded not in ("ok", "success", "0", "200"):
+                parts.append(code.strip())
     return " ".join(parts)
+
+
+def _payload_missing_session(payload) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    code = payload.get("code")
+    message = payload.get("message")
+    code_text = code.strip().casefold() if isinstance(code, str) else ""
+    message_text = message.strip() if isinstance(message, str) else ""
+    if code_text == "not_found" and _looks_like_missing_session(message_text):
+        return True
+    if _looks_like_missing_session(message_text):
+        return True
+    return False
+
+
+def _page_error_signal(payload: dict, marker_text: str) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    explicit_parts = []
+    for key in ("error", "error_code", "code", "message", "reason", "detail", "title", "url", "page_url"):
+        value = payload.get(key)
+        if isinstance(value, str):
+            explicit_parts.append(value)
+    explicit = _detect_error_page("\n".join(explicit_parts))
+    if explicit:
+        return explicit
+    compact = " ".join((marker_text or "").split())
+    if len(compact) <= 160 and not _LINK_LINE_RE.search(marker_text or ""):
+        return _detect_error_page(compact)
+    return None
 
 
 class BskCliRunner:
@@ -1130,6 +1485,11 @@ def _link_refs_from_text(text: str) -> list[tuple[str, str]]:
     return found
 
 
+def _is_generic_link_label(label: str) -> bool:
+    text = " ".join((label or "").split()).strip()
+    return not text or text in _GENERIC_LINK_LABELS
+
+
 def _safe_official_path(value, *, allow_relative: bool = True) -> str | None:
     """Return the path of an official URL, never any query or fragment."""
     if not isinstance(value, str):
@@ -1295,6 +1655,12 @@ class BskDriver:
         self._search_keyword = None
         self._search_candidates: dict[str, dict] = {}
         self._search_url = None
+        self._search_link_reads_left = 0
+        self._search_refs_seen: set[tuple[str, str]] = set()
+        self._sleep = sleep_fn or time.sleep
+        self._scope_fingerprint = _scope_fingerprint(self.config)
+        self._lease = _BrowserLease(self.config.home, self.config.browser)
+        self._lease_acquired = False
 
     def __repr__(self) -> str:
         return "BskDriver(configured=True, loads_used=%d)" % self.loads_used
@@ -1355,7 +1721,23 @@ class BskDriver:
         self.loads_used = used
         self.page_loads += 1
 
+    def _ensure_browser_lease(self) -> None:
+        if not self._lease_acquired:
+            self._lease.acquire()
+            self._lease_acquired = True
+
+    def _settle_wait(self) -> None:
+        delay = self.config.settle_delay_s
+        if delay > 0:
+            self._check_before_call()
+            try:
+                self._sleep(delay)
+            except Exception:
+                pass
+            self._check_before_call()
+
     def _invoke(self, fn):
+        self._ensure_browser_lease()
         self._check_before_call()
         self.requests_made += 1
         return fn()
@@ -1381,7 +1763,7 @@ class BskDriver:
             signal = _detect_human_required(error_text)
             if signal:
                 raise BskHumanRequired(signal)
-            if _looks_like_missing_session(error_text):
+            if _looks_like_missing_session(error_text) or _payload_missing_session(payload):
                 raise BskCliError("bsk_cli_exit", session_missing=True)
             raise BskEnvironmentError("bsk_page_error")
         context_id = payload.get("context_id")
@@ -1411,7 +1793,32 @@ class BskDriver:
         if tab_id is not None:
             self._tab_id = tab_id
 
-    def _validate_page(self, payload: dict, kind: str, expected_note_id: str | None = None) -> None:
+    def _validate_owned_session(self, payload: dict) -> None:
+        record = self.usage.session_record()
+        if not record or record.get("scope_fingerprint") != self._scope_fingerprint:
+            raise BskHumanRequired("unowned_session")
+        stored_session = record.get("session_id")
+        stored_tab = record.get("tab_id")
+        session_id = payload.get("session_id") if isinstance(payload, dict) else None
+        tab_id = payload.get("tab_id") if isinstance(payload, dict) else None
+        if isinstance(session_id, str) and stored_session and session_id != stored_session:
+            raise BskHumanRequired("session_identity_changed")
+        if isinstance(tab_id, str) and stored_tab and tab_id != stored_tab:
+            raise BskHumanRequired("session_identity_changed")
+
+    def _record_open_session(self) -> None:
+        self.usage.record_session(
+            self._scope_fingerprint, self._session_id, self._tab_id
+        )
+
+    def _validate_page(
+        self,
+        payload: dict,
+        kind: str,
+        expected_note_id: str | None = None,
+        *,
+        allow_pending_detail: bool = False,
+    ) -> None:
         signal = _payload_human_signal(payload)
         if signal:
             raise BskHumanRequired(signal)
@@ -1419,6 +1826,8 @@ class BskDriver:
         marker = _detect_human_required(marker_text)
         if marker:
             raise BskHumanRequired(marker)
+        if _page_error_signal(payload, marker_text):
+            raise BskEnvironmentError("error_page")
         unavailable = detect_note_unavailable(marker_text)
         if unavailable and kind == "detail":
             raise BskNoteUnavailable(unavailable)
@@ -1427,7 +1836,7 @@ class BskDriver:
             marker = _detect_human_required(error_text)
             if marker:
                 raise BskHumanRequired(marker)
-            if _looks_like_missing_session(error_text):
+            if _looks_like_missing_session(error_text) or _payload_missing_session(payload):
                 raise BskCliError("bsk_cli_exit", session_missing=True)
             raise BskEnvironmentError("bsk_page_error")
         url = payload.get("url")
@@ -1442,6 +1851,8 @@ class BskDriver:
                 if path != "/search_result":
                     raise BskEnvironmentError("navigation_mismatch")
             elif kind == "detail":
+                if path == "/search_result" and allow_pending_detail:
+                    return
                 found = _note_id_from_path(url)
                 if not found or (expected_note_id and found != expected_note_id):
                     raise BskEnvironmentError("navigation_mismatch")
@@ -1486,6 +1897,16 @@ class BskDriver:
         signal = _payload_human_signal(payload)
         if signal:
             raise BskHumanRequired(signal)
+        if _payload_missing_session(payload):
+            return None
+        code = payload.get("code")
+        if (
+            isinstance(code, str)
+            and code.strip().casefold() == "not_found"
+            and not payload.get("context_id")
+            and not payload.get("observation_id")
+        ):
+            return None
         error_text = _payload_error_text(payload)
         if error_text:
             signal = _detect_human_required(error_text)
@@ -1498,9 +1919,14 @@ class BskDriver:
             return None
         return payload
 
-    def _sync_existing(self) -> dict:
+    def _sync_existing(self, *, allow_pending_detail: bool = False) -> dict:
         payload = self._invoke(self.runner.sync)
-        self._validate_page(payload, self._page_kind or "search", self._page_note_id)
+        self._validate_page(
+            payload,
+            self._page_kind or "search",
+            self._page_note_id,
+            allow_pending_detail=allow_pending_detail,
+        )
         self._refresh_session(payload)
         return payload
 
@@ -1571,6 +1997,7 @@ class BskDriver:
         existing = self._probe_sync()
         if existing is not None:
             self._refresh_session(existing)
+            self._validate_owned_session(existing)
             self._check_before_call()
             self._consume_load(kind)
             payload = self._invoke(
@@ -1583,8 +2010,13 @@ class BskDriver:
             self._validate_page(payload, kind, expected_note_id)
             self._page_kind = kind
             self._page_note_id = expected_note_id
-            fresh = self._sync_existing()
-            self._validate_page(fresh, kind, expected_note_id)
+            fresh = self._sync_existing(allow_pending_detail=(kind == "detail"))
+            self._validate_page(
+                fresh,
+                kind,
+                expected_note_id,
+                allow_pending_detail=(kind == "detail"),
+            )
             return fresh
         self._check_before_call()
         self._consume_load(kind)
@@ -1594,6 +2026,7 @@ class BskDriver:
             raise BskHumanRequired(signal)
         self._validate_page(payload, kind, expected_note_id)
         self._refresh_session(payload)
+        self._record_open_session()
         self._page_kind = kind
         self._page_note_id = expected_note_id
         return payload
@@ -1640,22 +2073,35 @@ class BskDriver:
         self._search_url = url
         self._page_kind = "search"
         self._page_note_id = None
+        self._search_link_reads_left = self.config.max_link_reads
+        self._search_refs_seen = set()
         payload = self._open_url(url, kind="search")
         self._search_candidates = {}
         self._harvest_search_links(payload)
 
-    def _harvest_search_links(self, payload: dict) -> list[dict]:
+    def _harvest_search_links(
+        self, payload: dict, *, max_reads: int | None = None
+    ) -> list[dict]:
         text = _vom_text(payload)
         refs = _link_refs_from_text(text)
         notes: list[dict] = []
         seen_ids: set[str] = set()
         reads = 0
         for ref, label in refs:
-            if reads >= self.config.max_link_reads:
+            if _is_generic_link_label(label):
+                continue
+            observation_tag = self._observation_id or ""
+            if (observation_tag, ref) in self._search_refs_seen:
+                continue
+            if max_reads is not None and reads >= max_reads:
+                break
+            if self._search_link_reads_left <= 0:
                 break
             if callable(self.should_stop) and self.should_stop():
                 raise BskBlocked("stopped")
             reads += 1
+            self._search_link_reads_left -= 1
+            self._search_refs_seen.add((observation_tag, ref))
             href = self._read_href(ref)
             if not href:
                 continue
@@ -1696,15 +2142,39 @@ class BskDriver:
             raise BskBlocked("keyword_invalid") from None
         if self.searches_made >= self.max_searches:
             raise BskBlocked("search_limit_reached")
+        self._ensure_browser_lease()
         self._ensure_batch_started()
         self.searches_made += 1
         self._search_keyword = keyword
         self._search_url = url
         self._search_candidates = {}
+        self._search_link_reads_left = self.config.max_link_reads
+        self._search_refs_seen = set()
         self._page_kind = "search"
         self._page_note_id = None
         payload = self._open_url(url, kind="search")
-        return self._harvest_search_links(payload)
+        per_pass = (
+            max(
+                1,
+                self.config.max_link_reads
+                // (1 + self.config.max_settle_steps),
+            )
+            if self.config.max_settle_steps
+            else self.config.max_link_reads
+        )
+        notes = self._harvest_search_links(payload, max_reads=per_pass)
+        steps = 0
+        while (
+            not notes
+            and steps < self.config.max_settle_steps
+            and self._search_link_reads_left > 0
+        ):
+            self._settle_wait()
+            payload = self._sync_existing()
+            self._search_candidates = {}
+            steps += 1
+            notes = self._harvest_search_links(payload, max_reads=per_pass)
+        return notes
 
     def _detail_read_body(self, note_id: str) -> dict:
         payload = self._invoke(
@@ -1732,32 +2202,42 @@ class BskDriver:
                 raise BskHumanRequired(marker)
             raise BskEnvironmentError("detail_unparseable")
         page_url = payload.get("page_url")
-        found_id = _note_id_from_path(page_url, allow_relative=True) if isinstance(page_url, str) else None
-        if found_id is None or found_id != note_id:
-            marker = _url_human_signal(page_url if isinstance(page_url, str) else "")
-            if marker:
-                raise BskHumanRequired(marker)
-            raise BskEnvironmentError("page_url_mismatch")
+        if not isinstance(page_url, str) or not page_url.strip():
+            raise BskRenderPending("page_url_missing")
+        marker = _url_human_signal(page_url)
+        if marker:
+            raise BskHumanRequired(marker)
         path = _safe_official_path(page_url, allow_relative=True)
         if path is None:
             raise BskEnvironmentError("page_url_mismatch")
+        if path == "/search_result" or path.startswith("/search_result/"):
+            raise BskRenderPending("old_page")
+        found_id = _note_id_from_path(page_url, allow_relative=True)
+        if found_id is None or found_id != note_id:
+            raise BskEnvironmentError("page_url_mismatch")
         items = payload.get("items")
         if not isinstance(items, list) or not items:
-            raise BskEnvironmentError("detail_unparseable")
+            raise BskRenderPending("detail_empty")
         values = items[0].get("values") if isinstance(items[0], dict) else None
         if not isinstance(values, dict):
-            raise BskEnvironmentError("detail_unparseable")
+            raise BskRenderPending("detail_empty")
         title = values.get("title")
         desc = values.get("desc")
         date_text = values.get("date")
         title = " ".join(str(title).split()) if isinstance(title, str) else ""
         desc = str(desc).replace("\x00", "").strip() if isinstance(desc, str) else ""
-        unavailable = detect_note_unavailable("%s\n%s" % (title, desc))
+        combined = "%s\n%s" % (title, desc)
+        unavailable = detect_note_unavailable(combined)
         if unavailable:
             raise BskNoteUnavailable(unavailable)
+        error_page = _detect_error_page(title) or (
+            len(combined) <= 160 and _detect_error_page(combined)
+        )
+        if error_page:
+            raise BskEnvironmentError("error_page")
         if not title and not desc:
-            raise BskEnvironmentError("detail_unparseable")
-        human = _detect_human_required("%s\n%s" % (title, desc))
+            raise BskRenderPending("detail_empty")
+        human = _detect_human_required(combined)
         if human:
             raise BskHumanRequired(human)
         return {
@@ -1765,6 +2245,20 @@ class BskDriver:
             "body": desc[:20000],
             "published_at": _parse_detail_date(date_text),
         }
+
+    def _detail_read_body_settled(self, note_id: str) -> dict:
+        pending_reason = "detail_unparseable"
+        for attempt in range(self.config.max_settle_steps + 1):
+            if attempt > 0:
+                self._settle_wait()
+                self._sync_existing(allow_pending_detail=True)
+            try:
+                return self._detail_read_body(note_id)
+            except BskRenderPending as pending:
+                pending_reason = pending.reason
+        if pending_reason in ("page_url_missing", "old_page"):
+            raise BskEnvironmentError("page_url_mismatch")
+        raise BskEnvironmentError("detail_unparseable")
 
     def _detail_read_author(self) -> tuple[str, str]:
         payload = self._invoke(
@@ -1887,7 +2381,7 @@ class BskDriver:
         return ""
 
     def _read_detail(self, note_id: str, *, include_comments: bool, comment_limit: int) -> dict:
-        body = self._detail_read_body(note_id)
+        body = self._detail_read_body_settled(note_id)
         author_id, author_display = self._detail_read_author()
         comments: list[dict] = []
         if include_comments:
@@ -1942,8 +2436,7 @@ class BskDriver:
             raise BskEnvironmentError("click_ref_mismatch")
         self._page_kind = "detail"
         self._page_note_id = note_id
-        fresh = self._sync_existing()
-        self._validate_page(fresh, "detail", note_id)
+        self._sync_existing(allow_pending_detail=True)
         return self._read_detail(
             note_id, include_comments=include_comments, comment_limit=comment_limit
         )
@@ -1966,6 +2459,7 @@ class BskDriver:
         effective_limit = min(4, max(0, int(comment_limit)), self.max_comments)
         if self.details_made >= self.max_details:
             raise BskBlocked("detail_limit_reached")
+        self._ensure_browser_lease()
         self._ensure_batch_started()
         candidate = self._search_candidates.get(note_id)
         if candidate is not None and self._page_kind == "search" and self._search_keyword:
@@ -2053,6 +2547,7 @@ class BskDriver:
                 "reason": "cooldown_active",
             }
         try:
+            self._ensure_browser_lease()
             self.preflight()
             payload = self._open_url(
                 canonical_note_url(note_id), kind="detail", expected_note_id=note_id
@@ -2108,7 +2603,18 @@ class BskDriver:
 
     def close_session(self) -> dict:
         """Sessions are reused by scope; never close another batch's scope."""
+        try:
+            self._lease.release()
+        finally:
+            self._lease_acquired = False
         return {"closed": False}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close_session()
+        return False
 
 
 def verify_note_live(context, note_id: str, expected: dict, *, exec_fn=None, config=None) -> dict:
@@ -2126,3 +2632,43 @@ def verify_note_live(context, note_id: str, expected: dict, *, exec_fn=None, con
         return driver.verify_note(note_id, expected)
     finally:
         driver.close_session()
+
+
+def platform_name() -> str:
+    return PLATFORM
+
+
+def status(context) -> dict:
+    return bsk_status(context)
+
+
+def build_source(
+    context,
+    *,
+    exec_fn=None,
+    ocr_fn=None,
+    should_stop=None,
+    max_requests=None,
+    transport=None,
+    max_retries=0,
+    retry_backoff_s=0.0,
+):
+    del transport, max_retries, retry_backoff_s
+    config = BskConfig.from_workspace(context)
+    return BskDriver(
+        context,
+        config,
+        exec_fn=exec_fn,
+        ocr_fn=ocr_fn,
+        should_stop=should_stop,
+        max_requests=max_requests,
+    )
+
+
+def verify_source(context, source_id: str, expected: dict, *, exec_fn=None) -> dict:
+    return verify_note_live(context, source_id, expected, exec_fn=exec_fn)
+
+
+def reconcile_startup(context) -> int:
+    del context
+    return 0

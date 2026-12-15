@@ -291,11 +291,19 @@ def test_models_and_tables_have_no_platform_specific_fields(delivered) -> None:
     assert not [name for name in columns if any(token in name.lower() for token in banned)]
 
     core = Path(__file__).resolve().parent.parent / "core" / "deepsale"
+    platform_files = {
+        "adapters/xiaohongshu.py",
+        "drivers/xhs_bsk.py",
+        "drivers/xhs_tikhub.py",
+    }
     offenders = []
     for path in core.rglob("*.py"):
-        # Platform-specific code lives only in the two declared boundary
-        # packages: adapters/ (normalization) and drivers/ (source lines).
-        if "adapters" in path.parts or "drivers" in path.parts:
+        if "__pycache__" in path.parts:
+            continue
+        # Only the concrete platform adapter and its two concrete driver files
+        # may carry platform names; the facade, base, core and service stay
+        # platform-neutral.
+        if path.relative_to(core).as_posix() in platform_files:
             continue
         text = path.read_text(encoding="utf-8")
         platform_literal = any(token in text for token in banned)
