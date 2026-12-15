@@ -91,6 +91,10 @@ COUNT_KEYS = (
     "requests_made",
     "billable_requests",
     "cost_cents",
+    "reused_searches",
+    "reused_details",
+    "reused_comments",
+    "comment_backfills",
     "loads_used",
     "queries_planned",
     "queries_done",
@@ -323,18 +327,52 @@ def _redacted_run(pack: str, version: str, source: str, document: dict) -> dict:
     }
 
 
-def _redacted_workspace(workspace: dict) -> dict:
+def _redacted_relative_path(value, root: Path):
+    if not isinstance(value, str) or not value:
+        return value
+    try:
+        candidate = Path(value)
+        if candidate.is_absolute():
+            relative = candidate.resolve().relative_to(Path(root).resolve())
+            return relative.as_posix()
+    except Exception:
+        return "redacted"
+    return candidate.as_posix()
+
+
+def _redacted_workspace(workspace: dict, *, root: Path | None = None) -> dict:
     storage = workspace.get("storage") if isinstance(workspace.get("storage"), dict) else {}
     paths = []
     for entry in workspace.get("paths") or []:
         if isinstance(entry, dict):
-            paths.append({"label": entry.get("label"), "path": entry.get("path")})
+            paths.append(
+                {
+                    "label": entry.get("label"),
+                    "path": (
+                        _redacted_relative_path(entry.get("path"), root)
+                        if root is not None
+                        else "redacted"
+                    ),
+                }
+            )
     return {
         "paths": paths,
         "storage": {
-            "base_dir": storage.get("base_dir"),
-            "db_path": storage.get("db_path"),
-            "exports_dir": storage.get("exports_dir"),
+            "base_dir": (
+                _redacted_relative_path(storage.get("base_dir"), root)
+                if root is not None
+                else "redacted"
+            ),
+            "db_path": (
+                _redacted_relative_path(storage.get("db_path"), root)
+                if root is not None
+                else "redacted"
+            ),
+            "exports_dir": (
+                _redacted_relative_path(storage.get("exports_dir"), root)
+                if root is not None
+                else "redacted"
+            ),
             "db_size_bytes": storage.get("db_size_bytes"),
             "export_count": storage.get("export_count"),
         },
@@ -374,20 +412,22 @@ def _summary_payload(
     paid_state: dict | None,
     verify_results: list,
 ) -> dict:
+    verify_ok = all(bool(item.get("allowed")) for item in verify_results)
     return {
-        "ok": blocked is None,
+        "ok": blocked is None and verify_ok,
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "root": str(root),
+        "root": "redacted",
         "source": source,
         "blocked": blocked,
+        "verify_ok": verify_ok,
         "readiness": _redacted_readiness(readiness),
-        "workspace": _redacted_workspace(workspace),
+        "workspace": _redacted_workspace(workspace, root=root),
         "paid_source": paid_state,
         "runs": runs,
         "verify": verify_results,
         "data_check": {
-            "db_file": str(root / "workspaces" / "default" / "deepsale.db"),
-            "exports_dir": str(root / "workspaces" / "default" / "exports"),
+            "db_file": "workspaces/default/deepsale.db",
+            "exports_dir": "workspaces/default/exports",
             "summary_file": None,
         },
         "redaction": {
@@ -405,7 +445,7 @@ def _summary_payload(
 
 
 def _write_summary(path: Path, payload: dict) -> None:
-    payload.setdefault("data_check", {})["summary_file"] = str(path)
+    payload.setdefault("data_check", {})["summary_file"] = path.name
     path.parent.mkdir(parents=True, exist_ok=True)
     scratch = path.with_name(path.name + ".tmp-%d" % os.getpid())
     scratch.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -700,6 +740,8 @@ def main(argv=None) -> int:
         return exit_code
     if blocked:
         return 3 if "batch_cooldown" in blocked or "source_not_available" in blocked else 4
+    if not all(bool(item.get("allowed")) for item in verify_out):
+        return 5
     return 0
 
 

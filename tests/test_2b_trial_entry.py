@@ -151,12 +151,16 @@ def test_trial_status_only_redacts_and_reports_data_paths(tmp_path) -> None:
     assert summary["workspace"]["storage"]["db_path"].endswith("deepsale.db")
     assert Path(summary["data_check"]["db_file"]).name == "deepsale.db"
     assert Path(summary["data_check"]["exports_dir"]).name == "exports"
-    assert Path(summary["data_check"]["summary_file"]).is_file()
+    assert summary["data_check"]["summary_file"] == "trial-summary.json"
+    assert summary["root"] == "redacted"
+    assert not Path(summary["workspace"]["storage"]["db_path"]).is_absolute()
+    assert (root / summary["data_check"]["summary_file"]).is_file()
     text = done.stdout
     assert secret_value not in text
     assert "http://127.0.0.1:9/v1" not in text
     assert str(home) not in text
     assert "b-1" not in text and "scope-1" not in text
+    assert str(root) not in text
 
 
 def test_trial_redaction_helper_drops_unexpected_fields() -> None:

@@ -224,7 +224,10 @@ function requestOn(agent, target, method, path, payload, credential) {
         })
       },
     )
-    request.setTimeout(15000, () => request.destroy(new Error('timeout')))
+    // Real judge calls may wait on the configured model deadline (default 60s);
+    // keep the local proxy above that so a slow call does not look like a
+    // failure and invite a duplicate manual submission.
+    request.setTimeout(180000, () => request.destroy(new Error('timeout')))
     request.on('error', (error) => resolve({ status: 0, json: null, text: '', socket: request.socket, error }))
     if (body) request.write(body)
     request.end()
@@ -244,7 +247,7 @@ function proofMatches(expected, provided) {
  * same connection. Nothing is sent if the proof is missing, stale or foreign.
  */
 async function openVerified(target) {
-  const agent = new http.Agent({ keepAlive: true, maxSockets: 1, maxFreeSockets: 1, timeout: 15000 })
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1, maxFreeSockets: 1, timeout: 180000 })
   const challenge = randomBytes(16).toString('hex')
   const peer = await requestOn(agent, target, 'POST', '/challenge', { challenge })
   const close = () => agent.destroy()

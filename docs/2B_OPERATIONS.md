@@ -16,7 +16,7 @@
 | 键 | 适用 | 说明 |
 |---|---|---|
 | `DEEPSALE_LLM_BASE_URL` / `DEEPSALE_LLM_API_KEY` / `DEEPSALE_LLM_MODEL` | 真实判官 | 标准 OpenAI 兼容接口；Magpie `DeepSeek V4.1 Flash` 由总控在真机环境配置。可选 `DEEPSALE_LLM_FALLBACK_MODELS`、`DEEPSALE_LLM_TIMEOUT_S` 等既有键。 |
-| `DEEPSALE_BSK_HOME` | BSK 免费线 | 绝对路径、已存在的独立 BSK 数据目录；不得为默认 `~/.bsk`。 |
+| `DEEPSALE_BSK_HOME` | BSK 免费线 | 绝对路径、已存在的独立 BSK 数据目录；不得为默认 `~/.bsk`、不得位于其他工作区目录；外部目录首次使用会原子绑定归属标记，已被其他工作区绑定时拒绝且不写租约。 |
 | `DEEPSALE_BSK_BROWSER` | BSK 免费线 | 已确认专属的浏览器 `instance_id`（来自 `bsk status --json` 的 `browsers[].instance_id`），不自动取第一个。 |
 | `DEEPSALE_BSK_SCOPE` | BSK 免费线 | 本工作区专属 scope 名称。 |
 | `DEEPSALE_BSK_DEDICATED` | BSK 免费线 | 必须为 `1`/`true`/`yes`/`on`，显式确认浏览器与 scope 专属。 |
@@ -35,10 +35,10 @@
 
 ### 3.1 真实 CLI 0.6.0 契约
 
-- `status --json`：核对 `browsers[].instance_id` 与 `ws_port`；配置的浏览器不在列表即拒绝，不发起 open。
+- `status --json`：核对 `browsers[].instance_id` 与有效 `ws_port`；配置的浏览器不在列表或缺少/非法端口即拒绝，不发起 open；登录体检状态按最近观测持久化（`not_checked`/`connected`/`session_active`/`login_required`/`browser_unavailable`）。
 - 已有 scope：先 `sync --scope <scope> --json`（**不带 `--browser`**）取最新 `context_id`、`observation_id`，再 `navigate <白名单公开 URL> --scope <scope> --context ... --observation ... --json`，校验 `reached === true` 与 `final_url`（同域白名单 + 路径/笔记 ID 匹配），再有界 `sync`。`sync` 的 `url` 可为空，不据此报错。空 scope 的 `sync` 返回顶层 `code=not_found`、`message=no active session in scope ...`（或等价无活动会话输出）时视为无会话，再执行首次 `open`。不会对同一 scope 反复 `open`。
 - 首次无会话：`open <URL> --browser <专属> --scope <专属> --no-focus --json`；仅接受官方域名的公开搜索 URL 或规范详情 `/explore/<24位ID>`。
-- **专属会话所有权**：报告/工作区持久化 `run/bsk_usage.json` 中 `session`（配置指纹 + `session_id`/`tab_id`；仅当前工作区 open 成功后写入）。存在 scope 会话但本工作区无所有权记录、配置指纹变化或 sync 返回的会话/标签身份变化时一律立即停止并挂人工墙，不复用未知/其他用户会话；同一专属浏览器的并发驱动通过 `BSK_HOME` 内非阻塞租约互斥，进程异常退出由操作系统释放。
+- **专属会话所有权**：报告/工作区持久化 `run/bsk_usage.json` 中 `session`（配置指纹 + `session_id`/`tab_id`；仅当前工作区 open 成功后写入）。open/sync 必须带齐且匹配当前会话/标签身份；存在 scope 会话但本工作区无所有权记录、目录/配置指纹变化、身份缺失或变化、页面出现 `/login`/“未登录”标题、错误页、作者或评论页父帖身份不匹配时一律立即停止并挂人工墙，不复用未知/其他用户会话；同一专属浏览器的并发驱动通过 `BSK_HOME` 内非阻塞租约互斥，进程异常退出由操作系统释放。
 - 搜索：从 VOM/observation 文本解析形如 `@e315 link "标题"` 的引用；逐个用 `read --ref @e315 --fields-json [{"key":"href","read":"attribute","attribute":"href"}] --json` 读取相对/同域 href，仅接受 `/search_result/<24位ID>` 或 `/explore/<24位ID>` 且精确同域的链接；查询令牌（如 `xsec_token`）只在内存中校验，**绝不入库、不记录、不输出**。
 - **本页只读等待（硬上限）**：搜索 `open` 初屏可能只有导航/通用页脚链接（跳过通用标签），详情 `click` 后可能尚未渲染；只允许在同一页用有上限的只读 `sync` 重取最新观察与目标核验（默认最多 2 步、0–4 可配），搜索/详情读空时重取最新观察与重读 body，绝不增加线上加载、点击、翻页、重新导航或重试；一旦出现登录/验证/限流/风控/接管标记、错误页、不同笔记 ID/会话身份变化立即停止，不使用通用页脚或普通正文中的“登录/验证码/风控/限流”等单词误报；错误页、空页、`page_url` 不匹配均不得误放为有效笔记。
 - 详情：仅对刚核验的同一观察/文档中的引用执行 `click <ref> --context ... --observation ... --scope ... --json`，并校验 `used_ref` 完全一致；随后 `sync` 与有界 `read`。只允许：
@@ -56,35 +56,37 @@
 - **失败冷却**：普通环境错误（CLI 退出、超时、浏览器未连接等）进入冷却（默认 60s），连续 2 次触发工作区唯一 `RiskGuard` 熔断墙。
 - **首个异常信号立即停止**：登录/扫码/未登录、验证码/安全验证、限流/访问频繁、风控/受限页、接管异常、`user_aborted` 任一出现立即停止且**首次即挂墙**，不绕过、不重试、不降级到其他浏览器。
 - **人工恢复**：设置页「人工解除熔断」或 `POST /api/v1/risk/resume`（`actor="human"`）只清除熔断墙并重置环境失败计数/冷却；不重置额度、日计数、累计命中、批间计时与已用加载次数。批间 40 分钟与加载上限仍需人工等待或调整配置。
-- **验活（2C 可复用）**：`POST /api/v1/leads/{code}/verify` 只用 BSK 免费线重新只读打开规范详情并校验 `page_url` 笔记 ID、标题/正文与快照一致；删除/过期/变化/解析失败/配置缺失/限额/熔断一律 `allowed=false`，绝不回退付费线。验活计入加载总上限与冷却/熔断。
+- **验活（2C 可复用）**：`POST /api/v1/leads/{code}/verify` 只用 BSK 免费线重新只读打开规范详情并校验 `page_url` 笔记 ID、标题/正文、发布时间与任务时间窗口、可确定的作者身份与快照一致；删除/过期/超出任务时间窗口/作者变化/内容变化/解析失败/配置缺失/限额/熔断一律 `allowed=false`，绝不回退付费线；评论复合 ID 明确标注 `comment_verification_unsupported`（不误报可验活）。验活计入加载总上限与冷却/熔断。
 
 ## 4. TikHub 付费只读线（默认零请求）
 
-- 仅 App V2 三个只读 GET：`/api/v1/xiaohongshu/app_v2/search_notes`（`keyword`、`page=1`、`sort_type=general`）、`/api/v1/xiaohongshu/app_v2/get_note_detail`（`note_id`）、`/api/v1/xiaohongshu/app_v2/get_note_comments`（`note_id`、`cursor=""`、`index=0`）。无分页、默认不重试、无请求体、无重定向/代理，固定 `https://api.tikhub.io` 主机与路径白名单；3xx 或最终响应主机/Host 变化按 `redirect_forbidden` 计费一次且不重试；详情响应必须显式包含与请求匹配的 `note_id`（否则 `note_identity_mismatch` 失败），不凭无身份字段的正文兜底放行。
+- 仅 App V2 三个只读 GET：`/api/v1/xiaohongshu/app_v2/search_notes`（`keyword`、`page=1`、`sort_type=general`）、`/api/v1/xiaohongshu/app_v2/get_note_detail`（`note_id`）、`/api/v1/xiaohongshu/app_v2/get_note_comments`（`note_id`、`cursor=""`、`index=0`）。无分页、默认不重试、无请求体、无重定向/代理，固定 `https://api.tikhub.io` 主机与路径白名单；仅解析响应 `data` 节点，搜索不把嵌套用户对象当笔记；3xx、响应内业务码 401/403/429/3xx、最终响应主机变化、详情正文自身 `note_id` 不匹配、评论父帖/评论自身 `note_id` 不匹配或鉴权限流异常均立即停批并使用安全错误码（不回显响应原文）；3xx 计费一次且不重试。
 - **四重门同时满足才可请求**：本工作区人工显式开闸 + 运行请求显式选择 `source="tikhub"` + 本工作区存在凭据 + 正数预算上限。默认 `EgressGate` 关闭、预算 0、凭据缺失即拒绝，健康检查/连通检测不旁路开闸，也不发起任何 TikHub 请求。
 - 配置接口 `POST /api/v1/settings/sources` 要求 `actor="human"`、`confirm=true`、`source="tikhub"`、`enabled` 布尔值；开闸时预算必须为正数（`budget`/`budget_cents` 或精确到美分的 `budget_usd`）。开闸/关闸只写本工作区状态文件，不发起网络请求。
-- **预算与成本**：文档口径 0.01 美元/请求；调用前在 `run/budget.json` 原子预留单次上界，随后无论成功、失败、超时、5xx、坏 JSON 或重试都按实际发出尝试结算扣减（重试逐次计费，宁保守不超支）。并发预留经文件锁原子化，不超支；重启时未决预留保守转为已花，不回到可用额度。
-- **计划限额**：单实例最多 42 次请求；两行业各 10 篇 = 2 搜索 + 20 详情 + 20 首屏评论 = 42 请求，按 1 美分/请求硬上限 **$0.42**。单轮默认 1 搜索 + 10 详情 + 10 评论 = 21 请求；配置预算 `0.42` 美元即可覆盖 design + travel 两轮。预算不足/耗尽立即停止并标记 `budget_exhausted`，不发出超额请求。
-- 停止/取消/熔断在每次尝试前检查；停止后不新增请求；已发出尝试按保守口径计费。样例源与 BSK 免费线不触发 TikHub 扣费。
+- **预算与成本**：文档口径 0.01 美元/请求；调用前在 `run/budget.json` 原子预留单次上界，随后无论成功、失败、超时、5xx、坏 JSON 或重试都按实际发出尝试结算扣减（重试逐次计费，宁保守不超支）。预算账本严格校验类型、非负与 `reservations` 明细/总额一致；字符串 `"false"` 不开闸；账本异常（含重启未决明细缺失）时保留现场、`available=0, abnormal=true`、`state_abnormal` 且不发起请求。并发预留经文件锁原子化，不超支；正常重启时未决预留保守转为已花，不回到可用额度。
+- **计划限额**：本工作区累计持久化最多 42 次外发请求（跨驱动实例/跨批共享），两行业各 10 篇 = 2 搜索 + 20 详情 + 20 首屏评论 = 42 请求，按 1 美分/请求硬上限 **$0.42**。单轮默认 1 搜索 + 10 详情 + 10 评论 = 21 请求；配置预算 `0.42` 美元即可覆盖 design + travel 两轮。预算不足/耗尽立即停止并标记 `budget_exhausted`，不发出超额请求。
+- **复用、补抓与主动刷新**：同一工作区同一 `task_id` 的已付搜索/详情/评论结果保存在本工作区 `cache/tikhub_paid/`（校验异常时锁闭）；重跑默认复用已付结果（`reused_searches/reused_details/reused_comments`），详情已付但评论因预算中断时先落盘详情、下次仅补抓评论（`comment_backfills`）；显式 `options.refresh=true` 才重新付费抓取；`include_comments=false` 或 `max_comments=0` 时跳过评论请求。不同任务仍按新批查询正常付费，不牺牲有效新批。
+- 停止/取消/熔断在每次尝试前、等待后、预算预留后和真正发送前复检；关闸与放行互斥，预留后关闸/停止会释放预留且零传输零扣费；已发出尝试按保守口径计费。样例源与 BSK 免费线不触发 TikHub 扣费。
 
 ## 5. 真判官、重判、缓存与 2C 预留
 
 - 真实来源运行强制使用 `llm_judge.OpenAICompatibleJudgeClient`，复用 `prompt_builder`、`feedback_profile` 生效后的行业包、`judge`、`claims` 逐字证据核验、`admission` 缓存与 `rejudge.apply`；未配置真实模型时直接拒绝真实来源运行（`judge_not_configured`），**绝不回退样例判官**。
 - `POST /api/v1/settings/test-llm` 仅检测本工作区配置的模型端点，返回 `ok/configured/reachable/error_code/latency_ms`，不回传密钥、地址、模型名或响应原文。
-- 超时/传输错误/不可核验材料进入 `needs_rejudge`，记录 `error_code`、`failure_reason`、`failure_count`、`last_failure_at`、`next_retry_at`（有界指数退避 30s 起、上限 900s，仅预留 2C 使用，2B 不自动调度重试）。
-- `POST /api/v1/rejudge/run` 只重判技术失败项，按原任务快照/规则指纹/判官版本回写；真模型项拒绝调用者传入 `replies`（400 `replies_not_allowed_for_real_judge`）；已人审或已交付项受保护，不覆盖；真模型配置缺失时跳过而非改走样例。
+- 判官探测与判定默认禁用重定向（不把 Bearer 转发到其他端口），探测校验 `choices[0].message.content` 非空，空对象不算连通；判定校验响应契约，3xx 记 `redirect_forbidden` 不重试。
+- 超时/传输错误/不可核验材料（含空材料 `{}` 缺契约、伪造引用）进入 `needs_rejudge`，记录 `error_code`、`failure_reason`、`failure_count`、`last_failure_at`、`next_retry_at`（有界指数退避 30s 起、上限 900s，仅预留 2C 使用，2B 不自动调度重试）；同条多次失败累计计数并按实际失败时点退避；错误只保留固定分类与内部序号，不回显模型响应或模型自填 `claim_id`。
+- `POST /api/v1/rejudge/run` 只重判技术失败项，按原任务快照/规则指纹/判官版本回写；调用模型前按工作区/判定身份原子领取，并发请求对同条跳过（`rejudge_in_progress`）且不重复计模型调用；真模型项拒绝调用者传入 `replies`（400 `replies_not_allowed_for_real_judge`）；已人审或已交付项受保护，不覆盖；真模型配置缺失时跳过而非改走样例。停止/关闸在各等待后与实际外发前生效，末态服从已确认停止。
 - 重跑同一对象且同工作区/规则/判官版本命中 `admission_cache`，`model_calls=0`、`cache_hits>0`；跨 BSK/TikHub 同一帖经同一个 `XiaohongshuAdapter` 规范化，同一任务下去重为同一 source/content/lead，评论与父帖分开且评论 ID 归一化。
 
 ## 6. 拒因调词
 
 - `GET /api/v1/query-plan?pack=<name>&version=<version>[&task_id=...|&goal=...&city=...]` 或侧栏「拒因调词与词表对账」预览。
-- `query_planner.py` 单一模块合并：拆词、仅基于当前任务/行业包与本工作区拒因直方图（人工拒因 + 自动 reject_code）的调词、词表对账（连续 2 次零产出建议移除/记录）与早停阈值。不读取全局行业、不跨工作区共享状态。
+- `query_planner.py` 单一模块合并：拆词、仅基于当前任务/行业包及版本与本工作区拒因直方图（人工拒因 + 自动 reject_code）的调词、词表对账（同任务/包/版本连续 2 次实际执行的零产出查询建议移除/记录）与早停阈值。不读取全局行业、不跨工作区/跨包/跨版本共享状态；未实际执行的计划词不计入零产出；`task_id` 冻结的行业包与预览请求 `pack/version` 不一致时返回 `task_pack_mismatch`。
 - 调词只在当前任务条件与包字段内追加/前置候选词（如城市、买家求购线索词、预算词），不发明业务词、不改写历史任务；拒因不足阈值时动作 `no_change`。
 
 ## 7. 侧栏与接口速查
 
 - 就绪体检 `GET /api/v1/readiness`：逐源展示 BSK 登录/隔离指引、缺失配置键名、限额/加载计数/批间剩余；TikHub 开关、单次成本、预算/已用/预留/可用、计划请求上限；真实判官配置状态；风控熔断与人工恢复。
-- 「任务」视图：抓取源选择（离线样例 / BSK 免费只读线 / TikHub 付费只读线，未就绪不可启动且不回退样例）、实时阶段与计数（发现/抓到/已过滤/技术失败/已判/待重判/缓存/加载/请求/成本/熔断/预算耗尽/已读跳过/早停）、立即停止。
+- 「任务」视图：抓取源选择（离线样例 / BSK 免费只读线 / TikHub 付费只读线，未就绪不可启动且不回退样例）、可选「沿用任务编号」用于同任务跨源去重/付费复用/对照、实时阶段与计数（发现/抓到/已过滤/技术失败/已判/待重判/缓存/加载/请求/复用/补抓/成本/熔断/预算耗尽/已读跳过/早停）、立即停止。
 - 「待审核」视图：待重判队列错误分类、失败累计次数、最早重试时点；线索行展示来源、原文引用证据、未知项、技术失败分类；一键重判。
 - 「看板与设置」：真实模型连通检测按钮、BSK 登录指引与限额、TikHub 人工开闸/关闭与预算输入、成本核对摘要、人工解除熔断、拒因调词预览、偏好确认与数据路径。
 
@@ -113,8 +115,8 @@
 ```
 
 - 工具启动真实引擎仅绑定本机回环动态端口（显式拒绝 8520），结束后停止服务并保留隔离工作区与数据；输出脱敏摘要写至 `<隔离根目录>/trial-summary.json`（可用 `--summary` 指定绝对路径）。
-- 摘要包含：就绪状态（无密钥/地址/私有路径）、确认过的付费开关与预算数字、每包运行状态与计数、被限流/冷却/预算/熔断阻断原因、数据检查路径（`workspaces/default/deepsale.db`、`exports/`）。摘要不包含任何真实帖子、评论、作者、查询令牌、凭据或原始模型响应。
-- 退出码：`0` 全部请求完成；`2` 前置/隔离/配置/显式付费确认不满足（未启动任何真实请求）；`3` 被批间冷却或来源不可用安全拒绝（可稍后重跑）；`4` 运行未完成/熔断/预算/环境失败（立即停止，不重试）；`130` 人工中断；`1` 其他运行异常。
+- 摘要包含：就绪状态（无密钥/地址/私有路径）、确认过的付费开关与预算数字、每包运行状态与计数、被限流/冷却/预算/熔断阻断原因、相对数据检查路径（`workspaces/default/deepsale.db`、`exports/`）；`root` 脱敏为 `redacted`，摘要不含绝对目录路径、任何真实帖子、评论、作者、查询令牌、凭据或原始模型响应。
+- 退出码：`0` 全部请求完成且请求的验活全部通过；`2` 前置/隔离/配置/显式付费确认不满足（未启动任何真实请求）；`3` 被批间冷却或来源不可用安全拒绝（可稍后重跑）；`4` 运行未完成/熔断/预算/环境失败（立即停止，不重试）；`5` 命令执行完成但验活未通过（摘要 `ok=false/verify_ok=false`）；`130` 人工中断；`1` 其他运行异常。
 - 数据检查路径（在隔离根内）：`workspaces/default/deepsale.db`（SQLite 主表）、`workspaces/default/exports/`（导出）、`workspaces/default/run/`（预算、风控、BSK 限额状态）、`workspaces/default/secrets.env`（仅人工维护，禁止入库）。
 
 ## 9. 本地离线验证命令
