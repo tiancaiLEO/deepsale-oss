@@ -9,6 +9,7 @@ state: the small audit file lives under this workspace's ``config/query_plans``.
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import secrets
@@ -330,17 +331,35 @@ def tune_queries(
 
 
 def _plan_state_path(context, pack, task_id=None):
-    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", "%s@%s" % (pack.name, pack.version))
+    pack_identity = "%s@%s" % (pack.name, pack.version)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", pack_identity)
     safe_task = (
         re.sub(r"[^A-Za-z0-9._-]", "_", str(task_id).strip())[:80]
         if isinstance(task_id, str) and task_id.strip()
         else "_default"
     )
+    legacy_name = "%s__%s.json" % (safe_name, safe_task)
+    if len(legacy_name) <= 48:
+        filename = legacy_name
+    else:
+        # Fixed-length digest names keep every user-controlled task/pack value
+        # bounded well below Windows MAX_PATH for the state and scratch files.
+        pack_digest = hashlib.sha1(
+            pack_identity.encode("utf-8")
+        ).hexdigest()[:12]
+        if isinstance(task_id, str) and task_id.strip():
+            task_digest = hashlib.sha1(
+                task_id.strip().encode("utf-8")
+            ).hexdigest()[:16]
+            task_key = "t" + task_digest
+        else:
+            task_key = "d"
+        filename = "%s__%s.json" % (pack_digest, task_key)
     return (
         context.base_dir
         / "config"
         / "query_plans"
-        / ("%s__%s.json" % (safe_name, safe_task))
+        / filename
     )
 
 

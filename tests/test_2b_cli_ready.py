@@ -141,7 +141,7 @@ def test_status_uses_top_level_ws_port_and_unique_browser_match(tmp_path) -> Non
 def test_status_rejects_invalid_port_duplicate_or_unusable_browser(
     tmp_path, fake_kwargs, reason
 ) -> None:
-    context, _ = _workspace(tmp_path / ("case-%s" % abs(hash(reason))))
+    context, _ = _workspace(tmp_path / "x")
     fake = FakeBsk(**fake_kwargs)
     driver = _driver(context, fake)
     with pytest.raises(bsk.BskEnvironmentError) as caught:
@@ -172,7 +172,7 @@ def test_status_rejects_invalid_port_duplicate_or_unusable_browser(
     ],
 )
 def test_open_identity_rejects_bool_and_wrong_types(tmp_path, field, value) -> None:
-    context, _ = _workspace(tmp_path / ("open-%s-%r" % (field, value)))
+    context, _ = _workspace(tmp_path / "x")
     fake = FakeBsk()
     state = {"done": False}
 
@@ -211,7 +211,7 @@ def test_open_identity_rejects_bool_and_wrong_types(tmp_path, field, value) -> N
 def test_existing_sync_identity_rejects_invalid_types_and_changes(
     tmp_path, field, value, reason
 ) -> None:
-    context, _ = _workspace(tmp_path / ("sync-%s-%r" % (field, value)))
+    context, _ = _workspace(tmp_path / "x")
     fake = FakeBsk()
     with _driver(context, fake) as driver:
         driver.search_notes("设计")
@@ -248,7 +248,7 @@ def test_existing_sync_identity_rejects_invalid_types_and_changes(
 def test_persisted_session_usage_rejects_wrong_types_preserving_file(
     tmp_path, session_override
 ) -> None:
-    context, _ = _workspace(tmp_path / ("usage-%s" % abs(hash(str(session_override)))))
+    context, _ = _workspace(tmp_path / "x")
     with _driver(context, FakeBsk()) as driver:
         driver.search_notes("设计")
     path = context.base_dir / "run" / "bsk_usage.json"
@@ -276,7 +276,7 @@ def test_persisted_session_usage_rejects_wrong_types_preserving_file(
 def test_click_identity_requires_positive_int_tab_and_walls_before_detail(
     tmp_path, override, reason
 ) -> None:
-    context, _ = _workspace(tmp_path / ("click-%s" % abs(hash(str(override)))))
+    context, _ = _workspace(tmp_path / "x")
     fake = FakeBsk()
     state = {"done": False}
 
@@ -314,7 +314,7 @@ def test_click_identity_requires_positive_int_tab_and_walls_before_detail(
     ],
 )
 def test_sync_after_click_keeps_session_and_tab_stable(tmp_path, override, reason) -> None:
-    context, _ = _workspace(tmp_path / ("postclick-%s" % abs(hash(str(override)))))
+    context, _ = _workspace(tmp_path / "x")
     fake = FakeBsk()
     state = {"clicked": False, "done": False}
 
@@ -430,7 +430,7 @@ def test_positive_click_changes_context_read_uses_latest_without_observation(
 def test_read_identity_scope_page_and_frame_url_strict_validation(
     tmp_path, override, exception, reason
 ) -> None:
-    context, _ = _workspace(tmp_path / ("read-%s-%r" % (reason, sorted(override))))
+    context, _ = _workspace(tmp_path / "r")
     fake = FakeBsk()
     state = {"done": False}
 
@@ -484,7 +484,7 @@ def test_read_identity_scope_page_and_frame_url_strict_validation(
 def test_detail_author_and_comment_reads_validate_identity_and_page(
     tmp_path, selector, override, reason
 ) -> None:
-    context, _ = _workspace(tmp_path / ("detail-read-%s" % abs(hash(str(override)))))
+    context, _ = _workspace(tmp_path / "d")
     fake = FakeBsk()
     state = {"done": False}
 

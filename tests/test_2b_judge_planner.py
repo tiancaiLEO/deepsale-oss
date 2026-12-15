@@ -242,3 +242,37 @@ def test_query_planner_reject_histogram_reads_workspace_judgments(tmp_path) -> N
         assert isinstance(scoped, dict)
     finally:
         handle.stop()
+
+
+def test_paths(tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from deepsale.drivers import xhs_tikhub as tikhub
+
+    context = _context(tmp_path)
+    long_pack = SimpleNamespace(name="p" * 300, version="v" * 300)
+    first = query_planner._plan_state_path(context, long_pack, "t" * 1000)
+    second = query_planner._plan_state_path(context, long_pack, "u" * 1000)
+    assert first != second
+    assert first.parent == context.base_dir / "config" / "query_plans"
+    assert len(first.name) <= 60
+    scratch = first.with_name(first.name + ".tmp-" + "0" * 12)
+    assert len(scratch.name) <= 80
+    cache_one = tikhub._PaidCache(context, "t" * 1000).state.path
+    cache_two = tikhub._PaidCache(context, "u" * 1000).state.path
+    assert cache_one != cache_two
+    assert len(cache_one.name) <= 48
+    state = query_planner.record_run(
+        context,
+        long_pack,
+        task_id="z" * 1000,
+        outcomes={
+            "查询甲": {
+                "discovered": 1,
+                "fetched": 1,
+                "kept": 1,
+                "rejected": 0,
+            }
+        },
+    )
+    assert state["查询甲"]["runs"] == 1

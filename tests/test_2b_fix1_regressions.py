@@ -1015,7 +1015,7 @@ def test_verify_lead_checks_time_window_author_and_comment_unsupported(tmp_path)
 
 def test_query_planner_task_pack_scope_actual_queries_and_mismatch(tmp_path) -> None:
     context = WorkspaceContext.open(
-        tmp_path / "planner", mode="self-hosted", client="default", create=True
+        tmp_path / "q", mode="self-hosted", client="default", create=True
     )
     from deepsale.packs.registry import PackRegistry
 
@@ -1057,7 +1057,7 @@ def test_query_planner_task_pack_scope_actual_queries_and_mismatch(tmp_path) -> 
     assert travel_plan["word_audit"]["suggested_drops"] == []
 
     handle = start_single(
-        tmp_path / "planner-service",
+        tmp_path / "s",
         settings=service_settings(
             bsk_exec_fn=FakeBsk(),
             llm_opener=FakeLLM(),
@@ -1072,7 +1072,7 @@ def test_query_planner_task_pack_scope_actual_queries_and_mismatch(tmp_path) -> 
     )
     try:
         service_context = handle.context
-        home = make_bsk_home(tmp_path, name="bsk-planner")
+        home = make_bsk_home(tmp_path, name="h")
         service_context.secrets_path.write_text(
             "\n".join(
                 bsk_secrets_lines(home)
