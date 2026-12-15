@@ -163,7 +163,7 @@ def build_judge_system_prompt(
         "\n"
         "【硬门槛与软偏好分离 / 客户私有偏好 EXPLICIT-ONLY 防误杀总则】\n"
         "- 软偏好 soft_preferences 绝不拒单（NEVER reject）：未明写时只在 missing_fields / UNKNOWN 中提醒人工复核，绝不因此把 worth_following 置 false。\n"
-        "- 客户私有拒收偏好（包括本包/人工反馈提示中的自然语言偏好）仅在作者本人原文（标题+正文+封面文字+作者本人评论）明确写出该禁忌条件时才判排除；仅在作者本人原文明确写出该条件时排除。\n"
+        "- 客户私有拒收偏好（包括本包/人工反馈提示中的自然语言偏好）仅在作者本人原文（标题+正文+封面文字+作者本人评论）明确写出该禁忌条件时才判排除。\n"
         "- 若作者未提及该条件（如未提是否远程、未提是否公对公、未提预算），绝不拒单，绝不因该偏好把 worth_following 置 false，只放入 missing_fields 提醒人工复核。\n"
         "- 严禁以路人评论数量多、竞争激烈或路人发言为由拒单；路人评论不能作为排除或拒单依据。\n"
         "- task_match 为 false、classification 不是 buyer_active、window 不是 open、"

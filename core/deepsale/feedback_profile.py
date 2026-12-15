@@ -35,7 +35,7 @@ _EXPLICIT_ONLY_TAIL = (
     "或路人发言为由拒单。"
 )
 _HUMAN_PREFIX_RE = re.compile(
-    r"(?i)^\s*human\s*[:：]\s*[yn]\b[\s:：,，;；|\-–—]*"
+    r"(?i)^\s*human\s*[:：]\s*[yn](?![A-Za-z0-9_])[\s:：,，;；|\-–—]*"
 )
 _METADATA_REASONS = frozenset(
     {
@@ -56,6 +56,13 @@ _COMPETITION_PHRASES = (
     "竞争大",
     "太多人留言",
     "留言太多",
+    "评论区",
+    "回复太多",
+    "回复太多了",
+    "评论太多",
+    "评论太多了",
+    "私信太多",
+    "问的人太多",
     "同行太多",
     "太多同行",
     "太卷了",
@@ -354,10 +361,10 @@ def _is_hint_noise(text) -> bool:
 def _clean_reason_lines(value) -> list[str]:
     if not isinstance(value, str) or not value.strip():
         return []
-    stripped = _HUMAN_PREFIX_RE.sub("", value.strip())
     lines: list[str] = []
-    for raw_line in stripped.splitlines():
-        line = raw_line.strip().strip("，,。；;、|")
+    for raw_line in value.splitlines():
+        stripped = _HUMAN_PREFIX_RE.sub("", raw_line.strip()).strip()
+        line = stripped.strip("，,。；;、|")
         if not line or _EXPLICIT_EXCLUDE_RE.search(line) or _is_hint_noise(line):
             continue
         lines.append(line)
@@ -435,51 +442,47 @@ def _compile_client_preference_hints(preferences: Mapping) -> list[str]:
     if work_mode == "remote_only":
         hints.append(
             _CLIENT_PREF_EXPLICIT_PREFIX
-            + "仅接远程：仅当作者本人原文明确写出必须坐班/驻场/线下办公/"
-            "仅限本地线下时排除；若作者未提及办公方式，绝不拒单，仅标入 "
-            "missing_fields（工作方式/是否远程未知）提醒人工复核。"
+            + "仅接远程（禁忌条件：必须坐班/驻场/线下办公/仅限本地线下；"
+            "缺失字段：工作方式/是否远程未知）。"
             + _EXPLICIT_ONLY_TAIL
         )
     entity = preferences.get("contract_entity", "any")
     if entity == "individual_only":
         hints.append(
             _CLIENT_PREF_EXPLICIT_PREFIX
-            + "仅个人接单：仅当作者本人原文明确写出必须公对公/只和公司合作/"
-            "不接个人时排除；若作者未提及签约或开票主体，绝不拒单，仅标入 "
-            "missing_fields（是否要求公对公未知）提醒人工复核。"
+            + "仅个人接单（禁忌条件：必须公对公/只和公司合作/不接个人；"
+            "缺失字段：是否要求公对公未知）。"
             + _EXPLICIT_ONLY_TAIL
         )
     elif entity == "company_only":
         hints.append(
             _CLIENT_PREF_EXPLICIT_PREFIX
-            + "仅公司主体对接：仅当作者本人原文明确写出只要个人不找公司时排除；"
-            "若作者未提及签约或开票主体，绝不拒单，仅标入 missing_fields"
-            "（签约主体未知）提醒人工复核。"
+            + "仅公司主体对接（禁忌条件：只要个人不找公司；"
+            "缺失字段：签约主体未知）。"
             + _EXPLICIT_ONLY_TAIL
         )
-    for subtype in preferences.get("excluded_subtypes", ()):
+    subtypes = preferences.get("excluded_subtypes", ())
+    if subtypes:
         hints.append(
             _CLIENT_PREF_EXPLICIT_PREFIX
-            + "明确不接细分品类或服务形态「%s」：仅当作者本人原文明确求购该"
-            "细分项时排除；若作者未明确提及，绝不拒单，仅标入 missing_fields"
-            "提醒人工复核。" % subtype
+            + "明确不接的细分品类或服务形态：%s（禁忌条件：求购上述细分项"
+            "之一；缺失字段：细分需求）。" % "、".join(subtypes)
             + _EXPLICIT_ONLY_TAIL
         )
     budget = preferences.get("min_budget_note", "")
     if budget:
         hints.append(
             _CLIENT_PREF_EXPLICIT_PREFIX
-            + "最低客单价红线「%s」：仅当作者本人原文明确写出低于该预算时排除；"
-            "若作者未写预算，绝不拒单，仅标入 missing_fields（预算未知）"
-            "提醒人工复核。" % budget
+            + "最低客单价红线：%s（禁忌条件：明确写出低于该预算；"
+            "缺失字段：预算未知）。" % budget
             + _EXPLICIT_ONLY_TAIL
         )
-    for exclusion in preferences.get("extra_exclusions", ()):
+    exclusions = preferences.get("extra_exclusions", ())
+    if exclusions:
         hints.append(
             _CLIENT_PREF_EXPLICIT_PREFIX
-            + "额外硬性资质或地域红线「%s」：仅当作者本人原文明确写出该条件时"
-            "排除；若作者未提及，绝不拒单，仅标入 missing_fields 提醒人工复核。"
-            % exclusion
+            + "额外硬性资质或地域红线：%s（禁忌条件：上述资质或地域限制）。"
+            % "、".join(exclusions)
             + _EXPLICIT_ONLY_TAIL
         )
     return hints
@@ -547,20 +550,6 @@ def _is_excludable_keyword(token) -> bool:
 
 def _is_generic_reason_code(value) -> bool:
     return isinstance(value, str) and value.strip().casefold() in _GENERIC_REASON_CODES
-
-
-def _screening_reason_label(reason_code, reason_text, note) -> str:
-    if (
-        isinstance(reason_code, str)
-        and reason_code.strip()
-        and not _is_generic_reason_code(reason_code)
-        and not _is_lifecycle_noise(reason_code)
-    ):
-        return reason_code.strip()
-    for value in (reason_text, note):
-        if isinstance(value, str) and value.strip() and not _is_lifecycle_noise(value):
-            return value.strip()
-    return _first_text(reason_code, reason_text, note) or "unspecified"
 
 
 def build_feedback_profile(
@@ -680,15 +669,15 @@ def build_feedback_profile(
                         continue
                     seen_row_labels.add(normalized)
                     row_labels.append((normalized, line))
-            if (
-                not row_labels
-                and isinstance(reason_code, str)
-                and reason_code.strip()
-                and not _is_generic_reason_code(reason_code)
-                and not _is_hint_noise(reason_code)
-            ):
-                code_text = reason_code.strip()
-                row_labels.append((_normalized_phrase(code_text), code_text))
+            if not row_labels and isinstance(reason_code, str):
+                for code_text in _clean_reason_lines(reason_code):
+                    if _is_generic_reason_code(code_text):
+                        continue
+                    normalized = _normalized_phrase(code_text)
+                    if not normalized or normalized in seen_row_labels:
+                        continue
+                    seen_row_labels.add(normalized)
+                    row_labels.append((normalized, code_text))
             for normalized, stripped in row_labels:
                 entry = reason_label_counts.setdefault(normalized, [stripped, 0])
                 entry[1] += 1
@@ -741,7 +730,11 @@ def build_feedback_profile(
                 positive_texts.append(author_text)
 
     for normalized, (original, count) in reason_label_counts.items():
-        if count >= min_exclude_count and _is_excludable_keyword(original):
+        if (
+            count >= min_exclude_count
+            and _is_excludable_keyword(original)
+            and not _is_structural_reason(None, original, None)
+        ):
             add_candidate(original)
 
     folded_positive = [positive.casefold() for positive in positive_texts]
@@ -1074,10 +1067,28 @@ def apply_feedback_calibration(
     preferences = None
     if client_preferences is not None:
         preferences = _preferences_from_mapping(client_preferences)
-        compiled = _compile_client_preference_hints(preferences)
-        terms_hints = _validated_terms(
-            [*terms_hints, *compiled], "feedback_hints"
+    existing_hints: list[str] = []
+    if merge_existing:
+        existing = load_feedback_override(context, name)
+        terms_exclude = _validated_terms(
+            [*existing["feedback_exclude"], *terms_exclude], "feedback_exclude"
         )
+        existing_hints = list(existing["feedback_hints"])
+        if preferences is None and _client_preferences_active(
+            existing["client_preferences"]
+        ):
+            preferences = existing["client_preferences"]
+    compiled_hints: list[str] = []
+    if preferences is not None:
+        existing_hints = [
+            hint
+            for hint in existing_hints
+            if not _is_compiled_onboarding_hint(hint)
+        ]
+        compiled_hints = _compile_client_preference_hints(preferences)
+    terms_hints = _validated_terms(
+        [*compiled_hints, *existing_hints, *terms_hints], "feedback_hints"
+    )[:8]
     if confirm is not True:
         result = {
             "applied": False,
@@ -1087,31 +1098,9 @@ def apply_feedback_calibration(
             "feedback_exclude": terms_exclude,
             "feedback_hints": terms_hints,
         }
-        if client_preferences is not None:
+        if preferences is not None:
             result["client_preferences"] = preferences
         return result
-    if merge_existing:
-        existing = load_feedback_override(context, name)
-        terms_exclude = _validated_terms(
-            [*existing["feedback_exclude"], *terms_exclude], "feedback_exclude"
-        )
-        existing_hints = existing["feedback_hints"]
-        if client_preferences is not None:
-            existing_hints = [
-                hint
-                for hint in existing_hints
-                if not _is_compiled_onboarding_hint(hint)
-            ]
-        if preferences is None and _client_preferences_active(
-            existing["client_preferences"]
-        ):
-            preferences = existing["client_preferences"]
-        terms_hints = _validated_terms(
-            [*existing_hints, *terms_hints], "feedback_hints"
-        )
-    elif preferences is None:
-        preferences = None
-    terms_hints = terms_hints[:8]
     target, confirmed_at = _write_override(
         context,
         name,
@@ -1170,8 +1159,8 @@ def apply_onboarding_preferences(
     )
     preferences = built["client_preferences"]
     compiled = list(built["feedback_hints"])
-    existing = load_feedback_override(context, name)
     if merge_existing:
+        existing = load_feedback_override(context, name)
         base_exclude = list(existing["feedback_exclude"])
         base_hints = [
             hint
@@ -1182,7 +1171,7 @@ def apply_onboarding_preferences(
         base_exclude = []
         base_hints = []
     terms_hints = _validated_terms(
-        [*base_hints, *compiled], "feedback_hints"
+        [*compiled, *base_hints], "feedback_hints"
     )[:8]
     terms_exclude = _validated_terms(base_exclude, "feedback_exclude")
     target = context.require_owned(_override_path(context, name))

@@ -340,7 +340,6 @@ def test_aivideo_pack_remote_buyers_new_taxonomy_and_guards() -> None:
     anti_middleman = {
         "不要过来",
         "中介别来",
-        "旅行社别来",
         "代理别来",
         "怕转包",
         "拒绝转包",
@@ -381,7 +380,6 @@ def test_design_pack_remote_buyer_clarification_and_guards() -> None:
     anti_middleman = {
         "不要过来",
         "中介别来",
-        "旅行社别来",
         "代理别来",
         "怕转包",
         "拒绝转包",
@@ -537,7 +535,7 @@ def test_natural_language_preferences_filter_noise_and_bound_candidates(
         )
     profile = build_feedback_profile(store, pack)
     excludes = profile["candidate_exclude"]
-    assert "只和公司合作" in excludes
+    assert "只和公司合作" not in excludes
     assert "游戏原画" in excludes
     assert "需要公对公" not in excludes
     assert "他不和个人合作 只和公司合作" not in excludes

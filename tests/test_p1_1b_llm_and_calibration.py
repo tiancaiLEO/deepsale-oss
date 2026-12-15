@@ -1292,7 +1292,7 @@ def test_feedback_cd_and_human_review_scoring_and_positive_protection(
     assert "strategy" not in profile["suppressed_services"]
     excludes = profile["candidate_exclude"]
     assert "低价" in excludes
-    assert "只接同行" in excludes
+    assert "只接同行" not in excludes
     assert "测试词" in excludes
     assert "另一词" in excludes
     assert "方案" not in excludes

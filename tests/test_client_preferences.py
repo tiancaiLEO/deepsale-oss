@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from c_harness import open_store, open_workspace, write_pack
+from c_harness import load_spec, open_store, open_workspace, write_pack
 from deepsale.feedback_profile import (
     FeedbackCalibrationDenied,
     FeedbackCalibrationError,
@@ -23,6 +23,7 @@ from deepsale.llm_judge import LLMJudgeConfig, OpenAICompatibleJudgeClient
 from deepsale.models import LeadSignal, SourceLocator
 from deepsale.packs.base import IndustryPack
 from deepsale.packs.registry import PackRegistry
+from deepsale.prefilter import prefilter_list_item
 from deepsale.prompt_builder import build_judge_system_prompt
 from test_p1_1b_llm_and_calibration import (
     _calibration_case,
@@ -137,7 +138,7 @@ def test_onboarding_five_item_card_preview_apply_persist_and_clear(tmp_path) -> 
         "extra_exclusions": ["明确要求大厂背景"],
     }
     compiled = preview["feedback_hints"]
-    assert len(compiled) == 6
+    assert len(compiled) == 5
     joined = " ".join(compiled)
     assert "仅当作者本人原文明确写出该条件时排除" in joined
     assert "若作者未提及，绝不拒单" in joined
@@ -238,7 +239,7 @@ def test_company_only_and_single_rejection_do_not_pollute_hints(tmp_path) -> Non
     assert "「N」" not in joined and "「Y」" not in joined
     assert len(profile["screening_hints"]) == len(set(profile["screening_hints"]))
     assert len(suggestion_labels) == len(set(suggestion_labels))
-    assert profile["candidate_exclude"] == ["需要坐班", "只接公对公"]
+    assert profile["candidate_exclude"] == []
     store.close()
 
     built = build_onboarding_preferences(contract_entity="company_only")
@@ -493,8 +494,11 @@ def test_pack_protected_substrings_prompt_guard_and_strict_reminder() -> None:
         assert "单包" not in unless_all
         assert "别来" not in unless_all
         assert "中介别来" in unless_all
-        assert "旅行社别来" in unless_all
         assert "代理别来" in unless_all
+        if name == "travel":
+            assert "旅行社别来" in unless_all
+        else:
+            assert "旅行社别来" not in unless_all
     travel = json.loads(
         (REPO_ROOT / "packs" / "travel" / "pack.json").read_text(encoding="utf-8")
     )
@@ -538,3 +542,297 @@ def test_pack_protected_substrings_prompt_guard_and_strict_reminder() -> None:
     assert [message["role"] for message in body["messages"]] == ["system", "user"]
     assert "上一次回复不是合法 JSON" in body["messages"][1]["content"]
     assert "Markdown" in body["messages"][1]["content"]
+
+
+def test_onboarding_compiled_hints_compact_and_prioritized_over_legacy(
+    tmp_path,
+) -> None:
+    store, context, spec, batch, pack = _calibration_case(
+        tmp_path, [("SRC-P112-H1", "想找靠谱团队做方案，预算充足")]
+    )
+    legacy_hints = ["历史反馈提示%02d" % index for index in range(8)]
+    applied = apply_feedback_calibration(
+        store,
+        pack.name,
+        actor="human",
+        confirm=True,
+        feedback_hints=legacy_hints,
+        merge_existing=False,
+    )
+    assert applied["feedback_hints"] == legacy_hints
+    card = {
+        "work_mode": "remote_only",
+        "contract_entity": "individual_only",
+        "excluded_subtypes": ["游戏UI设计", "礼盒生产厂", "纯领队"],
+        "min_budget_note": "预算明确低于3000元",
+        "extra_exclusions": ["明确要求大厂背景", "明确限定非本地区域线下对接"],
+    }
+    saved = apply_onboarding_preferences(
+        store, pack.name, actor="human", confirm=True, **card
+    )
+    compiled = [
+        hint
+        for hint in saved["feedback_hints"]
+        if hint.startswith("客户私有偏好（显式命中才排除）：")
+    ]
+    assert len(compiled) == 5
+    assert any(
+        "游戏UI设计" in hint and "礼盒生产厂" in hint and "纯领队" in hint
+        for hint in compiled
+    )
+    assert any(
+        "明确要求大厂背景" in hint and "明确限定非本地区域线下对接" in hint
+        for hint in compiled
+    )
+    assert saved["feedback_hints"][:5] == compiled
+    assert len(saved["feedback_hints"]) == 8
+    assert any(hint.startswith("历史反馈提示") for hint in saved["feedback_hints"])
+    loaded_pack = PackRegistry(context).load(pack.name, pack.version)
+    assert all(hint in loaded_pack.feedback_hints for hint in compiled)
+    override_hints = list(loaded_pack.feedback_hints)[1:]
+    assert override_hints[:5] == compiled
+    assert "历史反馈提示00" in loaded_pack.feedback_hints
+    assert "历史反馈提示03" not in loaded_pack.feedback_hints
+    store.close()
+
+
+def test_structural_constraints_excluded_from_candidate_exclude_and_safe_apply(
+    tmp_path,
+) -> None:
+    entries = [
+        ("SRC-P112-R%02d" % index, "想找靠谱团队做方案，预算充足")
+        for index in range(12)
+    ]
+    store, context, spec, batch, pack = _calibration_case(tmp_path, entries)
+    structural = ["需要坐班", "只接公对公", "要求大厂", "非远程", "报价太低"]
+    for index in range(10):
+        _reject(
+            store,
+            "SRC-P112-R%02d" % index,
+            reason_text=structural[index // 2],
+        )
+    _reject(
+        store,
+        "SRC-P112-R10",
+        reason_code="human_reject",
+        note="排除:游戏UI",
+    )
+    profile = build_feedback_profile(store, pack)
+    labels = {item["label"] for item in profile["pending_suggestions"]}
+    assert set(structural) <= labels
+    assert profile["candidate_exclude"] == ["游戏UI"]
+    store.close()
+
+    # Red-team: the legacy profile path must not turn the structural phrase
+    # into an unguarded substring exclude that kills a negated buyer.
+    store, context, spec, batch, pack = _calibration_case(
+        tmp_path / "redteam",
+        [
+            ("SRC-P112-T1", "想找靠谱团队做方案，预算充足"),
+            ("SRC-P112-T2", "想找靠谱团队做方案，预算充足"),
+        ],
+    )
+    _reject(store, "SRC-P112-T1", reason_text="需要坐班")
+    _reject(store, "SRC-P112-T2", reason_text="需要坐班")
+    profile = build_feedback_profile(store, pack)
+    assert profile["candidate_exclude"] == []
+    assert profile["pending_suggestions"][0]["label"] == "需要坐班"
+    applied = apply_feedback_calibration(
+        store,
+        pack.name,
+        actor="human",
+        confirm=True,
+        profile=profile,
+    )
+    assert applied["applied"] is True
+    assert applied["feedback_exclude"] == []
+    reloaded = PackRegistry(context).load(pack.name, pack.version)
+    task = {
+        "task_id": "task-p11b",
+        "workspace_id": "alpha",
+        "client_id": "client_alpha",
+        "platforms": ["xiaohongshu"],
+        "pack": {"name": pack.name, "version": pack.version},
+        "city": "SAMPLE-CITY-A",
+    }
+    updated_spec = load_spec(task, reloaded)
+    buyer = _signal("求靠谱设计团队合作，全程远程不需要坐班，预算充足")
+    assert prefilter_list_item(updated_spec, buyer) is None
+    store.close()
+
+
+def test_human_prefix_attachment_multiline_reason_code_and_competition_noise(
+    tmp_path,
+) -> None:
+    entries = [
+        ("SRC-P112-M%02d" % index, "想找靠谱团队做方案，预算充足")
+        for index in range(20)
+    ]
+    store, context, spec, batch, pack = _calibration_case(tmp_path, entries)
+    cursor = 0
+
+    def next_sid() -> str:
+        nonlocal cursor
+        sid = "SRC-P112-M%02d" % cursor
+        cursor += 1
+        return sid
+
+    for _ in range(2):
+        _reject(store, next_sid(), reason_text="human: N需要坐班")
+    for _ in range(2):
+        _reject(store, next_sid(), reason_text="第一行\nhuman: Y只接公对公")
+    for _ in range(2):
+        _reject(store, next_sid(), reason_code="human: N要求大厂", reason_text="")
+    for noise in ("评论区回复太多", "回复太多", "评论太多", "评论区"):
+        for _ in range(2):
+            _reject(store, next_sid(), reason_text=noise)
+    for _ in range(2):
+        _reject(store, next_sid(), reason_text="评论区有真实客户询价")
+    profile = build_feedback_profile(store, pack)
+    labels = {item["label"] for item in profile["pending_suggestions"]}
+    assert "需要坐班" in labels
+    assert "只接公对公" in labels
+    assert "要求大厂" in labels
+    assert "评论区有真实客户询价" in labels
+    assert not labels & {"评论区回复太多", "回复太多", "评论太多", "评论区"}
+    assert "human:" not in " ".join(labels)
+    store.close()
+
+
+def test_preview_matches_applied_merge_truncation_and_corrupt_force_clear(
+    tmp_path,
+) -> None:
+    store, context, spec, batch, pack = _calibration_case(
+        tmp_path, [("SRC-P112-V1", "想找靠谱团队做方案，预算充足")]
+    )
+    existing = ["旧提示%02d" % index for index in range(7)]
+    apply_feedback_calibration(
+        store,
+        pack.name,
+        actor="human",
+        confirm=True,
+        feedback_hints=existing,
+        merge_existing=False,
+    )
+    preview = apply_feedback_calibration(
+        store,
+        pack.name,
+        actor="human",
+        confirm=False,
+        feedback_hints=["新提示"],
+        merge_existing=True,
+    )
+    applied = apply_feedback_calibration(
+        store,
+        pack.name,
+        actor="human",
+        confirm=True,
+        feedback_hints=["新提示"],
+        merge_existing=True,
+    )
+    assert preview["feedback_hints"] == applied["feedback_hints"]
+    assert preview["feedback_exclude"] == applied["feedback_exclude"]
+    assert applied["feedback_hints"] == [*existing, "新提示"]
+    assert load_feedback_override(context, pack.name)["feedback_hints"] == applied[
+        "feedback_hints"
+    ]
+
+    override_path = (
+        context.base_dir / "config" / "feedback_overrides" / (pack.name + ".json")
+    )
+    override_path.write_text("{broken json", encoding="utf-8")
+    cleared = apply_onboarding_preferences(
+        store,
+        pack.name,
+        actor="human",
+        confirm=True,
+        clear=True,
+        merge_existing=False,
+    )
+    assert cleared["applied"] is True and cleared["cleared"] is True
+    assert not override_path.exists()
+    store.close()
+
+
+def test_registry_recompiles_missing_client_preference_hints(tmp_path) -> None:
+    store, context, spec, batch, pack = _calibration_case(
+        tmp_path, [("SRC-P112-G1", "想找靠谱团队做方案，预算充足")]
+    )
+    override_path = (
+        context.base_dir / "config" / "feedback_overrides" / (pack.name + ".json")
+    )
+    override_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy = ["手工历史提示%02d" % index for index in range(8)]
+    override_path.write_text(
+        json.dumps(
+            {
+                "pack_name": pack.name,
+                "workspace": context.workspace,
+                "feedback_exclude": [],
+                "feedback_hints": legacy,
+                "client_preferences": {
+                    "work_mode": "remote_only",
+                    "contract_entity": "individual_only",
+                    "excluded_subtypes": ["游戏UI设计"],
+                    "min_budget_note": "",
+                    "extra_exclusions": [],
+                },
+                "confirmed_by": "human",
+                "confirmed_at": "2026-12-13T09:00:00+08:00",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    loaded_pack = PackRegistry(context).load(pack.name, pack.version)
+    override_view = list(loaded_pack.feedback_hints)[1:]
+    assert len(override_view) == 8
+    assert override_view[0].startswith("客户私有偏好（显式命中才排除）：")
+    assert any("仅接远程" in hint for hint in override_view[:3])
+    assert any("仅个人接单" in hint for hint in override_view[:3])
+    assert any("游戏UI设计" in hint for hint in override_view[:3])
+    assert "手工历史提示00" in loaded_pack.feedback_hints
+    assert "手工历史提示04" in loaded_pack.feedback_hints
+    assert "手工历史提示05" not in loaded_pack.feedback_hints
+    store.close()
+
+
+def test_no_duplicate_guardrail_wording_and_pack_p2_cleanup() -> None:
+    built = build_onboarding_preferences(
+        work_mode="remote_only",
+        contract_entity="individual_only",
+        excluded_subtypes=["游戏UI设计", "礼盒生产厂"],
+        min_budget_note="预算明确低于3000元",
+        extra_exclusions=["明确要求大厂背景"],
+    )
+    assert len(built["feedback_hints"]) == 5
+    for hint in built["feedback_hints"]:
+        assert hint.count("仅当作者本人原文明确写出") == 1
+    pack = IndustryPack.from_dict(_pack_doc())
+    prompt_spec = SimpleNamespace(
+        now=datetime.fromisoformat("2026-12-13T08:00:00+08:00"),
+        goal="",
+        city=None,
+        pack=pack,
+        pack_name=pack.name,
+        pack_version=pack.version,
+        time_window_days=30,
+        platforms=(),
+    )
+    prompt = build_judge_system_prompt(prompt_spec)
+    assert "；仅在作者本人原文明确写出该条件时排除" not in prompt
+
+    for name in ("design", "aivideo"):
+        document = json.loads(
+            (REPO_ROOT / "packs" / name / "pack.json").read_text(encoding="utf-8")
+        )
+        tokens = {
+            token
+            for rule in document["hard_rules"]
+            for token in rule.get("unless_any", [])
+        }
+        assert "旅行社别来" not in tokens
+    source = (REPO_ROOT / "core" / "deepsale" / "feedback_profile.py").read_text(
+        encoding="utf-8"
+    )
+    assert "def _screening_reason_label" not in source

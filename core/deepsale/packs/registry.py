@@ -144,6 +144,29 @@ class PackRegistry:
             raise InvalidPack("feedback_override_exclude_invalid: %s" % name)
         if not isinstance(feedback_hints, (list, tuple)):
             raise InvalidPack("feedback_override_hints_invalid: %s" % name)
+        raw_preferences = payload.get("client_preferences")
+        if raw_preferences is not None:
+            from ..feedback_profile import (
+                FeedbackCalibrationError,
+                _compile_client_preference_hints,
+                _is_compiled_onboarding_hint,
+                _preferences_from_mapping,
+            )
+
+            try:
+                preferences = _preferences_from_mapping(raw_preferences)
+            except FeedbackCalibrationError:
+                raise InvalidPack(
+                    "feedback_override_preferences_invalid: %s" % name
+                ) from None
+            compiled = _compile_client_preference_hints(preferences)
+            if compiled and any(hint not in feedback_hints for hint in compiled):
+                preserved = [
+                    hint
+                    for hint in feedback_hints
+                    if not _is_compiled_onboarding_hint(hint)
+                ]
+                feedback_hints = [*compiled, *preserved][:8]
         return pack.with_feedback_overrides(
             feedback_exclude=feedback_exclude,
             feedback_hints=feedback_hints,
