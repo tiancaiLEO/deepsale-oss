@@ -102,17 +102,19 @@ def test_review_evidence_quick_and_custom_reasons_and_review_only(service) -> No
         {
             "actor": "human",
             "decision": "reject",
-            "reason_code": "custom",
+            "task_id": travel_pending[0]["task_id"],
+            "content_revision": travel_pending[0]["content_revision"],
+            "reason_code": "human_reject",
             "reason_text": "客户自定义拒因：需要本地驻场发票",
         },
     )
-    assert custom["lead"]["decision"]["reason_code"] == "custom"
+    assert custom["lead"]["decision"]["reason_code"] == "human_reject"
     stored_custom = rows(
         service,
         "SELECT reason_code, reason_text FROM decisions WHERE lead_id = ?",
         (travel_pending[0]["lead_id"],),
     )[0]
-    assert stored_custom["reason_code"] == "custom"
+    assert stored_custom["reason_code"] == "human_reject"
     assert stored_custom["reason_text"] == "客户自定义拒因：需要本地驻场发票"
 
     listed = client.v1_leads(state="rejected_human", pack="design@1.0.0")["leads"]
@@ -170,7 +172,14 @@ def test_rejudge_only_technical_failures_success_failure_and_protection(service)
     assert protected_item["lead_id"] != item["lead_id"]
     client.v1_review(
         protected_item["lead_code"],
-        {"actor": "human", "decision": "reject", "reason_code": "advertising", "reason_text": "同行广告"},
+        {
+            "actor": "human",
+            "decision": "reject",
+            "task_id": protected_item["task_id"],
+            "content_revision": protected_item["content_revision"],
+            "reason_code": "advertising",
+            "reason_text": "同行广告",
+        },
     )
     assert client.v1_rejudge_queue()["count"] == 0
     protected = client.v1_rejudge_run({"replies": _timeout_reply(protected_item)})
@@ -449,7 +458,8 @@ def test_pending_execute_cancel_revoke_and_simulated_only_gate(service) -> None:
         {"actor": "human", "reply": "A"},
         credential=service.credential(),
     )
-    assert status == 409 and answer["error"] == "feedback_requires_simulated_delivery"
+    assert status == 400 and answer["error"] == "invalid_delivery_id"
+    assert scalar(service, "SELECT COUNT(*) FROM feedback_events") == 0
     again = client.v1_cancel_delivery(authorized["task_ref"], {"actor": "human"})
     assert again["status"] == "already_revoked"
 
@@ -466,14 +476,20 @@ def test_pending_execute_cancel_revoke_and_simulated_only_gate(service) -> None:
             "execute": False,
         }
     )
-    refused = client.v1_execute_delivery(
-        second_auth["task_ref"],
+    status, answer = raw(
+        service.port,
+        "POST",
+        "/api/v1/deliveries/%s/execute" % second_auth["task_ref"],
         {"actor": "human", "confirm": True, "payload_hash": "f" * 64},
+        credential=service.credential(),
     )
-    assert refused["status"] == "refused"
-    assert refused["dispatches"] == 0
-    assert "payload_hash_changed" in str(refused["reason"])
+    assert status == 409 and answer["error"] == "payload_hash_changed"
     assert scalar(service, "SELECT COUNT(*) FROM deliveries") == 0
+    assert rows(
+        service,
+        "SELECT status, attempts FROM delivery_tasks WHERE authorization_id = ?",
+        (second_auth["authorization_id"],),
+    )[0] == {"status": "pending", "attempts": 0}
 
     # Legacy review_and_authorize with a simulated target can still execute locally.
     third_run = run_sample(client, "design", "1.0.0")
@@ -538,6 +554,14 @@ def test_pending_execute_cancel_revoke_and_simulated_only_gate(service) -> None:
         service.port,
         "POST",
         "/api/v1/deliveries/%s/cancel" % delivery_ref,
+        {"actor": "human"},
+        credential=service.credential(),
+    )
+    assert status == 400 and answer["error"] == "invalid_delivery_id"
+    status, answer = raw(
+        service.port,
+        "POST",
+        "/api/v1/deliveries/%s/cancel" % legacy_task,
         {"actor": "human"},
         credential=service.credential(),
     )
@@ -619,11 +643,21 @@ def test_delivery_feedback_abcd_dedupe_and_funnel(service) -> None:
     assert status == 400 and answer["error"] == "feedback_invalid"
     assert client.v1_funnel()["funnel"]["feedback"]["D"] == 1
 
-    # Feedback also resolves through the task ref and supports B/C.
-    via_task = client.v1_delivery_feedback(task_ref, {"actor": "human", "reply": "B"})
-    assert via_task["feedback"]["state"] == "not_contacted"
-    assert via_task["funnel"]["feedback"]["B"] == 1
-    assert via_task["funnel"]["feedback"]["D"] == 0
+    # Feedback resolves delivery identifiers only; task refs are refused
+    # without touching the existing record, while delivery_ref supports B/C.
+    status, answer = raw(
+        service.port,
+        "POST",
+        "/api/v1/deliveries/%s/feedback" % task_ref,
+        {"actor": "human", "reply": "B"},
+        credential=service.credential(),
+    )
+    assert status == 400 and answer["error"] == "invalid_delivery_id"
+    assert client.v1_funnel()["funnel"]["feedback"]["D"] == 1
+    via_delivery = client.v1_delivery_feedback(delivery_ref, {"actor": "human", "reply": "B"})
+    assert via_delivery["feedback"]["state"] == "not_contacted"
+    assert via_delivery["funnel"]["feedback"]["B"] == 1
+    assert via_delivery["funnel"]["feedback"]["D"] == 0
     lead_doc = next(
         lead
         for lead in client.v1_leads()["leads"]

@@ -214,25 +214,60 @@ def test_suggestions_threshold_denoise_explicit_selection_and_forged_profile(ser
     failed_one = [lead for lead in first if lead["state"] == "needs_rejudge"][0]
     client.v1_review(
         pending_one[0]["lead_code"],
-        {"actor": "human", "decision": "reject", "reason_code": "advertising", "reason_text": "同行广告"},
+        {
+            "actor": "human",
+            "decision": "reject",
+            "task_id": pending_one[0]["task_id"],
+            "content_revision": pending_one[0]["content_revision"],
+            "reason_code": "advertising",
+            "reason_text": "同行广告",
+        },
     )
     client.v1_review(
         pending_one[1]["lead_code"],
-        {"actor": "human", "decision": "reject", "reason_code": "advertising", "reason_text": "同行广告"},
+        {
+            "actor": "human",
+            "decision": "reject",
+            "task_id": pending_one[1]["task_id"],
+            "content_revision": pending_one[1]["content_revision"],
+            "reason_code": "advertising",
+            "reason_text": "同行广告",
+        },
     )
     client.v1_review(
         failed_one["lead_code"],
-        {"actor": "human", "decision": "reject", "reason_code": "expired", "reason_text": "过期"},
+        {
+            "actor": "human",
+            "decision": "reject",
+            "task_id": failed_one["task_id"],
+            "content_revision": failed_one["content_revision"],
+            "reason_code": "expired",
+            "reason_text": "过期",
+        },
     )
     run_two = run_sample(client, "design", "1.0.0", marker="SUG-TWO", goal="建议批次二")
     pending_two = pending_leads(client, task_id=run_two["task_id"])
     client.v1_review(
         pending_two[0]["lead_code"],
-        {"actor": "human", "decision": "reject", "reason_code": "schedule", "reason_text": "仅周末上门"},
+        {
+            "actor": "human",
+            "decision": "reject",
+            "task_id": pending_two[0]["task_id"],
+            "content_revision": pending_two[0]["content_revision"],
+            "reason_code": "schedule",
+            "reason_text": "仅周末上门",
+        },
     )
     client.v1_review(
         pending_two[1]["lead_code"],
-        {"actor": "human", "decision": "reject", "reason_code": "competition", "reason_text": "竞争太激烈"},
+        {
+            "actor": "human",
+            "decision": "reject",
+            "task_id": pending_two[1]["task_id"],
+            "content_revision": pending_two[1]["content_revision"],
+            "reason_code": "competition",
+            "reason_text": "竞争太激烈",
+        },
     )
 
     doc = client.v1_pack_preferences("design", version="1.0.0")

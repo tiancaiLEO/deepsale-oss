@@ -781,6 +781,17 @@ async function scenarioModules() {
       texts[3].text.includes('risk-resume'),
     null,
   )
+  check(
+    'client: lead feedback, export scope and pack-bound preference guards are present',
+    texts[3].text.includes('lead-feedback-A-') &&
+      texts[3].text.includes('export-scope-label') &&
+      texts[3].text.includes('固定导出全工作区已通过项，不受上方状态/任务/包筛选影响') &&
+      texts[3].text.includes('preferences-bound-state') &&
+      texts[3].text.includes('reject(\'human_reject\', text)') &&
+      texts[3].text.includes('task_id: lead.task_id') &&
+      texts[3].text.includes('content_revision: lead.content_revision'),
+    null,
+  )
 }
 
 async function scenarioTwoA(root) {
@@ -975,7 +986,13 @@ async function scenarioTwoA(root) {
     const passLead = pendingList[0]
     const rejectA = pendingList[1]
     const rejectB = pendingList[2]
-    const reviewed = await ops.reviewLead(passLead.lead_code, { actor: 'human', scope: 'review_only', decision: 'pass' })
+    const reviewed = await ops.reviewLead(passLead.lead_code, {
+      actor: 'human',
+      scope: 'review_only',
+      decision: 'pass',
+      task_id: passLead.task_id,
+      content_revision: passLead.content_revision,
+    })
     check(
       '2a: review pass is review_only with no implicit authorization',
       reviewed.ok &&
@@ -988,12 +1005,16 @@ async function scenarioTwoA(root) {
     const rejectOne = await ops.reviewLead(rejectA.lead_code, {
       actor: 'human',
       decision: 'reject',
+      task_id: rejectA.task_id,
+      content_revision: rejectA.content_revision,
       reason_code: 'advertising',
       reason_text: '同行广告',
     })
     const rejectTwo = await ops.reviewLead(rejectB.lead_code, {
       actor: 'human',
       decision: 'reject',
+      task_id: rejectB.task_id,
+      content_revision: rejectB.content_revision,
       reason_code: 'advertising',
       reason_text: '同行广告',
     })
@@ -1282,7 +1303,12 @@ async function scenarioTwoA(root) {
         (await ops.leads({ pack: 'design@1.0.0' })).body.leads.every((lead) => lead.pack_name === 'design'),
       travelLeads.ok ? travelLeads.body.leads.length : travelLeads,
     )
-    await ops.reviewLead(travelPending.lead_code, { actor: 'human', decision: 'pass' })
+    await ops.reviewLead(travelPending.lead_code, {
+      actor: 'human',
+      decision: 'pass',
+      task_id: travelPending.task_id,
+      content_revision: travelPending.content_revision,
+    })
     const cancellable = await ops.authorizeDelivery({
       actor: 'human',
       confirm: true,

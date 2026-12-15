@@ -125,7 +125,15 @@ _BARE_NOISE_REASONS = frozenset(
     {"n", "y", "unspecified", "none", "null", "无", "未写原因", "-", "—", "/"}
 )
 _GENERIC_REASON_CODES = frozenset(
-    {"human_reject", "human_pass", "reject", "pass", "agent_only", "unspecified"}
+    {
+        "human_reject",
+        "human_pass",
+        "reject",
+        "pass",
+        "agent_only",
+        "unspecified",
+        "custom",
+    }
 )
 _NO_REASON_NOTE_RE = re.compile(
     r"^人工(?:不通过|驳回)[（(](?:[ny]|未写原因|[ny][，,]未写原因)[）)]$"
@@ -376,6 +384,29 @@ def _explicit_only_hint(label: str, count: int) -> str:
         "客户历史明确拒收偏好（显式命中才排除）：「%s」（出现 %d 次）。%s"
         % (label, count, _EXPLICIT_ONLY_TAIL)
     )
+
+
+_SUGGESTION_HINT_PREFIX = "客户历史明确拒收偏好（显式命中才排除）：「"
+
+
+def _parse_suggestion_hint(hint):
+    if not isinstance(hint, str) or not hint.startswith(_SUGGESTION_HINT_PREFIX):
+        return None
+    body = hint[len(_SUGGESTION_HINT_PREFIX):]
+    label, marker, rest = body.partition("」（出现 ")
+    if not marker:
+        return None
+    count_text, closing, _ = rest.partition(" 次）")
+    if not closing or not count_text.isdigit():
+        return None
+    return label, int(count_text)
+
+
+def _suggestion_identity_from_hint(hint):
+    parsed = _parse_suggestion_hint(hint)
+    if parsed is None:
+        return None
+    return _normalized_phrase(parsed[0])
 
 
 def _empty_client_preferences() -> dict:
@@ -662,6 +693,10 @@ def build_feedback_profile(
                     add_candidate(token)
             row_labels: list[tuple[str, str]] = []
             seen_row_labels: set[str] = set()
+            had_reason_text = any(
+                isinstance(value, str) and value.strip()
+                for value in (reason_text, note)
+            )
             for field_value in (reason_text, note):
                 for line in _clean_reason_lines(field_value):
                     normalized = _normalized_phrase(line)
@@ -669,7 +704,10 @@ def build_feedback_profile(
                         continue
                     seen_row_labels.add(normalized)
                     row_labels.append((normalized, line))
-            if not row_labels and isinstance(reason_code, str):
+            # A non-empty reason that reduces to lifecycle/generic noise is not
+            # a business rejection label; never fall back to the code in that
+            # case (which would manufacture "custom x2" suggestions).
+            if not row_labels and not had_reason_text and isinstance(reason_code, str):
                 for code_text in _clean_reason_lines(reason_code):
                     if _is_generic_reason_code(code_text):
                         continue
@@ -982,6 +1020,13 @@ def _write_override(
 
 
 def _resolve_selected_suggestions(profile, selected) -> list[str]:
+    return [
+        entry["hint_text"]
+        for entry in _resolve_selected_suggestion_entries(profile, selected)
+    ]
+
+
+def _resolve_selected_suggestion_entries(profile, selected) -> list[dict]:
     if profile is None or not isinstance(profile, Mapping):
         raise FeedbackCalibrationError("selected_suggestions_require_profile")
     if isinstance(selected, (str, bytes)) or not isinstance(selected, Sequence):
@@ -1000,7 +1045,7 @@ def _resolve_selected_suggestions(profile, selected) -> list[str]:
             by_id[sid.casefold()] = suggestion
         if isinstance(label, str):
             by_label[_normalized_phrase(label)] = suggestion
-    resolved: list[str] = []
+    resolved: list[dict] = []
     for token in selected:
         if not isinstance(token, str) or not token.strip():
             raise FeedbackCalibrationError("invalid_selected_suggestions")
@@ -1008,8 +1053,150 @@ def _resolve_selected_suggestions(profile, selected) -> list[str]:
         match = by_id.get(key) or by_label.get(_normalized_phrase(token))
         if match is None or not isinstance(match.get("hint_text"), str):
             raise FeedbackCalibrationError("unknown_selected_suggestion")
-        resolved.append(match["hint_text"])
+        hint_text = match["hint_text"]
+        label = match.get("label")
+        if not isinstance(label, str) or not label.strip():
+            parsed = _parse_suggestion_hint(hint_text)
+            label = parsed[0] if parsed is not None else token.strip()
+        identity = _normalized_phrase(label)
+        if not identity:
+            raise FeedbackCalibrationError("unknown_selected_suggestion")
+        count = match.get("count")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            parsed = _parse_suggestion_hint(hint_text)
+            count = parsed[1] if parsed is not None else 0
+        sid = match.get("suggestion_id")
+        if not isinstance(sid, str) or not sid.strip():
+            sid = "sug_%s" % hashlib.sha1(identity.encode("utf-8")).hexdigest()[:12]
+        resolved.append(
+            {
+                "suggestion_id": sid.strip(),
+                "label": label,
+                "identity": identity,
+                "count": int(count),
+                "hint_text": hint_text,
+            }
+        )
     return resolved
+
+
+def _merge_hints_with_selected(
+    compiled,
+    existing_hints,
+    incoming_hints,
+    selected_entries,
+    *,
+    limit: int = 8,
+):
+    """Merge/de-dupe suggestions by stable identity, baseline-first, count desc.
+
+    Returns (hints, applied_suggestion_ids, unapplied_suggestion_ids). Replaying
+    the same suggestion ID updates its count in place instead of appending a
+    synonymous second hint; suggestions that do not fit the 8-hint cap are
+    reported as unapplied rather than silently claimed as applied.
+    """
+    manual: list[str] = []
+    suggestions: dict[str, dict] = {}
+    order = 0
+    for hint in existing_hints:
+        parsed = _parse_suggestion_hint(hint)
+        if parsed is None:
+            manual.append(hint)
+            continue
+        label, count = parsed
+        identity = _normalized_phrase(label)
+        if not identity:
+            manual.append(hint)
+            continue
+        previous = suggestions.get(identity)
+        entry = {
+            "label": label,
+            "identity": identity,
+            "count": int(count),
+            "hint_text": hint,
+            "order": previous["order"] if previous is not None else order,
+        }
+        if previous is None:
+            order += 1
+        if previous is None or entry["count"] >= previous["count"]:
+            suggestions[identity] = entry
+    manual.extend(incoming_hints)
+    for entry in selected_entries:
+        identity = entry["identity"]
+        previous = suggestions.get(identity)
+        suggestions[identity] = {
+            "label": entry["label"],
+            "identity": identity,
+            "count": int(entry["count"]),
+            "hint_text": entry["hint_text"],
+            "order": previous["order"] if previous is not None else order,
+        }
+        if previous is None:
+            order += 1
+    ordered_suggestions = sorted(
+        suggestions.values(),
+        key=lambda item: (-int(item["count"]), int(item["order"]), item["identity"]),
+    )
+    raw = [
+        *compiled,
+        *manual,
+        *[entry["hint_text"] for entry in ordered_suggestions],
+    ]
+    terms = _validated_terms(raw, "feedback_hints")[:limit]
+    final_identities = {
+        identity
+        for hint in terms
+        for identity in (_suggestion_identity_from_hint(hint),)
+        if identity
+    }
+    applied: list[str] = []
+    unapplied: list[str] = []
+    for entry in selected_entries:
+        target = applied if entry["identity"] in final_identities else unapplied
+        if entry["suggestion_id"] not in target:
+            target.append(entry["suggestion_id"])
+    applied_set = set(applied)
+    unapplied = [sid for sid in unapplied if sid not in applied_set]
+    return terms, applied, unapplied
+
+
+def _compose_onboarding_hints(compiled, base_hints, *, limit: int = 8) -> list[str]:
+    """Keep compiled baseline hints first; rank any suggestion hints by count."""
+    manual: list[str] = []
+    suggestions: dict[str, dict] = {}
+    order = 0
+    for hint in base_hints:
+        parsed = _parse_suggestion_hint(hint)
+        if parsed is None:
+            manual.append(hint)
+            continue
+        label, count = parsed
+        identity = _normalized_phrase(label)
+        if not identity:
+            manual.append(hint)
+            continue
+        previous = suggestions.get(identity)
+        entry = {
+            "label": label,
+            "identity": identity,
+            "count": int(count),
+            "hint_text": hint,
+            "order": previous["order"] if previous is not None else order,
+        }
+        if previous is None:
+            order += 1
+        if previous is None or entry["count"] >= previous["count"]:
+            suggestions[identity] = entry
+    ordered_suggestions = sorted(
+        suggestions.values(),
+        key=lambda item: (-int(item["count"]), int(item["order"]), item["identity"]),
+    )
+    raw = [
+        *compiled,
+        *manual,
+        *[entry["hint_text"] for entry in ordered_suggestions],
+    ]
+    return _validated_terms(raw, "feedback_hints")[:limit]
 
 
 def _preferences_from_mapping(value) -> dict:
@@ -1053,17 +1240,23 @@ def apply_feedback_calibration(
             or profile.get("client") != context.client
         ):
             raise FeedbackCalibrationError("profile_scope_mismatch")
+    selected_entries = None
+    if selected_suggestions is not None:
+        selected_entries = _resolve_selected_suggestion_entries(
+            profile, selected_suggestions
+        )
+        if selected_entries:
+            _validated_terms(
+                [entry["hint_text"] for entry in selected_entries], "feedback_hints"
+            )
     exclude_source = feedback_exclude
     hints_source = feedback_hints
-    if selected_suggestions is not None:
-        selected_hints = _resolve_selected_suggestions(profile, selected_suggestions)
-        hints_source = [*hints_source, *selected_hints]
-    elif not exclude_source and isinstance(profile, Mapping):
+    if selected_suggestions is None and not exclude_source and isinstance(profile, Mapping):
         exclude_source = profile.get("candidate_exclude", ())
     if selected_suggestions is None and not hints_source and isinstance(profile, Mapping):
         hints_source = profile.get("screening_hints", ())
     terms_exclude = _validated_terms(exclude_source, "feedback_exclude")
-    terms_hints = _validated_terms(hints_source, "feedback_hints")
+    incoming_hints = _validated_terms(hints_source, "feedback_hints")
     preferences = None
     if client_preferences is not None:
         preferences = _preferences_from_mapping(client_preferences)
@@ -1086,9 +1279,21 @@ def apply_feedback_calibration(
             if not _is_compiled_onboarding_hint(hint)
         ]
         compiled_hints = _compile_client_preference_hints(preferences)
-    terms_hints = _validated_terms(
-        [*compiled_hints, *existing_hints, *terms_hints], "feedback_hints"
-    )[:8]
+    applied_suggestions = None
+    unapplied_suggestions = None
+    if selected_entries is not None:
+        terms_hints, applied_suggestions, unapplied_suggestions = (
+            _merge_hints_with_selected(
+                compiled_hints,
+                existing_hints,
+                incoming_hints,
+                selected_entries,
+            )
+        )
+    else:
+        terms_hints = _validated_terms(
+            [*compiled_hints, *existing_hints, *incoming_hints], "feedback_hints"
+        )[:8]
     if confirm is not True:
         result = {
             "applied": False,
@@ -1100,6 +1305,10 @@ def apply_feedback_calibration(
         }
         if preferences is not None:
             result["client_preferences"] = preferences
+        if selected_entries is not None:
+            result["applied_suggestions"] = list(applied_suggestions)
+            result["unapplied_suggestions"] = list(unapplied_suggestions)
+            result["hint_limit"] = 8
         return result
     target, confirmed_at = _write_override(
         context,
@@ -1120,6 +1329,10 @@ def apply_feedback_calibration(
     }
     if preferences is not None:
         result["client_preferences"] = preferences
+    if selected_entries is not None:
+        result["applied_suggestions"] = list(applied_suggestions)
+        result["unapplied_suggestions"] = list(unapplied_suggestions)
+        result["hint_limit"] = 8
     return result
 
 
@@ -1170,9 +1383,7 @@ def apply_onboarding_preferences(
     else:
         base_exclude = []
         base_hints = []
-    terms_hints = _validated_terms(
-        [*compiled, *base_hints], "feedback_hints"
-    )[:8]
+    terms_hints = _compose_onboarding_hints(compiled, base_hints)
     terms_exclude = _validated_terms(base_exclude, "feedback_exclude")
     target = context.require_owned(_override_path(context, name))
     if confirm is not True:

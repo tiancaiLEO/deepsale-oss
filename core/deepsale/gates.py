@@ -183,11 +183,6 @@ class RiskGuard:
 
     def __init__(self, context: WorkspaceContext) -> None:
         self.state = StateStore(context.base_dir / "run" / "risk.json")
-        # Fill in only what a fresh workspace lacks. A restart must never reset
-        # an operator-configured daily limit or cooldown back to the defaults,
-        # and an abnormal stored state is left untouched so it stays fail-closed.
-        if self.state.inspect()["valid"]:
-            self.state.update(_seed_missing(**RISK_DEFAULTS))
 
     def configure(self, *, daily_limit: int = 100, cooldown_s: int = 0) -> None:
         def mutate(data: dict) -> dict:
@@ -204,7 +199,13 @@ class RiskGuard:
         probe = self.state.inspect()
         if not probe["valid"]:
             return False, {}
-        data = dict(probe["data"])
+        return self._normalize_valid(probe["data"])
+
+    @staticmethod
+    def _normalize_valid(raw) -> tuple[bool, dict]:
+        if not isinstance(raw, dict):
+            return False, {}
+        data = dict(raw)
         for key, value in RISK_DEFAULTS.items():
             data.setdefault(key, value)
         # Expected scalar types must be sane; a malformed stored value blocks
@@ -214,6 +215,14 @@ class RiskGuard:
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 return False, {}
         if "wall" in data and not isinstance(data.get("wall"), bool):
+            return False, {}
+        if data.get("wall_reason") is not None and not isinstance(data.get("wall_reason"), str):
+            return False, {}
+        if data.get("day") is not None and not isinstance(data.get("day"), str):
+            return False, {}
+        if data.get("resumed_by") is not None and not isinstance(data.get("resumed_by"), str):
+            return False, {}
+        if data.get("resumed_at") is not None and not isinstance(data.get("resumed_at"), str):
             return False, {}
         if data.get("last_round_at") not in (None, ""):
             try:
@@ -294,22 +303,33 @@ class RiskGuard:
         """
         if actor != "human":
             raise GateError("human_actor_required")
-        probe = self.state.inspect()
-        if not probe["valid"]:
-            raise GateError("risk_state_abnormal")
         changed = False
+
+        class _NoChange(Exception):
+            pass
 
         def mutate(data: dict) -> dict:
             nonlocal changed
-            if not data.get("wall"):
-                return data
+            valid, normalized = self._normalize_valid(data)
+            if not valid:
+                raise GateError("risk_state_abnormal")
+            # Validate inside the same atomic update as the wall clear, then
+            # mutate only the wall and audit markers so every other stored
+            # field stays byte-for-byte semantically intact.
+            if not normalized.get("wall"):
+                raise _NoChange()
             changed = True
             data["wall"] = False
             data["resumed_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
             data["resumed_by"] = "human"
             return data
 
-        self.state.update(mutate)
+        try:
+            self.state.update(mutate, strict=True)
+        except _NoChange:
+            changed = False
+        except StateError:
+            raise GateError("risk_state_abnormal") from None
         return {"changed": changed, "risk": self.status()}
 
     def can_start_round(self, now) -> bool:

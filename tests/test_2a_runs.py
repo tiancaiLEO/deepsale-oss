@@ -481,6 +481,8 @@ def test_run_stop_midway_http_responsive_and_restart_interrupted(tmp_path) -> No
         handle2.stop()
 
     handle3 = start_single(tmp_path / "instance2", settings=settings(run_step_delay=0.0))
+    handle4 = None
+    handle5 = None
     try:
         client3 = handle3.client()
         listed = client3.v1_runs()["runs"]
@@ -492,7 +494,8 @@ def test_run_stop_midway_http_responsive_and_restart_interrupted(tmp_path) -> No
         detail = client3.v1_run(run_id)["run"]
         assert detail["status"] == "interrupted"
 
-        # Even a hard crash row still stuck at running is marked on next read.
+        # A hard crash row left running is recovered on the next startup while
+        # the workspace lock is held; reading runs alone never mutates state.
         connection = __import__("sqlite3").connect(str(handle3.context.db_path))
         try:
             connection.execute(
@@ -503,13 +506,17 @@ def test_run_stop_midway_http_responsive_and_restart_interrupted(tmp_path) -> No
             connection.commit()
         finally:
             connection.close()
-        listed_two = client3.v1_runs()["runs"]
+        handle3.stop()
+        handle3 = None
+        handle4 = start_single(tmp_path / "instance2", settings=settings(run_step_delay=0.0))
+        client4 = handle4.client()
+        listed_two = client4.v1_runs()["runs"]
         assert listed_two[0]["status"] == "interrupted"
         assert listed_two[0]["error"] == "service_restarted"
 
-        # Even if POST /runs is the first call after a crash, stale rows are
-        # recovered before the workspace mutex check.
-        connection = __import__("sqlite3").connect(str(handle3.context.db_path))
+        # Even if POST /runs is the first call after a crash, startup recovery
+        # has already released the stale row before the workspace mutex check.
+        connection = __import__("sqlite3").connect(str(handle4.context.db_path))
         try:
             connection.execute(
                 "UPDATE runs SET status = 'running', stage = 'judging', error = NULL, finished_at = NULL "
@@ -519,21 +526,27 @@ def test_run_stop_midway_http_responsive_and_restart_interrupted(tmp_path) -> No
             connection.commit()
         finally:
             connection.close()
-        immediate = start_run(client3, "travel", "1.0.0", marker="POST-AFTER-CRASH")
-        immediate_done = wait_run(client3, immediate["run_id"], timeout=10)
+        handle4.stop()
+        handle4 = None
+        handle5 = start_single(tmp_path / "instance2", settings=settings(run_step_delay=0.0))
+        client5 = handle5.client()
+        immediate = start_run(client5, "travel", "1.0.0", marker="POST-AFTER-CRASH")
+        immediate_done = wait_run(client5, immediate["run_id"], timeout=10)
         assert immediate_done["status"] == "completed"
         recovered_row = next(
-            run for run in client3.v1_runs()["runs"] if run["run_id"] == run_id
+            run for run in client5.v1_runs()["runs"] if run["run_id"] == run_id
         )
         assert recovered_row["status"] == "interrupted"
         assert recovered_row["error"] == "service_restarted"
 
         # The workspace mutex is free again and a fresh run completes.
-        completed = run_sample(client3, "design", "1.0.0", marker="AFTER-RESTART")
+        completed = run_sample(client5, "design", "1.0.0", marker="AFTER-RESTART")
         assert completed["status"] == "completed"
         assert completed["run_id"] != run_id
     finally:
-        handle3.stop()
+        for active in (handle3, handle4, handle5):
+            if active is not None:
+                active.stop()
 
 
 def test_risk_guard_is_single_source_and_resume_preserves_state(tmp_path) -> None:

@@ -859,7 +859,7 @@ async function main() {
   const hostRejectB = pendingHostList[2]
   const hostReview = await webTwo.call('/deepsale/api/v1/leads/' + encodeURIComponent(hostPass.lead_code) + '/review', {
     method: 'POST',
-    body: { actor: 'human', scope: 'review_only', decision: 'pass' },
+    body: { actor: 'human', scope: 'review_only', decision: 'pass', task_id: hostPass.task_id, content_revision: hostPass.content_revision },
   })
   check(
     'scene 5: normal pass stays review_only with no implicit authorization',
@@ -873,7 +873,7 @@ async function main() {
   for (const lead of [hostRejectA, hostRejectB]) {
     const rejected = await webTwo.call('/deepsale/api/v1/leads/' + encodeURIComponent(lead.lead_code) + '/review', {
       method: 'POST',
-      body: { actor: 'human', decision: 'reject', reason_code: 'advertising', reason_text: '同行广告' },
+      body: { actor: 'human', decision: 'reject', task_id: lead.task_id, content_revision: lead.content_revision, reason_code: 'advertising', reason_text: '同行广告' },
     })
     check('scene 5: quick reject reason stored for ' + lead.lead_code, rejected.status === 200 && rejected.json.lead.decision.reason_code === 'advertising' && rejected.json.lead.decision.reason_text === '同行广告', rejected.json && rejected.json.lead.decision)
   }

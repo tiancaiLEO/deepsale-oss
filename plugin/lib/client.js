@@ -303,7 +303,7 @@ function ReviewActions(props) {
           onClick: () => {
             const text = customReason.trim()
             if (!text) return
-            reject('custom', text)
+            reject('human_reject', text)
           },
         },
         '自定义拒绝',
@@ -320,6 +320,9 @@ function LeadRow(props) {
   const evidence = claims.map((claim) => claim.kind + '：' + claim.value + '（原文「' + claim.quote + '」）')
   const sourceText = lead.source_url === undefined || lead.source_url === null ? '' : String(lead.source_url)
   const showActions = lead.state === 'pending_review' && typeof props.onReview === 'function'
+  const deliveryRefs = Array.isArray(lead.delivery_refs) ? lead.delivery_refs : []
+  const latestDeliveryRef = deliveryRefs.length ? deliveryRefs[deliveryRefs.length - 1] : ''
+  const showFeedback = latestDeliveryRef && typeof props.onFeedback === 'function'
   return h(
     'li',
     { className: 'ds-lead', 'data-testid': 'lead-' + lead.lead_code },
@@ -368,6 +371,21 @@ function LeadRow(props) {
       ? h('div', { className: 'ds-evidence' }, '技术失败：' + lead.failure_reason + '（待重判，不计质量拒绝）')
       : null,
     showActions ? h(ReviewActions, { lead, busy: props.busy, onReview: props.onReview }) : null,
+    showFeedback
+      ? h(
+          'div',
+          { className: 'ds-col' },
+          h(
+            'div',
+            { className: 'ds-split' },
+            h('span', { className: 'ds-muted' }, '已模拟交付快捷回执：'),
+            h('button', { type: 'button', 'data-testid': 'lead-feedback-A-' + lead.lead_code, disabled: props.busy, onClick: () => props.onFeedback(lead, 'A', latestDeliveryRef) }, 'A 已联系'),
+            h('button', { type: 'button', 'data-testid': 'lead-feedback-B-' + lead.lead_code, disabled: props.busy, onClick: () => props.onFeedback(lead, 'B', latestDeliveryRef) }, 'B 未联系'),
+            h('button', { type: 'button', 'data-testid': 'lead-feedback-C-' + lead.lead_code, disabled: props.busy, onClick: () => props.onFeedback(lead, 'C', latestDeliveryRef) }, 'C 不感兴趣'),
+            h('button', { type: 'button', 'data-testid': 'lead-feedback-D-' + lead.lead_code, disabled: props.busy, onClick: () => props.onFeedback(lead, 'D', latestDeliveryRef) }, 'D 已成单'),
+          ),
+        )
+      : null,
   )
 }
 
@@ -597,9 +615,15 @@ function ReviewView(props) {
   }
   const review = (lead, decision, reasonCode, reasonText) => {
     if (props.busy) return
-    const body = { actor: 'human', scope: 'review_only', decision }
+    const body = {
+      actor: 'human',
+      scope: 'review_only',
+      decision,
+      task_id: lead.task_id,
+      content_revision: lead.content_revision,
+    }
     if (decision === 'reject') {
-      body.reason_code = reasonCode || 'custom'
+      body.reason_code = reasonCode || 'human_reject'
       body.reason_text = reasonText || ''
     }
     props.act(
@@ -607,7 +631,7 @@ function ReviewView(props) {
       () =>
         decision === 'pass'
           ? '已通过（仅审核，进入待推送；未创建外发授权）：' + lead.lead_code
-          : '已拒绝并记录拒因（' + (reasonCode || 'custom') + '）：' + lead.lead_code,
+          : '已拒绝并记录拒因（' + (reasonCode || 'human_reject') + '）：' + lead.lead_code,
     )
   }
   return h(
@@ -997,21 +1021,31 @@ function LeadsView(props) {
   const [loading, setLoading] = React.useState(false)
   const [filterError, setFilterError] = React.useState(null)
   const [exported, setExported] = React.useState([])
-  const loadLeads = React.useCallback(() => {
+  const [reloadTick, setReloadTick] = React.useState(0)
+  React.useEffect(() => {
+    let cancelled = false
+    setLeads(null)
     setLoading(true)
     setFilterError(null)
-    return requestJson(
+    requestJson(
       API +
         '/leads' +
         withQuery('', { limit: 300, state: stateFilter, task_id: taskFilter, pack: packFilter }),
     )
-      .then((doc) => setLeads(doc.leads || []))
-      .catch((error) => setFilterError(errorText(error)))
-      .then(() => setLoading(false))
-  }, [stateFilter, taskFilter, packFilter])
-  React.useEffect(() => {
-    loadLeads()
-  }, [loadLeads, props.nonce])
+      .then((doc) => {
+        if (!cancelled) setLeads(doc.leads || [])
+      })
+      .catch((error) => {
+        if (!cancelled) setFilterError(errorText(error))
+      })
+      .then(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [stateFilter, taskFilter, packFilter, props.nonce, reloadTick])
+  const loadLeads = () => setReloadTick((value) => value + 1)
   const exportReport = (format) => {
     const basename = 'leads-' + Date.now().toString(36)
     props.act(
@@ -1019,8 +1053,28 @@ function LeadsView(props) {
       (doc) => {
         const list = doc.exports || []
         setExported(list)
-        return '导出完成：' + list.map((entry) => entry.relative_path + '（' + entry.rows + ' 条）').join('；')
+        return (
+          '导出完成：' +
+          list.map((entry) => entry.relative_path + '（' + entry.rows + ' 条）').join('；') +
+          '；导出范围：当前工作区全部已通过项（不受上方筛选影响）'
+        )
       },
+    )
+  }
+  const feedbackLead = (lead, letter, deliveryRef) => {
+    if (props.busy || !deliveryRef) return
+    props.act(
+      () =>
+        requestJson(API + '/deliveries/' + encodeURIComponent(deliveryRef) + '/feedback', {
+          method: 'POST',
+          body: { actor: 'human', reply: letter },
+        }),
+      (doc) =>
+        '已登记回执 ' +
+        letter +
+        '（' +
+        (doc.feedback && doc.feedback.state ? doc.feedback.state : '') +
+        '）；A 不计入成交，仅 D 计为成交。',
     )
   }
   const tasks = []
@@ -1079,6 +1133,11 @@ function LeadsView(props) {
         ),
         h('button', { type: 'button', disabled: props.busy || loading, onClick: loadLeads }, '重新筛选'),
       ),
+      h(
+        'div',
+        { className: 'ds-muted', 'data-testid': 'export-scope-label' },
+        '导出范围：当前工作区全部已通过线索（固定导出全工作区已通过项，不受上方状态/任务/包筛选影响）。',
+      ),
       filterError ? h('div', { className: 'ds-error' }, '筛选失败：' + filterError) : null,
       exported.length
         ? h(
@@ -1110,7 +1169,14 @@ function LeadsView(props) {
           ? h(
               'ul',
               null,
-              rows.map((lead) => h(LeadRow, { key: lead.lead_id, lead, busy: props.busy })),
+              rows.map((lead) =>
+                h(LeadRow, {
+                  key: lead.lead_id,
+                  lead,
+                  busy: props.busy,
+                  onFeedback: feedbackLead,
+                }),
+              ),
             )
           : h('div', { className: 'ds-muted' }, props.loading ? '载入中…' : '当前筛选条件下暂无线索。'),
     ),
@@ -1119,29 +1185,56 @@ function LeadsView(props) {
 
 function PreferencesPanel(props) {
   const packs = props.packs || []
+  const emptyForm = { work_mode: 'any', contract_entity: 'any', excluded_subtypes: '', min_budget_note: '', extra_exclusions: '' }
   const [packKey, setPackKey] = React.useState('')
   const [doc, setDoc] = React.useState(null)
   const [loading, setLoading] = React.useState(false)
   const [loadError, setLoadError] = React.useState(null)
-  const [form, setForm] = React.useState({ work_mode: 'any', contract_entity: 'any', excluded_subtypes: '', min_budget_note: '', extra_exclusions: '' })
+  const [boundKey, setBoundKey] = React.useState('')
+  const [reloadTick, setReloadTick] = React.useState(0)
+  const [form, setForm] = React.useState(emptyForm)
   const [selected, setSelected] = React.useState({})
   React.useEffect(() => {
     if (!packKey && packs.length) setPackKey(packs[0].name + '@' + packs[0].version)
   }, [packKey, packs])
   const selectedPack = packs.find((item) => item.name + '@' + item.version === packKey) || null
-  const load = React.useCallback(() => {
-    if (!selectedPack) return
-    setLoading(true)
+  React.useEffect(() => {
+    if (!selectedPack) {
+      setDoc(null)
+      setLoading(false)
+      setLoadError(null)
+      setBoundKey('')
+      setForm(emptyForm)
+      setSelected({})
+      return undefined
+    }
+    let cancelled = false
+    const expectedName = selectedPack.name
+    const expectedVersion = selectedPack.version
+    const expectedKey = expectedName + '@' + expectedVersion
+    // Clear the previous pack's form immediately; only a response matching this
+    // exact pack/version may bind the form and enable writes.
+    setDoc(null)
+    setSelected({})
+    setForm(emptyForm)
     setLoadError(null)
+    setLoading(true)
+    setBoundKey('')
     requestJson(
       API +
         '/packs/' +
-        encodeURIComponent(selectedPack.name) +
+        encodeURIComponent(expectedName) +
         '/preferences' +
-        withQuery('', { version: selectedPack.version }),
+        withQuery('', { version: expectedVersion }),
     )
       .then((result) => {
+        if (cancelled) return
+        const responsePack = result && result.pack
+        if (!responsePack || responsePack.name !== expectedName || responsePack.version !== expectedVersion) {
+          throw new Error('偏好响应与当前选择行业包不一致，已丢弃过期结果')
+        }
         setDoc(result)
+        setBoundKey(expectedKey)
         const prefs = result.preferences || {}
         setForm({
           work_mode: prefs.work_mode || 'any',
@@ -1152,22 +1245,38 @@ function PreferencesPanel(props) {
         })
         setSelected({})
       })
-      .catch((error) => setLoadError(errorText(error)))
-      .then(() => setLoading(false))
-  }, [selectedPack && selectedPack.name, selectedPack && selectedPack.version])
-  React.useEffect(() => {
-    if (selectedPack) load()
-  }, [load, props.nonce, selectedPack && selectedPack.name, selectedPack && selectedPack.version])
+      .catch((error) => {
+        if (cancelled) return
+        setLoadError(errorText(error))
+        setBoundKey('')
+      })
+      .then(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [selectedPack && selectedPack.name, selectedPack && selectedPack.version, props.nonce, reloadTick])
+  const bound = Boolean(
+    selectedPack &&
+      doc &&
+      boundKey === selectedPack.name + '@' + selectedPack.version &&
+      doc.pack &&
+      doc.pack.name === selectedPack.name &&
+      doc.pack.version === selectedPack.version &&
+      !loading,
+  )
   const splitLines = (text) =>
     String(text || '')
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean)
   const save = () => {
-    if (!selectedPack) return
+    if (!selectedPack || !bound || props.busy) return
     const body = {
       actor: 'human',
       confirm: true,
+      version: selectedPack.version,
       preferences: {
         work_mode: form.work_mode,
         contract_entity: form.contract_entity,
@@ -1183,21 +1292,21 @@ function PreferencesPanel(props) {
           { method: 'POST', body },
         ),
       (result) => (result.applied ? '客户私有偏好已保存（仅本工作区当前包，留空项零额外限制）' : '偏好未写入（' + (result.result && result.result.no_op ? '无变化/已清空' : '无变化') + '）'),
-    ).then(() => load())
+    )
   }
   const clear = () => {
-    if (!selectedPack) return
+    if (!selectedPack || !bound || props.busy) return
     props.act(
       () =>
         requestJson(
           API + '/packs/' + encodeURIComponent(selectedPack.name) + '/preferences' + withQuery('', { version: selectedPack.version }),
-          { method: 'POST', body: { actor: 'human', confirm: true, clear: true } },
+          { method: 'POST', body: { actor: 'human', confirm: true, clear: true, version: selectedPack.version } },
         ),
       () => '已清空本包客户私有偏好（恢复公共默认；已确认建议保留在覆盖文件中）',
-    ).then(() => load())
+    )
   }
   const confirmSuggestions = () => {
-    if (!selectedPack) return
+    if (!selectedPack || !bound || props.busy) return
     const ids = Object.keys(selected).filter((key) => selected[key])
     if (!ids.length) {
       props.setNotice({ kind: 'error', text: '请显式勾选至少一条建议；空勾选不会应用任何建议。' })
@@ -1209,14 +1318,26 @@ function PreferencesPanel(props) {
           API +
             '/packs/' +
             encodeURIComponent(selectedPack.name) +
-            '/suggestions/confirm' +
-            withQuery('', { version: selectedPack.version }),
-          { method: 'POST', body: { actor: 'human', confirm: true, selected_suggestions: ids } },
+          '/suggestions/confirm' +
+          withQuery('', { version: selectedPack.version }),
+          { method: 'POST', body: { actor: 'human', confirm: true, version: selectedPack.version, selected_suggestions: ids } },
         ),
-      (result) => '已应用勾选的 ' + ids.length + ' 条建议（显式命中才排除；上限 8 条，底线优先）',
-    ).then(() => load())
+      (result) => {
+        const applied = (result.applied_suggestions || []).length
+        const unapplied = (result.unapplied_suggestions || []).length
+        return (
+          '已应用勾选的 ' +
+          applied +
+          ' 条建议' +
+          (unapplied
+            ? '；未生效 ' + unapplied + ' 条（上限 8 条，底线优先与有效频次排序）'
+            : '；全部勾选已生效') +
+          '（显式命中才排除；上限 8 条，底线优先）'
+        )
+      },
+    )
   }
-  const fields = (doc && doc.fields) || []
+  const fields = (bound && doc && doc.fields) || []
   const fieldByKey = {}
   fields.forEach((field) => {
     fieldByKey[field.key] = field
@@ -1246,7 +1367,7 @@ function PreferencesPanel(props) {
       { value: 'company_only', label: '仅公司主体对接' },
     ]
   }
-  const suggestions = (doc && doc.suggestions) || []
+  const suggestions = (bound && doc && doc.suggestions) || []
   return h(
     'div',
     { className: 'ds-card', 'data-testid': 'preferences-panel' },
@@ -1263,18 +1384,30 @@ function PreferencesPanel(props) {
               'data-testid': 'preferences-pack-select',
               value: packKey,
               onChange: (event) => setPackKey(event.target.value),
+              disabled: props.busy,
             },
             packs.map((item) => {
               const value = item.name + '@' + item.version
               return h('option', { key: value, value }, item.display_name + '（' + value + '）')
             }),
           ),
-          h('button', { type: 'button', disabled: props.busy || loading, onClick: load }, '刷新偏好与建议'),
+          h('button', { type: 'button', disabled: props.busy || loading, onClick: () => setReloadTick((value) => value + 1) }, '刷新偏好与建议'),
         )
       : h('div', { className: 'ds-muted' }, '暂无可选行业包。'),
+    h(
+      'div',
+      { className: 'ds-muted', 'data-testid': 'preferences-bound-state' },
+      loading
+        ? '载入偏好中…（读取并校验当前行业包成功前禁止写入）'
+        : loadError
+          ? '偏好读取失败，当前禁止写入'
+          : bound
+            ? '已绑定 ' + selectedPack.name + '@' + selectedPack.version + '（表单与当前包版本一致，可保存）'
+            : '等待当前行业包偏好读取完成…',
+    ),
     loadError ? h('div', { className: 'ds-error' }, '偏好读取失败：' + loadError) : null,
     loading ? h('div', { className: 'ds-muted' }, '载入偏好中…') : null,
-    doc
+    doc && bound
       ? h(
           'div',
           { className: 'ds-pref-grid' },
@@ -1334,12 +1467,12 @@ function PreferencesPanel(props) {
             { className: 'ds-split' },
             h(
               'button',
-              { type: 'button', 'data-primary': 'true', 'data-testid': 'preferences-save', disabled: props.busy || !selectedPack, onClick: save },
+              { type: 'button', 'data-primary': 'true', 'data-testid': 'preferences-save', disabled: props.busy || !bound, onClick: save },
               '保存偏好（显式确认写入）',
             ),
             h(
               'button',
-              { type: 'button', 'data-testid': 'preferences-clear', disabled: props.busy || !selectedPack, onClick: clear },
+              { type: 'button', 'data-testid': 'preferences-clear', disabled: props.busy || !bound, onClick: clear },
               '清空偏好（恢复公共默认）',
             ),
           ),
@@ -1389,7 +1522,7 @@ function PreferencesPanel(props) {
               {
                 type: 'button',
                 'data-testid': 'suggestions-confirm',
-                disabled: props.busy || !suggestions.length || !Object.keys(selected).some((key) => selected[key]),
+                disabled: props.busy || !bound || !suggestions.length || !Object.keys(selected).some((key) => selected[key]),
                 onClick: confirmSuggestions,
               },
               '确认应用已勾选建议',

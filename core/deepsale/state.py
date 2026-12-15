@@ -137,16 +137,27 @@ class StateStore:
                 time.sleep(delay)
                 delay = min(delay * 2, _REPLACE_BACKOFF_MAX_S)
 
-    def update(self, fn) -> dict:
+    def update(self, fn, *, strict: bool = False) -> dict:
         """Atomically apply ``fn`` to the current state and return the new state.
 
         ``fn`` may mutate the dict in place or return a replacement dict. If it
-        raises, the stored state is left untouched.
+        raises, the stored state is left untouched. With ``strict=True`` a
+        malformed existing file is refused inside the lock instead of being
+        treated as an empty state.
         """
         with self._lock:
             self._acquire()
             try:
-                data = self._read_unlocked()
+                if strict and self.path.exists():
+                    try:
+                        loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError, UnicodeDecodeError):
+                        raise StateError("state_abnormal: %s" % self.path.name) from None
+                    if not isinstance(loaded, dict):
+                        raise StateError("state_abnormal: %s" % self.path.name)
+                    data = loaded
+                else:
+                    data = self._read_unlocked()
                 result = fn(data)
                 if result is not None:
                     data = result
