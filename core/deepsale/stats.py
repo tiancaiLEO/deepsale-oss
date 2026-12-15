@@ -77,7 +77,8 @@ def _latest_judgments(store, scoped_leads: list[tuple[int, int]]) -> dict:
     rows = store._connection.execute(
         "SELECT j.lead_id, j.content_id, j.disposition, j.reject_code, j.reject_text, "
         "j.timeval_status, j.error_code, j.failure_reason, j.judged_at, j.evidence_json, "
-        "j.retryable, j.attempts, j.judgment_id FROM judgments j ORDER BY j.judgment_id"
+        "j.retryable, j.attempts, j.judgment_id, j.failure_count, j.next_retry_at, "
+        "j.last_failure_at FROM judgments j ORDER BY j.judgment_id"
     ).fetchall()
     latest: dict = {}
     for row in rows:
@@ -454,6 +455,11 @@ def lead_list(
                 "timeval_status": judgment.get("timeval_status") if judgment else None,
                 "error_code": judgment.get("error_code") if judgment else None,
                 "failure_reason": judgment.get("failure_reason") if judgment else None,
+                "failure_count": (
+                    int(judgment.get("failure_count") or 0) if judgment else 0
+                ),
+                "next_retry_at": judgment.get("next_retry_at") if judgment else None,
+                "last_failure_at": judgment.get("last_failure_at") if judgment else None,
                 "claims": {
                     "claims": claims,
                     "unknowns": evidence.get("unknowns") or [],

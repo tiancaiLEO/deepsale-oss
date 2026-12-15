@@ -1,0 +1,127 @@
+# 2B 小红书只读双源与真判官操作说明（中文）
+
+本说明对应 2B 离线候选：实现已完成并通过离线回归、插件 E2E、隔离宿主与独立浏览器验证；**真实 BSK 登录采集、真实 Magpie 判官与真实 TikHub 调用仍需总控另行在隔离环境安排并验收**。本仓库不包含任何真实账号、凭据、路径、帖子、评论、链接查询令牌或日志。
+
+## 1. 隔离红线
+
+- 只使用显式指定的独立运行根目录、独立 `BSK_HOME`、专属浏览器实例与专属 scope；脚本拒绝默认 `DSH_HOME` / `DSH_AGENTS_HOME` / `BSK_HOME`、默认 `~/.bsk` 目录、Git 根目录与驱动器根目录，也拒绝宿主 8520 端口。
+- 子进程环境固定 `BSK_AUTO_START=0`、最小环境变量，不继承 DSH/BSK 默认目录；不会启动默认 daemon、借用现有浏览器、自动绑定第一个浏览器。
+- 2B 不实现 IM 推卡、真实外发、定时任务或 2C 调度；不绕过平台验证、限流、风控、登录或接管异常。
+- 真实业务请求**只**能由总控在隔离真机条件具备后，从本工具的显式命令发起；DSH 施工阶段实际外发请求为 0，TikHub 实际调用条数为 0、花费为 $0.00。
+
+## 2. 工作区配置（仅本工作区 `secrets.env`）
+
+所有配置只经 `WorkspaceContext.read_credential` 读取本工作区 `workspaces/<mode>/<client>/secrets.env`，不存在进程环境变量或系统凭据回退。接口、运行记录和报告均不回传密钥或私有地址。
+
+| 键 | 适用 | 说明 |
+|---|---|---|
+| `DEEPSALE_LLM_BASE_URL` / `DEEPSALE_LLM_API_KEY` / `DEEPSALE_LLM_MODEL` | 真实判官 | 标准 OpenAI 兼容接口；Magpie `DeepSeek V4.1 Flash` 由总控在真机环境配置。可选 `DEEPSALE_LLM_FALLBACK_MODELS`、`DEEPSALE_LLM_TIMEOUT_S` 等既有键。 |
+| `DEEPSALE_BSK_HOME` | BSK 免费线 | 绝对路径、已存在的独立 BSK 数据目录；不得为默认 `~/.bsk`。 |
+| `DEEPSALE_BSK_BROWSER` | BSK 免费线 | 已确认专属的浏览器 `instance_id`（来自 `bsk status --json` 的 `browsers[].instance_id`），不自动取第一个。 |
+| `DEEPSALE_BSK_SCOPE` | BSK 免费线 | 本工作区专属 scope 名称。 |
+| `DEEPSALE_BSK_DEDICATED` | BSK 免费线 | 必须为 `1`/`true`/`yes`/`on`，显式确认浏览器与 scope 专属。 |
+| `DEEPSALE_BSK_MAX_TOTAL_LOADS` | BSK 免费线 | 工作区持久化加载总上限（搜索/详情/验活页面加载计数；默认 2；重启、切包不重置）。 |
+| `DEEPSALE_BSK_MIN_BATCH_INTERVAL_S` | BSK 免费线 | 批间最小间隔，默认/最低 2400 秒（40 分钟），只能调大不能调小。 |
+| `DEEPSALE_BSK_MAX_LINK_READS` | BSK 免费线 | 单次搜索最多读取的候选链接引用数（1–40，默认 12），避免读完全部 88 个链接。 |
+| `DEEPSALE_BSK_COOLDOWN_S` | BSK 免费线 | 普通环境错误后的失败冷却秒数（默认 60）。 |
+| `DEEPSALE_BSK_OCR` / `DEEPSALE_BSK_MIN_INTERVAL_S` / `DEEPSALE_BSK_TIMEOUT_S` / `DEEPSALE_BSK_BIN` | BSK 免费线 | 可选；OCR 失败自动降级不阻断；节流 0–60s；子进程超时 0–120s；`bsk` 可执行文件路径。 |
+| `DEEPSALE_TIKHUB_API_KEY` | TikHub 付费线 | 仅本工作区凭据；缺失时即使开闸也不可用。 |
+| `DEEPSALE_TIKHUB_CALL_COST_CENTS` | TikHub 付费线 | 可选保守单次成本（美分），不得低于文档口径 1 美分；预算扣减始终使用该上界。 |
+| `DEEPSALE_TIKHUB_TIMEOUT_S` | TikHub 付费线 | 可选单次 HTTP 超时（默认 20s）。 |
+
+## 3. BSK 免费只读线
+
+### 3.1 真实 CLI 0.6.0 契约
+
+- `status --json`：核对 `browsers[].instance_id` 与 `ws_port`；配置的浏览器不在列表即拒绝，不发起 open。
+- 已有 scope：先 `sync --scope <scope> --json` 取最新 `context_id`、`observation_id`，再 `navigate <白名单公开 URL> --scope <scope> --context ... --observation ... --json`，校验 `reached === true` 与 `final_url`（同域白名单 + 路径/笔记 ID 匹配），再有界 `sync`。`sync` 的 `url` 可为空，不据此报错。不会对同一 scope 反复 `open`。
+- 首次无会话：`open <URL> --browser <专属> --scope <专属> --no-focus --json`；仅接受官方域名的公开搜索 URL 或规范详情 `/explore/<24位ID>`。
+- 搜索：从 VOM/observation 文本解析形如 `@e315 link "标题"` 的引用；逐个用 `read --ref @e315 --fields-json [{"key":"href","read":"attribute","attribute":"href"}] --json` 读取相对/同域 href，仅接受 `/search_result/<24位ID>` 或 `/explore/<24位ID>` 且精确同域的链接；查询令牌（如 `xsec_token`）只在内存中校验，**绝不入库、不记录、不输出**。
+- 详情：仅对刚核验的同一观察/文档中的引用执行 `click <ref> --context ... --observation ... --scope ... --json`，并校验 `used_ref` 完全一致；随后 `sync` 与有界 `read`。只允许：
+  - `read --selector body --max-nodes 1` 读取 `#detail-title`、`#detail-desc`、`.note-content .date` 的 text；`read.page_url` 必须验证为请求的笔记 ID，不匹配即失败；
+  - 作者只读 `.author-container a` 的 href，且仅当唯一作者 ID 时采用，歧义则匿名；
+  - 首屏评论只读 `--selector ".comments-container .comment-item" --max-nodes 4` 的 `id` 属性（`comment-` + 24 位 ID）、`.content`、`.date`、`.author a` 的 href；禁止点击展开。
+- 只允许 `status`、`sync`、`open`、`navigate`、`read`、`click` 六类只读子命令/动作；模块内不存在 daemon、evaluate、fill、focus、坐标点击、点赞、评论、关注、私信或外部写调用。不自动 `close` scope，以复用会话避免反复 `open`。
+
+### 3.2 强制限额、冷却与熔断
+
+- 每轮（run）固定上限：1 次搜索、1 篇详情、最多 4 条首屏评论、不翻页、不重试；请求超出即拒绝，不静默放宽。
+- **批间至少 40 分钟**：工作区持久化 `run/bsk_usage.json` 记录上一批时间，重启与切换行业包都不重置；冷却期内 `/runs` 返回 `source_not_available`（detail=`batch_cooldown`），不产生任何 CLI 调用。
+- **加载总上限**：默认 2，可用 `DEEPSALE_BSK_MAX_TOTAL_LOADS` 配置；每次搜索/详情/验活加载前原子扣减并持久化，耗尽报 `load_limit_reached` 并停止；已读笔记持久化跳过（`skipped_reads`），不重复加载详情，也不重复消费模型。
+- **已读跳过、零产出早停**：搜索零可用链接直接早停；重复/已读跳过触发早停，不翻页、不重试。
+- **失败冷却**：普通环境错误（CLI 退出、超时、浏览器未连接等）进入冷却（默认 60s），连续 2 次触发工作区唯一 `RiskGuard` 熔断墙。
+- **首个异常信号立即停止**：登录/扫码/未登录、验证码/安全验证、限流/访问频繁、风控/受限页、接管异常、`user_aborted` 任一出现立即停止且**首次即挂墙**，不绕过、不重试、不降级到其他浏览器。
+- **人工恢复**：设置页「人工解除熔断」或 `POST /api/v1/risk/resume`（`actor="human"`）只清除熔断墙并重置环境失败计数/冷却；不重置额度、日计数、累计命中、批间计时与已用加载次数。批间 40 分钟与加载上限仍需人工等待或调整配置。
+- **验活（2C 可复用）**：`POST /api/v1/leads/{code}/verify` 只用 BSK 免费线重新只读打开规范详情并校验 `page_url` 笔记 ID、标题/正文与快照一致；删除/过期/变化/解析失败/配置缺失/限额/熔断一律 `allowed=false`，绝不回退付费线。验活计入加载总上限与冷却/熔断。
+
+## 4. TikHub 付费只读线（默认零请求）
+
+- 仅 App V2 三个只读 GET：`/api/v1/xiaohongshu/app_v2/search_notes`（`keyword`、`page=1`、`sort_type=general`）、`/api/v1/xiaohongshu/app_v2/get_note_detail`（`note_id`）、`/api/v1/xiaohongshu/app_v2/get_note_comments`（`note_id`、`cursor=""`、`index=0`）。无分页、默认不重试、无重定向/代理，固定 `api.tikhub.io` 主机与前缀白名单。
+- **四重门同时满足才可请求**：本工作区人工显式开闸 + 运行请求显式选择 `source="tikhub"` + 本工作区存在凭据 + 正数预算上限。默认 `EgressGate` 关闭、预算 0、凭据缺失即拒绝，健康检查/连通检测不旁路开闸，也不发起任何 TikHub 请求。
+- 配置接口 `POST /api/v1/settings/sources` 要求 `actor="human"`、`confirm=true`、`source="tikhub"`、`enabled` 布尔值；开闸时预算必须为正数（`budget`/`budget_cents` 或精确到美分的 `budget_usd`）。开闸/关闸只写本工作区状态文件，不发起网络请求。
+- **预算与成本**：文档口径 0.01 美元/请求；调用前在 `run/budget.json` 原子预留单次上界，随后无论成功、失败、超时、5xx、坏 JSON 或重试都按实际发出尝试结算扣减（重试逐次计费，宁保守不超支）。并发预留经文件锁原子化，不超支；重启时未决预留保守转为已花，不回到可用额度。
+- **计划限额**：单实例最多 42 次请求；两行业各 10 篇 = 2 搜索 + 20 详情 + 20 首屏评论 = 42 请求，按 1 美分/请求硬上限 **$0.42**。单轮默认 1 搜索 + 10 详情 + 10 评论 = 21 请求；配置预算 `0.42` 美元即可覆盖 design + travel 两轮。预算不足/耗尽立即停止并标记 `budget_exhausted`，不发出超额请求。
+- 停止/取消/熔断在每次尝试前检查；停止后不新增请求；已发出尝试按保守口径计费。样例源与 BSK 免费线不触发 TikHub 扣费。
+
+## 5. 真判官、重判、缓存与 2C 预留
+
+- 真实来源运行强制使用 `llm_judge.OpenAICompatibleJudgeClient`，复用 `prompt_builder`、`feedback_profile` 生效后的行业包、`judge`、`claims` 逐字证据核验、`admission` 缓存与 `rejudge.apply`；未配置真实模型时直接拒绝真实来源运行（`judge_not_configured`），**绝不回退样例判官**。
+- `POST /api/v1/settings/test-llm` 仅检测本工作区配置的模型端点，返回 `ok/configured/reachable/error_code/latency_ms`，不回传密钥、地址、模型名或响应原文。
+- 超时/传输错误/不可核验材料进入 `needs_rejudge`，记录 `error_code`、`failure_reason`、`failure_count`、`last_failure_at`、`next_retry_at`（有界指数退避 30s 起、上限 900s，仅预留 2C 使用，2B 不自动调度重试）。
+- `POST /api/v1/rejudge/run` 只重判技术失败项，按原任务快照/规则指纹/判官版本回写；真模型项拒绝调用者传入 `replies`（400 `replies_not_allowed_for_real_judge`）；已人审或已交付项受保护，不覆盖；真模型配置缺失时跳过而非改走样例。
+- 重跑同一对象且同工作区/规则/判官版本命中 `admission_cache`，`model_calls=0`、`cache_hits>0`；跨 BSK/TikHub 同一帖经同一个 `XiaohongshuAdapter` 规范化，同一任务下去重为同一 source/content/lead，评论与父帖分开且评论 ID 归一化。
+
+## 6. 拒因调词
+
+- `GET /api/v1/query-plan?pack=<name>&version=<version>[&task_id=...|&goal=...&city=...]` 或侧栏「拒因调词与词表对账」预览。
+- `query_planner.py` 单一模块合并：拆词、仅基于当前任务/行业包与本工作区拒因直方图（人工拒因 + 自动 reject_code）的调词、词表对账（连续 2 次零产出建议移除/记录）与早停阈值。不读取全局行业、不跨工作区共享状态。
+- 调词只在当前任务条件与包字段内追加/前置候选词（如城市、买家求购线索词、预算词），不发明业务词、不改写历史任务；拒因不足阈值时动作 `no_change`。
+
+## 7. 侧栏与接口速查
+
+- 就绪体检 `GET /api/v1/readiness`：逐源展示 BSK 登录/隔离指引、缺失配置键名、限额/加载计数/批间剩余；TikHub 开关、单次成本、预算/已用/预留/可用、计划请求上限；真实判官配置状态；风控熔断与人工恢复。
+- 「任务」视图：抓取源选择（离线样例 / BSK 免费只读线 / TikHub 付费只读线，未就绪不可启动且不回退样例）、实时阶段与计数（发现/抓到/已过滤/技术失败/已判/待重判/缓存/加载/请求/成本/熔断/预算耗尽/已读跳过/早停）、立即停止。
+- 「待审核」视图：待重判队列错误分类、失败累计次数、最早重试时点；线索行展示来源、原文引用证据、未知项、技术失败分类；一键重判。
+- 「看板与设置」：真实模型连通检测按钮、BSK 登录指引与限额、TikHub 人工开闸/关闭与预算输入、成本核对摘要、人工解除熔断、拒因调词预览、偏好确认与数据路径。
+
+## 8. 隔离真机首测入口（总控使用）
+
+前置：由总控在隔离环境准备独立 `BSK_HOME`、专属浏览器/scope，并人工完成登录；准备本工作区 `secrets.env`；绝不使用默认宿主目录或 8520。两包各跑一轮 BSK（每轮 1 搜索 + 1 详情）至少需要 4 次加载，请在隔离工作区将该工作区的 `DEEPSALE_BSK_MAX_TOTAL_LOADS` 明确设为不小于 4（默认 2 只够单轮）。
+
+```powershell
+# 1) 创建隔离实例目录骨架并只打印必需键名（不回显值）
+.\.venv\Scripts\python.exe -B tools\first_trial.py --prepare --root <隔离绝对根目录>
+
+# 2) 在打印出的 workspaces\default\secrets.env 填写 LLM / BSK 配置后，仅做就绪与数据路径检查
+.\.venv\Scripts\python.exe -B tools\first_trial.py --root <隔离绝对根目录> --status-only
+
+# 3) 通过真实引擎 /runs 发起 design（BSK 免费线；严格默认限额写入请求）
+.\.venv\Scripts\python.exe -B tools\first_trial.py --root <隔离绝对根目录> --packs design
+
+# 4) 至少 40 分钟后（或加 --wait-between 自动等待持久化批间冷却）再发起 travel
+.\.venv\Scripts\python.exe -B tools\first_trial.py --root <隔离绝对根目录> --packs travel --wait-between
+
+# 可选：发送前原帖验活（只用 BSK，不回退付费）
+.\.venv\Scripts\python.exe -B tools\first_trial.py --root <隔离绝对根目录> --status-only --verify-lead <线索编号>
+
+# 可选：经产品负责人另行批准预算后，显式开启付费源并运行（默认不开启）
+.\.venv\Scripts\python.exe -B tools\first_trial.py --root <隔离绝对根目录> --source tikhub --enable-paid --confirm-paid --budget-usd 0.42 --packs design
+```
+
+- 工具启动真实引擎仅绑定本机回环动态端口（显式拒绝 8520），结束后停止服务并保留隔离工作区与数据；输出脱敏摘要写至 `<隔离根目录>/trial-summary.json`（可用 `--summary` 指定绝对路径）。
+- 摘要包含：就绪状态（无密钥/地址/私有路径）、确认过的付费开关与预算数字、每包运行状态与计数、被限流/冷却/预算/熔断阻断原因、数据检查路径（`workspaces/default/deepsale.db`、`exports/`）。摘要不包含任何真实帖子、评论、作者、查询令牌、凭据或原始模型响应。
+- 退出码：`0` 全部请求完成；`2` 前置/隔离/配置/显式付费确认不满足（未启动任何真实请求）；`3` 被批间冷却或来源不可用安全拒绝（可稍后重跑）；`4` 运行未完成/熔断/预算/环境失败（立即停止，不重试）；`130` 人工中断；`1` 其他运行异常。
+- 数据检查路径（在隔离根内）：`workspaces/default/deepsale.db`（SQLite 主表）、`workspaces/default/exports/`（导出）、`workspaces/default/run/`（预算、风控、BSK 限额状态）、`workspaces/default/secrets.env`（仅人工维护，禁止入库）。
+
+## 9. 本地离线验证命令
+
+```powershell
+.\.venv\Scripts\python.exe -B .tmp\verify.py
+.\.venv\Scripts\python.exe -B .tmp\verify.py tests\test_no_secrets.py tests\test_no_pack_hardcoding.py
+node plugin\scripts\build.mjs
+node plugin\scripts\build-client.mjs
+node plugin\scripts\e2e-host.mjs --root .tmp\2b-e2e-host --json .tmp\2b-e2e-host\e2e.json
+node plugin\scripts\dsh-host-proof.mjs --root .tmp\2b-real-host --dsh <dsh 启动器>
+```
+
+真实联调需另由总控安排，并填写 [真实试跑报告模板](verification/2B_TRIAL_REPORT_TEMPLATE.md)；不得把本地替身、合成回放或假模型结果冒充真实 BSK/Magpie/TikHub 结果。

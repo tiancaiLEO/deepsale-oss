@@ -1,0 +1,560 @@
+"""Shared synthetic fakes for Phase 2B source, judge and paid-line tests.
+
+All fixtures are synthetic (no real accounts, posts, URLs with tokens, keys or
+network calls). They emulate the documented BSK 0.6.0 CLI output contract and
+the OpenAI-compatible / TikHub App V2 response shapes.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+NOTE_A = "a" * 24
+NOTE_B = "b" * 24
+NOTE_C = "c" * 24
+COMMENT_A = "d" * 24
+COMMENT_B = "e" * 24
+COMMENT_C = "f" * 24
+AUTHOR_A = "g" * 24
+AUTHOR_B = "h" * 24
+TOKEN_MARK = "SECRET_QUERY_MARKER"
+
+
+def recent_date(days: int = 1) -> str:
+    return (datetime.now().astimezone() - timedelta(days=days)).strftime("%Y-%m-%d")
+
+
+def recent_epoch_ms(days: int = 1) -> int:
+    return int((time.time() - days * 86400) * 1000)
+
+
+class FakeBsk:
+    """Scriptable fake for the documented bsk 0.6.0 read-only surface."""
+
+    def __init__(
+        self,
+        *,
+        browser: str = "b-1",
+        scope: str = "scope-1",
+        note_id: str = NOTE_A,
+        title: str = "设计需求",
+        body: str = "想找靠谱团队做方案，预算充足，欢迎推荐。",
+        date: str | None = None,
+        author_id: str = AUTHOR_A,
+        comment_author_id: str = AUTHOR_B,
+        comments: list | None = None,
+        session_exists: bool = False,
+        search_links: list | None = None,
+        token: str = TOKEN_MARK,
+        browsers: list | None = None,
+        page_url_override: str | None = None,
+        click_used_ref_override: str | None = None,
+        navigate_reached: bool | None = True,
+        navigate_final_url_override: str | None = None,
+        vom_key: str = "vom",
+        detail_author_ids: list | None = None,
+        fail_env_on: dict | None = None,
+        human_on: dict | None = None,
+        abort_on: dict | None = None,
+        delay_on: dict | None = None,
+        sync_missing_json: dict | None = None,
+    ) -> None:
+        self.browser = browser
+        self.scope = scope
+        self.note_id = note_id
+        self.title = title
+        self.body = body
+        self.date = date if date is not None else recent_date()
+        self.author_id = author_id
+        self.comment_author_id = comment_author_id
+        self.comments = (
+            list(comments)
+            if comments is not None
+            else [
+                {
+                    "id": "comment-" + COMMENT_A,
+                    "content": "同求推荐，预算充足",
+                    "date": self.date,
+                    "author_href": "/user/profile/%s?%s=1" % (self.comment_author_id, token),
+                }
+            ]
+        )
+        self.session_exists = session_exists
+        self.search_links = (
+            list(search_links)
+            if search_links is not None
+            else [("@e315", "设计需求"), ("@e316", "用户主页")]
+        )
+        self.token = token
+        self.browsers = (
+            list(browsers)
+            if browsers is not None
+            else [{"instance_id": browser, "ws_port": 9222}]
+        )
+        self.page_url_override = page_url_override
+        self.click_used_ref_override = click_used_ref_override
+        self.navigate_reached = navigate_reached
+        self.navigate_final_url_override = navigate_final_url_override
+        self.vom_key = vom_key
+        self.detail_author_ids = detail_author_ids
+        self.fail_env_on = dict(fail_env_on or {})
+        self.human_on = dict(human_on or {})
+        self.abort_on = dict(abort_on or {})
+        self.delay_on = dict(delay_on or {})
+        self.sync_missing_json = sync_missing_json
+        self.calls: list[dict] = []
+        self.session_opened = False
+        self.session_opened = bool(session_exists)
+        self.context_id = "ctx-1"
+        self.session_id = "sess-1"
+        self.tab_id = "tab-1"
+        self._obs = 0
+        self.observation_id = "obs-0"
+        self.page_kind = None
+        self.page_url = None
+        self.logged_in = True
+
+    # -- helpers -------------------------------------------------------
+    def _next_observation(self) -> str:
+        self._obs += 1
+        self.observation_id = "obs-%d" % self._obs
+        return self.observation_id
+
+    def search_url(self) -> str:
+        return "https://www.xiaohongshu.com/search_result?keyword=test&source=web_search_result_notes"
+
+    def detail_url(self, note_id: str | None = None) -> str:
+        target = note_id or self.note_id
+        return "https://www.xiaohongshu.com/explore/%s?%s=1" % (target, self.token)
+
+    def search_vom_text(self) -> str:
+        lines = []
+        for ref, label in self.search_links:
+            if ref == "@e316" and self.search_links and len(self.search_links) > 1:
+                fline = '%s link "%s"' % (ref, label)
+            else:
+                fline = '%s link "%s"' % (ref, label)
+            lines.append(fline)
+        return "\n".join(lines)
+
+    def _href_for_ref(self, ref: str) -> str:
+        if ref == "@e316":
+            return "/user/profile/%s?%s=1" % (AUTHOR_B, self.token)
+        if ref == "@e317":
+            return "/user/profile/%s?%s=1" % (AUTHOR_A, self.token)
+        if ref == "@e318":
+            return "https://evil.example/explore/%s" % self.note_id
+        if ref == "@e319":
+            return "/search_result/short?%s=1" % self.token
+        return "/search_result/%s?%s=1" % (self.note_id, self.token)
+
+    def _ok(self, payload: dict):
+        return FakeCompleted(0, json.dumps(payload, ensure_ascii=False), "")
+
+    def __call__(self, argv, env, timeout, creationflags, cwd):
+        command = argv[1]
+        record = {
+            "argv": list(argv[1:]),
+            "env": dict(env),
+            "timeout": timeout,
+            "creationflags": creationflags,
+            "cwd": str(cwd),
+        }
+        self.calls.append(record)
+        if command in self.delay_on:
+            time.sleep(float(self.delay_on[command]))
+        if command in self.abort_on:
+            return FakeCompleted(1, "", "user_aborted")
+        if command in self.human_on:
+            return FakeCompleted(0, self.human_on[command], "")
+        if command in self.fail_env_on:
+            failure = self.fail_env_on[command]
+            return FakeCompleted(1, "", str(failure))
+        if command == "status":
+            return self._ok({"browsers": self.browsers})
+        if command == "sync":
+            if not self.session_opened:
+                if self.sync_missing_json is not None:
+                    return self._ok(self.sync_missing_json)
+                return FakeCompleted(1, "", "no active session for scope")
+            if self.page_kind == "search":
+                payload = {
+                    "context_id": self.context_id,
+                    "observation_id": self.observation_id,
+                    "session_id": self.session_id,
+                    "tab_id": self.tab_id,
+                    "title": "搜索",
+                    "url": self.page_url or "",
+                }
+                payload[self.vom_key] = {"text": self.search_vom_text()}
+                return self._ok(payload)
+            payload = {
+                "context_id": self.context_id,
+                "observation_id": self.observation_id,
+                "session_id": self.session_id,
+                "tab_id": self.tab_id,
+                "title": self.title,
+                "url": self.page_url or self.detail_url(),
+                "text": "",
+            }
+            if self.sync_missing_json is not None:
+                payload.update(self.sync_missing_json)
+                payload["context_id"] = self.context_id
+                payload["observation_id"] = self.observation_id
+            return self._ok(payload)
+        if command == "open":
+            url = argv[2]
+            self.session_opened = True
+            self._next_observation()
+            self.page_url = url
+            if "/explore/" in url:
+                self.page_kind = "detail"
+                payload = {
+                    "context_id": self.context_id,
+                    "observation_id": self.observation_id,
+                    "session_id": self.session_id,
+                    "tab_id": self.tab_id,
+                    "title": self.title,
+                    "url": url,
+                    "vom": {"text": "%s\n%s" % (self.title, self.body)},
+                }
+                return self._ok(payload)
+            self.page_kind = "search"
+            payload = {
+                "context_id": self.context_id,
+                "observation_id": self.observation_id,
+                "session_id": self.session_id,
+                "tab_id": self.tab_id,
+                "title": "搜索",
+                "url": url,
+            }
+            payload[self.vom_key] = {"text": self.search_vom_text()}
+            return self._ok(payload)
+        if command == "navigate":
+            url = argv[2]
+            self.page_url = url
+            self._next_observation()
+            self.page_kind = "detail" if ("/explore/" in url or "/search_result/" in url and "keyword" not in url) else "search"
+            if "keyword" in url:
+                self.page_kind = "search"
+            payload = {
+                "reached": self.navigate_reached,
+                "final_url": self.navigate_final_url_override or url,
+                "context_id": self.context_id,
+                "observation_id": self.observation_id,
+                "url": url,
+            }
+            return self._ok(payload)
+        if command == "click":
+            target = argv[2]
+            used = self.click_used_ref_override if self.click_used_ref_override is not None else target
+            self.page_kind = "detail"
+            self.page_url = self.detail_url()
+            self._next_observation()
+            return self._ok({"used_ref": used, "context_id": self.context_id, "observation_id": self.observation_id})
+        if command == "read":
+            if "--ref" in argv:
+                ref = argv[argv.index("--ref") + 1]
+                href = self._href_for_ref(ref)
+                return self._ok(
+                    {
+                        "page_url": "https://www.xiaohongshu.com/search_result?keyword=test",
+                        "items": [{"values": {"href": href}}],
+                    }
+                )
+            selector = argv[argv.index("--selector") + 1]
+            if selector == "body":
+                page_url = self.page_url_override or self.detail_url()
+                return self._ok(
+                    {
+                        "page_url": page_url,
+                        "items": [
+                            {
+                                "values": {
+                                    "title": self.title,
+                                    "desc": self.body,
+                                    "date": self.date,
+                                }
+                            }
+                        ],
+                    }
+                )
+            if selector == ".author-container a":
+                ids = (
+                    self.detail_author_ids
+                    if self.detail_author_ids is not None
+                    else [self.author_id]
+                )
+                items = [
+                    {
+                        "values": {
+                            "href": "/user/profile/%s?%s=1" % (aid, self.token)
+                        }
+                    }
+                    for aid in ids
+                ]
+                return self._ok({"items": items})
+            if selector == ".comments-container .comment-item":
+                items = []
+                for entry in self.comments:
+                    items.append(
+                        {
+                            "values": {
+                                "id": entry.get("id"),
+                                "content": entry.get("content"),
+                                "date": entry.get("date"),
+                                "author": entry.get("author_href"),
+                            }
+                        }
+                    )
+                return self._ok({"items": items})
+        raise AssertionError("unexpected bsk argv: %r" % (argv,))
+
+    def commands(self) -> list[str]:
+        return [call["argv"][0] for call in self.calls]
+
+
+class FakeCompleted:
+    def __init__(self, returncode: int, stdout: str, stderr: str) -> None:
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+class FakeLLMResponse:
+    def __init__(self, status: int, payload) -> None:
+        self.status = status
+        if isinstance(payload, (bytes, bytearray)):
+            self._body = bytes(payload)
+        elif isinstance(payload, str):
+            self._body = payload.encode("utf-8")
+        else:
+            self._body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    def read(self, size: int | None = None):
+        if size is None:
+            return self._body
+        return self._body[:size]
+
+    def getcode(self) -> int:
+        return self.status
+
+    def close(self) -> None:
+        return None
+
+
+def semantic_content(quote: str, **overrides) -> str:
+    material = {
+        "task_match": True,
+        "classification": "buyer_active",
+        "side": "client",
+        "window": "open",
+        "worth_following": True,
+        "confidence": 0.9,
+        "evidence_quote": quote,
+        "reason": "作者本人在主动求购。",
+        "missing_fields": [],
+    }
+    material.update(overrides)
+    return json.dumps(material, ensure_ascii=False)
+
+
+class FakeLLM:
+    def __init__(
+        self,
+        quote: str = "想找靠谱团队做方案",
+        *,
+        status: int = 200,
+        timeout_times: int = 0,
+        error_payload: dict | None = None,
+    ) -> None:
+        self.quote = quote
+        self.status = status
+        self.timeout_times = timeout_times
+        self.error_payload = error_payload
+        self.requests: list[dict] = []
+        self.calls = 0
+
+    def __call__(self, request, timeout=None):
+        self.calls += 1
+        self.requests.append(
+            {
+                "url": getattr(request, "full_url", ""),
+                "method": getattr(request, "method", "POST"),
+                "has_auth": bool(getattr(request, "headers", {}).get("Authorization")),
+                "timeout": timeout,
+            }
+        )
+        if self.calls <= self.timeout_times:
+            raise TimeoutError("synthetic timeout")
+        if self.status >= 400:
+            return FakeLLMResponse(self.status, {"error": {"message": "synthetic"}})
+        if self.error_payload is not None:
+            return FakeLLMResponse(200, self.error_payload)
+        content = semantic_content(self.quote)
+        return FakeLLMResponse(
+            200,
+            {
+                "id": "chatcmpl-fake",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+
+class FakeTikHub:
+    """Auditable synthetic transport for the three App V2 GET endpoints."""
+
+    def __init__(
+        self,
+        *,
+        note_ids: list[str] | None = None,
+        title: str = "设计需求",
+        body: str = "想找靠谱团队做方案，预算充足，欢迎推荐。",
+        author_id: str = AUTHOR_A,
+        date_ms: int | None = None,
+        comments_per_note: int = 1,
+        handler=None,
+    ) -> None:
+        self.note_ids = list(note_ids or [NOTE_A])
+        self.title = title
+        self.body = body
+        self.author_id = author_id
+        self.date_ms = date_ms if date_ms is not None else recent_epoch_ms()
+        self.comments_per_note = comments_per_note
+        self.calls: list[dict] = []
+        self.handler = handler
+
+    def get(self, path: str, params: dict, headers: dict, timeout_s: float) -> dict:
+        call = {
+            "path": path,
+            "params": dict(params),
+            "headers": dict(headers),
+            "timeout_s": timeout_s,
+        }
+        self.calls.append(call)
+        if self.handler is not None:
+            return self.handler(path, dict(params), dict(headers), timeout_s)
+        if path.endswith("/search_notes"):
+            items = []
+            for note_id in self.note_ids:
+                items.append(
+                    {
+                        "note_id": note_id,
+                        "display_title": self.title,
+                        "desc": self.body,
+                        "user": {"user_id": self.author_id, "nickname": "作者"},
+                        "time": self.date_ms,
+                    }
+                )
+            return {"status": 200, "json": {"code": 200, "data": {"items": items}}, "error": None}
+        if path.endswith("/get_note_detail"):
+            note_id = params.get("note_id")
+            if note_id not in self.note_ids:
+                return {"status": 404, "json": {"code": 404}, "error": None}
+            return {
+                "status": 200,
+                "json": {
+                    "code": 200,
+                    "data": {
+                        "note_id": note_id,
+                        "title": self.title,
+                        "desc": self.body,
+                        "user": {"user_id": self.author_id, "nickname": "作者"},
+                        "time": self.date_ms,
+                    },
+                },
+                "error": None,
+            }
+        if path.endswith("/get_note_comments"):
+            note_id = params.get("note_id")
+            comments = []
+            for index in range(max(0, int(self.comments_per_note))):
+                cid = ("%024x" % (int.from_bytes((note_id or "0").encode()[:8], "big") + index + 1))[-24:]
+                comments.append(
+                    {
+                        "id": cid,
+                        "content": "同求推荐，预算充足",
+                        "user": {"user_id": AUTHOR_B, "nickname": "评论者"},
+                        "time": self.date_ms,
+                    }
+                )
+            return {
+                "status": 200,
+                "json": {"code": 200, "data": {"comments": comments}},
+                "error": None,
+            }
+        return {"status": 0, "json": None, "error": "path_forbidden"}
+
+
+def bsk_secrets_lines(
+    home: Path,
+    *,
+    browser: str = "b-1",
+    scope: str = "scope-1",
+    dedicated: str = "1",
+    max_total_loads: int = 10,
+    min_interval: str = "0",
+    extra: list[str] | None = None,
+) -> list[str]:
+    lines = [
+        "DEEPSALE_BSK_HOME=" + str(home),
+        "DEEPSALE_BSK_BROWSER=" + browser,
+        "DEEPSALE_BSK_SCOPE=" + scope,
+        "DEEPSALE_BSK_DEDICATED=" + dedicated,
+        "DEEPSALE_BSK_MIN_INTERVAL_S=" + min_interval,
+        "DEEPSALE_BSK_MAX_TOTAL_LOADS=" + str(max_total_loads),
+    ]
+    if extra:
+        lines.extend(extra)
+    return lines
+
+
+def llm_secrets_lines(
+    *,
+    base_url: str = "http://127.0.0.1:9/v1",
+    model: str = "test-model",
+    extra: list[str] | None = None,
+) -> list[str]:
+    lines = [
+        "DEEPSALE_LLM_BASE_URL=" + base_url,
+        "DEEPSALE_LLM_API_KEY=fake-judge-key-0000",
+        "DEEPSALE_LLM_MODEL=" + model,
+    ]
+    if extra:
+        lines.extend(extra)
+    return lines
+
+
+def write_workspace_secrets(handle, lines: list[str]) -> None:
+    context = getattr(handle, "context", handle)
+    context.secrets_path.write_text(
+        "\n".join(lines) + "\n", encoding="utf-8"
+    )
+
+
+def rewind_bsk_batch_clock(handle, minutes: int = 120) -> None:
+    context = getattr(handle, "context", handle)
+    path = context.base_dir / "run" / "bsk_usage.json"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["last_batch_at"] = (
+        datetime.now().astimezone() - timedelta(minutes=minutes)
+    ).isoformat(timespec="seconds")
+    path.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+
+
+def make_bsk_home(root: Path, name: str = "bsk-home") -> Path:
+    home = root / name
+    if home.exists():
+        shutil.rmtree(home)
+    home.mkdir(parents=True)
+    return home

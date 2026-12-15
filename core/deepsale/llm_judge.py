@@ -408,6 +408,125 @@ def extract_content_only(response_payload: dict) -> str:
     return content
 
 
+def build_judge_client_from_workspace(
+    context,
+    *,
+    opener=None,
+    feedback_hints: Sequence[str] = (),
+) -> OpenAICompatibleJudgeClient:
+    """Build the real client strictly from this workspace's ``secrets.env``."""
+    config = LLMJudgeConfig.from_workspace(context)
+    if opener is not None:
+        return OpenAICompatibleJudgeClient(
+            config, feedback_hints=feedback_hints, opener=opener
+        )
+    return OpenAICompatibleJudgeClient(config, feedback_hints=feedback_hints)
+
+
+def probe_connectivity(
+    config: LLMJudgeConfig,
+    *,
+    opener=None,
+    timeout_s: float | None = None,
+) -> dict:
+    """Bounded connectivity probe; never returns key, address, model or body."""
+    if not isinstance(config, LLMJudgeConfig):
+        raise LLMConfigError("config_must_be_an_LLMJudgeConfig")
+    try:
+        timeout = min(config.timeout_s, float(timeout_s or 10.0), 15.0)
+    except (TypeError, ValueError):
+        timeout = min(config.timeout_s, 10.0)
+    if timeout <= 0:
+        timeout = min(config.timeout_s, 10.0)
+    body = {
+        "model": config.model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 1,
+        "temperature": 0,
+        "stream": False,
+    }
+    request = urllib.request.Request(
+        config.base_url + "/chat/completions",
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + config.api_key,
+        },
+        method="POST",
+    )
+    started = time.monotonic()
+
+    def result(ok: bool, reachable: bool, error_code: str | None) -> dict:
+        return {
+            "ok": bool(ok),
+            "configured": True,
+            "reachable": bool(reachable),
+            "error_code": error_code,
+            "latency_ms": max(0, int((time.monotonic() - started) * 1000)),
+        }
+
+    response = None
+    status = None
+    try:
+        if opener is not None:
+            try:
+                response = opener(request, timeout=timeout)
+            except TypeError:
+                response = opener(request)
+        else:
+            response = urllib.request.urlopen(request, timeout=timeout)
+        status = getattr(response, "status", None)
+        if status is None:
+            try:
+                status = response.getcode()
+            except Exception:
+                status = None
+        if isinstance(status, int) and status >= 400:
+            return result(False, True, "http_%d" % status)
+        try:
+            raw = response.read(65536)
+        except Exception:
+            return result(False, True, "response_unreadable")
+        if isinstance(raw, bytes):
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError, TypeError):
+                return result(False, True, "invalid_response")
+        elif isinstance(raw, str):
+            try:
+                payload = json.loads(raw)
+            except (ValueError, TypeError):
+                return result(False, True, "invalid_response")
+        else:
+            return result(False, True, "invalid_response")
+        if not isinstance(payload, dict):
+            return result(False, True, "invalid_response")
+        if payload.get("error"):
+            return result(False, True, "api_error")
+        return result(True, True, None)
+    except urllib.error.HTTPError as error:
+        code = _http_error_code(error)
+        return result(False, True, ("http_%d" % code) if code is not None else "http_error")
+    except (TimeoutError, socket.timeout):
+        return result(False, False, "TIMEOUT")
+    except urllib.error.URLError as error:
+        reason = getattr(error, "reason", None)
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return result(False, False, "TIMEOUT")
+        return result(False, False, "NETWORK_ERROR")
+    except (ConnectionError, OSError):
+        return result(False, False, "NETWORK_ERROR")
+    except Exception:
+        return result(False, False, "TRANSPORT_ERROR")
+    finally:
+        closer = getattr(response, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                pass
+
+
 def _reject_constant(value):
     raise ValueError("non_standard_json_constant")
 

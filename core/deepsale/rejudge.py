@@ -14,6 +14,7 @@ the rule identity, the judge version and the human/delivery lock a second time.
 from __future__ import annotations
 
 from .admission import signal_digest
+from .backoff import next_retry_at as compute_next_retry_at
 from .errors import JudgmentProtected
 from .evidence import MaterialInvalid, build_evidence_packet
 from .judge import decide_disposition
@@ -36,6 +37,8 @@ def _refresh_failure(
     error_code: str,
     failure_reason: str,
     evidence: dict | None = None,
+    now=None,
+    previous_failures: int = 0,
 ) -> tuple[dict | None, int | None]:
     """Advance the failure counter in place, or report a newly found protection."""
     try:
@@ -44,6 +47,14 @@ def _refresh_failure(
             error_code=error_code,
             failure_reason=failure_reason,
             evidence=evidence,
+            last_failure_at=(
+                now.isoformat(timespec="seconds") if hasattr(now, "isoformat") else None
+            ),
+            next_retry_at=(
+                compute_next_retry_at(int(previous_failures or 0) + 1, now)
+                if now is not None
+                else None
+            ),
         )
     except JudgmentProtected as protected:
         return (
@@ -90,6 +101,8 @@ def apply(store, item: dict, spec, judge_client) -> dict:
             error_code=error_code,
             failure_reason=failure_reason,
             evidence={"transport": transport},
+            now=spec.now,
+            previous_failures=item.get("failure_count") or 0,
         )
         if protected is not None:
             return protected
@@ -111,6 +124,8 @@ def apply(store, item: dict, spec, judge_client) -> dict:
             error_code="MATERIAL_UNVERIFIABLE",
             failure_reason=failure_reason,
             evidence={"material_error": failure_reason},
+            now=spec.now,
+            previous_failures=item.get("failure_count") or 0,
         )
         if protected is not None:
             return protected

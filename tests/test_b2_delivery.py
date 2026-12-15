@@ -293,7 +293,9 @@ def test_models_and_tables_have_no_platform_specific_fields(delivered) -> None:
     core = Path(__file__).resolve().parent.parent / "core" / "deepsale"
     offenders = []
     for path in core.rglob("*.py"):
-        if "adapters" in path.parts:
+        # Platform-specific code lives only in the two declared boundary
+        # packages: adapters/ (normalization) and drivers/ (source lines).
+        if "adapters" in path.parts or "drivers" in path.parts:
             continue
         text = path.read_text(encoding="utf-8")
         platform_literal = any(token in text for token in banned)

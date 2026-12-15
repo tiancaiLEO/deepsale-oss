@@ -47,6 +47,7 @@ const GET_ROUTES = [
   /^\/api\/v1\/packs\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/(?:preferences|suggestions)(?:\?|$)/,
   /^\/api\/v1\/workspace(?:\?|$)/,
   /^\/api\/v1\/readiness(?:\?|$)/,
+  /^\/api\/v1\/query-plan(?:\?|$)/,
   /^\/api\/v1\/runs(?:\?|$)/,
   /^\/api\/v1\/runs\/run-[0-9a-f]{6,32}(?:\?|$)/,
   /^\/api\/v1\/rejudge\/queue(?:\?|$)/,
@@ -64,6 +65,9 @@ const POST_ROUTES = [
   /^\/api\/v1\/packs\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/preferences(?:\?|$)/,
   /^\/api\/v1\/packs\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/suggestions\/confirm(?:\?|$)/,
   /^\/api\/v1\/risk\/resume$/,
+  /^\/api\/v1\/settings\/test-llm$/,
+  /^\/api\/v1\/settings\/sources$/,
+  /^\/api\/v1\/leads\/[^/]+\/verify$/,
 ]
 const PROOF = /^[0-9a-f]{64}$/
 
@@ -441,6 +445,25 @@ export function workspace() {
 
 export function readiness() {
   return call('/api/v1/readiness')
+}
+
+export function queryPlan(query) {
+  return call(withQuery('/api/v1/query-plan', query))
+}
+
+export function testLlm(payload) {
+  return call('/api/v1/settings/test-llm', { method: 'POST', body: payload || {} })
+}
+
+export function configureSource(payload) {
+  return call('/api/v1/settings/sources', { method: 'POST', body: payload || {} })
+}
+
+export function verifyLead(leadRef, payload) {
+  return call('/api/v1/leads/' + encodeURIComponent(String(leadRef)) + '/verify', {
+    method: 'POST',
+    body: payload || {},
+  })
 }
 
 export function riskResume(payload) {

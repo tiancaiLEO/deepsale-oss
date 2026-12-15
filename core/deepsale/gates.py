@@ -140,6 +140,37 @@ class BudgetLedger:
         self.state.update(mutate)
         return released["amount"]
 
+    def reconcile_outstanding(self) -> int:
+        """Conservatively turn every outstanding reservation into spent.
+
+        Called once at service startup while the single-instance lock is held:
+        any reservation still on disk belongs to a previous, dead process and
+        may already have reached the provider, so it is never returned to
+        ``available``. Returns the total amount reconciled.
+        """
+        settled = {"total": 0}
+
+        def mutate(data: dict) -> dict:
+            reservations = data.get("reservations", {}) or {}
+            total = 0
+            if isinstance(reservations, dict):
+                for value in reservations.values():
+                    if isinstance(value, bool):
+                        continue
+                    try:
+                        total += max(0, int(value))
+                    except (TypeError, ValueError):
+                        continue
+            data["reserved"] = 0
+            data["reservations"] = {}
+            if total:
+                data["spent"] = int(data.get("spent", 0)) + total
+            settled["total"] = total
+            return data
+
+        self.state.update(mutate)
+        return settled["total"]
+
 
 class EgressGate:
     """Fail-closed outbound gate with an optional paid budget reservation."""
@@ -151,6 +182,9 @@ class EgressGate:
 
     def open(self) -> None:
         self.ledger.update(lambda d: {**d, "enabled": True})
+
+    def close(self) -> None:
+        self.ledger.update(lambda d: {**d, "enabled": False})
 
     def is_open(self) -> bool:
         return bool(self.ledger.read().get("enabled"))

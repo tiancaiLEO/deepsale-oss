@@ -1,0 +1,448 @@
+"""One task/pack-scoped query planner: split/merge, histogram tuning, audit, early stop.
+
+Everything derives from the current task's conditions and the current pack's
+declarative fields (plus this workspace's own review reasons). There is no
+global active industry, no process environment read, and no cross-workspace
+state: the small audit file lives under this workspace's ``config/query_plans``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+from datetime import datetime
+
+from .feedback_profile import build_feedback_profile
+from .workspace import require_private_entry
+
+_SPLIT_RE = re.compile(r"[，,。；;、/\\|\n\r\t]+")
+_WS_RE = re.compile(r"\s+")
+_FILLERS = (
+    "想找",
+    "寻找",
+    "求推荐",
+    "有没有推荐",
+    "帮我",
+    "请问",
+    "需要",
+    "找",
+    "求",
+    "推荐",
+    "靠谱",
+    "合作",
+    "需求",
+    "客户",
+    "团队",
+    "公司",
+    "服务",
+    "项目",
+    "的",
+    "和",
+    "与",
+    "及",
+    "我们",
+    "请",
+)
+DEFAULT_MAX_QUERIES = 4
+DEFAULT_MIN_TUNING_COUNT = 2
+DEFAULT_EARLY_STOP = {
+    "max_empty_searches": 1,
+    "max_duplicate_searches": 2,
+}
+
+_AD_CODE_MARKERS = (
+    "advert",
+    "seller",
+    "self_promotion",
+    "middleman",
+    "dispatch",
+    "广告",
+    "派单",
+    "中介",
+    "抽成",
+    "转包",
+)
+_JOB_CODE_MARKERS = ("fulltime", "job", "onsite", "hiring", "招聘", "求职", "坐班")
+_CITY_CODE_MARKERS = ("city", "region", "城市", "地域")
+_BUDGET_CODE_MARKERS = ("budget", "low_ticket", "low-ticket", "预算", "价")
+_EXPIRED_CODE_MARKERS = ("expired", "stale", "过期")
+
+
+def _clean_text(value, limit: int = 40) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = _WS_RE.sub(" ", value.replace("\x00", " ")).strip()
+    if len(text) > limit:
+        text = text[:limit].strip()
+    return text
+
+
+def _dedupe(items, limit: int | None = None) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        text = _clean_text(item)
+        if not text:
+            continue
+        folded = text.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        result.append(text)
+        if limit is not None and len(result) >= limit:
+            break
+    return result
+
+
+def split_terms(value: str, *, limit: int = 8) -> list[str]:
+    """Split one goal string into compact terms without inventing words."""
+    if not isinstance(value, str):
+        return []
+    terms: list[str] = []
+    for chunk in _SPLIT_RE.split(value):
+        cleaned = _WS_RE.sub(" ", chunk).strip()
+        if not cleaned:
+            continue
+        # Split Chinese compounds on a few generic connectors while keeping the
+        # original chunk first so a literal phrase is never lost.
+        pieces = [cleaned]
+        for filler in _FILLERS:
+            next_pieces: list[str] = []
+            for piece in pieces:
+                if len(piece) > len(filler) and filler in piece:
+                    for part in piece.split(filler):
+                        part = part.strip()
+                        if len(part) >= 2:
+                            next_pieces.append(part)
+                else:
+                    next_pieces.append(piece)
+            pieces = next_pieces
+        for piece in pieces:
+            candidate = _clean_text(piece)
+            if len(candidate) >= 2:
+                terms.append(candidate)
+            if len(terms) >= limit:
+                return _dedupe(terms, limit)
+    return _dedupe(terms, limit)
+
+
+def _render_seed(seed: str, city: str | None) -> str:
+    if not isinstance(seed, str):
+        return ""
+    text = seed.replace("{city}", city or "")
+    return _clean_text(text)
+
+
+def build_base_queries(pack, task: dict, *, max_queries: int = DEFAULT_MAX_QUERIES) -> list[str]:
+    task = task if isinstance(task, dict) else {}
+    city = _clean_text(task.get("city")) or (
+        _clean_text(getattr(pack, "city_terms", ())[0]) if getattr(pack, "city_terms", ()) else ""
+    )
+    candidates: list[str] = []
+    for seed in getattr(pack, "search_seeds", ()) or ():
+        rendered = _render_seed(seed, city)
+        if rendered:
+            candidates.append(rendered)
+    goal_terms = split_terms(task.get("goal") or "")
+    for term in goal_terms:
+        candidates.append(term)
+        if city and city.casefold() not in term.casefold():
+            candidates.append("%s %s" % (city, term))
+    if len(candidates) < 2:
+        taxonomy = getattr(pack, "service_taxonomy", {}) or {}
+        for key in list(taxonomy.keys())[:3]:
+            candidates.append("%s %s" % (city, key) if city else key)
+    if not candidates:
+        for token in getattr(pack, "direct_demand", ()) or ():
+            candidates.append(str(token))
+    return _dedupe(candidates, max_queries)
+
+
+def reject_histogram(store, pack, *, task_id: str | None = None) -> dict:
+    """Merge human rejection labels and automatic reject codes for this pack."""
+    if store is None:
+        return {}
+    histogram: dict[str, int] = {}
+    try:
+        profile = build_feedback_profile(store, pack)
+        for key, value in (profile.get("reject_reason_histogram") or {}).items():
+            if isinstance(key, str) and key.strip() and isinstance(value, int) and value > 0:
+                histogram[key.strip()] = histogram.get(key.strip(), 0) + value
+    except Exception:
+        pass
+    try:
+        query = (
+            "SELECT j.reject_code AS code, COUNT(*) AS n FROM judgments j "
+            "JOIN leads l ON l.lead_id = j.lead_id WHERE j.reject_code IS NOT NULL "
+        )
+        params: list = []
+        if task_id is not None:
+            query += "AND l.task_id = ? "
+            params.append(str(task_id))
+        query += "GROUP BY j.reject_code"
+        for row in store._connection.execute(query, params).fetchall():
+            code = str(row["code"] or "").strip()
+            if code:
+                histogram[code] = histogram.get(code, 0) + int(row["n"] or 0)
+    except Exception:
+        pass
+    return dict(sorted(histogram.items(), key=lambda item: (-item[1], item[0])))
+
+
+def _marker_hit(code: str, markers) -> bool:
+    folded = code.casefold()
+    return any(marker.casefold() in folded for marker in markers)
+
+
+def _tuning_terms(code: str, pack, query: str, city: str | None) -> tuple[str, list[str], str]:
+    folded = query.casefold()
+    if _marker_hit(code, _AD_CODE_MARKERS):
+        cues = [c for c in (getattr(pack, "buyer_ask_cues", ()) or ()) if isinstance(c, str) and c.strip() and c.casefold() not in folded]
+        added = [cues[0].strip()] if cues else []
+        return "append_buyer_cue", added, "投放词/同行广告偏多：追加本包买家求购线索词"
+    if _marker_hit(code, _JOB_CODE_MARKERS):
+        added = []
+        for token in getattr(pack, "direct_demand", ()) or ():
+            if isinstance(token, str) and token.strip() and token.casefold() not in folded:
+                added = [token.strip()]
+                break
+        if not added:
+            added = ["外包"]
+        return "append_demand_token", added, "招聘/坐班内容偏多：追加本包需求形态词"
+    if _marker_hit(code, _CITY_CODE_MARKERS):
+        if city and city.casefold() not in folded:
+            return "prepend_city", [city], "非目标城市偏多：前置任务目标城市"
+        return "no_change", [], "城市拒因已体现在查询中"
+    if _marker_hit(code, _BUDGET_CODE_MARKERS):
+        if "预算" not in folded:
+            return "append_budget", ["预算"], "低预算/免费内容偏多：追加预算限定词"
+        return "no_change", [], "预算拒因已体现在查询中"
+    if _marker_hit(code, _EXPIRED_CODE_MARKERS):
+        return "no_change", [], "过期内容偏多：保持查询并依赖时间窗口与早停"
+    return "no_change", [], "记录拒因供人工调整词表"
+
+
+def tune_queries(
+    queries: list[str],
+    histogram: dict,
+    pack,
+    *,
+    city: str | None = None,
+    max_queries: int = DEFAULT_MAX_QUERIES,
+    min_tuning_count: int = DEFAULT_MIN_TUNING_COUNT,
+) -> tuple[list[str], list[dict]]:
+    tuned = list(queries)
+    tuning: list[dict] = []
+    for code, count in sorted(
+        histogram.items(), key=lambda item: (-int(item[1]), str(item[0]))
+    )[:8]:
+        if not isinstance(count, int) or count < min_tuning_count:
+            continue
+        representative = tuned[0] if tuned else ""
+        action, added, note = _tuning_terms(str(code), pack, representative, city)
+        entry = {
+            "code": str(code),
+            "count": int(count),
+            "action": action,
+            "added_terms": list(added),
+            "note": note,
+        }
+        tuning.append(entry)
+        if not added:
+            continue
+        updated: list[str] = []
+        for query in tuned:
+            candidate = query
+            if action == "prepend_city":
+                candidate = "%s %s" % (added[0], query)
+            else:
+                if added[0].casefold() not in query.casefold():
+                    candidate = "%s %s" % (query, added[0])
+            updated.append(candidate)
+        tuned = _dedupe(updated, max_queries)
+    return tuned, tuning
+
+
+def _plan_state_path(context, pack):
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", "%s@%s" % (pack.name, pack.version))
+    return context.base_dir / "config" / "query_plans" / ("%s.json" % safe_name)
+
+
+def _load_plan_state(context, pack) -> dict:
+    try:
+        path = _plan_state_path(context, pack)
+        owned = context.require_owned(path)
+        if not owned.exists():
+            return {}
+        payload = json.loads(owned.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    queries = payload.get("queries")
+    if not isinstance(queries, dict):
+        return {}
+    cleaned: dict[str, dict] = {}
+    for name, stats in queries.items():
+        if not isinstance(name, str) or not isinstance(stats, dict):
+            continue
+        cleaned[name] = {
+            "runs": max(0, int(stats.get("runs", 0) or 0)),
+            "discovered": max(0, int(stats.get("discovered", 0) or 0)),
+            "fetched": max(0, int(stats.get("fetched", 0) or 0)),
+            "kept": max(0, int(stats.get("kept", 0) or 0)),
+            "rejected": max(0, int(stats.get("rejected", 0) or 0)),
+            "last_used": stats.get("last_used") if isinstance(stats.get("last_used"), str) else None,
+        }
+    return cleaned
+
+
+def _reconcile_queries(
+    queries: list[str], state: dict, max_queries: int
+) -> tuple[list[str], dict]:
+    zero_yield_all = sorted(
+        query
+        for query, stats in state.items()
+        if isinstance(stats, dict)
+        and int(stats.get("runs", 0) or 0) >= 2
+        and int(stats.get("kept", 0) or 0) == 0
+    )
+    zero_yield = [query for query in queries if query in zero_yield_all]
+    removed: list[str] = []
+    active = list(queries)
+    for query in zero_yield:
+        if len(active) <= 1:
+            break
+        active.remove(query)
+        removed.append(query)
+    audit = {
+        "active": active,
+        "seen_before": sorted(state.keys()),
+        "unused": [q for q in state.keys() if q not in active],
+        "zero_yield": zero_yield_all,
+        "removed": removed,
+        "suggested_drops": list(zero_yield_all),
+    }
+    return active[:max_queries], audit
+
+
+def build_plan(
+    context,
+    pack,
+    task: dict,
+    *,
+    store=None,
+    options: dict | None = None,
+    histogram: dict | None = None,
+    max_queries: int | None = None,
+    min_tuning_count: int = DEFAULT_MIN_TUNING_COUNT,
+) -> dict:
+    options = options if isinstance(options, dict) else {}
+    chosen_max = max_queries or int(options.get("max_queries") or DEFAULT_MAX_QUERIES)
+    chosen_max = max(1, min(chosen_max, 10))
+    city = _clean_text((task or {}).get("city") if isinstance(task, dict) else None) or None
+    base = build_base_queries(pack, task if isinstance(task, dict) else {}, max_queries=chosen_max)
+    hist = histogram if isinstance(histogram, dict) else reject_histogram(store, pack)
+    tuned, tuning = tune_queries(
+        base,
+        hist,
+        pack,
+        city=city,
+        max_queries=chosen_max,
+        min_tuning_count=min_tuning_count,
+    )
+    state = _load_plan_state(context, pack)
+    active, audit = _reconcile_queries(tuned, state, chosen_max)
+    return {
+        "pack": {"name": pack.name, "version": pack.version},
+        "goal": (task or {}).get("goal") if isinstance(task, dict) else None,
+        "city": city,
+        "base_queries": base,
+        "queries": active,
+        "tuning": tuning,
+        "reject_histogram": hist,
+        "word_audit": audit,
+        "early_stop": dict(DEFAULT_EARLY_STOP),
+        "max_queries": chosen_max,
+    }
+
+
+def record_run(
+    context,
+    pack,
+    *,
+    outcomes: dict,
+    now: datetime | None = None,
+) -> dict:
+    """Update the per-workspace/per-pack query audit state after a real run."""
+    if not isinstance(outcomes, dict):
+        return {}
+    stamp = (now or datetime.now().astimezone()).isoformat(timespec="seconds")
+    path = _plan_state_path(context, pack)
+    directory = path.parent
+    base_real = os.path.realpath(context.base_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    if not os.path.realpath(directory).startswith(base_real + os.sep) and os.path.realpath(directory) != base_real:
+        raise ValueError("query_plan_directory_outside_workspace")
+    state = _load_plan_state(context, pack)
+    for query, stats in outcomes.items():
+        cleaned = _clean_text(query, 64)
+        if not cleaned or not isinstance(stats, dict):
+            continue
+        entry = state.setdefault(
+            cleaned,
+            {
+                "runs": 0,
+                "discovered": 0,
+                "fetched": 0,
+                "kept": 0,
+                "rejected": 0,
+                "last_used": None,
+            },
+        )
+        entry["runs"] += 1
+        entry["discovered"] += max(0, int(stats.get("discovered", 0) or 0))
+        entry["fetched"] += max(0, int(stats.get("fetched", 0) or 0))
+        entry["kept"] += max(0, int(stats.get("kept", 0) or 0))
+        entry["rejected"] += max(0, int(stats.get("rejected", 0) or 0))
+        entry["last_used"] = stamp
+    owned = context.require_owned(path)
+    scratch = owned.with_name("%s.tmp-%s" % (owned.name, secrets.token_hex(6)))
+    try:
+        scratch.write_text(
+            json.dumps({"queries": state}, ensure_ascii=False, sort_keys=True),
+            encoding="utf-8",
+        )
+        os.replace(scratch, owned)
+    except BaseException:
+        try:
+            scratch.unlink()
+        except OSError:
+            pass
+        raise
+    return state
+
+
+def should_early_stop(
+    *,
+    empty_streak: int,
+    duplicate_streak: int,
+    early_stop: dict | None = None,
+) -> bool:
+    config = early_stop if isinstance(early_stop, dict) else DEFAULT_EARLY_STOP
+    max_empty = int(config.get("max_empty_searches", DEFAULT_EARLY_STOP["max_empty_searches"]))
+    max_duplicate = int(
+        config.get("max_duplicate_searches", DEFAULT_EARLY_STOP["max_duplicate_searches"])
+    )
+    return int(empty_streak) >= max_empty or int(duplicate_streak) >= max_duplicate
+
+
+def plan_payload(context, pack, task: dict, *, store=None, options: dict | None = None) -> dict:
+    plan = build_plan(context, pack, task, store=store, options=options)
+    return {
+        "ok": True,
+        "plan": plan,
+        "notice": "查询计划仅基于当前任务条件、当前行业包与本工作区拒因统计生成；不读取其他工作区或全局行业。",
+    }

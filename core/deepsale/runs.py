@@ -31,14 +31,27 @@ RUN_TERMINAL_STATUSES = ("completed", "stopped", "failed", "interrupted")
 RUN_STAGES = (
     "queued",
     "preparing",
+    "fetching",
     "ingesting",
     "judging",
     "completed",
     "stopped",
     "failed",
     "interrupted",
+    "circuit_open",
+    "budget_exhausted",
 )
 RUN_NOTICE = "离线样例运行（合成素材，未访问任何真实平台）"
+REAL_SOURCE_NOTICES = {
+    "bsk": "真实只读免费线运行（BSK 隔离浏览器会话，仅打开公开搜索/详情/首屏评论，无任何写操作）",
+    "tikhub": "付费只读接口运行（TikHub App V2，逐请求预留并扣减预算，默认锁闭）",
+}
+
+
+def run_notice(source: str) -> str:
+    if source in REAL_SOURCE_NOTICES:
+        return REAL_SOURCE_NOTICES[source]
+    return RUN_NOTICE
 
 
 class RunInProgress(RuntimeError):
@@ -71,6 +84,27 @@ def initial_counts(observations: int = 0) -> dict:
         "model_calls": 0,
         "cache_hits": 0,
         "prefilter_rejects": 0,
+        "discovered_total": 0,
+        "fetched_total": 0,
+        "posts_fetched": 0,
+        "comments_fetched": 0,
+        "filtered_total": 0,
+        "technical_failures": 0,
+        "queries_planned": 0,
+        "queries_done": 0,
+        "empty_searches": 0,
+        "duplicates_skipped": 0,
+        "skipped_reads": 0,
+        "early_stopped": False,
+        "circuit_open": False,
+        "budget_exhausted": False,
+        "load_limit_reached": False,
+        "requests_made": 0,
+        "billable_requests": 0,
+        "cost_cents": 0,
+        "loads_used": 0,
+        "searches_made": 0,
+        "details_made": 0,
     }
 
 
@@ -441,18 +475,48 @@ def _row_document(row) -> dict:
         counts = json.loads(row["counts_json"])
     except (TypeError, ValueError):
         counts = {}
+    config = {}
+    try:
+        raw_config = row["config_json"]
+    except (KeyError, IndexError):
+        raw_config = None
+    if isinstance(raw_config, str) and raw_config.strip():
+        try:
+            parsed = json.loads(raw_config)
+            if isinstance(parsed, dict):
+                config = parsed
+        except (TypeError, ValueError):
+            config = {}
+    task = {}
+    try:
+        parsed_task = json.loads(row["task_json"])
+        if isinstance(parsed_task, dict):
+            task = parsed_task
+    except (TypeError, ValueError, KeyError):
+        task = {}
+    source = row["source"]
+    conditions = {
+        "goal": task.get("goal"),
+        "city": task.get("city"),
+        "time_window_days": task.get("time_window_days"),
+        "platforms": list(task.get("platforms") or []),
+        "review_required": bool(task.get("review_required", False)),
+    }
     return {
         "run_id": row["run_id"],
         "task_id": row["task_id"],
         "pack": {"name": row["pack_name"], "version": row["pack_version"]},
-        "source": row["source"],
-        "synthetic": True,
-        "notice": RUN_NOTICE,
+        "source": source,
+        "synthetic": source == SAMPLE_SOURCE,
+        "notice": run_notice(source),
         "status": row["status"],
         "stage": row["stage"],
         "marker": row["marker"],
         "batch_id": row["batch_id"],
         "counts": counts,
+        "conditions": conditions,
+        "options": config.get("options") or {},
+        "plan": config.get("plan") or {},
         "error": row["error"],
         "stop_requested": bool(row["stop_requested"]),
         "created_at": row["created_at"],
@@ -469,15 +533,27 @@ def create_run(
     workspace: str,
     client: str,
     task: dict,
-    batch: dict,
+    batch: dict | None,
     pack_document: dict,
-    replies: dict,
-    recovery_replies: dict,
+    replies: dict | None = None,
+    recovery_replies: dict | None = None,
     marker: str | None,
+    source: str = SAMPLE_SOURCE,
+    config: dict | None = None,
+    counts: dict | None = None,
 ) -> dict:
     """Persist one queued run, enforcing one active run per workspace."""
     stamp = now_iso()
-    counts = initial_counts(len(batch.get("observations") or ()))
+    batch = dict(batch) if isinstance(batch, dict) else {}
+    replies = dict(replies) if isinstance(replies, dict) else {}
+    recovery_replies = dict(recovery_replies) if isinstance(recovery_replies, dict) else {}
+    config = dict(config) if isinstance(config, dict) else {}
+    if counts is None:
+        counts = initial_counts(len(batch.get("observations") or ()))
+    else:
+        merged = initial_counts(int(counts.get("observations_total") or 0))
+        merged.update(counts)
+        counts = merged
     with store._transaction() as connection:
         active = connection.execute(
             "SELECT run_id FROM runs WHERE workspace_id = ? AND status IN ('queued', 'running') "
@@ -489,9 +565,9 @@ def create_run(
         connection.execute(
             "INSERT INTO runs(run_id, workspace_id, client_id, task_id, pack_name, "
             "pack_version, source, status, stage, marker, task_json, batch_json, "
-            "pack_json, replies_json, recovery_replies_json, counts_json, error, "
+            "pack_json, replies_json, recovery_replies_json, counts_json, config_json, error, "
             "stop_requested, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)",
             (
                 run_id,
                 workspace,
@@ -499,7 +575,7 @@ def create_run(
                 task["task_id"],
                 task["pack"]["name"],
                 task["pack"]["version"],
-                SAMPLE_SOURCE,
+                source,
                 marker,
                 json.dumps(task, ensure_ascii=False, sort_keys=True),
                 json.dumps(batch, ensure_ascii=False, sort_keys=True),
@@ -507,6 +583,7 @@ def create_run(
                 json.dumps(replies, ensure_ascii=False, sort_keys=True),
                 json.dumps(recovery_replies, ensure_ascii=False, sort_keys=True),
                 json.dumps(counts, sort_keys=True),
+                json.dumps(config, ensure_ascii=False, sort_keys=True),
                 stamp,
                 stamp,
             ),

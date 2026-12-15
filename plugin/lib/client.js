@@ -63,6 +63,7 @@ const DELIVERY_STATUS_LABELS = {
 const STAGE_LABELS = {
   queued: '排队中',
   preparing: '准备中',
+  fetching: '抓取中',
   ingesting: '入库中',
   judging: '预筛与判官中',
   completed: '已完成',
@@ -70,6 +71,35 @@ const STAGE_LABELS = {
   failed: '失败',
   interrupted: '已中断（服务重启/停止）',
   running: '运行中',
+  circuit_open: '已熔断（需人工恢复）',
+  budget_exhausted: '预算耗尽已停止',
+}
+
+const SOURCE_LABELS = {
+  sample: '离线样例',
+  bsk: 'BSK 免费只读线',
+  tikhub: 'TikHub 付费只读线',
+}
+
+const SOURCE_STATUS_LABELS = {
+  ready: '可用',
+  disabled: '默认关闭',
+  not_configured: '未配置',
+  credential_missing: '缺少凭据',
+  budget_missing: '缺少预算',
+  budget_below_unit_cost: '预算低于单次成本',
+  unit_cost_invalid: '单次成本配置异常',
+  risk_wall: '风控熔断（需人工恢复）',
+  cooldown: '失败冷却中',
+  load_cap_reached: '已达加载总上限',
+  batch_cooldown: '批间冷却中（≥40 分钟）',
+  state_abnormal: '状态异常（不放行）',
+}
+
+function sourceStatusLabel(source) {
+  if (!source) return '未知'
+  if (source.available) return '可用'
+  return SOURCE_STATUS_LABELS[source.status] || String(source.status || '不可用')
 }
 
 const STYLE = `
@@ -368,7 +398,16 @@ function LeadRow(props) {
         )
       : null,
     lead.failure_reason
-      ? h('div', { className: 'ds-evidence' }, '技术失败：' + lead.failure_reason + '（待重判，不计质量拒绝）')
+      ? h(
+          'div',
+          { className: 'ds-evidence' },
+          '技术失败：' +
+            (lead.error_code ? '[' + lead.error_code + '] ' : '') +
+            lead.failure_reason +
+            (lead.failure_count ? '（累计 ' + lead.failure_count + ' 次）' : '') +
+            (lead.next_retry_at ? '；最早可重试时点 ' + formatAge(lead.next_retry_at) : '') +
+            '；待重判，不计质量拒绝',
+        )
       : null,
     showActions ? h(ReviewActions, { lead, busy: props.busy, onReview: props.onReview }) : null,
     showFeedback
@@ -406,6 +445,12 @@ function TasksView(props) {
   const [goal, setGoal] = React.useState('')
   const [city, setCity] = React.useState('')
   const [marker, setMarker] = React.useState('')
+  const [source, setSource] = React.useState('sample')
+  const readiness = data.readiness || {}
+  const readinessSources = readiness.sources || []
+  const sourceInfo = readinessSources.find((entry) => entry.id === source) || null
+  const realSource = source !== 'sample'
+  const sourceReady = !realSource || Boolean(sourceInfo && sourceInfo.available)
   React.useEffect(() => {
     if (!packKey && packs.length) setPackKey(packs[0].name + '@' + packs[0].version)
   }, [packKey, packs])
@@ -413,13 +458,30 @@ function TasksView(props) {
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') || null
   const start = () => {
     if (!selected || props.busy) return
-    const payload = { pack: { name: selected.name, version: selected.version }, source: 'sample' }
+    if (!sourceReady) {
+      props.setNotice({ kind: 'error', text: '当前抓取源未就绪：' + (sourceInfo ? sourceStatusLabel(sourceInfo) : '未配置') + '；不会回退到样例或发出请求。' })
+      return
+    }
+    const payload = { pack: { name: selected.name, version: selected.version }, source }
     if (goal.trim()) payload.goal = goal.trim()
     if (city.trim()) payload.city = city.trim()
-    if (marker.trim()) payload.marker = marker.trim()
+    if (!realSource && marker.trim()) payload.marker = marker.trim()
     props.act(
       () => requestJson(API + '/runs', { method: 'POST', body: payload }),
-      (doc) => '已启动异步样例跑批：' + doc.run_id + '（任务 ' + doc.run.task_id + '，离线样例源，未访问任何真实平台）',
+      (doc) =>
+        realSource
+          ? '已启动异步真实只读跑批：' +
+            doc.run_id +
+            '（任务 ' +
+            doc.run.task_id +
+            '，来源 ' +
+            (SOURCE_LABELS[source] || source) +
+            '；仅只读，严格限额）'
+          : '已启动异步样例跑批：' +
+            doc.run_id +
+            '（任务 ' +
+            doc.run.task_id +
+            '，离线样例源，未访问任何真实平台）',
     ).then(() => {
       setMarker('')
     })
@@ -464,6 +526,33 @@ function TasksView(props) {
             h(
               'div',
               { className: 'ds-row' },
+              h('span', { className: 'ds-muted' }, '抓取源'),
+              h(
+                'select',
+                {
+                  'data-testid': 'source-select',
+                  value: source,
+                  onChange: (event) => setSource(event.target.value),
+                },
+                ['sample', 'bsk', 'tikhub'].map((value) => {
+                  const entry = readinessSources.find((item) => item.id === value)
+                  const statusText =
+                    value === 'sample'
+                      ? '可用'
+                      : entry
+                        ? sourceStatusLabel(entry)
+                        : '未接入'
+                  return h(
+                    'option',
+                    { key: value, value },
+                    (SOURCE_LABELS[value] || value) + '（' + statusText + '）',
+                  )
+                }),
+              ),
+            ),
+            h(
+              'div',
+              { className: 'ds-row' },
               h('input', {
                 value: goal,
                 'data-testid': 'goal-input',
@@ -492,16 +581,37 @@ function TasksView(props) {
                   type: 'button',
                   'data-primary': 'true',
                   'data-testid': 'start-run',
-                  disabled: props.busy || Boolean(activeRun),
+                  disabled: props.busy || Boolean(activeRun) || !sourceReady,
                   onClick: start,
                 },
-                activeRun ? '跑批进行中…' : '开始跑批（离线样例）',
+                activeRun
+                  ? '跑批进行中…'
+                  : realSource
+                    ? '开始真实只读跑批（' + (SOURCE_LABELS[source] || source) + '）'
+                    : '开始跑批（离线样例）',
               ),
             ),
             h(
               'div',
-              { className: 'ds-muted' },
-              '抓取源：离线样例（合成素材，未访问任何真实平台）。真实 BSK/TikHub 抓取与真实判官在 2B 接入，本版本不显示也不伪装。',
+              { className: 'ds-col', 'data-testid': 'source-hint' },
+              realSource
+                ? h(
+                    'div',
+                    { className: sourceInfo && sourceInfo.available ? 'ds-notice' : 'ds-warn' },
+                    (SOURCE_LABELS[source] || source) +
+                      '：' +
+                      sourceStatusLabel(sourceInfo) +
+                      (sourceInfo && sourceInfo.reason ? '（' + sourceInfo.reason + '）' : '') +
+                      (source === 'bsk'
+                        ? '；每轮仅 1 次搜索、1 篇详情、最多 4 条首屏评论，不翻页不重试，批间至少 40 分钟，加载总上限持久化。'
+                        : '；逐请求原子预留并扣减预算，单次调用有明确上界；仅 App V2 只读 GET，不翻页不重试。') +
+                      (sourceInfo && sourceInfo.detail ? ' ' + sourceInfo.detail : ''),
+                  )
+                : h(
+                    'div',
+                    { className: 'ds-muted' },
+                    '抓取源：离线样例（合成素材，未访问任何真实平台）。真实 BSK 免费线与 TikHub 付费线需在「看板与设置」按就绪状态与限额选用，未就绪时不会回退样例或伪装成功。',
+                  ),
             ),
           )
         : h(
@@ -550,7 +660,7 @@ function TasksView(props) {
                   h('strong', null, run.run_id),
                   h('span', { className: 'ds-chip' }, run.pack.name + '@' + run.pack.version),
                   h('span', { className: 'ds-chip ' + (active ? 'ds-chip-warn' : run.status === 'failed' || run.status === 'interrupted' ? 'ds-chip-bad' : 'ds-chip-ok') }, label),
-                  h('span', { className: 'ds-chip' }, '离线样例'),
+                  h('span', { className: 'ds-chip' }, SOURCE_LABELS[run.source] || (run.synthetic === false ? String(run.source || '真实来源') : '离线样例')),
                 ),
                 h(
                   'div',
@@ -564,12 +674,24 @@ function TasksView(props) {
                   'div',
                   { className: 'ds-grid' },
                   h(Metric, { label: '已入库', value: String(counts.observations_ingested || 0) + '/' + String(counts.observations_total || 0) }),
+                  h(Metric, { label: '发现/抓到', value: String(counts.discovered_total || 0) + '/' + String(counts.fetched_total || 0) }),
                   h(Metric, { label: '已判', value: String(counts.judged_total || 0) + '/' + String(counts.leads_total || 0) }),
                   h(Metric, { label: '待审核', value: counts.pending_review || 0 }),
                   h(Metric, { label: '自动拒绝', value: counts.rejected || 0 }),
                   h(Metric, { label: '待重判', value: counts.needs_rejudge || 0 }),
                   h(Metric, { label: '缓存命中', value: counts.cache_hits || 0 }),
+                  h(Metric, { label: '技术失败', value: counts.technical_failures || 0 }),
+                  h(Metric, { label: '已过滤', value: counts.filtered_total || 0 }),
+                  h(Metric, { label: '已读跳过', value: counts.skipped_reads || 0 }),
+                  h(Metric, { label: '请求/计费', value: String(counts.requests_made || 0) + '/' + String(counts.billable_requests || 0) }),
+                  h(Metric, { label: '成本(美分)', value: counts.cost_cents || 0 }),
+                  h(Metric, { label: '加载次数', value: counts.loads_used || 0 }),
                 ),
+                run.notice ? h('div', { className: 'ds-muted' }, run.notice) : null,
+                counts.circuit_open ? h('div', { className: 'ds-error' }, '已触发熔断：需人工解除后才能再次从该来源抓取。') : null,
+                counts.budget_exhausted ? h('div', { className: 'ds-warn' }, '预算耗尽已停止；未超支，未发起新请求。') : null,
+                counts.load_limit_reached ? h('div', { className: 'ds-warn' }, '已达到持久化加载总上限；未发起新请求。') : null,
+                counts.early_stopped ? h('div', { className: 'ds-muted' }, '零产出/已读跳过/重复触发早停；未继续加载或重试。') : null,
                 run.error ? h('div', { className: 'ds-error' }, '异常：' + run.error) : null,
                 run.status === 'interrupted' ? h('div', { className: 'ds-warn' }, '服务重启或停止导致任务中断，状态已明确记录；可重新发起样例跑批。') : null,
                 run.status === 'stopped' ? h('div', { className: 'ds-muted' }, '任务已按停止请求中途停止。') : null,
@@ -660,6 +782,23 @@ function ReviewView(props) {
           : null,
       ),
       h('div', { className: 'ds-muted' }, '仅重判超时/解析失败等技术失败项；已人审或已交付的线索受保护，不会覆盖。'),
+      (queue.queue || []).length
+        ? h(
+            'ul',
+            null,
+            (queue.queue || []).slice(0, 10).map((item) =>
+              h(
+                'li',
+                { key: String(item.judgment_id), className: 'ds-row ds-muted', 'data-testid': 'rejudge-item-' + String(item.judgment_id) },
+                h('span', null, '错误 ' + String(item.error_code || '—')),
+                h('span', null, String(item.failure_reason || '')),
+                h('span', null, '累计失败 ' + String(item.failure_count || 0) + ' 次'),
+                item.next_retry_at ? h('span', null, '最早重试 ' + formatAge(item.next_retry_at)) : null,
+                item.judge_version ? h('span', null, String(item.judge_version)) : null,
+              ),
+            ),
+          )
+        : null,
     ),
     h(
       'div',
@@ -1534,6 +1673,124 @@ function PreferencesPanel(props) {
   )
 }
 
+function QueryPlanPanel(props) {
+  const packs = props.packs || []
+  const [packKey, setPackKey] = React.useState('')
+  const [goal, setGoal] = React.useState('')
+  const [city, setCity] = React.useState('')
+  const [plan, setPlan] = React.useState(null)
+  const [busyLocal, setBusyLocal] = React.useState(false)
+  const [error, setError] = React.useState('')
+  React.useEffect(() => {
+    if (!packKey && packs.length) setPackKey(packs[0].name + '@' + packs[0].version)
+  }, [packKey, packs])
+  const selected = packs.find((item) => item.name + '@' + item.version === packKey) || null
+  const preview = () => {
+    if (!selected || busyLocal || props.busy) return
+    setBusyLocal(true)
+    setError('')
+    requestJson(
+      API +
+        '/query-plan' +
+        withQuery('', {
+          pack: selected.name,
+          version: selected.version,
+          goal: goal.trim(),
+          city: city.trim(),
+        }),
+    )
+      .then((doc) => {
+        setPlan(doc.plan || null)
+        props.onDone && props.onDone('已生成本任务/行业包的拒因调词预览（不调用模型、不发起抓取）')
+      })
+      .catch((failure) => {
+        setPlan(null)
+        setError(errorText(failure))
+      })
+      .then(() => setBusyLocal(false))
+  }
+  return h(
+    'div',
+    { className: 'ds-card', 'data-testid': 'query-plan-panel' },
+    h('div', { className: 'ds-title' }, '拒因调词与词表对账（仅当前任务/行业包）'),
+    h(
+      'div',
+      { className: 'ds-row' },
+      h(
+        'select',
+        {
+          'data-testid': 'query-plan-pack',
+          value: packKey,
+          onChange: (event) => setPackKey(event.target.value),
+        },
+        packs.map((item) =>
+          h('option', { key: item.name + '@' + item.version, value: item.name + '@' + item.version }, item.display_name + '（' + item.name + '@' + item.version + '）'),
+        ),
+      ),
+      h('input', { value: goal, 'data-testid': 'query-plan-goal', placeholder: '目标（选填）', onChange: (event) => setGoal(event.target.value) }),
+      h('input', { value: city, 'data-testid': 'query-plan-city', placeholder: '目标城市（选填）', onChange: (event) => setCity(event.target.value) }),
+      h(
+        'button',
+        {
+          type: 'button',
+          'data-testid': 'query-plan-preview',
+          disabled: busyLocal || props.busy || !selected,
+          onClick: preview,
+        },
+        '预览调词计划',
+      ),
+    ),
+    error ? h('div', { className: 'ds-error' }, '调词计划失败：' + error) : null,
+    plan
+      ? h(
+          'div',
+          { className: 'ds-col', 'data-testid': 'query-plan-result' },
+          h('div', { className: 'ds-muted' }, '基础词：' + (plan.base_queries || []).join(' ｜ ')),
+          h('div', { className: 'ds-muted' }, '本轮查询：' + (plan.queries || []).join(' ｜ ')),
+          (plan.tuning || []).length
+            ? h(
+                'ul',
+                null,
+                (plan.tuning || []).map((entry) =>
+                  h(
+                    'li',
+                    { key: entry.code, className: 'ds-row ds-muted' },
+                    h('span', null, '拒因 ' + entry.code + ' ×' + entry.count),
+                    h('span', { className: 'ds-chip' }, entry.action),
+                    entry.added_terms && entry.added_terms.length ? h('span', null, '追加 ' + entry.added_terms.join('、')) : null,
+                    h('span', null, entry.note || ''),
+                  ),
+                ),
+              )
+            : h('div', { className: 'ds-muted' }, '当前拒因直方图未达到调词阈值，本轮不自动改写查询词。'),
+          h(
+            'div',
+            { className: 'ds-muted' },
+            '早停阈值：空搜索 ' +
+              String((plan.early_stop && plan.early_stop.max_empty_searches) || '—') +
+              ' 次 / 重复 ' +
+              String((plan.early_stop && plan.early_stop.max_duplicate_searches) || '—') +
+              ' 次；词表对账：零产出 ' +
+              String(((plan.word_audit && plan.word_audit.zero_yield) || []).length) +
+              ' 个，已移除 ' +
+              String(((plan.word_audit && plan.word_audit.removed) || []).length) +
+              ' 个',
+          ),
+          plan.reject_histogram && Object.keys(plan.reject_histogram).length
+            ? h(
+                'div',
+                { className: 'ds-muted' },
+                '拒因直方图：' +
+                  Object.keys(plan.reject_histogram)
+                    .map((key) => key + '×' + plan.reject_histogram[key])
+                    .join('，'),
+              )
+            : null,
+        )
+      : null,
+  )
+}
+
 function InsightsView(props) {
   const data = props.data
   const workspace = data.workspace || {}
@@ -1542,8 +1799,49 @@ function InsightsView(props) {
   const funnel = (status.status && status.status.funnel) || status.funnel || {}
   const feedback = funnel.feedback || {}
   const risk = readiness.risk || {}
+  const readinessSources = readiness.sources || []
+  const bskSource = readinessSources.find((entry) => entry.id === 'bsk') || {}
+  const tikhubSource = readinessSources.find((entry) => entry.id === 'tikhub') || {}
+  const tikhubBudget = tikhubSource.budget || {}
+  const [testingLlm, setTestingLlm] = React.useState(false)
+  const [llmResult, setLlmResult] = React.useState(null)
+  const [budgetUsd, setBudgetUsd] = React.useState('0.42')
   const copied = (value) => props.setNotice('已复制路径：' + value)
   const copyError = (reason) => props.setNotice({ kind: 'error', text: '复制失败：' + reason })
+  const testLlm = () => {
+    if (testingLlm || props.busy) return
+    setTestingLlm(true)
+    setLlmResult(null)
+    requestJson(API + '/settings/test-llm', { method: 'POST', body: { actor: 'human' } })
+      .then((doc) => {
+        setLlmResult(doc)
+        props.setNotice({
+          kind: doc.ok ? 'info' : 'error',
+          text: doc.ok
+            ? '真实模型连通检测通过（耗时 ' + String(doc.latency_ms || 0) + ' ms）；未返回密钥或地址'
+            : '真实模型连通检测失败：' + String(doc.error_code || doc.error || '未知错误') + '；未回退样例判官',
+        })
+      })
+      .catch((failure) => {
+        props.setNotice({ kind: 'error', text: '真实模型连通检测失败：' + errorText(failure) })
+      })
+      .then(() => setTestingLlm(false))
+  }
+  const configureTikhub = (enabled) => {
+    if (props.busy) return
+    const body = { actor: 'human', confirm: true, source: 'tikhub', enabled }
+    if (enabled) body.budget_usd = budgetUsd.trim()
+    props.act(
+      () => requestJson(API + '/settings/sources', { method: 'POST', body }),
+      (doc) =>
+        doc.enabled
+          ? '付费源已开闸（仅本工作区设置，不发起任何请求）：预算上限 $' +
+            String((doc.budget && doc.budget.budget_usd) || '0.00') +
+            '，当前状态 ' +
+            sourceStatusLabel(doc)
+          : '付费源已关闭；本次操作不发起任何请求，样例源不受影响。',
+    )
+  }
   const resumeRisk = () => {
     props.act(
       () => requestJson(API + '/risk/resume', { method: 'POST', body: { actor: 'human' } }),
@@ -1649,10 +1947,10 @@ function InsightsView(props) {
       risk.wall_reason
         ? h('div', { className: 'ds-error' }, '熔断原因：' + risk.wall_reason)
         : risk.blocked_reason
-          ? h('div', { className: 'ds-warn' }, '阻断原因：' + risk.blocked_reason + '；人工恢复只清除熔断墙，不重置额度或冷却。')
+          ? h('div', { className: 'ds-warn' }, '阻断原因：' + risk.blocked_reason + '；人工恢复清除熔断墙并重置环境失败计数/冷却，不重置额度或当日计数。')
           : risk.abnormal
             ? h('div', { className: 'ds-error' }, '风险状态异常：按不放行处理，不会自动清理。')
-            : h('div', { className: 'ds-muted' }, '当前无熔断；真实判官/抓取/IM 尚未接入，本版本仅离线样例与本地模拟出口可用。'),
+            : h('div', { className: 'ds-muted' }, '当前无熔断；真实判官、BSK 免费只读线与 TikHub 付费线按本工作区配置与限额就绪，未就绪时不会回退样例。'),
       risk.can_resume
         ? h(
             'div',
@@ -1676,18 +1974,161 @@ function InsightsView(props) {
         (readiness.sources || []).map((source) =>
           h(
             'div',
-            { key: source.id, className: 'ds-row' },
-            h('span', { className: 'ds-chip ' + (source.available ? 'ds-chip-ok' : 'ds-chip-warn') }, source.available ? '可用' : '未接入'),
-            h('span', null, source.label),
-            h('span', { className: 'ds-muted' }, source.status + (source.configured ? ' · 已检测到配置项' : ' · 未配置') + (source.detail ? ' · ' + source.detail : '')),
+            { key: source.id, className: 'ds-col', 'data-testid': 'source-status-' + source.id },
+            h(
+              'div',
+              { className: 'ds-row' },
+              h('span', { className: 'ds-chip ' + (source.available ? 'ds-chip-ok' : 'ds-chip-warn') }, sourceStatusLabel(source)),
+              h('span', null, source.label),
+              h(
+                'span',
+                { className: 'ds-muted' },
+                source.id +
+                  (source.configured ? ' · 已检测到配置项' : ' · 未配置') +
+                  (source.reason ? ' · 原因 ' + source.reason : '') +
+                  (source.detail ? ' · ' + source.detail : ''),
+              ),
+            ),
+            source.id === 'bsk' && source.login_guide
+              ? h('div', { className: 'ds-muted', 'data-testid': 'bsk-login-guide' }, '登录/隔离指引：' + source.login_guide)
+              : null,
+            source.id === 'bsk' && source.missing_keys && source.missing_keys.length
+              ? h('div', { className: 'ds-warn' }, '缺少配置项：' + source.missing_keys.join('、') + '（仅读取本工作区 secrets.env）')
+              : null,
+            source.id === 'bsk' && source.limits
+              ? h(
+                  'div',
+                  { className: 'ds-muted' },
+                  '限额：每轮搜索 ' +
+                    String(source.limits.max_searches_per_round) +
+                    ' / 详情 ' +
+                    String(source.limits.max_details_per_round) +
+                    ' / 首屏评论 ' +
+                    String(source.limits.max_comments) +
+                    '；批间隔≥' +
+                    String(source.limits.min_batch_interval_s) +
+                    's；已加载 ' +
+                    String(source.limits.loads_used) +
+                    '/' +
+                    String(source.limits.max_total_loads) +
+                    (source.limits.batch_cooldown_remaining_s
+                      ? '；批间剩余 ' + String(source.limits.batch_cooldown_remaining_s) + 's'
+                      : '') +
+                    (source.limits.failure_streak !== undefined
+                      ? '；环境失败 ' + String(source.limits.failure_streak) + '/' + String(source.limits.failure_threshold)
+                      : ''),
+                )
+              : null,
+            source.id === 'tikhub' && source.budget
+              ? h(
+                  'div',
+                  { className: 'ds-muted', 'data-testid': 'tikhub-cost-summary' },
+                  '付费预算：上限 $' +
+                    String(source.budget.budget_usd || '0.00') +
+                    '（' +
+                    String(source.budget.budget_cents || 0) +
+                    ' 美分），已用 $' +
+                    String(source.budget.spent_usd || '0.00') +
+                    '，预留 $' +
+                    String(source.budget.reserved_usd || '0.00') +
+                    '，可用 $' +
+                    String(source.budget.available_usd || '0.00') +
+                    '；单次 $' +
+                    String(source.cost_usd || '0.01') +
+                    '；单实例请求上限 ' +
+                    String((source.limits && source.limits.max_requests) || 42) +
+                    '，不翻页',
+                )
+              : null,
           ),
         ),
         h(
           'div',
-          { className: 'ds-row' },
-          h('span', { className: 'ds-chip ' + ((readiness.judge && readiness.judge.available) ? 'ds-chip-ok' : 'ds-chip-warn') }, '判官'),
-          h('span', null, '离线样例判官'),
-          h('span', { className: 'ds-muted' }, (readiness.judge && readiness.judge.detail) || ''),
+          { className: 'ds-col' },
+          h(
+            'div',
+            { className: 'ds-row' },
+            h('span', { className: 'ds-chip ' + ((readiness.judge && readiness.judge.available) ? 'ds-chip-ok' : 'ds-chip-warn') }, '真实判官'),
+            h(
+              'span',
+              null,
+              readiness.judge && readiness.judge.real_model_ready ? '已配置（OpenAI 兼容）' : '未配置（真实来源不回退样例）',
+            ),
+            h('span', { className: 'ds-muted' }, (readiness.judge && readiness.judge.detail) || ''),
+          ),
+          readiness.judge && readiness.judge.error_code
+            ? h('div', { className: 'ds-warn' }, '模型配置原因：' + readiness.judge.error_code)
+            : null,
+          h(
+            'div',
+            { className: 'ds-row' },
+            h(
+              'button',
+              {
+                type: 'button',
+                'data-testid': 'test-llm',
+                disabled: props.busy || testingLlm,
+                onClick: testLlm,
+              },
+              testingLlm ? '检测中…' : '检测模型连通',
+            ),
+            llmResult
+              ? h(
+                  'span',
+                  { className: 'ds-muted', 'data-testid': 'test-llm-result' },
+                  (llmResult.ok ? '连通正常' : '连通失败：' + String(llmResult.error_code || llmResult.error || 'error')) +
+                    '（' +
+                    String(llmResult.latency_ms || 0) +
+                    'ms；不回传密钥/地址/原文）',
+                )
+              : null,
+          ),
+        ),
+        h(
+          'div',
+          { className: 'ds-card', 'data-testid': 'tikhub-controls' },
+          h('div', { className: 'ds-subtitle' }, 'TikHub 付费源开关与预算（人类显式操作）'),
+          h(
+            'div',
+            { className: 'ds-row' },
+            h('span', { className: 'ds-muted' }, '预算上限（美元）'),
+            h('input', {
+              value: budgetUsd,
+              'data-testid': 'tikhub-budget-input',
+              placeholder: '例如 0.42',
+              onChange: (event) => setBudgetUsd(event.target.value),
+            }),
+            h(
+              'button',
+              {
+                type: 'button',
+                'data-testid': 'tikhub-open',
+                disabled: props.busy,
+                onClick: () => configureTikhub(true),
+              },
+              '开闸并设置预算',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                'data-testid': 'tikhub-close',
+                disabled: props.busy || !tikhubSource.enabled,
+                onClick: () => configureTikhub(false),
+              },
+              '关闭付费源',
+            ),
+          ),
+          h(
+            'div',
+            { className: 'ds-muted' },
+            '默认锁闭零请求。仅本工作区、人工确认（actor=human, confirm=true）、凭据与正数预算共同满足后才会请求；开闸/关闸本身不发起任何网络请求，样例源不受影响。当前状态：' +
+              sourceStatusLabel(tikhubSource) +
+              '，已用 $' +
+              String(tikhubBudget.spent_usd || '0.00') +
+              ' / 上限 $' +
+              String(tikhubBudget.budget_usd || '0.00'),
+          ),
         ),
         (readiness.sinks || []).map((sink) =>
           h(
@@ -1700,6 +2141,11 @@ function InsightsView(props) {
         ),
       ),
     ),
+    h(QueryPlanPanel, {
+      packs: data.packs || [],
+      busy: props.busy || testingLlm,
+      onDone: (text) => props.setNotice({ kind: 'info', text }),
+    }),
     h(PreferencesPanel, {
       packs: data.packs || [],
       busy: props.busy,
@@ -1762,12 +2208,18 @@ function DeepSalePanel() {
     const timer = setInterval(() => {
       requestJson(API + '/runs')
         .then((doc) => {
-          setData((previous) => (previous ? Object.assign({}, previous, { runs: doc.runs || [] }) : previous))
+          const nextRuns = doc.runs || []
+          setData((previous) => (previous ? Object.assign({}, previous, { runs: nextRuns }) : previous))
+          const stillActive = nextRuns.some((run) => run.status === 'queued' || run.status === 'running')
+          if (!stillActive) {
+            clearInterval(timer)
+            refresh()
+          }
         })
         .catch(() => {})
     }, 500)
     return () => clearInterval(timer)
-  }, [activeRunId])
+  }, [activeRunId, refresh])
 
   const act = React.useCallback(
     (operation, message) => {
@@ -1780,7 +2232,10 @@ function DeepSalePanel() {
           setNotice({ kind: 'info', text })
           return refresh()
         })
-        .catch((failure) => setNotice({ kind: 'error', text: '操作失败：' + errorText(failure) }))
+        .catch((failure) => {
+          setNotice({ kind: 'error', text: '操作失败：' + errorText(failure) })
+          return refresh().catch(() => {})
+        })
         .then(() => setBusy(false))
     },
     [refresh],
@@ -1813,7 +2268,7 @@ function DeepSalePanel() {
             { className: 'ds-row ds-muted' },
             h('span', null, '工作区 ' + String(identity.workspace || '')),
             h('span', null, '实例 ' + String(identity.instance_id || '')),
-            h('span', null, '离线样例模式'),
+            h('span', null, data && data.readiness && data.readiness.real_integrations_ready ? '真实能力已按配置就绪（来源与判官按工作区）' : '离线样例模式'),
           )
         : h('div', { className: 'ds-muted' }, '尚未取得本实例身份。'),
       h(
@@ -1918,5 +2373,9 @@ module.exports = {
   VIEWS,
   QUICK_REJECT_REASONS,
   DELIVERY_STATUS_LABELS,
+  STAGE_LABELS,
+  SOURCE_LABELS,
+  SOURCE_STATUS_LABELS,
+  sourceStatusLabel,
 }
 return module.exports}})

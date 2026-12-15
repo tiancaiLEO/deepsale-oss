@@ -26,6 +26,7 @@ from __future__ import annotations
 from typing import Protocol
 
 from .admission import cache_lookup, signal_digest
+from .backoff import next_retry_at as compute_next_retry_at
 from .claims import enforce_voice_in_source
 from .evidence import MaterialInvalid, build_evidence_packet
 from .models import LeadSignal
@@ -483,6 +484,7 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
         if outcome != "ok":
             failure_count_delta += 1
             error_code = transport.get("error_code") or "JUDGE_ERROR"
+            failure_at = spec.now.isoformat(timespec="seconds")
             store.record_judgment(
                 lead_id=lead_id,
                 content_id=content_id,
@@ -495,6 +497,9 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
                 attempts=transport.get("attempts"),
                 failure_reason="transport: %s" % outcome,
                 retryable=True,
+                failure_count=1,
+                last_failure_at=failure_at,
+                next_retry_at=compute_next_retry_at(1, spec.now),
             )
             objects[object_key] = {
                 "code": code,
@@ -514,6 +519,7 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
             packet = build_evidence_packet(signal, reply.get("material"))
         except MaterialInvalid as failure:
             failure_count_delta += 1
+            failure_at = spec.now.isoformat(timespec="seconds")
             store.record_judgment(
                 lead_id=lead_id,
                 content_id=content_id,
@@ -526,6 +532,9 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
                 attempts=transport.get("attempts"),
                 failure_reason=str(failure),
                 retryable=True,
+                failure_count=1,
+                last_failure_at=failure_at,
+                next_retry_at=compute_next_retry_at(1, spec.now),
             )
             objects[object_key] = {
                 "code": code,

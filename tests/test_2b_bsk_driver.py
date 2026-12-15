@@ -1,0 +1,621 @@
+"""Phase 2B: isolated BSK free read-only driver contract and safety limits."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from deepsale.drivers import xhs_bsk as bsk
+from deepsale.env_guard import EnvironmentGuard
+from deepsale.gates import RiskGuard
+from deepsale.workspace import WorkspaceContext
+from p2b_harness import (
+    AUTHOR_A,
+    AUTHOR_B,
+    COMMENT_A,
+    NOTE_A,
+    NOTE_B,
+    TOKEN_MARK,
+    FakeBsk,
+    bsk_secrets_lines,
+    make_bsk_home,
+    recent_date,
+    rewind_bsk_batch_clock,
+)
+
+
+def _workspace(tmp_path: Path, *, extra: list[str] | None = None, **cfg):
+    root = tmp_path / "inst"
+    context = WorkspaceContext.open(root, mode="self-hosted", client="default", create=True)
+    home = make_bsk_home(tmp_path)
+    lines = bsk_secrets_lines(home, extra=extra, **cfg)
+    context.secrets_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return context, home
+
+
+def _driver(context, fake: FakeBsk, **kwargs):
+    cfg = bsk.BskConfig.from_workspace(context)
+    runner = bsk.BskCliRunner(
+        context,
+        cfg,
+        exec_fn=fake,
+        clock=lambda: 0.0,
+        sleep_fn=lambda seconds: None,
+    )
+    return bsk.BskDriver(context, cfg, runner=runner, **kwargs)
+
+
+def test_bsk_config_requires_explicit_dedicated_isolated_environment(tmp_path, monkeypatch) -> None:
+    context = WorkspaceContext.open(
+        tmp_path / "inst", mode="self-hosted", client="default", create=True
+    )
+    status = bsk.bsk_status(context)
+    assert status["configured"] is False and status["available"] is False
+    assert status["status"] == "not_configured"
+    assert "DEEPSALE_BSK_HOME" in status["missing_keys"]
+    with pytest.raises(bsk.BskConfigError) as caught:
+        bsk.BskConfig.from_workspace(context)
+    assert caught.value.reason.startswith("missing:")
+
+    home = make_bsk_home(tmp_path)
+    context.secrets_path.write_text(
+        "\n".join(bsk_secrets_lines(home, dedicated="0")) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(bsk.BskConfigError) as caught:
+        bsk.BskConfig.from_workspace(context)
+    assert caught.value.reason == "dedicated_not_confirmed"
+
+    context.secrets_path.write_text(
+        "\n".join(bsk_secrets_lines(Path("relative-bsk-home"))) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(bsk.BskConfigError) as caught:
+        bsk.BskConfig.from_workspace(context)
+    assert caught.value.reason == "bsk_home_not_absolute"
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    default_home = tmp_path / ".bsk"
+    default_home.mkdir()
+    context.secrets_path.write_text(
+        "\n".join(bsk_secrets_lines(default_home)) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(bsk.BskConfigError) as caught:
+        bsk.BskConfig.from_workspace(context)
+    assert caught.value.reason == "default_bsk_home_forbidden"
+
+    context.secrets_path.write_text(
+        "\n".join(bsk_secrets_lines(home, browser="--focus")) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(bsk.BskConfigError) as caught:
+        bsk.BskConfig.from_workspace(context)
+    assert caught.value.reason == "invalid_browser"
+
+    context.secrets_path.write_text(
+        "\n".join(
+            bsk_secrets_lines(
+                home,
+                extra=["DEEPSALE_BSK_MIN_BATCH_INTERVAL_S=1"],
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(bsk.BskConfigError) as caught:
+        bsk.BskConfig.from_workspace(context)
+    assert caught.value.reason == "invalid_batch_interval"
+
+    context.secrets_path.write_text(
+        "\n".join(
+            [
+                "DEEPSALE_BSK_HOME=" + str(home),
+                "DEEPSALE_BSK_BROWSER=b-1",
+                "DEEPSALE_BSK_SCOPE=scope-1",
+                "DEEPSALE_BSK_DEDICATED=1",
+                "DEEPSALE_BSK_MAX_TOTAL_LOADS=not-a-number",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(bsk.BskConfigError) as caught:
+        bsk.BskConfig.from_workspace(context)
+    assert caught.value.reason == "invalid_max_total_loads"
+
+    context.secrets_path.write_text(
+        "\n".join(bsk_secrets_lines(home, browser="b-1", scope="scope-1")) + "\n",
+        encoding="utf-8",
+    )
+    view = bsk.bsk_status(context)
+    text = json.dumps(view, ensure_ascii=False)
+    assert view["configured"] is True and view["available"] is True
+    assert str(home) not in text
+    assert "b-1" not in text and "scope-1" not in text
+
+
+def test_bsk_search_detail_real_cli_contract_and_token_isolation(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("DSH_HOME", "must-not-leak")
+    monkeypatch.setenv("BSK_HOME", "must-not-leak")
+    context, home = _workspace(tmp_path)
+    comments = [
+        {
+            "id": "comment-" + "%024x" % i,
+            "content": "首屏评论 %d" % i,
+            "date": recent_date(),
+            "author_href": "/user/profile/%s?x=1" % (AUTHOR_A if i % 2 else AUTHOR_B),
+        }
+        for i in range(1, 6)
+    ]
+    fake = FakeBsk(comments=comments, token=TOKEN_MARK)
+    driver = _driver(context, fake)
+    notes = driver.search_notes("设计 团队")
+    assert [note["note_id"] for note in notes] == [NOTE_A]
+    fetched = driver.fetch_note(NOTE_A, include_comments=True, comment_limit=10)
+    assert fetched["note"]["title"] == "设计需求"
+    assert fetched["note"]["body"].startswith("想找靠谱团队做方案")
+    assert fetched["note"]["author_id"] == AUTHOR_A
+    assert len(fetched["comments"]) <= 4
+    assert fetched["comments"][0]["comment_id"] == "%024x" % 1
+
+    commands = fake.commands()
+    assert commands[0] == "status"
+    assert commands[1] == "sync"
+    assert "open" in commands and "click" in commands and "read" in commands
+    assert "close" not in commands and "daemon" not in commands
+    assert all(command in {"status", "open", "sync", "navigate", "read", "click"} for command in commands)
+    for call in fake.calls:
+        argv = call["argv"]
+        assert "--focus" not in argv
+        assert "--image-x" not in argv and "--image-y" not in argv
+        assert call["env"].get("BSK_AUTO_START") == "0"
+        assert call["env"].get("BSK_HOME") == str(home)
+        assert "DSH_HOME" not in call["env"]
+        assert call["env"].get("BSK_HOME") != "must-not-leak"
+        assert "must-not-leak" not in json.dumps(call["env"], ensure_ascii=False)
+        if os.name == "nt":
+            assert int(call["creationflags"]) != 0
+        assert TOKEN_MARK not in " ".join(argv)
+
+    open_call = next(c for c in fake.calls if c["argv"][0] == "open")
+    assert open_call["argv"][1].startswith("https://www.xiaohongshu.com/search_result?")
+    assert open_call["argv"][2:4] == ["--browser", "b-1"]
+    assert open_call["argv"][4:6] == ["--scope", "scope-1"]
+    assert open_call["argv"][6:] == ["--no-focus", "--json"]
+
+    click_call = next(c for c in fake.calls if c["argv"][0] == "click")
+    assert click_call["argv"][1] == "@e315"
+    assert "--context" in click_call["argv"] and "--observation" in click_call["argv"]
+    assert "--selector" not in click_call["argv"]
+
+    read_ref = [c for c in fake.calls if c["argv"][0] == "read" and "--ref" in c["argv"]]
+    assert read_ref and all(c["argv"][2] == "@e315" or c["argv"][2] == "@e316" for c in read_ref)
+    fields_call = next(
+        c
+        for c in fake.calls
+        if c["argv"][0] == "read"
+        and "--selector" in c["argv"]
+        and c["argv"][c["argv"].index("--selector") + 1] == "body"
+    )
+    fields = json.loads(fields_call["argv"][fields_call["argv"].index("--fields-json") + 1])
+    assert fields == [
+        {"key": "title", "selector": "#detail-title", "read": "text"},
+        {"key": "desc", "selector": "#detail-desc", "read": "text"},
+        {"key": "date", "selector": ".note-content .date", "read": "text"},
+    ]
+    comments_call = next(
+        c
+        for c in fake.calls
+        if c["argv"][0] == "read"
+        and "--selector" in c["argv"]
+        and c["argv"][c["argv"].index("--selector") + 1] == ".comments-container .comment-item"
+    )
+    assert comments_call["argv"][comments_call["argv"].index("--max-nodes") + 1] == "4"
+
+    records = driver.to_records(
+        fetched["note"], fetched["comments"], comment_limit=10
+    )
+    assert records[0]["fetch"]["object_type"] == "post"
+    assert records[0]["fetch"]["stable_source_id"] == NOTE_A
+    assert records[0]["fetch"]["canonical_url"] == "https://www.xiaohongshu.com/explore/%s" % NOTE_A
+    assert records[0]["fetch"]["author_handle"] == AUTHOR_A
+    assert all("?" not in record["fetch"]["canonical_url"] for record in records)
+    assert records[1]["fetch"]["object_type"] == "comment"
+    assert records[1]["fetch"]["parent_stable_source_id"] == NOTE_A
+    assert records[1]["fetch"]["stable_source_id"] == "%s:%s" % (NOTE_A, "%024x" % 1)
+    assert TOKEN_MARK not in json.dumps(records, ensure_ascii=False)
+    assert driver.usage.seen(NOTE_A) is True
+    assert driver.stats()["loads_used"] == 2
+
+
+def test_bsk_existing_scope_sync_navigate_and_no_repeated_open(tmp_path) -> None:
+    context, _ = _workspace(tmp_path)
+    fake = FakeBsk(session_exists=True)
+    driver = _driver(context, fake)
+    notes = driver.search_notes("设计")
+    assert [note["note_id"] for note in notes] == [NOTE_A]
+    commands = fake.commands()
+    assert "open" not in commands
+    assert commands[0] == "status"
+    assert commands[1] == "sync"
+    assert "navigate" in commands
+    first_sync = [c for c in fake.calls if c["argv"][0] == "sync"][0]
+    assert first_sync["argv"] == ["sync", "--scope", "scope-1", "--json"]
+    navigate = next(c for c in fake.calls if c["argv"][0] == "navigate")
+    assert navigate["argv"][1].startswith("https://www.xiaohongshu.com/search_result?")
+    assert "--context" in navigate["argv"] and "--observation" in navigate["argv"]
+    syncs = [c for c in fake.calls if c["argv"][0] == "sync"]
+    assert len(syncs) >= 2
+    assert driver.loads_used == 1
+
+
+def test_bsk_single_search_single_detail_no_pagination_and_bounded_links(tmp_path) -> None:
+    context, _ = _workspace(
+        tmp_path, extra=["DEEPSALE_BSK_MAX_LINK_READS=3"], max_total_loads=20
+    )
+    fake = FakeBsk()
+    driver = _driver(context, fake)
+    with pytest.raises(bsk.BskBlocked) as caught:
+        driver.search_notes("设计", page=2)
+    assert caught.value.reason == "pagination_forbidden"
+    assert fake.calls == []
+    driver.search_notes("设计")
+    count = len(fake.calls)
+    with pytest.raises(bsk.BskBlocked) as caught:
+        driver.search_notes("设计")
+    assert caught.value.reason == "search_limit_reached"
+    assert len(fake.calls) == count
+    driver.fetch_note(NOTE_A)
+    after_first = len(fake.calls)
+    with pytest.raises(bsk.BskBlocked) as caught:
+        driver.fetch_note(NOTE_B)
+    assert caught.value.reason == "detail_limit_reached"
+    assert len(fake.calls) == after_first
+
+    context2, _ = _workspace(
+        tmp_path / "links",
+        extra=["DEEPSALE_BSK_MAX_LINK_READS=3"],
+        max_total_loads=20,
+    )
+    fake2 = FakeBsk(
+        search_links=[
+            ("@e316", "用户"),
+            ("@e318", "恶意外链"),
+            ("@e319", "短ID"),
+            ("@e315", "设计需求"),
+        ]
+    )
+    driver2 = _driver(context2, fake2)
+    notes = driver2.search_notes("设计")
+    read_refs = [
+        c for c in fake2.calls if c["argv"][0] == "read" and "--ref" in c["argv"]
+    ]
+    assert len(read_refs) == 3
+    assert notes == []
+    assert not any(c["argv"][0] == "click" for c in fake2.calls)
+
+
+def test_bsk_bad_links_never_clicked_and_valid_link_selected(tmp_path) -> None:
+    context, _ = _workspace(
+        tmp_path, extra=["DEEPSALE_BSK_MAX_LINK_READS=10"], max_total_loads=20
+    )
+    fake = FakeBsk(
+        search_links=[
+            ("@e318", "恶意外链"),
+            ("@e319", "短ID"),
+            ("@e316", "用户主页"),
+            ("@e315", "设计需求"),
+        ]
+    )
+    driver = _driver(context, fake)
+    notes = driver.search_notes("设计")
+    assert [n["note_id"] for n in notes] == [NOTE_A]
+    assert not any(c["argv"][0] == "click" for c in fake.calls)
+    fetched = driver.fetch_note(NOTE_A)
+    click = next(c for c in fake.calls if c["argv"][0] == "click")
+    assert click["argv"][1] == "@e315"
+    assert fetched["note"]["note_id"] == NOTE_A
+
+
+def test_bsk_batch_interval_load_cap_read_skip_and_state_survive_restart(tmp_path) -> None:
+    context, original_home = _workspace(tmp_path, max_total_loads=2)
+    fake = FakeBsk()
+    driver = _driver(context, fake)
+    driver.search_notes("设计")
+    fetch_calls = len(fake.calls)
+    skipped = driver.fetch_note(NOTE_A)
+    assert skipped["note"]["note_id"] == NOTE_A
+    assert driver.usage.loads() == 2
+    assert len(fake.calls) > fetch_calls
+
+    # New driver simulates a process restart: cap is exhausted, no CLI is called.
+    fake_calls = len(fake.calls)
+    restarted = _driver(context, fake)
+    with pytest.raises(bsk.BskBlocked) as caught:
+        restarted.search_notes("设计")
+    assert caught.value.reason == "load_limit_reached"
+    assert len(fake.calls) == fake_calls
+    view = bsk.bsk_status(context)
+    assert view["available"] is False and view["status"] == "load_cap_reached"
+
+    # Raising the configured cap does not reset the persisted load counter;
+    # batch cooldown still gates the next batch until 40 minutes pass.
+    context.secrets_path.write_text(
+        "\n".join(bsk_secrets_lines(original_home, max_total_loads=4)) + "\n",
+        encoding="utf-8",
+    )
+    immediately = _driver(context, fake)
+    with pytest.raises(bsk.BskBlocked) as caught:
+        immediately.search_notes("设计")
+    assert caught.value.reason == "batch_cooldown"
+    rewind_bsk_batch_clock(context)
+    fresh = _driver(context, fake)
+    before = len(fake.calls)
+    notes = fresh.search_notes("设计")
+    assert [n["note_id"] for n in notes] == [NOTE_A]
+    assert len(fake.calls) > before
+    assert fresh.usage.loads() == 3
+    # Already-read note is skipped with no detail load or CLI call.
+    before_skip = len(fake.calls)
+    loads_before = fresh.usage.loads()
+    skipped_again = fresh.fetch_note(NOTE_A)
+    assert skipped_again["skipped"] == "already_read"
+    assert len(fake.calls) == before_skip
+    assert fresh.usage.loads() == loads_before
+
+
+def test_bsk_usage_state_abnormal_fails_closed(tmp_path) -> None:
+    context, _ = _workspace(tmp_path)
+    (context.base_dir / "run" / "bsk_usage.json").write_text("{broken", encoding="utf-8")
+    view = bsk.bsk_status(context)
+    assert view["available"] is False and view["status"] == "state_abnormal"
+    fake = FakeBsk()
+    driver = _driver(context, fake)
+    with pytest.raises(bsk.BskBlocked) as caught:
+        driver.search_notes("设计")
+    assert caught.value.reason == "usage_state_abnormal"
+    assert fake.calls == []
+
+
+def test_bsk_zero_output_search_stops_without_detail_or_retry(tmp_path) -> None:
+    context, _ = _workspace(tmp_path)
+    fake = FakeBsk(search_links=[])
+    driver = _driver(context, fake)
+    notes = driver.search_notes("设计")
+    assert notes == []
+    assert fake.commands() == ["status", "sync", "open"]
+    assert driver.usage.loads() == 1
+
+
+@pytest.mark.parametrize(
+    "marker,expected",
+    [
+        ("登录后查看", "login_required"),
+        ("请完成滑块验证", "captcha_required"),
+        ("请求过于频繁，请稍后再试", "rate_limited"),
+        ("当前页面无法访问，风控拦截", "restricted_page"),
+        ("takeover conflict", "takeover_abnormal"),
+        ("user_aborted", "user_aborted"),
+    ],
+)
+def test_bsk_human_signals_stop_first_and_wall_immediately(tmp_path, marker, expected) -> None:
+    context, _ = _workspace(tmp_path)
+    fake = FakeBsk(human_on={"open": marker})
+    driver = _driver(context, fake)
+    with pytest.raises(bsk.BskHumanRequired) as caught:
+        driver.search_notes("设计")
+    assert caught.value.reason == expected
+    assert RiskGuard(context).walled() is True
+    outcome = driver.env_guard.record_human_required(expected)
+    assert outcome["tripped"] is True
+    assert RiskGuard(context).walled() is True
+    view = bsk.bsk_status(context)
+    assert view["available"] is False and view["status"] == "risk_wall"
+    before = len(fake.calls)
+    with pytest.raises(bsk.BskBlocked) as blocked:
+        _driver(context, fake).search_notes("设计")
+    assert blocked.value.reason == "risk_wall"
+    assert len(fake.calls) == before
+
+
+def test_bsk_environment_errors_trip_on_second_and_resume_resets_streak(tmp_path) -> None:
+    context, _ = _workspace(tmp_path)
+    guard = EnvironmentGuard(context, cooldown_s=0)
+    first = guard.record_environment_error("bsk_timeout")
+    assert first["tripped"] is False
+    assert RiskGuard(context).walled() is False
+    second = guard.record_environment_error("bsk_timeout")
+    assert second["tripped"] is True
+    assert RiskGuard(context).walled() is True
+    resumed = RiskGuard(context).manual_resume(actor="human")
+    assert resumed["changed"] is True
+    guard.reset()
+    assert RiskGuard(context).walled() is False
+    assert guard.status()["streak"] == 0
+    after = guard.record_environment_error("bsk_timeout")
+    assert after["tripped"] is False
+
+    # A normal environment error sets a cooldown; no CLI call happens during it.
+    context_cool, _ = _workspace(tmp_path / "cooldown")
+    fake_cool = FakeBsk(fail_env_on={"open": "boom"})
+    cool_driver = _driver(context_cool, fake_cool)
+    with pytest.raises(bsk.BskCliError):
+        cool_driver.search_notes("设计")
+    cool_driver.env_guard.record_environment_error("bsk_cli_exit")
+    status_cool = bsk.bsk_status(context_cool)
+    assert status_cool["status"] == "cooldown" and status_cool["available"] is False
+    before_cool = len(fake_cool.calls)
+    with pytest.raises(bsk.BskBlocked) as blocked_cool:
+        _driver(context_cool, fake_cool).search_notes("设计")
+    assert blocked_cool.value.reason == "cooldown_active"
+    assert len(fake_cool.calls) == before_cool
+
+    fake = FakeBsk(fail_env_on={"open": "boom"})
+    driver = _driver(context, fake)
+    with pytest.raises(bsk.BskCliError):
+        driver.search_notes("设计")
+    assert driver.usage.loads() == 1
+    assert all(c["argv"][0] in {"status", "sync", "open"} for c in fake.calls)
+
+
+def test_bsk_page_url_mismatch_click_mismatch_and_ambiguous_author(tmp_path) -> None:
+    context, _ = _workspace(tmp_path)
+    fake = FakeBsk(page_url_override="https://www.xiaohongshu.com/explore/%s" % NOTE_B)
+    driver = _driver(context, fake)
+    driver.search_notes("设计")
+    with pytest.raises(bsk.BskEnvironmentError) as caught:
+        driver.fetch_note(NOTE_A)
+    assert caught.value.reason == "page_url_mismatch"
+    assert driver.usage.seen(NOTE_A) is False
+    assert driver.usage.loads() == 2
+
+    context2, _ = _workspace(tmp_path / "click", max_total_loads=20)
+    fake2 = FakeBsk(click_used_ref_override="@e999")
+    driver2 = _driver(context2, fake2)
+    driver2.search_notes("设计")
+    with pytest.raises(bsk.BskEnvironmentError) as caught:
+        driver2.fetch_note(NOTE_A)
+    assert caught.value.reason == "click_ref_mismatch"
+    assert not any(
+        c["argv"][0] == "read" and "--selector" in c["argv"] for c in fake2.calls
+    )
+
+    context3, _ = _workspace(tmp_path / "author", max_total_loads=20)
+    fake3 = FakeBsk(detail_author_ids=[AUTHOR_A, AUTHOR_B])
+    driver3 = _driver(context3, fake3)
+    driver3.search_notes("设计")
+    fetched = driver3.fetch_note(NOTE_A)
+    assert fetched["note"]["author_id"] == ""
+    assert fetched["note"]["author_display"] == ""
+    records = driver3.to_records(fetched["note"], fetched["comments"])
+    assert records[0]["fetch"]["author_handle"] not in {AUTHOR_A, AUTHOR_B}
+    assert records[0]["fetch"]["author_handle"].startswith("author_")
+
+
+def test_bsk_verify_live_deleted_expired_changed_and_unconfirmed(tmp_path) -> None:
+    context, _ = _workspace(tmp_path, max_total_loads=20)
+    fake = FakeBsk(session_exists=True)
+    driver = _driver(context, fake)
+    expected = {
+        "text": "设计需求\n想找靠谱团队做方案，预算充足，欢迎推荐。",
+        "extended": {
+            "title": "设计需求",
+            "body": "想找靠谱团队做方案，预算充足，欢迎推荐。",
+        },
+    }
+    live = driver.verify_note(NOTE_A, expected)
+    assert live["ok"] is True and live["status"] == "live"
+    assert driver.usage.loads() == 1
+    assert "click" not in fake.commands()
+
+    changed = driver.verify_note(
+        NOTE_A, {**expected, "text": "设计需求\n已经完全不同的内容"}
+    )
+    assert changed["ok"] is False and changed["status"] == "changed"
+    assert changed["reason"] == "content_changed"
+
+    missing = driver.verify_note(NOTE_A, {"text": "", "extended": {}})
+    assert missing["ok"] is False and missing["status"] == "unconfirmed"
+    assert missing["reason"] == "expected_missing"
+    bad = driver.verify_note("bad id", expected)
+    assert bad["ok"] is False and bad["reason"] == "invalid_note_id"
+
+    context2, _ = _workspace(tmp_path / "deleted", max_total_loads=20)
+    deleted_fake = FakeBsk(session_exists=True, body="笔记不存在")
+    deleted = _driver(context2, deleted_fake).verify_note(NOTE_A, expected)
+    assert deleted["ok"] is False and deleted["status"] == "deleted"
+
+    context3, _ = _workspace(tmp_path / "expired", max_total_loads=20)
+    expired_fake = FakeBsk(session_exists=True, body="内容已过期")
+    expired = _driver(context3, expired_fake).verify_note(NOTE_A, expected)
+    assert expired["ok"] is False and expired["status"] == "expired"
+
+    context4, _ = _workspace(tmp_path / "cap", max_total_loads=0)
+    capped = _driver(context4, FakeBsk(session_exists=True)).verify_note(NOTE_A, expected)
+    assert capped["ok"] is False and capped["reason"] == "load_limit_reached"
+
+    context5, _ = _workspace(tmp_path / "human", max_total_loads=20)
+    human = _driver(
+        context5, FakeBsk(session_exists=True, human_on={"navigate": "登录后查看"})
+    ).verify_note(NOTE_A, expected)
+    assert human["ok"] is False and human["status"] == "unconfirmed"
+    assert human["reason"].startswith("human_required:")
+    assert RiskGuard(context5).walled() is True
+
+
+def test_bsk_allowlist_rejects_forbidden_cli_usage(tmp_path) -> None:
+    context, _ = _workspace(tmp_path)
+    cfg = bsk.BskConfig.from_workspace(context)
+    calls = []
+    fake = FakeBsk()
+    runner = bsk.BskCliRunner(
+        context,
+        cfg,
+        exec_fn=lambda *args: calls.append(args) or fake(*args),
+        clock=lambda: 0.0,
+        sleep_fn=lambda s: None,
+    )
+    for argv in (
+        ["daemon", "start"],
+        ["evaluate", "1+1"],
+        ["close", "--scope", "scope-1"],
+        ["click", "@e1", "--selector", "#x", "--context", "c", "--observation", "o", "--scope", "scope-1", "--json"],
+        ["navigate", "https://evil.example/x", "--scope", "scope-1", "--context", "c", "--observation", "o", "--json"],
+        ["read", "--selector", ".evil", "--fields-json", "[]", "--scope", "scope-1", "--context", "c", "--observation", "o", "--json"],
+    ):
+        with pytest.raises(bsk.BskCliError):
+            runner.invoke(argv)
+    with pytest.raises(bsk.BskCliError):
+        runner.read(context_id="c", observation_id="o", ref="@e1; rm")
+    with pytest.raises(bsk.BskCliError):
+        runner.click("e315", "c", "o")
+    assert calls == []
+
+    # A URL-like keyword never becomes a navigation target: host stays official.
+    fake2 = FakeBsk()
+    driver = _driver(context, fake2)
+    notes = driver.search_notes("https://evil.example/x")
+    assert [n["note_id"] for n in notes] == [NOTE_A]
+    open_call = next(c for c in fake2.calls if c["argv"][0] == "open")
+    assert open_call["argv"][1].startswith(
+        "https://www.xiaohongshu.com/search_result?keyword="
+    )
+    assert "evil.example" not in open_call["argv"][1].split("?")[0]
+
+
+def test_bsk_login_url_and_detail_login_text_stop_immediately(tmp_path) -> None:
+    assert bsk._url_human_signal("https://www.xiaohongshu.com/login?next=x") == "login_required"
+    assert bsk._url_human_signal("https://www.xiaohongshu.com/explore/%s" % NOTE_A) is None
+    assert bsk._url_human_signal("https://evil.example/login") is None
+    context, _ = _workspace(tmp_path)
+    fake = FakeBsk(body="请先登录后查看完整内容")
+    driver = _driver(context, fake)
+    with pytest.raises(bsk.BskHumanRequired) as caught:
+        driver.search_notes("设计")
+        driver.fetch_note(NOTE_A)
+    assert caught.value.reason == "login_required"
+    assert RiskGuard(context).walled() is True
+
+
+def test_adapter_normalizes_comment_prefix_for_cross_source_dedupe() -> None:
+    from deepsale.adapters.xiaohongshu import build_comment_records
+    from p2b_harness import COMMENT_A
+
+    records = build_comment_records(
+        "bsk-readonly",
+        NOTE_A,
+        [
+            {
+                "comment_id": "comment-" + COMMENT_A,
+                "content": "同求推荐",
+                "author_id": AUTHOR_B,
+            }
+        ],
+        note_author_id=AUTHOR_A,
+    )
+    assert records[0]["fetch"]["object_type"] == "comment"
+    assert records[0]["fetch"]["parent_stable_source_id"] == NOTE_A
+    assert records[0]["fetch"]["stable_source_id"] == "%s:%s" % (NOTE_A, COMMENT_A)

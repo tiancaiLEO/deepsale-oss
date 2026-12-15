@@ -1,0 +1,2128 @@
+"""Read-only free source line: the isolated bsk 0.6.0 CLI.
+
+The only accepted configuration is an explicit dedicated environment stored in
+this workspace's ``secrets.env``:
+
+* ``DEEPSALE_BSK_HOME``       absolute dedicated BSK home directory
+* ``DEEPSALE_BSK_BROWSER``    the dedicated browser instance id (never the first)
+* ``DEEPSALE_BSK_SCOPE``      an explicit dedicated caller scope
+* ``DEEPSALE_BSK_DEDICATED=1`` explicit confirmation that both are dedicated
+
+Every child process runs with ``BSK_AUTO_START=0``, a minimal environment and
+paths under this workspace's ``tmp`` directory. Only the documented read-only
+CLI surface is exposed: ``status``, ``open``, ``sync``, ``navigate``, ``read``
+and ``click`` on a verified snapshot link reference. There is no subcommand for
+writing, interacting, scrolling, evaluating scripts, closing sessions or
+starting a daemon, and no arbitrary URL or CSS-selector click is ever issued.
+
+Quotas and safety state are persisted per workspace under ``run/bsk_usage.json``
+and ``run/env_guard.json`` so a restart or a different industry pack never
+resets them:
+
+* one search and one note detail per round, at most four above-fold comments,
+  no pagination, no retry;
+* at least 40 minutes between collection batches (never lowerable by request);
+* a configurable lifetime page-load cap, atomically consumed before each load;
+* already-read notes are skipped, failures cool down, zero-output searches stop;
+* login/verification/rate-limit/risk/takeover signals stop on the first hit and
+  wall the workspace for human resume; ordinary environment errors need two
+  consecutive hits before the same single risk wall trips.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from ..adapters.xiaohongshu import (
+    PLATFORM,
+    XiaohongshuAdapter,
+    build_comment_records,
+    build_post_record,
+    canonical_note_url,
+    canonical_search_url,
+    detect_note_unavailable,
+    extract_note_and_comments,
+    extract_notes_from_payload,
+    is_official_url,
+    normalize_note_mapping,
+    normalize_timestamp,
+    validate_note_id,
+)
+from ..env_guard import EnvironmentGuard
+from ..gates import RiskGuard
+from ..state import StateError, StateStore
+
+DRIVER_ID = "bsk-readonly"
+_ALLOWED_SUBCOMMANDS = frozenset({"status", "open", "sync", "navigate", "read", "click"})
+_FORBIDDEN_FLAGS = frozenset(
+    {
+        "--focus",
+        "--button",
+        "--click-count",
+        "--modifiers",
+        "--image-x",
+        "--image-y",
+        "--capture",
+        "--script",
+        "--evaluate",
+        "--fill",
+        "--drag",
+        "--upload",
+        "--download",
+    }
+)
+_SAFE_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_REF_RE = re.compile(r"^@e[0-9]{1,6}$")
+_LINK_LINE_RE = re.compile(r"(@e[0-9]{1,6})\s+link\s+[\"']([^\"']*)[\"']", re.IGNORECASE)
+_NOTE_PATH_RE = re.compile(r"^/(?:search_result|explore)/([A-Za-z0-9_-]{24})$")
+_AUTHOR_PATH_RE = re.compile(r"^/user/profile/([A-Za-z0-9_-]{6,64})/?$")
+_COMMENT_ID_RE = re.compile(r"^(?:comment-)?([A-Za-z0-9_-]{24})$")
+_DATE_RE = re.compile(r"((?:19|20)\d{2})[-年./](\d{1,2})[-月./](\d{1,2})")
+_SESSION_MISSING_MARKERS = (
+    "no active session",
+    "no session",
+    "no active tab",
+    "no browser session",
+    "session not found",
+    "session missing",
+    "session does not exist",
+    "scope not found",
+    "no scope",
+    "unknown scope",
+    "scope does not exist",
+    "no such scope",
+    "not initialized",
+    "uninitialized",
+    "no open session",
+    "no_open_session",
+    "no_active_session",
+    "not_open",
+    "会话不存在",
+    "未找到会话",
+    "没有活动",
+    "未打开",
+)
+_HUMAN_MARKERS = (
+    ("user_aborted", ("user_aborted", "user aborted", "aborted_by_user", "user_cancelled", "用户中止")),
+    (
+        "takeover_abnormal",
+        ("takeover", "taken_over", "tab_taken_over", "接管异常", "接管冲突", "control_lost", "session_lost", "cooperate_conflict"),
+    ),
+    (
+        "login_required",
+        ("登录后查看", "请先登录", "请登录", "扫码登录", "手机号登录", "未登录", "login_required", "not_logged_in", "login wall"),
+    ),
+    (
+        "captcha_required",
+        ("验证码", "安全验证", "滑块验证", "拖动滑块", "人机验证", "平台验证", "身份验证", "captcha", "verify_required", "verification_required", "请完成验证"),
+    ),
+    (
+        "rate_limited",
+        ("请求过于频繁", "访问频繁", "操作频繁", "限流", "rate_limited", "rate limit", "too_many_requests"),
+    ),
+    (
+        "restricted_page",
+        ("风控", "风险控制", "risk_control", "访问受限", "当前页面无法访问", "restricted_page", "risk_limited", "unusual traffic"),
+    ),
+)
+_ENV_ALLOWLIST = (
+    "SYSTEMROOT",
+    "WINDIR",
+    "PATHEXT",
+    "COMSPEC",
+    "SYSTEMDRIVE",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+)
+_MAX_LINK_READS_DEFAULT = 12
+_MAX_LINK_READS_BOUNDS = (1, 40)
+_MIN_BATCH_INTERVAL_S = 2400
+_LOAD_COUNTER_KEYS = ("search", "detail", "verify")
+_MAX_TRACKED_READS = 500
+_USAGE_FILENAME = "bsk_usage.json"
+
+
+class BskConfigError(RuntimeError):
+    code = "bsk_config_error"
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+class BskEnvironmentError(RuntimeError):
+    code = "bsk_environment_error"
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+class BskCliError(BskEnvironmentError):
+    code = "bsk_cli_error"
+
+    def __init__(self, reason: str, *, session_missing: bool = False) -> None:
+        self.session_missing = bool(session_missing)
+        super().__init__(reason)
+
+
+class BskHumanRequired(RuntimeError):
+    """A platform or takeover signal that stops immediately for a human."""
+
+    code = "bsk_human_required"
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+class BskBlocked(RuntimeError):
+    code = "bsk_blocked"
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+class BskNoteUnavailable(RuntimeError):
+    code = "bsk_note_unavailable"
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+@dataclass(frozen=True)
+class BskConfig:
+    home: Path = field(repr=False)
+    browser: str = field(repr=False)
+    scope: str = field(repr=False)
+    bsk_bin: str = field(repr=False)
+    timeout_s: float = 20.0
+    min_interval_s: float = 0.8
+    cooldown_s: int = 60
+    ocr: bool = False
+    max_total_loads: int = 2
+    min_batch_interval_s: int = _MIN_BATCH_INTERVAL_S
+    max_link_reads: int = _MAX_LINK_READS_DEFAULT
+
+    def __repr__(self) -> str:
+        return "BskConfig(configured=True, ocr=%r, max_total_loads=%d)" % (
+            self.ocr,
+            self.max_total_loads,
+        )
+
+    @classmethod
+    def from_workspace(cls, context) -> "BskConfig":
+        def read(key):
+            try:
+                value = context.read_credential(key)
+            except Exception:
+                return None
+            if not isinstance(value, str):
+                return None
+            text = value.strip()
+            if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+                text = text[1:-1]
+            return text or None
+
+        required = ("DEEPSALE_BSK_HOME", "DEEPSALE_BSK_BROWSER", "DEEPSALE_BSK_SCOPE")
+        missing = [key for key in required if read(key) is None]
+        if missing:
+            raise BskConfigError("missing:%s" % ",".join(missing))
+        if (read("DEEPSALE_BSK_DEDICATED") or "").strip().casefold() not in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        ):
+            raise BskConfigError("dedicated_not_confirmed")
+        browser = read("DEEPSALE_BSK_BROWSER") or ""
+        scope = read("DEEPSALE_BSK_SCOPE") or ""
+        for name, value in (("browser", browser), ("scope", scope)):
+            if not _SAFE_TOKEN.match(value) or value.casefold() in ("all", "*"):
+                raise BskConfigError("invalid_%s" % name)
+        raw_home = read("DEEPSALE_BSK_HOME") or ""
+        candidate = Path(raw_home)
+        if not candidate.is_absolute():
+            raise BskConfigError("bsk_home_not_absolute")
+        try:
+            if candidate.is_symlink() or not candidate.is_dir():
+                raise BskConfigError("bsk_home_missing")
+        except OSError:
+            raise BskConfigError("bsk_home_missing") from None
+        resolved_home = Path(os.path.realpath(candidate))
+        default_home = Path(os.path.realpath(Path.home() / ".bsk"))
+        if os.path.normcase(str(resolved_home)) == os.path.normcase(str(default_home)):
+            raise BskConfigError("default_bsk_home_forbidden")
+        bsk_bin = read("DEEPSALE_BSK_BIN") or "bsk"
+        if os.path.sep in bsk_bin or (os.path.altsep and os.path.altsep in bsk_bin):
+            if not Path(bsk_bin).is_absolute():
+                raise BskConfigError("bsk_bin_not_absolute")
+        timeout_s = 20.0
+        raw_timeout = read("DEEPSALE_BSK_TIMEOUT_S")
+        if raw_timeout is not None:
+            try:
+                timeout_s = float(raw_timeout)
+            except ValueError:
+                raise BskConfigError("invalid_timeout") from None
+        if not (0 < timeout_s <= 120):
+            raise BskConfigError("invalid_timeout")
+        min_interval_s = 0.8
+        raw_interval = read("DEEPSALE_BSK_MIN_INTERVAL_S")
+        if raw_interval is not None:
+            try:
+                min_interval_s = float(raw_interval)
+            except ValueError:
+                raise BskConfigError("invalid_min_interval") from None
+        if not (0 <= min_interval_s <= 60):
+            raise BskConfigError("invalid_min_interval")
+        cooldown_s = 60
+        raw_cooldown = read("DEEPSALE_BSK_COOLDOWN_S")
+        if raw_cooldown is not None:
+            try:
+                cooldown_s = int(raw_cooldown)
+            except ValueError:
+                raise BskConfigError("invalid_cooldown") from None
+        if not (0 <= cooldown_s <= 86400):
+            raise BskConfigError("invalid_cooldown")
+        ocr = (read("DEEPSALE_BSK_OCR") or "").strip().casefold() in ("1", "true", "yes", "on")
+        max_total_loads = 2
+        raw_cap = read("DEEPSALE_BSK_MAX_TOTAL_LOADS")
+        if raw_cap is not None:
+            try:
+                max_total_loads = int(raw_cap)
+            except ValueError:
+                raise BskConfigError("invalid_max_total_loads") from None
+            if not (0 <= max_total_loads <= 100000):
+                raise BskConfigError("invalid_max_total_loads")
+        min_batch_interval_s = _MIN_BATCH_INTERVAL_S
+        raw_batch = read("DEEPSALE_BSK_MIN_BATCH_INTERVAL_S")
+        if raw_batch is not None:
+            try:
+                min_batch_interval_s = int(raw_batch)
+            except ValueError:
+                raise BskConfigError("invalid_batch_interval") from None
+            if not (_MIN_BATCH_INTERVAL_S <= min_batch_interval_s <= 7 * 86400):
+                raise BskConfigError("invalid_batch_interval")
+        max_link_reads = _MAX_LINK_READS_DEFAULT
+        raw_links = read("DEEPSALE_BSK_MAX_LINK_READS")
+        if raw_links is not None:
+            try:
+                max_link_reads = int(raw_links)
+            except ValueError:
+                raise BskConfigError("invalid_max_link_reads") from None
+            low, high = _MAX_LINK_READS_BOUNDS
+            if not (low <= max_link_reads <= high):
+                raise BskConfigError("invalid_max_link_reads")
+        return cls(
+            home=resolved_home,
+            browser=browser,
+            scope=scope,
+            bsk_bin=bsk_bin,
+            timeout_s=timeout_s,
+            min_interval_s=min_interval_s,
+            cooldown_s=cooldown_s,
+            ocr=ocr,
+            max_total_loads=max_total_loads,
+            min_batch_interval_s=min_batch_interval_s,
+            max_link_reads=max_link_reads,
+        )
+
+
+def _now_local(now=None) -> datetime:
+    if isinstance(now, datetime):
+        value = now
+    else:
+        value = datetime.now().astimezone()
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    return value
+
+
+def _parse_time(value) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    return parsed
+
+
+class BskUsage:
+    """Persisted workspace-scoped load counter, batch clock and read ledger."""
+
+    def __init__(self, context) -> None:
+        self.state = StateStore(context.base_dir / "run" / _USAGE_FILENAME)
+
+    def _data(self) -> dict:
+        probe = self.state.inspect()
+        if not probe["valid"]:
+            raise BskBlocked("usage_state_abnormal")
+        raw = probe["data"]
+        try:
+            loads = max(0, int(raw.get("loads", 0)))
+        except (TypeError, ValueError):
+            loads = 0
+        last_batch_at = raw.get("last_batch_at")
+        if not isinstance(last_batch_at, str):
+            last_batch_at = None
+        read_notes = raw.get("read_notes")
+        cleaned: dict[str, str] = {}
+        if isinstance(read_notes, dict):
+            items = list(read_notes.items())[-_MAX_TRACKED_READS:]
+            for key, value in items:
+                if isinstance(key, str) and key and isinstance(value, str):
+                    cleaned[key] = value
+        return {"loads": loads, "last_batch_at": last_batch_at, "read_notes": cleaned}
+
+    def snapshot(self) -> dict:
+        data = self._data()
+        return {
+            "loads": data["loads"],
+            "last_batch_at": data["last_batch_at"],
+            "read_count": len(data["read_notes"]),
+        }
+
+    def loads(self) -> int:
+        return int(self._data()["loads"])
+
+    def remaining(self, max_total_loads: int) -> int:
+        return max(0, int(max_total_loads) - self.loads())
+
+    def seen(self, note_id: str) -> bool:
+        return isinstance(note_id, str) and note_id in self._data()["read_notes"]
+
+    def mark_read(self, note_id: str, now=None) -> None:
+        if not isinstance(note_id, str) or not note_id:
+            return
+        stamp = _now_local(now).isoformat(timespec="seconds")
+
+        def mutate(data: dict) -> dict:
+            notes = data.get("read_notes")
+            if not isinstance(notes, dict):
+                notes = {}
+            notes[note_id] = stamp
+            if len(notes) > _MAX_TRACKED_READS:
+                notes = dict(list(notes.items())[-_MAX_TRACKED_READS:])
+            data["read_notes"] = notes
+            return data
+
+        try:
+            self.state.update(mutate, strict=True)
+        except StateError:
+            raise BskBlocked("usage_state_abnormal") from None
+
+    def consume_load(self, max_total_loads: int, kind: str = "search") -> int:
+        del kind
+        consumed = {"loads": 0}
+
+        def mutate(data: dict) -> dict:
+            try:
+                loads = max(0, int(data.get("loads", 0)))
+            except (TypeError, ValueError):
+                loads = 0
+            if loads >= int(max_total_loads):
+                raise BskBlocked("load_limit_reached")
+            loads += 1
+            data["loads"] = loads
+            consumed["loads"] = loads
+            return data
+
+        try:
+            self.state.update(mutate, strict=True)
+        except StateError:
+            raise BskBlocked("usage_state_abnormal") from None
+        return int(consumed["loads"])
+
+    def batch_cooldown_remaining(self, min_batch_interval_s: int, now=None) -> int:
+        data = self._data()
+        last = _parse_time(data.get("last_batch_at"))
+        if last is None:
+            return 0
+        elapsed = (_now_local(now) - last).total_seconds()
+        remaining = int(min_batch_interval_s) - int(elapsed)
+        return max(0, remaining)
+
+    def begin_batch(self, config: BskConfig, now=None) -> dict:
+        stamp = _now_local(now)
+        outcome = {"started": False}
+
+        def mutate(data: dict) -> dict:
+            try:
+                loads = max(0, int(data.get("loads", 0)))
+            except (TypeError, ValueError):
+                loads = 0
+            if loads >= int(config.max_total_loads):
+                raise BskBlocked("load_limit_reached")
+            last = _parse_time(data.get("last_batch_at"))
+            if last is not None:
+                elapsed = (stamp - last).total_seconds()
+                remaining = int(config.min_batch_interval_s) - int(elapsed)
+                if remaining > 0:
+                    raise BskBlocked("batch_cooldown")
+            data["last_batch_at"] = stamp.isoformat(timespec="seconds")
+            outcome["started"] = True
+            return data
+
+        try:
+            self.state.update(mutate, strict=True)
+        except StateError:
+            raise BskBlocked("usage_state_abnormal") from None
+        return outcome
+
+
+def bsk_status(context) -> dict:
+    """Secret-free readiness entry: only booleans, counters and reason codes."""
+    missing: list[str] = []
+    try:
+        config = BskConfig.from_workspace(context)
+    except BskConfigError as error:
+        reason = error.reason
+        if reason.startswith("missing:"):
+            missing = reason.split(":", 1)[1].split(",")
+        return {
+            "id": "bsk",
+            "label": "BSK 免费只读线",
+            "available": False,
+            "configured": False,
+            "status": "not_configured",
+            "reason": reason,
+            "missing_keys": missing,
+            "synthetic": False,
+            "login_status": "not_checked",
+            "login_guide": (
+                "仅使用显式配置的独立 BSK_HOME、专属 --browser 与 --scope；"
+                "请在隔离浏览器完成公开页登录/验证；受限、未登录或验证会立即停止，不绕过。"
+            ),
+            "detail": "BSK 配置不完整；不会启动默认 daemon，也不会借用现有浏览器。",
+        }
+    now = _now_local()
+    guard = EnvironmentGuard(context, cooldown_s=config.cooldown_s)
+    risk = guard.status()
+    usage = BskUsage(context)
+    usage_abnormal = False
+    try:
+        used = usage.loads()
+        batch_remaining = usage.batch_cooldown_remaining(config.min_batch_interval_s, now)
+    except BskBlocked:
+        used = 0
+        batch_remaining = 0
+        usage_abnormal = True
+    remaining_loads = max(0, int(config.max_total_loads) - used)
+    cooldown_remaining = guard.cooldown_remaining()
+    status = "ready"
+    reason = None
+    if usage_abnormal:
+        status = "state_abnormal"
+        reason = "usage_state_abnormal"
+    elif risk.get("walled"):
+        status = "risk_wall"
+        reason = str(risk.get("wall_reason") or "risk_wall")
+    elif cooldown_remaining > 0:
+        status = "cooldown"
+        reason = "cooldown_active"
+    elif remaining_loads <= 0:
+        status = "load_cap_reached"
+        reason = "load_limit_reached"
+    elif batch_remaining > 0:
+        status = "batch_cooldown"
+        reason = "batch_cooldown"
+    ready = status == "ready"
+    detail_map = {
+        "ready": "已显式配置隔离 BSK_HOME、专属浏览器与作用域；仅只读公开搜索、详情与首屏评论。",
+        "risk_wall": "风控/人工处置墙已触发，需在设置页人工解除后方可恢复。",
+        "cooldown": "环境错误后的冷却尚未结束；冷却期内不会发起任何请求。",
+        "load_cap_reached": "已达到工作区持久化加载总上限；需在隔离配置中提高上限后才会继续。",
+        "batch_cooldown": "距上一批不足 40 分钟；批间冷却期内不会发起任何请求。",
+        "state_abnormal": "工作区 BSK 配额状态异常；按不放行处理，需人工检查隔离工作区文件。",
+    }
+    return {
+        "id": "bsk",
+        "label": "BSK 免费只读线",
+        "available": ready,
+        "configured": True,
+        "status": status,
+        "reason": reason,
+        "missing_keys": [],
+        "synthetic": False,
+        "login_status": "not_checked",
+        "login_guide": (
+            "使用隔离 BSK_HOME 与专属浏览器/作用域；如遇未登录、验证码、限流或受限页面，"
+            "运行立即停止并触发人工处置，不绕过、不改用其他浏览器。"
+        ),
+        "ocr": {"configured": config.ocr, "degradable": True},
+        "cli_contract": "bsk 0.6.0 / status, sync, open, navigate, read, click(仅已核验 @ref)",
+        "limits": {
+            "max_searches_per_round": 1,
+            "max_details_per_round": 1,
+            "max_comments": 4,
+            "pagination": False,
+            "retry": False,
+            "min_batch_interval_s": config.min_batch_interval_s,
+            "max_total_loads": config.max_total_loads,
+            "loads_used": used,
+            "loads_remaining": remaining_loads,
+            "batch_cooldown_remaining_s": batch_remaining,
+            "cooldown_remaining_s": cooldown_remaining,
+            "failure_streak": guard.status().get("streak"),
+            "failure_threshold": guard.status().get("threshold"),
+        },
+        "detail": detail_map.get(status, detail_map["ready"]),
+    }
+
+
+def _creation_flags() -> int:
+    if os.name == "nt":
+        return int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+    return 0
+
+
+def _default_exec(argv, env, timeout_s, creationflags, cwd):
+    try:
+        completed = subprocess.run(
+            argv,
+            env=env,
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout_s,
+            check=False,
+            creationflags=creationflags,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except FileNotFoundError:
+        raise BskEnvironmentError("bsk_not_found") from None
+    except subprocess.TimeoutExpired:
+        raise BskEnvironmentError("bsk_timeout") from None
+    except OSError:
+        raise BskEnvironmentError("bsk_launch_failed") from None
+    return completed
+
+
+def build_child_env(context, config: BskConfig) -> dict:
+    """A minimal child environment bound only to the dedicated BSK home."""
+    env: dict[str, str] = {}
+    for key in _ENV_ALLOWLIST:
+        value = os.environ.get(key)
+        if isinstance(value, str) and value:
+            env[key] = value
+    system_root = env.get("SYSTEMROOT") or env.get("WINDIR") or ""
+    system32 = os.path.join(system_root, "System32") if system_root else ""
+    path_parts = [part for part in (system32,) if part]
+    if os.path.sep in config.bsk_bin:
+        path_parts.append(str(Path(config.bsk_bin).parent))
+    env["PATH"] = os.pathsep.join(path_parts)
+    profile = context.base_dir / "tmp" / "bsk-profile"
+    temp = context.base_dir / "tmp" / "bsk-tmp"
+    try:
+        profile.mkdir(parents=True, exist_ok=True)
+        temp.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    env.update(
+        {
+            "BSK_HOME": str(config.home),
+            "BSK_AUTO_START": "0",
+            "HOME": str(profile),
+            "USERPROFILE": str(profile),
+            "APPDATA": str(profile),
+            "LOCALAPPDATA": str(profile),
+            "TEMP": str(temp),
+            "TMP": str(temp),
+            "NO_COLOR": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+    )
+    return env
+
+
+def _parse_json_output(text: str) -> dict:
+    if not isinstance(text, str):
+        raise BskCliError("bsk_output_invalid")
+    stripped = text.strip()
+    if not stripped:
+        raise BskCliError("bsk_output_empty")
+    candidates = [stripped]
+    start = stripped.find("{")
+    end = stripped.rfind("}")
+    if start >= 0 and end > start:
+        candidates.append(stripped[start : end + 1])
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    raise BskCliError("bsk_output_invalid")
+
+
+def _detect_human_required(text) -> str | None:
+    if not isinstance(text, str) or not text:
+        return None
+    folded = text.casefold()
+    for reason, markers in _HUMAN_MARKERS:
+        for marker in markers:
+            if marker.casefold() in folded:
+                return reason
+    return None
+
+
+def _looks_like_missing_session(text) -> bool:
+    if not isinstance(text, str):
+        return False
+    folded = text.casefold()
+    if not any(marker in folded for marker in _SESSION_MISSING_MARKERS):
+        return False
+    return any(
+        word in folded
+        for word in ("session", "scope", "tab", "会话", "作用域", "标签", "窗口", "open")
+    )
+
+
+def _string_values(payload) -> list[str]:
+    values: list[str] = []
+
+    def walk(node, depth: int = 0) -> None:
+        if depth > 6 or len(values) > 400:
+            return
+        if isinstance(node, str):
+            values.append(node)
+        elif isinstance(node, dict):
+            for key, value in node.items():
+                if isinstance(key, str) and key in (
+                    "error",
+                    "error_code",
+                    "code",
+                    "message",
+                    "reason",
+                    "detail",
+                    "title",
+                    "url",
+                    "text",
+                    "vom",
+                    "observation",
+                    "page_url",
+                ):
+                    walk(value, depth + 1)
+        elif isinstance(node, list):
+            for item in node[:50]:
+                walk(item, depth + 1)
+
+    walk(payload)
+    return values
+
+
+def _payload_human_signal(payload) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    signal = _detect_human_required("\n".join(_string_values(payload)))
+    if signal:
+        return signal
+    for key in ("error", "error_code", "code"):
+        value = payload.get(key)
+        if isinstance(value, str):
+            folded = value.casefold()
+            if folded in ("user_aborted", "rate_limited", "too_many_requests", "captcha_required", "login_required", "risk_limited"):
+                return folded
+    return None
+
+
+def _payload_error_text(payload) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    parts = []
+    for key in ("error", "error_code", "message", "reason", "detail"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            parts.append(value.strip())
+    return " ".join(parts)
+
+
+class BskCliRunner:
+    """Builds and executes only the allowlisted read-only bsk subcommands."""
+
+    def __init__(
+        self,
+        context,
+        config: BskConfig,
+        *,
+        exec_fn=None,
+        clock=None,
+        sleep_fn=None,
+    ) -> None:
+        self.context = context
+        self.config = config
+        self._exec = exec_fn or _default_exec
+        self._clock = clock or time.monotonic
+        self._sleep = sleep_fn or time.sleep
+        self._last_call: float | None = None
+        bsk_bin = config.bsk_bin
+        if os.path.sep not in bsk_bin and not (
+            os.path.altsep and os.path.altsep in bsk_bin
+        ):
+            found = shutil.which(bsk_bin, path=os.environ.get("PATH") or "")
+            if found:
+                bsk_bin = found
+        self._binary = bsk_bin
+
+    def _throttle(self) -> None:
+        interval = self.config.min_interval_s
+        if interval <= 0 or self._last_call is None:
+            return
+        remaining = interval - (self._clock() - self._last_call)
+        if remaining > 0:
+            self._sleep(min(remaining, interval))
+
+    def _validate(self, argv: list[str]) -> None:
+        if not isinstance(argv, list) or not argv or argv[0] not in _ALLOWED_SUBCOMMANDS:
+            raise BskCliError("bsk_subcommand_forbidden")
+        for item in argv:
+            if not isinstance(item, str):
+                raise BskCliError("bsk_argument_invalid")
+            if item in _FORBIDDEN_FLAGS:
+                raise BskCliError("bsk_flag_forbidden")
+        command = argv[0]
+        if command == "status":
+            if argv != ["status", "--json"]:
+                raise BskCliError("bsk_argument_invalid")
+        elif command == "open":
+            if len(argv) != 8:
+                raise BskCliError("bsk_argument_invalid")
+            if not _is_allowed_navigation_url(argv[1]):
+                raise BskCliError("bsk_url_forbidden")
+            if argv[2:4] != ["--browser", self.config.browser]:
+                raise BskCliError("bsk_argument_invalid")
+            if argv[4:6] != ["--scope", self.config.scope]:
+                raise BskCliError("bsk_argument_invalid")
+            if argv[6:] != ["--no-focus", "--json"]:
+                raise BskCliError("bsk_argument_invalid")
+        elif command == "sync":
+            if argv != ["sync", "--scope", self.config.scope, "--json"]:
+                raise BskCliError("bsk_argument_invalid")
+        elif command == "navigate":
+            if len(argv) != 9 or not _is_allowed_navigation_url(argv[1]):
+                raise BskCliError("bsk_argument_invalid")
+            if argv[2:4] != ["--scope", self.config.scope]:
+                raise BskCliError("bsk_argument_invalid")
+            if argv[4] != "--context" or argv[6] != "--observation" or argv[8] != "--json":
+                raise BskCliError("bsk_argument_invalid")
+            if not _SAFE_ID.match(argv[5]) or not _SAFE_ID.match(argv[7]):
+                raise BskCliError("bsk_session_invalid")
+        elif command == "read":
+            self._validate_read(argv)
+        elif command == "click":
+            if len(argv) != 9 or not _REF_RE.match(argv[1]):
+                raise BskCliError("bsk_click_target_forbidden")
+            if "--selector" in argv or "--ref" in argv:
+                raise BskCliError("bsk_click_target_forbidden")
+            if argv[2] != "--context" or argv[4] != "--observation":
+                raise BskCliError("bsk_argument_invalid")
+            if argv[6:8] != ["--scope", self.config.scope] or argv[8] != "--json":
+                raise BskCliError("bsk_argument_invalid")
+            if not _SAFE_ID.match(argv[3]) or not _SAFE_ID.match(argv[5]):
+                raise BskCliError("bsk_session_invalid")
+
+    def _validate_read(self, argv: list[str]) -> None:
+        allowed = {
+            "--ref",
+            "--selector",
+            "--max-nodes",
+            "--fields-json",
+            "--scope",
+            "--context",
+            "--observation",
+            "--json",
+        }
+        options: dict[str, str | None] = {}
+        index = 1
+        while index < len(argv):
+            flag = argv[index]
+            if flag not in allowed:
+                raise BskCliError("bsk_argument_invalid")
+            if flag == "--json":
+                options[flag] = None
+                index += 1
+                continue
+            if index + 1 >= len(argv):
+                raise BskCliError("bsk_argument_invalid")
+            options[flag] = argv[index + 1]
+            index += 2
+        if "--json" not in options:
+            raise BskCliError("bsk_argument_invalid")
+        if options.get("--scope") != self.config.scope:
+            raise BskCliError("bsk_argument_invalid")
+        if not _SAFE_ID.match(options.get("--context", "")):
+            raise BskCliError("bsk_session_invalid")
+        if not _SAFE_ID.match(options.get("--observation", "")):
+            raise BskCliError("bsk_session_invalid")
+        has_ref = "--ref" in options
+        has_selector = "--selector" in options
+        if has_ref == has_selector:
+            raise BskCliError("bsk_read_target_invalid")
+        if has_ref and not _REF_RE.match(options["--ref"] or ""):
+            raise BskCliError("bsk_read_ref_invalid")
+        if has_selector and options["--selector"] not in (
+            "body",
+            ".author-container a",
+            ".comments-container .comment-item",
+        ):
+            raise BskCliError("bsk_read_selector_forbidden")
+        if "--max-nodes" in options:
+            raw = options["--max-nodes"] or ""
+            if not raw.isdigit() or not (1 <= int(raw) <= 100):
+                raise BskCliError("bsk_argument_invalid")
+        if "--fields-json" not in options:
+            raise BskCliError("bsk_argument_invalid")
+        try:
+            parsed = json.loads(options["--fields-json"] or "")
+        except (TypeError, ValueError):
+            raise BskCliError("bsk_argument_invalid") from None
+        if not isinstance(parsed, list) or not parsed or len(parsed) > 16:
+            raise BskCliError("bsk_argument_invalid")
+        for entry in parsed:
+            if not isinstance(entry, dict):
+                raise BskCliError("bsk_argument_invalid")
+            if entry.get("read") not in ("text", "attribute", "value", "checked", "exists"):
+                raise BskCliError("bsk_argument_invalid")
+
+    def invoke(self, argv: list[str]) -> dict:
+        self._validate(argv)
+        self._throttle()
+        env = build_child_env(self.context, self.config)
+        try:
+            completed = self._exec(
+                [self._binary, *argv],
+                env,
+                self.config.timeout_s,
+                _creation_flags(),
+                self.context.base_dir / "tmp",
+            )
+        finally:
+            self._last_call = self._clock()
+        returncode = getattr(completed, "returncode", 1)
+        stdout = getattr(completed, "stdout", "") or ""
+        stderr = getattr(completed, "stderr", "") or ""
+        combined = "%s\n%s" % (stdout, stderr)
+        signal = _detect_human_required(combined)
+        if signal:
+            raise BskHumanRequired(signal)
+        if returncode != 0:
+            if _looks_like_missing_session(combined):
+                raise BskCliError("bsk_cli_exit", session_missing=True)
+            raise BskCliError("bsk_cli_exit")
+        try:
+            payload = _parse_json_output(stdout)
+        except BskCliError:
+            payload = _parse_json_output(combined)
+        signal = _payload_human_signal(payload)
+        if signal:
+            raise BskHumanRequired(signal)
+        return payload
+
+    def status(self) -> dict:
+        return self.invoke(["status", "--json"])
+
+    def open(self, url: str) -> dict:
+        if not is_official_url(url):
+            raise BskEnvironmentError("unexpected_host")
+        return self.invoke(
+            [
+                "open",
+                url,
+                "--browser",
+                self.config.browser,
+                "--scope",
+                self.config.scope,
+                "--no-focus",
+                "--json",
+            ]
+        )
+
+    def sync(self) -> dict:
+        return self.invoke(["sync", "--scope", self.config.scope, "--json"])
+
+    def navigate(self, url: str, context_id: str, observation_id: str) -> dict:
+        if not is_official_url(url):
+            raise BskEnvironmentError("unexpected_host")
+        if not _SAFE_ID.match(str(context_id)) or not _SAFE_ID.match(str(observation_id)):
+            raise BskCliError("bsk_session_invalid")
+        return self.invoke(
+            [
+                "navigate",
+                url,
+                "--scope",
+                self.config.scope,
+                "--context",
+                context_id,
+                "--observation",
+                observation_id,
+                "--json",
+            ]
+        )
+
+    def read(
+        self,
+        *,
+        context_id: str,
+        observation_id: str,
+        ref: str | None = None,
+        selector: str | None = None,
+        max_nodes: int | None = None,
+        fields: list | None = None,
+    ) -> dict:
+        if ref is not None and selector is not None:
+            raise BskCliError("bsk_read_target_invalid")
+        if ref is None and selector is None:
+            raise BskCliError("bsk_read_target_invalid")
+        if ref is not None and not _REF_RE.match(str(ref)):
+            raise BskCliError("bsk_read_ref_invalid")
+        if selector is not None and selector not in (
+            "body",
+            ".author-container a",
+            ".comments-container .comment-item",
+        ):
+            raise BskCliError("bsk_read_selector_forbidden")
+        if not _SAFE_ID.match(str(context_id)) or not _SAFE_ID.match(str(observation_id)):
+            raise BskCliError("bsk_session_invalid")
+        argv = ["read"]
+        if ref is not None:
+            argv.extend(["--ref", ref])
+        if selector is not None:
+            argv.extend(["--selector", selector])
+        if max_nodes is not None:
+            argv.extend(["--max-nodes", str(max(1, int(max_nodes)))])
+        argv.extend(
+            [
+                "--fields-json",
+                json.dumps(fields or [{"key": "text", "read": "text"}], ensure_ascii=False),
+                "--scope",
+                self.config.scope,
+                "--context",
+                context_id,
+                "--observation",
+                observation_id,
+                "--json",
+            ]
+        )
+        return self.invoke(argv)
+
+    def click(self, ref: str, context_id: str, observation_id: str) -> dict:
+        if not _REF_RE.match(str(ref)):
+            raise BskCliError("bsk_click_target_forbidden")
+        if not _SAFE_ID.match(str(context_id)) or not _SAFE_ID.match(str(observation_id)):
+            raise BskCliError("bsk_session_invalid")
+        return self.invoke(
+            [
+                "click",
+                ref,
+                "--context",
+                context_id,
+                "--observation",
+                observation_id,
+                "--scope",
+                self.config.scope,
+                "--json",
+            ]
+        )
+
+
+def _collect_marker_text(envelope: dict) -> str:
+    parts: list[str] = []
+    for key in ("title", "url", "vom", "observation", "text", "snapshot", "content", "html"):
+        value = envelope.get(key)
+        if value is None:
+            continue
+        if isinstance(value, str):
+            parts.append(value)
+        elif isinstance(value, (dict, list)):
+            try:
+                parts.append(json.dumps(value, ensure_ascii=False))
+            except (TypeError, ValueError):
+                continue
+    return "\n".join(parts)
+
+
+def _flatten_text(value, limit: int = 12000) -> list[str]:
+    texts: list[str] = []
+
+    def walk(node):
+        if len("\n".join(texts)) >= limit:
+            return
+        if isinstance(node, str):
+            text = " ".join(node.split())
+            if text:
+                texts.append(text[:2000])
+        elif isinstance(node, dict):
+            for key in ("text", "name", "title", "desc", "description", "content", "value", "label"):
+                candidate = node.get(key)
+                if isinstance(candidate, str) and candidate.strip():
+                    texts.append(" ".join(candidate.split())[:2000])
+            for key in ("vom", "observation", "children", "nodes", "elements", "items", "body"):
+                if key in node:
+                    walk(node[key])
+        elif isinstance(node, list):
+            for item in node[:200]:
+                walk(item)
+
+    walk(value)
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in texts:
+        if item in seen:
+            continue
+        seen.add(item)
+        deduped.append(item)
+    return deduped
+
+
+def _vom_text(envelope: dict) -> str:
+    parts: list[str] = []
+    for key in ("vom", "observation"):
+        value = envelope.get(key)
+        if isinstance(value, str):
+            parts.append(value)
+        elif isinstance(value, dict):
+            for subkey in ("text", "snapshot", "vom", "content"):
+                sub = value.get(subkey)
+                if isinstance(sub, str):
+                    parts.append(sub)
+                elif sub is not None:
+                    parts.extend(_flatten_text(sub))
+            if not any(isinstance(value.get(k), str) for k in ("text", "snapshot", "vom", "content")):
+                parts.extend(_flatten_text(value))
+    for key in ("text", "snapshot", "html"):
+        value = envelope.get(key)
+        if isinstance(value, str):
+            parts.append(value)
+    return "\n".join(parts)
+
+
+def _link_refs_from_text(text: str) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    if not isinstance(text, str):
+        return found
+    for match in _LINK_LINE_RE.finditer(text):
+        ref = match.group(1)
+        if ref in seen:
+            continue
+        seen.add(ref)
+        label = " ".join((match.group(2) or "").split())[:300]
+        found.append((ref, label))
+    return found
+
+
+def _safe_official_path(value, *, allow_relative: bool = True) -> str | None:
+    """Return the path of an official URL, never any query or fragment."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or any(ord(ch) < 32 for ch in text):
+        return None
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return None
+    if parts.scheme or parts.netloc:
+        if parts.scheme.lower() not in ("http", "https"):
+            return None
+        host = (parts.hostname or "").lower()
+        if host not in ("www.xiaohongshu.com", "xiaohongshu.com"):
+            return None
+        if parts.port not in (None, 80, 443):
+            return None
+    elif not allow_relative or not text.startswith("/") or text.startswith("//"):
+        return None
+    return parts.path or ""
+
+
+def _is_allowed_navigation_url(value) -> bool:
+    path = _safe_official_path(value, allow_relative=False)
+    if path is None:
+        return False
+    if path == "/search_result":
+        return True
+    match = _NOTE_PATH_RE.match(path)
+    return match is not None
+
+
+def _url_human_signal(value) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    path = _safe_official_path(value, allow_relative=True)
+    if path is None:
+        return None
+    marker = _detect_human_required(path)
+    if marker:
+        return marker
+    folded = path.casefold()
+    if any(part in folded for part in ("/login", "/signin", "website-login")):
+        return "login_required"
+    if any(part in folded for part in ("captcha", "verify", "security-check")):
+        return "captcha_required"
+    if "risk" in folded or "restricted" in folded:
+        return "restricted_page"
+    return None
+
+
+def _note_id_from_path(value, *, allow_relative: bool = True) -> str | None:
+    path = _safe_official_path(value, allow_relative=allow_relative)
+    if path is None:
+        return None
+    match = _NOTE_PATH_RE.match(path)
+    return match.group(1) if match else None
+
+
+def _author_id_from_href(value) -> str | None:
+    path = _safe_official_path(value, allow_relative=True)
+    if path is None:
+        return None
+    match = _AUTHOR_PATH_RE.match(path)
+    if not match:
+        return None
+    return match.group(1)
+
+
+def _parse_detail_date(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = " ".join(value.replace("\x00", " ").split()).strip()
+    if not text or len(text) > 80:
+        return None
+    for prefix in ("编辑于", "发布于", "更新于", "编辑", "发布"):
+        if text.startswith(prefix):
+            text = text[len(prefix) :].strip()
+            break
+    normalized = normalize_timestamp(text)
+    if normalized:
+        return normalized
+    match = _DATE_RE.search(text)
+    if match:
+        iso = "%04d-%02d-%02d" % (
+            int(match.group(1)),
+            int(match.group(2)),
+            int(match.group(3)),
+        )
+        return normalize_timestamp(iso)
+    return None
+
+
+def _valid_comment_id(value) -> str | None:
+    if not isinstance(value, str):
+        return None
+    match = _COMMENT_ID_RE.match(value.strip())
+    return match.group(1) if match else None
+
+
+class BskDriver:
+    driver_id = DRIVER_ID
+    platform = PLATFORM
+    read_only = True
+    paid = False
+    synthetic = False
+
+    def __init__(
+        self,
+        context,
+        config: BskConfig | None = None,
+        *,
+        runner: BskCliRunner | None = None,
+        exec_fn=None,
+        env_guard: EnvironmentGuard | None = None,
+        clock=None,
+        sleep_fn=None,
+        now_fn=None,
+        ocr_fn=None,
+        should_stop=None,
+        max_requests: int | None = None,
+        max_searches: int = 1,
+        max_details: int = 1,
+        max_comments: int = 4,
+    ) -> None:
+        self.context = context
+        self.config = config or BskConfig.from_workspace(context)
+        self.runner = runner or BskCliRunner(
+            context,
+            self.config,
+            exec_fn=exec_fn,
+            clock=clock,
+            sleep_fn=sleep_fn,
+        )
+        self.env_guard = env_guard or EnvironmentGuard(
+            context, cooldown_s=self.config.cooldown_s
+        )
+        self.usage = BskUsage(context)
+        self.adapter = XiaohongshuAdapter()
+        self.ocr_fn = ocr_fn
+        self.ocr_status = "not_requested"
+        self.should_stop = should_stop
+        self.max_requests = max_requests
+        self.max_searches = max(1, int(max_searches))
+        self.max_details = max(1, int(max_details))
+        self.max_comments = max(0, min(4, int(max_comments)))
+        self._now_fn = now_fn
+        self.requests_made = 0
+        self.searches_made = 0
+        self.details_made = 0
+        self.loads_used = 0
+        self.page_loads = 0
+        self._preflight_ok = False
+        self._batch_started = False
+        self._session_id = None
+        self._tab_id = None
+        self._context_id = None
+        self._observation_id = None
+        self._page_kind = None
+        self._page_note_id = None
+        self._search_keyword = None
+        self._search_candidates: dict[str, dict] = {}
+        self._search_url = None
+
+    def __repr__(self) -> str:
+        return "BskDriver(configured=True, loads_used=%d)" % self.loads_used
+
+    def _now(self) -> datetime:
+        return _now_local(self._now_fn() if callable(self._now_fn) else None)
+
+    def configure_limits(
+        self,
+        *,
+        max_requests: int | None = None,
+        should_stop=None,
+        max_comments: int | None = None,
+    ) -> None:
+        if max_requests is not None:
+            self.max_requests = int(max_requests)
+        if should_stop is not None:
+            self.should_stop = should_stop
+        if max_comments is not None:
+            self.max_comments = max(0, min(4, int(max_comments)))
+
+    def stats(self) -> dict:
+        return {
+            "requests_made": self.requests_made,
+            "billable_requests": 0,
+            "cost_cents": 0,
+            "searches_made": self.searches_made,
+            "details_made": self.details_made,
+            "loads_used": self.usage.loads(),
+            "page_loads": self.page_loads,
+            "loads_remaining": self.usage.remaining(self.config.max_total_loads),
+        }
+
+    def candidate_id(self, note) -> str | None:
+        if not isinstance(note, dict):
+            return None
+        value = note.get("note_id")
+        return value if isinstance(value, str) else None
+
+    def skip_reason(self, note) -> str | None:
+        source_id = self.candidate_id(note)
+        if source_id and self.usage.seen(source_id):
+            return "already_read"
+        return None
+
+    def _check_before_call(self) -> None:
+        if callable(self.should_stop) and self.should_stop():
+            raise BskBlocked("stopped")
+        if RiskGuard(self.context).walled():
+            raise BskBlocked("risk_wall")
+        if self.env_guard.cooldown_remaining() > 0:
+            raise BskBlocked("cooldown_active")
+        if self.max_requests is not None and self.requests_made >= int(self.max_requests):
+            raise BskBlocked("request_limit_reached")
+
+    def _consume_load(self, kind: str) -> None:
+        used = self.usage.consume_load(self.config.max_total_loads, kind)
+        self.loads_used = used
+        self.page_loads += 1
+
+    def _invoke(self, fn):
+        self._check_before_call()
+        self.requests_made += 1
+        return fn()
+
+    def _with_human_wall(self, fn):
+        try:
+            return fn()
+        except BskHumanRequired as error:
+            try:
+                self.env_guard.record_human_required(error.reason)
+            except Exception:
+                pass
+            raise
+
+    def _parse_session(self, payload: dict) -> tuple[str, str, str | None, str | None]:
+        if not isinstance(payload, dict):
+            raise BskCliError("bsk_output_invalid")
+        signal = _payload_human_signal(payload)
+        if signal:
+            raise BskHumanRequired(signal)
+        error_text = _payload_error_text(payload)
+        if error_text:
+            signal = _detect_human_required(error_text)
+            if signal:
+                raise BskHumanRequired(signal)
+            if _looks_like_missing_session(error_text):
+                raise BskCliError("bsk_cli_exit", session_missing=True)
+            raise BskEnvironmentError("bsk_page_error")
+        context_id = payload.get("context_id")
+        observation_id = payload.get("observation_id")
+        if not isinstance(context_id, str) and isinstance(payload.get("context"), str):
+            candidate = payload.get("context")
+            if _SAFE_ID.match(candidate):
+                context_id = candidate
+        if not isinstance(observation_id, str) and isinstance(payload.get("observation"), str):
+            candidate = payload.get("observation")
+            if _SAFE_ID.match(candidate):
+                observation_id = candidate
+        if not isinstance(context_id, str) or not _SAFE_ID.match(context_id):
+            raise BskCliError("bsk_output_invalid")
+        if not isinstance(observation_id, str) or not _SAFE_ID.match(observation_id):
+            raise BskCliError("bsk_output_invalid")
+        session_id = payload.get("session_id") if isinstance(payload.get("session_id"), str) else None
+        tab_id = payload.get("tab_id") if isinstance(payload.get("tab_id"), str) else None
+        return context_id, observation_id, session_id, tab_id
+
+    def _refresh_session(self, payload: dict) -> None:
+        context_id, observation_id, session_id, tab_id = self._parse_session(payload)
+        self._context_id = context_id
+        self._observation_id = observation_id
+        if session_id is not None:
+            self._session_id = session_id
+        if tab_id is not None:
+            self._tab_id = tab_id
+
+    def _validate_page(self, payload: dict, kind: str, expected_note_id: str | None = None) -> None:
+        signal = _payload_human_signal(payload)
+        if signal:
+            raise BskHumanRequired(signal)
+        marker_text = _collect_marker_text(payload)
+        marker = _detect_human_required(marker_text)
+        if marker:
+            raise BskHumanRequired(marker)
+        unavailable = detect_note_unavailable(marker_text)
+        if unavailable and kind == "detail":
+            raise BskNoteUnavailable(unavailable)
+        error_text = _payload_error_text(payload)
+        if error_text:
+            marker = _detect_human_required(error_text)
+            if marker:
+                raise BskHumanRequired(marker)
+            if _looks_like_missing_session(error_text):
+                raise BskCliError("bsk_cli_exit", session_missing=True)
+            raise BskEnvironmentError("bsk_page_error")
+        url = payload.get("url")
+        if isinstance(url, str) and url.strip():
+            path = _safe_official_path(url, allow_relative=False)
+            if path is None:
+                raise BskEnvironmentError("unexpected_host")
+            marker = _url_human_signal(url)
+            if marker:
+                raise BskHumanRequired(marker)
+            if kind == "search":
+                if path != "/search_result":
+                    raise BskEnvironmentError("navigation_mismatch")
+            elif kind == "detail":
+                found = _note_id_from_path(url)
+                if not found or (expected_note_id and found != expected_note_id):
+                    raise BskEnvironmentError("navigation_mismatch")
+        if payload.get("reached") is False:
+            raise BskEnvironmentError("navigation_not_reached")
+
+    def _validate_final_url(self, payload: dict, kind: str, expected_note_id: str | None = None) -> None:
+        final_url = payload.get("final_url")
+        if "reached" in payload and payload.get("reached") is not True:
+            raise BskEnvironmentError("navigation_not_reached")
+        if payload.get("reached") is not True:
+            raise BskEnvironmentError("navigation_not_reached")
+        if not isinstance(final_url, str) or not final_url.strip():
+            raise BskEnvironmentError("navigation_unconfirmed")
+        path = _safe_official_path(final_url, allow_relative=False)
+        if path is None:
+            raise BskEnvironmentError("unexpected_host")
+        marker = _url_human_signal(final_url)
+        if marker:
+            raise BskHumanRequired(marker)
+        if kind == "search":
+            if path != "/search_result":
+                raise BskEnvironmentError("navigation_mismatch")
+        elif kind == "detail":
+            found = _note_id_from_path(final_url)
+            if not found or (expected_note_id and found != expected_note_id):
+                raise BskEnvironmentError("navigation_mismatch")
+
+    def _probe_sync(self) -> dict | None:
+        try:
+            payload = self._invoke(self.runner.sync)
+        except BskCliError as error:
+            if error.session_missing:
+                return None
+            raise
+        except BskHumanRequired:
+            raise
+        except BskEnvironmentError:
+            raise
+        if not isinstance(payload, dict):
+            raise BskCliError("bsk_output_invalid")
+        signal = _payload_human_signal(payload)
+        if signal:
+            raise BskHumanRequired(signal)
+        error_text = _payload_error_text(payload)
+        if error_text:
+            signal = _detect_human_required(error_text)
+            if signal:
+                raise BskHumanRequired(signal)
+            if _looks_like_missing_session(error_text):
+                return None
+            raise BskEnvironmentError("bsk_page_error")
+        if not payload.get("context_id") or not payload.get("observation_id"):
+            return None
+        return payload
+
+    def _sync_existing(self) -> dict:
+        payload = self._invoke(self.runner.sync)
+        self._validate_page(payload, self._page_kind or "search", self._page_note_id)
+        self._refresh_session(payload)
+        return payload
+
+    def preflight(self) -> dict:
+        return self._with_human_wall(self._preflight_unwrapped)
+
+    def _preflight_unwrapped(self) -> dict:
+        if self._preflight_ok:
+            return {"ok": True, "browser_configured": True, "browser_connected": True}
+        self._check_before_call()
+        payload = self._invoke(self.runner.status)
+        if not isinstance(payload, dict):
+            raise BskCliError("bsk_output_invalid")
+        signal = _payload_human_signal(payload)
+        if signal:
+            raise BskHumanRequired(signal)
+        error_text = _payload_error_text(payload)
+        if error_text:
+            signal = _detect_human_required(error_text)
+            if signal:
+                raise BskHumanRequired(signal)
+            raise BskEnvironmentError("browser_list_unavailable")
+        browsers = payload.get("browsers")
+        if isinstance(payload, list):
+            browsers = payload
+        if not isinstance(browsers, list):
+            raise BskEnvironmentError("browser_list_unavailable")
+        match = None
+        for entry in browsers:
+            if isinstance(entry, dict) and entry.get("instance_id") == self.config.browser:
+                match = entry
+                break
+        if match is None:
+            raise BskEnvironmentError("configured_browser_not_connected")
+        self._preflight_ok = True
+        return {
+            "ok": True,
+            "browser_configured": True,
+            "browser_connected": True,
+        }
+
+    def _ensure_batch_started(self) -> None:
+        if self._batch_started:
+            return
+        self._check_before_call()
+        self.usage.begin_batch(self.config, self._now())
+        self._batch_started = True
+
+    def _open_url(
+        self,
+        url: str,
+        *,
+        kind: str,
+        expected_note_id: str | None = None,
+    ) -> dict:
+        if not is_official_url(url):
+            raise BskEnvironmentError("unexpected_host")
+        path = _safe_official_path(url, allow_relative=False)
+        if path is None:
+            raise BskEnvironmentError("unexpected_host")
+        if kind == "search" and path != "/search_result":
+            raise BskEnvironmentError("navigation_target_forbidden")
+        if kind == "detail":
+            target_id = _note_id_from_path(url)
+            if not target_id or (expected_note_id and target_id != expected_note_id):
+                raise BskEnvironmentError("navigation_target_forbidden")
+        self.preflight()
+        existing = self._probe_sync()
+        if existing is not None:
+            self._refresh_session(existing)
+            self._check_before_call()
+            self._consume_load(kind)
+            payload = self._invoke(
+                lambda: self.runner.navigate(url, self._context_id, self._observation_id)
+            )
+            signal = _payload_human_signal(payload)
+            if signal:
+                raise BskHumanRequired(signal)
+            self._validate_final_url(payload, kind, expected_note_id)
+            self._validate_page(payload, kind, expected_note_id)
+            self._page_kind = kind
+            self._page_note_id = expected_note_id
+            fresh = self._sync_existing()
+            self._validate_page(fresh, kind, expected_note_id)
+            return fresh
+        self._check_before_call()
+        self._consume_load(kind)
+        payload = self._invoke(lambda: self.runner.open(url))
+        signal = _payload_human_signal(payload)
+        if signal:
+            raise BskHumanRequired(signal)
+        self._validate_page(payload, kind, expected_note_id)
+        self._refresh_session(payload)
+        self._page_kind = kind
+        self._page_note_id = expected_note_id
+        return payload
+
+    def _read_href(self, ref: str) -> str | None:
+        payload = self._invoke(
+            lambda: self.runner.read(
+                context_id=self._context_id,
+                observation_id=self._observation_id,
+                ref=ref,
+                fields=[{"key": "href", "read": "attribute", "attribute": "href"}],
+            )
+        )
+        signal = _payload_human_signal(payload)
+        if signal:
+            raise BskHumanRequired(signal)
+        if not isinstance(payload, dict):
+            raise BskCliError("bsk_output_invalid")
+        error_text = _payload_error_text(payload)
+        if error_text:
+            signal = _detect_human_required(error_text)
+            if signal:
+                raise BskHumanRequired(signal)
+            return None
+        page_url = payload.get("page_url")
+        if isinstance(page_url, str) and page_url.strip():
+            path = _safe_official_path(page_url, allow_relative=True)
+            if path is None:
+                raise BskEnvironmentError("unexpected_host")
+            marker = _url_human_signal(page_url)
+            if marker:
+                raise BskHumanRequired(marker)
+        items = payload.get("items")
+        if not isinstance(items, list) or not items:
+            return None
+        values = items[0].get("values") if isinstance(items[0], dict) else None
+        if not isinstance(values, dict):
+            return None
+        href = values.get("href")
+        return href if isinstance(href, str) and href.strip() else None
+
+    def _reload_search_page(self, keyword: str) -> None:
+        url = canonical_search_url(keyword)
+        self._search_url = url
+        self._page_kind = "search"
+        self._page_note_id = None
+        payload = self._open_url(url, kind="search")
+        self._search_candidates = {}
+        self._harvest_search_links(payload)
+
+    def _harvest_search_links(self, payload: dict) -> list[dict]:
+        text = _vom_text(payload)
+        refs = _link_refs_from_text(text)
+        notes: list[dict] = []
+        seen_ids: set[str] = set()
+        reads = 0
+        for ref, label in refs:
+            if reads >= self.config.max_link_reads:
+                break
+            if callable(self.should_stop) and self.should_stop():
+                raise BskBlocked("stopped")
+            reads += 1
+            href = self._read_href(ref)
+            if not href:
+                continue
+            note_id = _note_id_from_path(href, allow_relative=True)
+            if not note_id or note_id in seen_ids:
+                continue
+            seen_ids.add(note_id)
+            self._search_candidates[note_id] = {
+                "ref": ref,
+                "context_id": self._context_id,
+                "observation_id": self._observation_id,
+            }
+            notes.append(
+                {
+                    "note_id": note_id,
+                    "title": label,
+                    "body": "",
+                    "cover_text": "",
+                    "author_id": "",
+                    "author_display": "",
+                    "published_at": None,
+                    "comments": [],
+                }
+            )
+        return notes
+
+    def search_notes(self, keyword: str, *, page: int = 1) -> list[dict]:
+        return self._with_human_wall(
+            lambda: self._search_notes_unwrapped(keyword, page=page)
+        )
+
+    def _search_notes_unwrapped(self, keyword: str, *, page: int = 1) -> list[dict]:
+        if isinstance(page, bool) or not isinstance(page, int) or page != 1:
+            raise BskBlocked("pagination_forbidden")
+        try:
+            url = canonical_search_url(keyword)
+        except ValueError:
+            raise BskBlocked("keyword_invalid") from None
+        if self.searches_made >= self.max_searches:
+            raise BskBlocked("search_limit_reached")
+        self._ensure_batch_started()
+        self.searches_made += 1
+        self._search_keyword = keyword
+        self._search_url = url
+        self._search_candidates = {}
+        self._page_kind = "search"
+        self._page_note_id = None
+        payload = self._open_url(url, kind="search")
+        return self._harvest_search_links(payload)
+
+    def _detail_read_body(self, note_id: str) -> dict:
+        payload = self._invoke(
+            lambda: self.runner.read(
+                context_id=self._context_id,
+                observation_id=self._observation_id,
+                selector="body",
+                max_nodes=1,
+                fields=[
+                    {"key": "title", "selector": "#detail-title", "read": "text"},
+                    {"key": "desc", "selector": "#detail-desc", "read": "text"},
+                    {"key": "date", "selector": ".note-content .date", "read": "text"},
+                ],
+            )
+        )
+        signal = _payload_human_signal(payload)
+        if signal:
+            raise BskHumanRequired(signal)
+        if not isinstance(payload, dict):
+            raise BskCliError("bsk_output_invalid")
+        error_text = _payload_error_text(payload)
+        if error_text:
+            marker = _detect_human_required(error_text)
+            if marker:
+                raise BskHumanRequired(marker)
+            raise BskEnvironmentError("detail_unparseable")
+        page_url = payload.get("page_url")
+        found_id = _note_id_from_path(page_url, allow_relative=True) if isinstance(page_url, str) else None
+        if found_id is None or found_id != note_id:
+            marker = _url_human_signal(page_url if isinstance(page_url, str) else "")
+            if marker:
+                raise BskHumanRequired(marker)
+            raise BskEnvironmentError("page_url_mismatch")
+        path = _safe_official_path(page_url, allow_relative=True)
+        if path is None:
+            raise BskEnvironmentError("page_url_mismatch")
+        items = payload.get("items")
+        if not isinstance(items, list) or not items:
+            raise BskEnvironmentError("detail_unparseable")
+        values = items[0].get("values") if isinstance(items[0], dict) else None
+        if not isinstance(values, dict):
+            raise BskEnvironmentError("detail_unparseable")
+        title = values.get("title")
+        desc = values.get("desc")
+        date_text = values.get("date")
+        title = " ".join(str(title).split()) if isinstance(title, str) else ""
+        desc = str(desc).replace("\x00", "").strip() if isinstance(desc, str) else ""
+        unavailable = detect_note_unavailable("%s\n%s" % (title, desc))
+        if unavailable:
+            raise BskNoteUnavailable(unavailable)
+        if not title and not desc:
+            raise BskEnvironmentError("detail_unparseable")
+        human = _detect_human_required("%s\n%s" % (title, desc))
+        if human:
+            raise BskHumanRequired(human)
+        return {
+            "title": title[:300],
+            "body": desc[:20000],
+            "published_at": _parse_detail_date(date_text),
+        }
+
+    def _detail_read_author(self) -> tuple[str, str]:
+        payload = self._invoke(
+            lambda: self.runner.read(
+                context_id=self._context_id,
+                observation_id=self._observation_id,
+                selector=".author-container a",
+                fields=[{"key": "href", "read": "attribute", "attribute": "href"}],
+            )
+        )
+        signal = _payload_human_signal(payload)
+        if signal:
+            raise BskHumanRequired(signal)
+        if not isinstance(payload, dict):
+            raise BskCliError("bsk_output_invalid")
+        error_text = _payload_error_text(payload)
+        if error_text:
+            marker = _detect_human_required(error_text)
+            if marker:
+                raise BskHumanRequired(marker)
+            return "", ""
+        items = payload.get("items")
+        ids: set[str] = set()
+        if isinstance(items, list):
+            for item in items[:2]:
+                if not isinstance(item, dict):
+                    continue
+                values = item.get("values")
+                if not isinstance(values, dict):
+                    continue
+                author_id = _author_id_from_href(values.get("href"))
+                if author_id:
+                    ids.add(author_id)
+        if len(ids) == 1:
+            author_id = next(iter(ids))
+            return author_id, author_id
+        return "", ""
+
+    def _detail_read_comments(self, note_id: str, limit: int) -> list[dict]:
+        max_items = max(0, min(4, int(limit)))
+        if max_items <= 0:
+            return []
+        payload = self._invoke(
+            lambda: self.runner.read(
+                context_id=self._context_id,
+                observation_id=self._observation_id,
+                selector=".comments-container .comment-item",
+                max_nodes=4,
+                fields=[
+                    {"key": "id", "read": "attribute", "attribute": "id"},
+                    {"key": "content", "selector": ".content", "read": "text"},
+                    {"key": "date", "selector": ".date", "read": "text"},
+                    {"key": "author", "selector": ".author a", "read": "attribute", "attribute": "href"},
+                ],
+            )
+        )
+        signal = _payload_human_signal(payload)
+        if signal:
+            raise BskHumanRequired(signal)
+        if not isinstance(payload, dict):
+            raise BskCliError("bsk_output_invalid")
+        error_text = _payload_error_text(payload)
+        if error_text:
+            marker = _detect_human_required(error_text)
+            if marker:
+                raise BskHumanRequired(marker)
+            raise BskEnvironmentError("comments_unparseable")
+        items = payload.get("items")
+        if not isinstance(items, list):
+            return []
+        comments: list[dict] = []
+        seen: set[str] = set()
+        for item in items[:4]:
+            if len(comments) >= max_items:
+                break
+            if not isinstance(item, dict):
+                continue
+            values = item.get("values")
+            if not isinstance(values, dict):
+                continue
+            comment_id = _valid_comment_id(values.get("id"))
+            if not comment_id or comment_id in seen:
+                continue
+            content = values.get("content")
+            if not isinstance(content, str) or not content.strip():
+                continue
+            author_id = _author_id_from_href(values.get("author")) or ""
+            seen.add(comment_id)
+            comments.append(
+                {
+                    "comment_id": comment_id,
+                    "content": " ".join(content.replace("\x00", " ").split())[:5000],
+                    "date": _parse_detail_date(values.get("date")),
+                    "user_id": author_id,
+                    "nickname": author_id,
+                }
+            )
+        return comments
+
+    def _resolve_cover_text(self, note: dict) -> str:
+        cover = note.get("cover_text") or ""
+        if isinstance(cover, str) and cover.strip():
+            self.ocr_status = "provided"
+            return cover.strip()
+        if self.config.ocr and callable(self.ocr_fn):
+            try:
+                result = self.ocr_fn(note)
+            except Exception:
+                self.ocr_status = "degraded"
+                return ""
+            if isinstance(result, str) and result.strip():
+                self.ocr_status = "ok"
+                return result.strip()
+            self.ocr_status = "degraded"
+            return ""
+        if self.config.ocr:
+            self.ocr_status = "degraded"
+        else:
+            self.ocr_status = "disabled"
+        return ""
+
+    def _read_detail(self, note_id: str, *, include_comments: bool, comment_limit: int) -> dict:
+        body = self._detail_read_body(note_id)
+        author_id, author_display = self._detail_read_author()
+        comments: list[dict] = []
+        if include_comments:
+            comments = self._detail_read_comments(note_id, comment_limit)
+        note = {
+            "note_id": note_id,
+            "title": body["title"],
+            "body": body["body"],
+            "cover_text": "",
+            "author_id": author_id,
+            "author_display": author_display,
+            "published_at": body["published_at"],
+            "comments": comments,
+        }
+        note["cover_text"] = self._resolve_cover_text(note)
+        return {"note": note, "comments": comments}
+
+    def _click_detail(self, note_id: str, candidate: dict, include_comments: bool, comment_limit: int) -> dict:
+        if (
+            not candidate
+            or self._page_kind != "search"
+            or candidate.get("context_id") != self._context_id
+            or candidate.get("observation_id") != self._observation_id
+        ):
+            raise BskEnvironmentError("link_ref_unavailable")
+        ref = candidate.get("ref")
+        if not isinstance(ref, str) or not _REF_RE.match(ref):
+            raise BskBlocked("click_target_forbidden")
+        if self.details_made >= self.max_details:
+            raise BskBlocked("detail_limit_reached")
+        self._check_before_call()
+        self._consume_load("detail")
+        self.details_made += 1
+        payload = self._invoke(
+            lambda: self.runner.click(ref, self._context_id, self._observation_id)
+        )
+        signal = _payload_human_signal(payload)
+        if signal:
+            raise BskHumanRequired(signal)
+        if not isinstance(payload, dict):
+            raise BskCliError("bsk_output_invalid")
+        error_text = _payload_error_text(payload)
+        if error_text:
+            marker = _detect_human_required(error_text)
+            if marker:
+                raise BskHumanRequired(marker)
+            if _looks_like_missing_session(error_text):
+                raise BskCliError("bsk_cli_exit", session_missing=True)
+            raise BskEnvironmentError("bsk_page_error")
+        used_ref = payload.get("used_ref")
+        if used_ref != ref:
+            raise BskEnvironmentError("click_ref_mismatch")
+        self._page_kind = "detail"
+        self._page_note_id = note_id
+        fresh = self._sync_existing()
+        self._validate_page(fresh, "detail", note_id)
+        return self._read_detail(
+            note_id, include_comments=include_comments, comment_limit=comment_limit
+        )
+
+    def fetch_note(
+        self, note_id: str, *, include_comments: bool = True, comment_limit: int = 20
+    ) -> dict:
+        return self._with_human_wall(
+            lambda: self._fetch_note_unwrapped(
+                note_id, include_comments=include_comments, comment_limit=comment_limit
+            )
+        )
+
+    def _fetch_note_unwrapped(
+        self, note_id: str, *, include_comments: bool = True, comment_limit: int = 20
+    ) -> dict:
+        note_id = validate_note_id(note_id)
+        if self.usage.seen(note_id):
+            return {"note": None, "comments": [], "skipped": "already_read"}
+        effective_limit = min(4, max(0, int(comment_limit)), self.max_comments)
+        if self.details_made >= self.max_details:
+            raise BskBlocked("detail_limit_reached")
+        self._ensure_batch_started()
+        candidate = self._search_candidates.get(note_id)
+        if candidate is not None and self._page_kind == "search" and self._search_keyword:
+            result = self._click_detail(
+                note_id, candidate, include_comments, effective_limit
+            )
+        elif candidate is not None and self._search_keyword:
+            self._reload_search_page(self._search_keyword)
+            fresh_candidate = self._search_candidates.get(note_id)
+            if fresh_candidate is None:
+                raise BskEnvironmentError("link_ref_unavailable")
+            result = self._click_detail(
+                note_id, fresh_candidate, include_comments, effective_limit
+            )
+        else:
+            self.details_made += 1
+            payload = self._open_url(
+                canonical_note_url(note_id), kind="detail", expected_note_id=note_id
+            )
+            signal = _payload_human_signal(payload)
+            if signal:
+                raise BskHumanRequired(signal)
+            result = self._read_detail(
+                note_id, include_comments=include_comments, comment_limit=effective_limit
+            )
+        self.usage.mark_read(note_id, self._now())
+        return result
+
+    def to_records(
+        self,
+        note: dict,
+        comments,
+        *,
+        collected_at=None,
+        include_comments: bool = True,
+        comment_limit: int = 20,
+    ) -> list[dict]:
+        record = build_post_record(
+            self.driver_id,
+            note,
+            collected_at=collected_at,
+            observation_prefix="bsk",
+        )
+        records = [record]
+        if include_comments:
+            author_id = note.get("author_id")
+            records.extend(
+                build_comment_records(
+                    self.driver_id,
+                    note["note_id"],
+                    comments or [],
+                    note_author_id=author_id,
+                    collected_at=collected_at,
+                    limit=min(4, max(0, int(comment_limit)), self.max_comments),
+                )
+            )
+        return records
+
+    def verify_note(self, note_id: str, expected: dict) -> dict:
+        """Re-verify one original note before any later delivery step.
+
+        Deleted, expired, changed or unverifiable notes never pass; there is no
+        paid-source fallback here.
+        """
+        checked_at = self._now().isoformat(timespec="seconds")
+        try:
+            note_id = validate_note_id(note_id)
+        except ValueError:
+            return {
+                "ok": False,
+                "status": "unconfirmed",
+                "reason": "invalid_note_id",
+                "checked_at": checked_at,
+            }
+        base = {"note_id": note_id, "checked_at": checked_at, "source": self.driver_id}
+        if callable(self.should_stop) and self.should_stop():
+            return {**base, "ok": False, "status": "unconfirmed", "reason": "stopped"}
+        if RiskGuard(self.context).walled():
+            return {**base, "ok": False, "status": "unconfirmed", "reason": "risk_wall"}
+        if self.env_guard.cooldown_remaining() > 0:
+            return {
+                **base,
+                "ok": False,
+                "status": "unconfirmed",
+                "reason": "cooldown_active",
+            }
+        try:
+            self.preflight()
+            payload = self._open_url(
+                canonical_note_url(note_id), kind="detail", expected_note_id=note_id
+            )
+            signal = _payload_human_signal(payload)
+            if signal:
+                raise BskHumanRequired(signal)
+            fetched = self._read_detail(
+                note_id, include_comments=False, comment_limit=0
+            )
+        except BskHumanRequired as error:
+            self.env_guard.record_human_required(error.reason)
+            return {
+                **base,
+                "ok": False,
+                "status": "unconfirmed",
+                "reason": "human_required:%s" % error.reason,
+            }
+        except BskNoteUnavailable as error:
+            return {**base, "ok": False, "status": error.reason, "reason": error.reason}
+        except BskBlocked as error:
+            return {**base, "ok": False, "status": "unconfirmed", "reason": error.reason}
+        except BskEnvironmentError as error:
+            self.env_guard.record_environment_error(error.reason)
+            return {**base, "ok": False, "status": "unconfirmed", "reason": error.reason}
+        except BskConfigError as error:
+            return {**base, "ok": False, "status": "unconfirmed", "reason": error.reason}
+        note = fetched.get("note") or {}
+        if not (note.get("title") or note.get("body")):
+            return {**base, "ok": False, "status": "unconfirmed", "reason": "content_unparsed"}
+        current = build_post_record(
+            self.driver_id, note, observation_prefix="verify"
+        )["fetch"]
+        expected_text = expected.get("text") if isinstance(expected, dict) else None
+        expected_extended = (
+            expected.get("extended") if isinstance(expected, dict) else None
+        )
+        if not isinstance(expected_text, str) or not expected_text.strip():
+            return {**base, "ok": False, "status": "unconfirmed", "reason": "expected_missing"}
+        if current["text"] != expected_text:
+            return {**base, "ok": False, "status": "changed", "reason": "content_changed"}
+        if isinstance(expected_extended, dict):
+            for key in ("title", "body"):
+                expected_value = expected_extended.get(key)
+                if isinstance(expected_value, str) and current["extended"].get(key) != expected_value:
+                    return {
+                        **base,
+                        "ok": False,
+                        "status": "changed",
+                        "reason": "%s_changed" % key,
+                    }
+        return {**base, "ok": True, "status": "live", "reason": None}
+
+    def close_session(self) -> dict:
+        """Sessions are reused by scope; never close another batch's scope."""
+        return {"closed": False}
+
+
+def verify_note_live(context, note_id: str, expected: dict, *, exec_fn=None, config=None) -> dict:
+    try:
+        cfg = config or BskConfig.from_workspace(context)
+        driver = BskDriver(context, cfg, exec_fn=exec_fn)
+    except BskConfigError as error:
+        return {
+            "ok": False,
+            "status": "unconfirmed",
+            "reason": error.reason,
+            "checked_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+    try:
+        return driver.verify_note(note_id, expected)
+    finally:
+        driver.close_session()

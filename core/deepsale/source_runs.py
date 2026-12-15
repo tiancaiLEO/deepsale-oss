@@ -1,0 +1,782 @@
+"""Real read-only source run orchestration (BSK free line / TikHub paid line).
+
+Slow network or browser CLI I/O happens outside the service's database lock.
+Each short database phase opens one Store and closes it immediately, so status
+polls, stop requests and other clients stay responsive. The real judge's HTTP
+call briefly releases the workspace lock through a narrow proxy, keeping the
+same single judge flow, evidence checks and admission cache.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import threading
+import time
+from datetime import datetime
+
+from . import drivers as drivers_module
+from . import query_planner
+from . import runs as runs_module
+from .drivers.base import SourceItem, StaticDriver
+from .gates import RiskGuard
+from .ingest import ingest_batch
+from .judge import judge_batch
+from .store import Store
+from .tasks import extract_task_spec
+
+DEFAULTS = {
+    "max_queries": 1,
+    "max_notes": 10,
+    "max_pages": 1,
+    "include_comments": True,
+    "max_comments": 20,
+    "max_requests": 21,
+    "max_retries": 0,
+}
+SOURCE_DEFAULTS = {
+    "bsk": {
+        "max_queries": 1,
+        "max_notes": 1,
+        "max_pages": 1,
+        "include_comments": True,
+        "max_comments": 4,
+        "max_requests": 40,
+        "max_retries": 0,
+    },
+    "tikhub": {
+        "max_queries": 1,
+        "max_notes": 10,
+        "max_pages": 1,
+        "include_comments": True,
+        "max_comments": 20,
+        "max_requests": 21,
+        "max_retries": 0,
+    },
+}
+_INT_BOUNDS = {
+    "max_queries": (1, 10),
+    "max_notes": (1, 100),
+    "max_pages": (1, 5),
+    "max_comments": (0, 100),
+    "max_requests": (1, 200),
+    "max_retries": (0, 3),
+}
+SOURCE_BOUNDS = {
+    "bsk": {
+        "max_queries": (1, 1),
+        "max_notes": (1, 1),
+        "max_pages": (1, 1),
+        "max_comments": (0, 4),
+        "max_requests": (1, 60),
+        "max_retries": (0, 0),
+    },
+    "tikhub": {
+        "max_queries": (1, 2),
+        "max_notes": (1, 20),
+        "max_pages": (1, 1),
+        "max_comments": (0, 100),
+        "max_requests": (1, 42),
+        "max_retries": (0, 3),
+    },
+}
+
+
+class OptionsError(ValueError):
+    code = "invalid_options"
+
+
+def parse_options(raw, source: str | None = None) -> dict:
+    defaults = dict(SOURCE_DEFAULTS.get(source or "", DEFAULTS))
+    bounds = SOURCE_BOUNDS.get(source or "", _INT_BOUNDS)
+    options = dict(defaults)
+    if raw is None:
+        return options
+    if not isinstance(raw, dict):
+        raise OptionsError("options_must_be_an_object")
+    unknown = sorted(set(raw) - set(defaults))
+    if unknown:
+        raise OptionsError("unknown_options:%s" % ",".join(unknown[:6]))
+    for key, value in raw.items():
+        if key == "include_comments":
+            if not isinstance(value, bool):
+                raise OptionsError("include_comments_must_be_boolean")
+            options[key] = value
+            continue
+        low, high = bounds[key]
+        if isinstance(value, bool) or not isinstance(value, int) or not (low <= value <= high):
+            raise OptionsError("%s_out_of_range" % key)
+        options[key] = value
+    return options
+
+
+def build_real_task(
+    pack,
+    *,
+    task_id: str,
+    client: str,
+    source: str,
+    goal: str | None = None,
+    city: str | None = None,
+) -> dict:
+    platform = drivers_module.source_platform(source)
+    label = pack.display_name or pack.name
+    document = {
+        "task_id": task_id,
+        "workspace_id": client,
+        "client_id": client,
+        "goal": goal or ("寻找「%s」的真实客户需求" % label),
+        "platforms": [platform],
+        "pack": {"name": pack.name, "version": pack.version},
+        "time_window_days": int(pack.time_window_days),
+        "review_required": True,
+    }
+    if city is not None:
+        document["city"] = city
+    return document
+
+
+def _safe_error(error) -> str:
+    code = getattr(error, "code", None)
+    reason = getattr(error, "reason", None)
+    if isinstance(reason, str) and reason:
+        label = code or type(error).__name__
+        return "%s: %s" % (label, reason[:120])
+    if isinstance(code, str) and code:
+        return code
+    return type(error).__name__
+
+
+class _ReleasingJudgeClient:
+    """Release the workspace DB lock only around the slow model HTTP call."""
+
+    def __init__(self, inner, lock) -> None:
+        self._inner = inner
+        self._lock = lock
+        self.version = inner.version
+
+    def judge(self, signal, spec) -> dict:
+        self._lock.release()
+        try:
+            return self._inner.judge(signal, spec)
+        finally:
+            self._lock.acquire()
+
+    def review_borderline(self, signal, spec, prior_packet=None):
+        hook = getattr(self._inner, "review_borderline", None)
+        if not callable(hook):
+            return None
+        self._lock.release()
+        try:
+            try:
+                return hook(signal, spec, prior_packet)
+            except TypeError:
+                return hook(signal, spec)
+        finally:
+            self._lock.acquire()
+
+
+def _build_real_judge(context, settings):
+    from .llm_judge import (
+        LLMConfigError,
+        LLMJudgeConfig,
+        OpenAICompatibleJudgeClient,
+    )
+
+    config = LLMJudgeConfig.from_workspace(context)
+    opener = getattr(settings, "llm_opener", None)
+    if opener is not None:
+        return OpenAICompatibleJudgeClient(config, opener=opener)
+    return OpenAICompatibleJudgeClient(config)
+
+
+def _update_run(state, run_id: str, **fields):
+    lock = state.db_lock
+    workspace = state.context.workspace
+    with lock:
+        store = Store.open(state.context)
+        try:
+            return runs_module.update_run(store, run_id, workspace, **fields)
+        finally:
+            store.close()
+
+
+def _finish(state, run_id: str, *, status: str, stage: str, error=None, counts=None) -> None:
+    _update_run(
+        state,
+        run_id,
+        status=status,
+        stage=stage,
+        error=error,
+        finished_at=runs_module.now_iso(),
+        counts=counts,
+    )
+
+
+def _records_to_signals(records: list[dict], driver) -> list:
+    adapter = getattr(driver, "adapter", None)
+    if adapter is None:
+        raise RuntimeError("driver_adapter_missing")
+    signals = []
+    for record in records:
+        item = SourceItem.from_record(record["driver_id"], record)
+        if item.platform != driver.platform:
+            raise ValueError("driver_platform_mismatch")
+        signals.append(adapter.to_signal(item))
+    return signals
+
+
+def run_real_worker(state, run_id: str, event: threading.Event) -> None:
+    context = state.context
+    workspace = context.workspace
+    lock = state.db_lock
+    delay = float(getattr(state.settings, "run_step_delay", 0.0) or 0.0)
+    counts = runs_module.initial_counts()
+    driver = None
+    source = "sample"
+    pack = None
+    task = None
+    options = {}
+    plan = {}
+    spec = None
+    current_query = None
+    per_query = {}
+
+    def should_stop() -> bool:
+        if event.is_set() or getattr(state, "shutdown_event", threading.Event()).is_set():
+            return True
+        return False
+
+    def checkpoint() -> bool:
+        if should_stop():
+            return True
+        if delay > 0:
+            deadline = time.monotonic() + delay
+            while time.monotonic() < deadline:
+                if should_stop():
+                    return True
+                event.wait(min(0.02, max(0.0, deadline - time.monotonic())))
+        return should_stop()
+
+    try:
+        with lock:
+            store = Store.open(context)
+            try:
+                row = runs_module.get_run_row(store, run_id, workspace)
+                if row is None or row["status"] != "queued":
+                    return
+                source = row["source"]
+                task = json.loads(row["task_json"])
+                pack_document = json.loads(row["pack_json"])
+                pack = runs_module.pack_from_snapshot(pack_document)
+                raw_config = row["config_json"] if "config_json" in row.keys() else "{}"
+                try:
+                    config = json.loads(raw_config or "{}")
+                except (TypeError, ValueError):
+                    config = {}
+                options = config.get("options") if isinstance(config, dict) else {}
+                options = options if isinstance(options, dict) else dict(DEFAULTS)
+                plan = config.get("plan") if isinstance(config, dict) else {}
+                plan = plan if isinstance(plan, dict) else {}
+                spec = extract_task_spec(task, pack, clock=datetime.now().astimezone())
+                counts = runs_module.initial_counts()
+                counts["queries_planned"] = len(plan.get("queries") or [])
+                if row["stop_requested"]:
+                    runs_module.update_run(
+                        store,
+                        run_id,
+                        workspace,
+                        status="stopped",
+                        stage="stopped",
+                        counts=counts,
+                        finished_at=runs_module.now_iso(),
+                    )
+                    return
+                runs_module.update_run(
+                    store,
+                    run_id,
+                    workspace,
+                    status="running",
+                    stage="preparing",
+                    counts=counts,
+                    started_at=runs_module.now_iso(),
+                    error=None,
+                )
+            finally:
+                store.close()
+
+        from . import llm_judge
+
+        try:
+            judge_client = _build_real_judge(context, state.settings)
+        except llm_judge.LLMConfigError as error:
+            _finish(
+                state,
+                run_id,
+                status="failed",
+                stage="failed",
+                error="judge_not_configured:%s" % error.reason,
+                counts=counts,
+            )
+            return
+        try:
+            driver = drivers_module.build_driver(
+                source,
+                context,
+                settings=state.settings,
+                should_stop=should_stop,
+                options=options,
+            )
+        except drivers_module.DriverBuildError as error:
+            _finish(
+                state,
+                run_id,
+                status="failed",
+                stage="failed",
+                error="source_not_available:%s" % error.reason,
+                counts=counts,
+            )
+            return
+
+        queries = [q for q in (plan.get("queries") or []) if isinstance(q, str) and q.strip()]
+        early_stop = plan.get("early_stop") if isinstance(plan.get("early_stop"), dict) else {}
+        max_notes = int(options.get("max_notes", DEFAULTS["max_notes"]))
+        max_pages = int(options.get("max_pages", DEFAULTS["max_pages"]))
+        max_comments = int(options.get("max_comments", DEFAULTS["max_comments"]))
+        include_comments = bool(options.get("include_comments", True))
+        per_query = {
+            query: {"discovered": 0, "fetched": 0, "kept": 0, "rejected": 0}
+            for query in queries
+        }
+        note_query: dict[str, str] = {}
+        records: list[dict] = []
+        seen_notes: set[str] = set()
+        seen_objects: set[str] = set()
+        fetched_notes = 0
+        empty_streak = 0
+        duplicate_streak = 0
+        stopped_reason = None
+        circuit_reason = None
+        error_text = None
+
+        _update_run(
+            state,
+            run_id,
+            stage="fetching" if source in ("bsk", "tikhub") else "fetching",
+            counts=counts,
+        )
+
+        def handle_environment_error(error) -> None:
+            nonlocal circuit_reason, error_text
+            guard = getattr(driver, "env_guard", None)
+            tripped = False
+            if guard is not None:
+                outcome = guard.record_environment_error(error.reason)
+                tripped = bool(outcome.get("tripped"))
+            if tripped or RiskGuard(context).walled():
+                counts["circuit_open"] = True
+                circuit_reason = error.reason
+                error_text = "circuit_open: %s" % error.reason
+            else:
+                error_text = "environment_error: %s" % error.reason
+
+        def handle_human_required(error) -> None:
+            nonlocal circuit_reason, error_text
+            guard = getattr(driver, "env_guard", None)
+            if guard is not None:
+                guard.record_human_required(error.reason)
+            else:
+                RiskGuard(context).mark_wall("human_required:%s" % error.reason)
+            counts["circuit_open"] = True
+            circuit_reason = error.reason
+            error_text = "human_required: %s" % error.reason
+
+        def handle_blocked_reason(reason: str, kind: str) -> None:
+            nonlocal stopped_reason, circuit_reason, error_text
+            if reason == "stopped":
+                stopped_reason = "stopped"
+            elif reason in ("risk_wall", "cooldown_active", "batch_cooldown"):
+                counts["circuit_open"] = True
+                circuit_reason = reason
+                error_text = "circuit_open: %s" % reason
+            elif reason == "budget_exhausted":
+                counts["budget_exhausted"] = True
+                stopped_reason = "budget_exhausted"
+                error_text = "budget_exhausted"
+            elif reason in ("request_limit_reached", "load_limit_reached"):
+                if reason == "load_limit_reached":
+                    counts["load_limit_reached"] = True
+                stopped_reason = reason
+                error_text = reason
+            elif reason == "egress_closed":
+                error_text = "source_not_available: egress_closed"
+            else:
+                error_text = str(reason or kind)
+
+        def refresh_driver_stats() -> None:
+            stats = drivers_module.driver_stats(driver)
+            for key in ("requests_made", "billable_requests", "cost_cents"):
+                if key in stats:
+                    counts[key] = int(stats.get(key) or 0)
+            for key in ("loads_used", "searches_made", "details_made"):
+                if key in stats:
+                    counts[key] = int(stats.get(key) or 0)
+
+        for query in queries:
+            if checkpoint():
+                stopped_reason = "stopped"
+                break
+            current_query = query
+            notes = []
+            search_failed = False
+            notes_skipped = False
+            for page in range(1, max_pages + 1):
+                if checkpoint():
+                    stopped_reason = "stopped"
+                    break
+                try:
+                    page_notes = driver.search_notes(query, page=page)
+                except Exception as error:
+                    kind = getattr(error, "code", None)
+                    reason = getattr(error, "reason", None)
+                    if kind == "bsk_human_required":
+                        handle_human_required(error)
+                    elif kind in ("bsk_environment_error", "bsk_cli_error"):
+                        handle_environment_error(error)
+                    elif kind in ("bsk_blocked", "tikhub_blocked"):
+                        handle_blocked_reason(reason, kind)
+                    elif kind == "bsk_config_error":
+                        error_text = "bsk_config_error: %s" % (reason or "invalid")
+                    elif kind == "bsk_note_unavailable":
+                        counts["technical_failures"] += 1
+                    elif kind == "tikhub_request_error":
+                        counts["technical_failures"] += 1
+                        if reason == "auth_failed":
+                            error_text = "tikhub_auth_failed"
+                        else:
+                            error_text = "tikhub_search_failed: %s" % (reason or "error")
+                    else:
+                        error_text = _safe_error(error)
+                    search_failed = True
+                    break
+                if page_notes:
+                    notes.extend(page_notes)
+                elif page > 1:
+                    break
+            if search_failed or stopped_reason or circuit_reason:
+                break
+            counts["queries_done"] += 1
+            refresh_driver_stats()
+            if not notes:
+                counts["empty_searches"] += 1
+                empty_streak += 1
+                _update_run(state, run_id, counts=counts)
+                if query_planner.should_early_stop(
+                    empty_streak=empty_streak,
+                    duplicate_streak=duplicate_streak,
+                    early_stop=early_stop,
+                ):
+                    counts["early_stopped"] = True
+                    break
+                continue
+            empty_streak = 0
+            fresh = []
+            for note in notes:
+                source_id = drivers_module.candidate_id(driver, note)
+                if not isinstance(source_id, str) or source_id in seen_notes:
+                    counts["duplicates_skipped"] += 1
+                    continue
+                seen_notes.add(source_id)
+                fresh.append(note)
+            counts["discovered_total"] += len(fresh)
+            per_query[query]["discovered"] += len(fresh)
+            if not fresh:
+                duplicate_streak += 1
+                if query_planner.should_early_stop(
+                    empty_streak=empty_streak,
+                    duplicate_streak=duplicate_streak,
+                    early_stop=early_stop,
+                ):
+                    counts["early_stopped"] = True
+                    break
+                continue
+            duplicate_streak = 0
+            for note in fresh:
+                if fetched_notes >= max_notes:
+                    break
+                if checkpoint():
+                    stopped_reason = "stopped"
+                    break
+                source_id = drivers_module.candidate_id(driver, note)
+                if source_id is None:
+                    counts["technical_failures"] += 1
+                    continue
+                skip_fn = getattr(driver, "skip_reason", None)
+                if callable(skip_fn):
+                    try:
+                        skip = skip_fn(note)
+                    except Exception as error:
+                        if getattr(error, "code", None) == "bsk_blocked":
+                            handle_blocked_reason(
+                                getattr(error, "reason", ""), "bsk_blocked"
+                            )
+                            break
+                        raise
+                    if skip == "already_read":
+                        counts["skipped_reads"] = int(counts.get("skipped_reads", 0) or 0) + 1
+                        notes_skipped = True
+                        continue
+                try:
+                    fetched = driver.fetch_note(
+                        source_id,
+                        include_comments=include_comments,
+                        comment_limit=max_comments,
+                    )
+                except Exception as error:
+                    kind = getattr(error, "code", None)
+                    reason = getattr(error, "reason", None)
+                    if kind == "bsk_human_required":
+                        handle_human_required(error)
+                        break
+                    if kind in ("bsk_environment_error", "bsk_cli_error"):
+                        handle_environment_error(error)
+                        break
+                    if kind in ("bsk_blocked", "tikhub_blocked"):
+                        handle_blocked_reason(reason, kind)
+                        break
+                    if kind in ("bsk_note_unavailable", "tikhub_request_error"):
+                        counts["technical_failures"] += 1
+                        if kind == "tikhub_request_error" and reason == "auth_failed":
+                            error_text = "tikhub_auth_failed"
+                            break
+                        continue
+                    if kind == "bsk_config_error":
+                        error_text = "bsk_config_error: %s" % (reason or "invalid")
+                        break
+                    error_text = _safe_error(error)
+                    break
+                if fetched.get("skipped") == "already_read":
+                    counts["skipped_reads"] = int(counts.get("skipped_reads", 0) or 0) + 1
+                    notes_skipped = True
+                    continue
+                note_payload = fetched.get("note") or {}
+                if note_payload.get("_comment_error"):
+                    counts["technical_failures"] += 1
+                records_for_note = driver.to_records(
+                    note_payload,
+                    fetched.get("comments") or [],
+                    collected_at=runs_module.now_iso(),
+                    include_comments=include_comments,
+                    comment_limit=max_comments,
+                )
+                added = []
+                for record in records_for_note:
+                    fetch = record.get("fetch") or {}
+                    key = "%s|%s|%s" % (
+                        fetch.get("platform"),
+                        fetch.get("object_type"),
+                        fetch.get("stable_source_id"),
+                    )
+                    if key in seen_objects:
+                        continue
+                    seen_objects.add(key)
+                    added.append(record)
+                if added:
+                    post_added = sum(
+                        1 for rec in added if rec["fetch"]["object_type"] == "post"
+                    )
+                    comment_added = len(added) - post_added
+                    records.extend(added)
+                    counts["posts_fetched"] += post_added
+                    counts["comments_fetched"] += comment_added
+                    counts["fetched_total"] += len(added)
+                    per_query[query]["fetched"] += len(added)
+                    note_query[source_id] = query
+                    fetched_notes += 1
+                refresh_driver_stats()
+                _update_run(state, run_id, counts=counts)
+                if fetched_notes >= max_notes:
+                    break
+            if notes_skipped and fetched_notes == 0:
+                counts["early_stopped"] = True
+            if stopped_reason or circuit_reason or error_text:
+                break
+            if fetched_notes >= max_notes:
+                break
+        current_query = None
+        if checkpoint() and not stopped_reason and not circuit_reason:
+            stopped_reason = "stopped"
+
+        # Persist every fetched record (even partial after a stop) in one batch.
+        batch_id = "batch-%s-%s-%s" % (
+            source,
+            pack.name,
+            secrets.token_hex(4),
+        )
+        batch_meta = {
+            "batch_id": batch_id,
+            "run_at": runs_module.now_iso(),
+            "trigger": "run:%s" % source,
+            "task_snapshot": {
+                "pack": "%s@%s" % (pack.name, pack.version),
+                "goal": task.get("goal"),
+                "city": task.get("city"),
+                "time_window_days": task.get("time_window_days"),
+                "source": source,
+            },
+        }
+        signals = _records_to_signals(records, driver) if records else []
+        if records:
+            with lock:
+                store = Store.open(context)
+                try:
+                    row = runs_module.get_run_row(store, run_id, workspace)
+                    if row is None or row["status"] != "running":
+                        return
+                    adapters = {driver.platform: driver.adapter}
+                    static_driver = StaticDriver(driver.driver_id, driver.platform, records)
+                    written = ingest_batch(
+                        store, task, batch_meta, [static_driver], adapters
+                    )
+                    counts["observations_total"] = len(records)
+                    counts["observations_ingested"] = len(records)
+                    counts["leads_total"] = len(set((written.get("codes") or {}).values()))
+                    runs_module.update_run(
+                        store,
+                        run_id,
+                        workspace,
+                        stage="judging",
+                        batch_id=written["batch_id"],
+                        counts=counts,
+                    )
+                finally:
+                    store.close()
+
+        # Judge only if the run was not stopped/circuited/budget-stopped.
+        if not stopped_reason and not circuit_reason and not error_text:
+            proxy = _ReleasingJudgeClient(judge_client, lock)
+            unique_signals = []
+            seen_keys = set()
+            for signal in signals:
+                if signal.object_key in seen_keys:
+                    continue
+                seen_keys.add(signal.object_key)
+                unique_signals.append(signal)
+            for signal in unique_signals:
+                if checkpoint():
+                    stopped_reason = "stopped"
+                    break
+                with lock:
+                    store = Store.open(context)
+                    try:
+                        row = runs_module.get_run_row(store, run_id, workspace)
+                        if row is None or row["status"] != "running":
+                            return
+                        if row["stop_requested"] or event.is_set():
+                            stopped_reason = "stopped"
+                            break
+                        if getattr(state, "shutdown_event", threading.Event()).is_set():
+                            stopped_reason = "stopped"
+                            break
+                        result = judge_batch(store, spec, proxy, signals=[signal])
+                        dispositions = result.get("dispositions") or {}
+                        objects = result.get("objects") or {}
+                        counts["judged_total"] += len(objects)
+                        counts["pending_review"] += int(dispositions.get("pending_review", 0))
+                        counts["rejected"] += int(dispositions.get("rejected", 0))
+                        counts["needs_rejudge"] += int(dispositions.get("needs_rejudge", 0))
+                        counts["technical_failures"] += int(result.get("failure_count_delta", 0) or 0)
+                        counts["filtered_total"] += int(result.get("prefilter_rejects", 0) or 0)
+                        counts["model_calls"] += int(result.get("model_calls", 0) or 0)
+                        counts["cache_hits"] += int(result.get("cache_hits", 0) or 0)
+                        counts["prefilter_rejects"] += int(result.get("prefilter_rejects", 0) or 0)
+                        # Per-query kept/rejected tally for the word audit.
+                        stable = signal.locator.stable_source_id
+                        parent_note = stable.split(":", 1)[0]
+                        owner_query = note_query.get(parent_note)
+                        if owner_query in per_query:
+                            if dispositions.get("pending_review", 0):
+                                per_query[owner_query]["kept"] += 1
+                            if dispositions.get("rejected", 0):
+                                per_query[owner_query]["rejected"] += 1
+                        refresh_driver_stats()
+                        runs_module.update_run(store, run_id, workspace, counts=counts)
+                    finally:
+                        store.close()
+
+        refresh_driver_stats()
+        try:
+            if per_query:
+                query_planner.record_run(context, pack, outcomes=per_query)
+        except Exception:
+            pass
+
+        if stopped_reason == "stopped":
+            _finish(state, run_id, status="stopped", stage="stopped", counts=counts)
+        elif stopped_reason == "budget_exhausted":
+            counts["budget_exhausted"] = True
+            _finish(
+                state,
+                run_id,
+                status="stopped",
+                stage="budget_exhausted",
+                error="budget_exhausted",
+                counts=counts,
+            )
+        elif stopped_reason in ("request_limit_reached", "load_limit_reached"):
+            _finish(
+                state,
+                run_id,
+                status="stopped",
+                stage="stopped",
+                error=stopped_reason,
+                counts=counts,
+            )
+        elif circuit_reason:
+            counts["circuit_open"] = True
+            _finish(
+                state,
+                run_id,
+                status="failed",
+                stage="circuit_open",
+                error=error_text or ("circuit_open: %s" % circuit_reason),
+                counts=counts,
+            )
+        elif error_text:
+            _finish(
+                state,
+                run_id,
+                status="failed",
+                stage="failed",
+                error=error_text,
+                counts=counts,
+            )
+        else:
+            _finish(state, run_id, status="completed", stage="completed", counts=counts)
+    except Exception as error:
+        try:
+            _finish(
+                state,
+                run_id,
+                status="failed",
+                stage="failed",
+                error=_safe_error(error),
+                counts=counts,
+            )
+        except Exception:
+            pass
+    finally:
+        if driver is not None:
+            close = getattr(driver, "close_session", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+        state.release_run(run_id)
+
+
+def verify_lead(state, lead: dict) -> dict:
+    return drivers_module.verify_lead_live(
+        state.context, lead, settings=getattr(state, "settings", None)
+    )
