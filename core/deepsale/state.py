@@ -95,6 +95,24 @@ class StateStore:
         with self._lock:
             return self._read_unlocked()
 
+    def inspect(self) -> dict:
+        """Read state together with its health, without ever modifying it.
+
+        A missing file is healthy and empty. An unreadable, malformed or
+        non-object file is reported as invalid so safety gates can fail closed
+        instead of silently treating it as an empty state.
+        """
+        with self._lock:
+            if not self.path.exists():
+                return {"exists": False, "valid": True, "data": {}}
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeDecodeError):
+                return {"exists": True, "valid": False, "data": {}}
+            if not isinstance(data, dict):
+                return {"exists": True, "valid": False, "data": {}}
+            return {"exists": True, "valid": True, "data": data}
+
     def _write(self, payload: dict) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         scratch = self.path.with_name("%s.tmp-%s" % (self.path.name, secrets.token_hex(8)))

@@ -43,11 +43,27 @@ const GET_ROUTES = [
   /^\/api\/v1\/funnel(?:\?|$)/,
   /^\/api\/v1\/batches(?:\?|$)/,
   /^\/api\/v1\/leads(?:\?|$)/,
+  /^\/api\/v1\/packs(?:\?|$)/,
+  /^\/api\/v1\/packs\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/(?:preferences|suggestions)(?:\?|$)/,
+  /^\/api\/v1\/workspace(?:\?|$)/,
+  /^\/api\/v1\/readiness(?:\?|$)/,
+  /^\/api\/v1\/runs(?:\?|$)/,
+  /^\/api\/v1\/runs\/run-[0-9a-f]{6,32}(?:\?|$)/,
+  /^\/api\/v1\/rejudge\/queue(?:\?|$)/,
+  /^\/api\/v1\/deliveries(?:\?|$)/,
 ]
 const POST_ROUTES = [
   /^\/api\/v1\/batches\/run$/,
   /^\/api\/v1\/export$/,
   /^\/api\/v1\/leads\/[^/]+\/review$/,
+  /^\/api\/v1\/runs$/,
+  /^\/api\/v1\/runs\/run-[0-9a-f]{6,32}\/stop$/,
+  /^\/api\/v1\/rejudge\/run$/,
+  /^\/api\/v1\/deliveries\/authorize$/,
+  /^\/api\/v1\/deliveries\/[A-Za-z0-9][A-Za-z0-9._:-]{0,96}\/(?:execute|cancel|feedback)$/,
+  /^\/api\/v1\/packs\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/preferences(?:\?|$)/,
+  /^\/api\/v1\/packs\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/suggestions\/confirm(?:\?|$)/,
+  /^\/api\/v1\/risk\/resume$/,
 ]
 const PROOF = /^[0-9a-f]{64}$/
 
@@ -391,6 +407,100 @@ export function reviewLead(leadRef, payload) {
 
 export function exportReport(payload) {
   return call('/api/v1/export', { method: 'POST', body: payload || {} })
+}
+
+export function packs() {
+  return call('/api/v1/packs')
+}
+
+export function packPreferences(pack, query) {
+  return call(withQuery('/api/v1/packs/' + encodeURIComponent(String(pack)) + '/preferences', query))
+}
+
+export function savePackPreferences(pack, payload, query) {
+  return call(withQuery('/api/v1/packs/' + encodeURIComponent(String(pack)) + '/preferences', query), {
+    method: 'POST',
+    body: payload || {},
+  })
+}
+
+export function packSuggestions(pack, query) {
+  return call(withQuery('/api/v1/packs/' + encodeURIComponent(String(pack)) + '/suggestions', query))
+}
+
+export function confirmSuggestions(pack, payload, query) {
+  return call(withQuery('/api/v1/packs/' + encodeURIComponent(String(pack)) + '/suggestions/confirm', query), {
+    method: 'POST',
+    body: payload || {},
+  })
+}
+
+export function workspace() {
+  return call('/api/v1/workspace')
+}
+
+export function readiness() {
+  return call('/api/v1/readiness')
+}
+
+export function riskResume(payload) {
+  return call('/api/v1/risk/resume', { method: 'POST', body: payload || {} })
+}
+
+export function runs(query) {
+  return call(withQuery('/api/v1/runs', query))
+}
+
+export function run(runId) {
+  return call('/api/v1/runs/' + encodeURIComponent(String(runId)))
+}
+
+export function startRun(payload) {
+  return call('/api/v1/runs', { method: 'POST', body: payload || {} })
+}
+
+export function stopRun(runId, payload) {
+  return call('/api/v1/runs/' + encodeURIComponent(String(runId)) + '/stop', {
+    method: 'POST',
+    body: payload || {},
+  })
+}
+
+export function rejudgeQueue() {
+  return call('/api/v1/rejudge/queue')
+}
+
+export function rejudgeRun(payload) {
+  return call('/api/v1/rejudge/run', { method: 'POST', body: payload || {} })
+}
+
+export function deliveries(query) {
+  return call(withQuery('/api/v1/deliveries', query))
+}
+
+export function authorizeDelivery(payload) {
+  return call('/api/v1/deliveries/authorize', { method: 'POST', body: payload || {} })
+}
+
+export function executeDelivery(deliveryId, payload) {
+  return call('/api/v1/deliveries/' + encodeURIComponent(String(deliveryId)) + '/execute', {
+    method: 'POST',
+    body: payload || {},
+  })
+}
+
+export function cancelDelivery(deliveryId, payload) {
+  return call('/api/v1/deliveries/' + encodeURIComponent(String(deliveryId)) + '/cancel', {
+    method: 'POST',
+    body: payload || {},
+  })
+}
+
+export function deliveryFeedback(deliveryId, payload) {
+  return call('/api/v1/deliveries/' + encodeURIComponent(String(deliveryId)) + '/feedback', {
+    method: 'POST',
+    body: payload || {},
+  })
 }
 
 export { failure as structuredFailure, LOOPBACK, RESERVED_PORT, PROOF_DOMAIN }

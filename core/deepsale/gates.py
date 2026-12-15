@@ -184,8 +184,10 @@ class RiskGuard:
     def __init__(self, context: WorkspaceContext) -> None:
         self.state = StateStore(context.base_dir / "run" / "risk.json")
         # Fill in only what a fresh workspace lacks. A restart must never reset
-        # an operator-configured daily limit or cooldown back to the defaults.
-        self.state.update(_seed_missing(**RISK_DEFAULTS))
+        # an operator-configured daily limit or cooldown back to the defaults,
+        # and an abnormal stored state is left untouched so it stays fail-closed.
+        if self.state.inspect()["valid"]:
+            self.state.update(_seed_missing(**RISK_DEFAULTS))
 
     def configure(self, *, daily_limit: int = 100, cooldown_s: int = 0) -> None:
         def mutate(data: dict) -> dict:
@@ -198,23 +200,124 @@ class RiskGuard:
     def _read(self) -> dict:
         return self.state.read()
 
-    def can_start_round(self, now) -> bool:
-        moment = _as_datetime(now)
-        data = self._read()
+    def _inspect_valid(self) -> tuple[bool, dict]:
+        probe = self.state.inspect()
+        if not probe["valid"]:
+            return False, {}
+        data = dict(probe["data"])
+        for key, value in RISK_DEFAULTS.items():
+            data.setdefault(key, value)
+        # Expected scalar types must be sane; a malformed stored value blocks
+        # the gate instead of letting a comparison raise or pass silently.
+        for key in ("daily_limit", "cooldown_s", "rounds_today", "risk_hits"):
+            value = data.get(key, 0)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                return False, {}
+        if "wall" in data and not isinstance(data.get("wall"), bool):
+            return False, {}
+        if data.get("last_round_at") not in (None, ""):
+            try:
+                _as_datetime(data["last_round_at"])
+            except (TypeError, ValueError):
+                return False, {}
+        return True, data
+
+    def _blocked_reason(self, moment: datetime, data: dict) -> str | None:
         if data.get("wall"):
-            return False
+            return "wall"
         day = moment.date().isoformat()
-        if data.get("day") == day and int(data.get("rounds_today", 0)) >= int(data.get("daily_limit", 10**9)):
-            return False
+        if data.get("day") == day and int(data.get("rounds_today", 0)) >= int(
+            data.get("daily_limit", 10**9)
+        ):
+            return "daily_limit"
         last = data.get("last_round_at")
         cooldown = int(data.get("cooldown_s", 0))
         if last and cooldown > 0:
             try:
                 if moment - _as_datetime(last) < timedelta(seconds=cooldown):
-                    return False
+                    return "cooldown"
             except (TypeError, ValueError):
-                pass
-        return True
+                return "state_abnormal"
+        return None
+
+    def status(self, now=None) -> dict:
+        """Read-only, fail-closed breaker view with the current block reason."""
+        moment = _as_datetime(now if now is not None else datetime.now().astimezone())
+        valid, data = self._inspect_valid()
+        if not valid:
+            return {
+                "status": "abnormal",
+                "tripped": True,
+                "walled": True,
+                "wall": True,
+                "wall_reason": "state_abnormal",
+                "risk_hits": 0,
+                "daily_limit": RISK_DEFAULTS["daily_limit"],
+                "cooldown_s": RISK_DEFAULTS["cooldown_s"],
+                "rounds_today": 0,
+                "day": None,
+                "last_round_at": None,
+                "can_start_round": False,
+                "blocked_reason": "state_abnormal",
+                "abnormal": True,
+                "can_resume": False,
+            }
+        walled = bool(data.get("wall"))
+        reason = self._blocked_reason(moment, data)
+        return {
+            "status": "open" if walled else ("blocked" if reason else "closed"),
+            "tripped": walled,
+            "walled": walled,
+            "wall": walled,
+            "wall_reason": data.get("wall_reason") if walled else None,
+            "last_wall_reason": data.get("wall_reason"),
+            "risk_hits": int(data.get("risk_hits", 0)),
+            "daily_limit": int(data.get("daily_limit", RISK_DEFAULTS["daily_limit"])),
+            "cooldown_s": int(data.get("cooldown_s", RISK_DEFAULTS["cooldown_s"])),
+            "rounds_today": int(data.get("rounds_today", 0)),
+            "day": data.get("day"),
+            "last_round_at": data.get("last_round_at"),
+            "can_start_round": reason is None,
+            "blocked_reason": reason,
+            "abnormal": False,
+            "can_resume": walled,
+            "resumed_at": data.get("resumed_at"),
+            "resumed_by": data.get("resumed_by"),
+        }
+
+    def manual_resume(self, *, actor) -> dict:
+        """Clear only the risk wall on an explicit human action.
+
+        Daily quota, cooldown, the day's round counter and the monotonic risk
+        hit count are preserved exactly. An abnormal stored state is refused
+        rather than overwritten.
+        """
+        if actor != "human":
+            raise GateError("human_actor_required")
+        probe = self.state.inspect()
+        if not probe["valid"]:
+            raise GateError("risk_state_abnormal")
+        changed = False
+
+        def mutate(data: dict) -> dict:
+            nonlocal changed
+            if not data.get("wall"):
+                return data
+            changed = True
+            data["wall"] = False
+            data["resumed_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+            data["resumed_by"] = "human"
+            return data
+
+        self.state.update(mutate)
+        return {"changed": changed, "risk": self.status()}
+
+    def can_start_round(self, now) -> bool:
+        moment = _as_datetime(now)
+        valid, data = self._inspect_valid()
+        if not valid:
+            return False
+        return self._blocked_reason(moment, data) is None
 
     def record_round(self, now) -> None:
         moment = _as_datetime(now)
@@ -240,13 +343,16 @@ class RiskGuard:
         self.state.update(mutate)
 
     def walled(self) -> bool:
-        return bool(self._read().get("wall"))
+        valid, data = self._inspect_valid()
+        return (not valid) or bool(data.get("wall"))
 
     def risk_hits(self) -> int:
-        return int(self._read().get("risk_hits", 0))
+        valid, data = self._inspect_valid()
+        return int(data.get("risk_hits", 0)) if valid else 0
 
     def rounds_today(self) -> int:
-        return int(self._read().get("rounds_today", 0))
+        valid, data = self._inspect_valid()
+        return int(data.get("rounds_today", 0)) if valid else 0
 
 
 def _as_datetime(now) -> datetime:

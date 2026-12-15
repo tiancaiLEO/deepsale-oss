@@ -317,12 +317,40 @@ def _batches_for_lead(store, task_id: str, source_id: int) -> list[str]:
     return seen
 
 
+def _batch_pack_map(store) -> dict:
+    """Resolve each stored batch to the pack identity frozen in its snapshot."""
+    mapping: dict = {}
+    rows = store._connection.execute(
+        "SELECT batch_id, snapshot_json FROM batches"
+    ).fetchall()
+    for row in rows:
+        try:
+            snapshot = json.loads(row["snapshot_json"])
+        except (TypeError, ValueError):
+            continue
+        task = snapshot.get("task") if isinstance(snapshot, dict) else None
+        pack = task.get("pack") if isinstance(task, dict) else None
+        if isinstance(pack, dict):
+            name = pack.get("name")
+            version = pack.get("version")
+            if isinstance(name, str) and name:
+                mapping[row["batch_id"]] = (
+                    name,
+                    version if isinstance(version, str) else None,
+                )
+        elif isinstance(pack, str) and pack:
+            name, _, version = pack.partition("@")
+            mapping[row["batch_id"]] = (name, version or None)
+    return mapping
+
+
 def lead_list(
     store,
     *,
     task_id=None,
     batch_id=None,
     state=None,
+    pack=None,
     limit: int = 100,
 ) -> list[dict]:
     """Redacted lead views for the sidebar, the command and the HTTP surface."""
@@ -341,6 +369,16 @@ def lead_list(
     deliveries = _delivery_counts(store, pairs)
     feedback = _feedback_by_delivery(store, deliveries["cards"])
     wanted_state = str(state) if state not in (None, "", "all", "any") else None
+    pack_filter_name = None
+    pack_filter_version = None
+    if isinstance(pack, str) and pack.strip():
+        wanted_pack = pack.strip()
+        if "@" in wanted_pack:
+            pack_filter_name, _, raw_version = wanted_pack.partition("@")
+            pack_filter_version = raw_version or None
+        else:
+            pack_filter_name = wanted_pack
+    pack_map = _batch_pack_map(store)
 
     documents = []
     for lead in leads:
@@ -359,6 +397,24 @@ def lead_list(
                 continue
         document = store.lead_context(lead["lead_id"])
         if document is None:
+            continue
+        lead_batches = _batches_for_lead(store, document["task_id"], document["source_id"])
+        lead_pack = None
+        pack_matched = False
+        for batch_ref in reversed(lead_batches):
+            candidate = pack_map.get(batch_ref)
+            if candidate is None:
+                continue
+            if lead_pack is None:
+                lead_pack = candidate
+            if pack_filter_name is None or (
+                candidate[0] == pack_filter_name
+                and (pack_filter_version is None or candidate[1] == pack_filter_version)
+            ):
+                pack_matched = True
+                lead_pack = candidate
+                break
+        if pack_filter_name is not None and not pack_matched:
             continue
         recorded = None
         for card in cards:
@@ -415,7 +471,14 @@ def lead_list(
                     else None
                 ),
                 "feedback_state": recorded["state"] if recorded else None,
-                "batches": _batches_for_lead(store, document["task_id"], document["source_id"]),
+                "batches": lead_batches,
+                "pack": (
+                    {"name": lead_pack[0], "version": lead_pack[1]}
+                    if lead_pack is not None
+                    else None
+                ),
+                "pack_name": lead_pack[0] if lead_pack is not None else None,
+                "pack_version": lead_pack[1] if lead_pack is not None else None,
             }
         )
         if len(documents) >= limit:

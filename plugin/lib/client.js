@@ -3,7 +3,7 @@
 window.__ModuleLoader__.load({id:"@deepsale/dsh-plugin",factory:require=>{var module={exports:{}};var exports=module.exports;
 Object.defineProperty(exports,Symbol.toStringTag,{value:"Module"});
 /**
- * DeepSale OSS sidebar panel.
+ * DeepSale OSS sidebar panel (Phase 2A five-view local console).
  *
  * This module is the *body* of the browser plugin: the build wraps it in the
  * host's module-loader registration shell and hands it the host's own
@@ -24,30 +24,105 @@ const PANEL_ID = '@deepsale/dsh-plugin'
 const API = '/deepsale/api/v1'
 const STYLE_ID = 'deepsale-oss-root'
 
+const VIEWS = [
+  { id: 'tasks', label: '任务' },
+  { id: 'review', label: '待审核' },
+  { id: 'push', label: '待推送' },
+  { id: 'leads', label: '线索库' },
+  { id: 'insights', label: '看板与设置' },
+]
+
+const STATES = [
+  { value: '', label: '全部状态' },
+  { value: 'pending_review', label: '待审核' },
+  { value: 'needs_rejudge', label: '待重判' },
+  { value: 'rejected_auto', label: '自动拒绝' },
+  { value: 'approved', label: '已通过' },
+  { value: 'rejected_human', label: '人工拒绝' },
+]
+
+const QUICK_REJECT_REASONS = [
+  { code: 'advertising', label: '同行广告' },
+  { code: 'fulltime_job', label: '全职求职' },
+  { code: 'city_mismatch', label: '非目标城市' },
+  { code: 'expired', label: '过期' },
+  { code: 'budget_mismatch', label: '预算不符' },
+]
+
+const DELIVERY_STATUS_LABELS = {
+  awaiting_authorize: '待推送（尚未授权）',
+  pending_execute: '已授权待执行（本地模拟）',
+  sending: '模拟发送中',
+  delivered: '已模拟交付（无真实外发）',
+  failed: '模拟发送失败（可重试）',
+  needs_reconcile: '待核对（禁止盲发）',
+  revoked: '已取消/撤销',
+  blocked: '已阻断',
+}
+
+const STAGE_LABELS = {
+  queued: '排队中',
+  preparing: '准备中',
+  ingesting: '入库中',
+  judging: '预筛与判官中',
+  completed: '已完成',
+  stopped: '已停止',
+  failed: '失败',
+  interrupted: '已中断（服务重启/停止）',
+  running: '运行中',
+}
+
 const STYLE = `
-#deepsale-oss-root { display: flex; flex-direction: column; gap: 12px; padding: 12px; font-size: 12px; color: var(--dsw-alias-text-primary, #1f2933); }
-#deepsale-oss-root .ds-card { border: 1px solid rgba(127, 127, 127, 0.28); border-radius: 8px; padding: 10px 12px; background: var(--dsw-alias-bg-secondary, transparent); display: flex; flex-direction: column; gap: 8px; }
-#deepsale-oss-root .ds-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-#deepsale-oss-root .ds-muted { opacity: 0.7; }
+#deepsale-oss-root { display: flex; flex-direction: column; gap: 10px; padding: 10px; font-size: 12px; color: var(--dsw-alias-text-primary, #1f2933); box-sizing: border-box; width: 100%; max-width: 100%; overflow-wrap: anywhere; }
+#deepsale-oss-root *, #deepsale-oss-root *::before, #deepsale-oss-root *::after { box-sizing: border-box; }
+#deepsale-oss-root .ds-card { border: 1px solid rgba(127, 127, 127, 0.28); border-radius: 8px; padding: 10px 12px; background: var(--dsw-alias-bg-secondary, transparent); display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+#deepsale-oss-root .ds-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; min-width: 0; }
+#deepsale-oss-root .ds-col { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+#deepsale-oss-root .ds-muted { opacity: 0.72; }
 #deepsale-oss-root .ds-title { font-weight: 600; font-size: 13px; }
-#deepsale-oss-root .ds-chip { border: 1px solid rgba(127, 127, 127, 0.32); border-radius: 999px; padding: 1px 8px; font-size: 11px; }
+#deepsale-oss-root .ds-subtitle { font-weight: 600; font-size: 12px; margin-top: 2px; }
+#deepsale-oss-root .ds-chip { border: 1px solid rgba(127, 127, 127, 0.32); border-radius: 999px; padding: 1px 8px; font-size: 11px; max-width: 100%; }
+#deepsale-oss-root .ds-chip-warn { border-color: #b54708; color: #b54708; }
+#deepsale-oss-root .ds-chip-bad { border-color: #b42318; color: #b42318; }
+#deepsale-oss-root .ds-chip-ok { border-color: #1a7f37; color: #1a7f37; }
 #deepsale-oss-root .ds-ok { color: #1a7f37; }
 #deepsale-oss-root .ds-bad { color: #b42318; font-weight: 600; }
+#deepsale-oss-root .ds-warn { color: #b54708; }
 #deepsale-oss-root .ds-error { border: 1px solid #b42318; border-radius: 8px; padding: 8px 10px; color: #b42318; background: rgba(180, 35, 24, 0.06); white-space: pre-wrap; }
-#deepsale-oss-root .ds-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)); gap: 8px; }
-#deepsale-oss-root .ds-metric { border: 1px solid rgba(127, 127, 127, 0.24); border-radius: 8px; padding: 6px 8px; display: flex; flex-direction: column; gap: 2px; }
+#deepsale-oss-root .ds-notice { border: 1px solid rgba(31, 111, 235, 0.45); border-radius: 8px; padding: 8px 10px; background: rgba(31, 111, 235, 0.06); white-space: pre-wrap; }
+#deepsale-oss-root .ds-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(86px, 1fr)); gap: 6px; }
+#deepsale-oss-root .ds-metric { border: 1px solid rgba(127, 127, 127, 0.24); border-radius: 8px; padding: 6px 8px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 #deepsale-oss-root .ds-metric b { font-size: 16px; }
-#deepsale-oss-root input { flex: 1 1 140px; min-width: 120px; padding: 5px 8px; border-radius: 6px; border: 1px solid rgba(127, 127, 127, 0.4); background: transparent; color: inherit; font: inherit; }
-#deepsale-oss-root button { padding: 5px 10px; border-radius: 6px; border: 1px solid rgba(127, 127, 127, 0.4); background: transparent; color: inherit; font: inherit; cursor: pointer; }
-#deepsale-oss-root button[data-primary="true"] { border-color: #1f6feb; color: #1f6feb; }
+#deepsale-oss-root input, #deepsale-oss-root select, #deepsale-oss-root textarea { flex: 1 1 130px; min-width: 0; max-width: 100%; padding: 5px 8px; border-radius: 6px; border: 1px solid rgba(127, 127, 127, 0.4); background: transparent; color: inherit; font: inherit; }
+#deepsale-oss-root textarea { min-height: 54px; resize: vertical; width: 100%; }
+#deepsale-oss-root button { padding: 5px 10px; border-radius: 6px; border: 1px solid rgba(127, 127, 127, 0.4); background: transparent; color: inherit; font: inherit; cursor: pointer; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+#deepsale-oss-root button[data-primary="true"] { border-color: #1f6feb; color: #1f6feb; font-weight: 600; }
 #deepsale-oss-root button:disabled { opacity: 0.5; cursor: default; }
 #deepsale-oss-root ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-#deepsale-oss-root li.ds-lead { border: 1px solid rgba(127, 127, 127, 0.24); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+#deepsale-oss-root li.ds-lead { border: 1px solid rgba(127, 127, 127, 0.24); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 #deepsale-oss-root .ds-lead-head { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 #deepsale-oss-root .ds-text { white-space: pre-wrap; line-height: 1.5; }
-#deepsale-oss-root .ds-evidence { background: rgba(127, 127, 127, 0.10); border-radius: 6px; padding: 6px 8px; white-space: pre-wrap; }
+#deepsale-oss-root .ds-evidence { background: rgba(127, 127, 127, 0.10); border-radius: 6px; padding: 6px 8px; white-space: pre-wrap; line-height: 1.45; }
+#deepsale-oss-root .ds-path { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; white-space: pre-wrap; word-break: break-all; background: rgba(127, 127, 127, 0.10); border-radius: 6px; padding: 3px 6px; }
 #deepsale-oss-root a { color: #1f6feb; word-break: break-all; }
-#deepsale-oss-root .ds-split { display: flex; gap: 6px; }
+#deepsale-oss-root .ds-split { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+#deepsale-oss-root .ds-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+#deepsale-oss-root .ds-tabs button[data-active="true"] { border-color: #1f6feb; color: #1f6feb; font-weight: 600; }
+#deepsale-oss-root .ds-banner { border: 1px solid #b54708; border-radius: 8px; padding: 8px 10px; background: rgba(181, 71, 8, 0.06); display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+#deepsale-oss-root .ds-confirm { border: 1px dashed #1f6feb; border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; background: rgba(31, 111, 235, 0.04); }
+#deepsale-oss-root .ds-pref-grid { display: flex; flex-direction: column; gap: 8px; }
+#deepsale-oss-root .ds-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+#deepsale-oss-root .ds-check { display: flex; gap: 6px; align-items: flex-start; }
+#deepsale-oss-root .ds-check input { flex: 0 0 auto; width: auto; min-width: 0; margin-top: 3px; }
+#deepsale-oss-root .ds-prefs-list { display: flex; flex-direction: column; gap: 6px; }
+@media (max-width: 560px) {
+  #deepsale-oss-root { padding: 6px; gap: 8px; }
+  #deepsale-oss-root .ds-card { padding: 8px; }
+  #deepsale-oss-root .ds-tabs button { flex: 1 1 30%; padding: 6px 4px; }
+  #deepsale-oss-root .ds-split { flex-direction: column; align-items: stretch; }
+  #deepsale-oss-root .ds-split > button, #deepsale-oss-root .ds-row > button { flex: 1 1 auto; }
+  #deepsale-oss-root .ds-grid { grid-template-columns: repeat(auto-fit, minmax(74px, 1fr)); }
+}
 `
 
 function requestJson(path, options) {
@@ -76,9 +151,21 @@ function requestJson(path, options) {
   })
 }
 
+function errorText(error) {
+  return String((error && error.message) || error)
+}
+
 function formatAge(stamp) {
   if (!stamp) return ''
   return String(stamp).replace('T', ' ').replace(/\.\d+/, '').replace(/([+-]\d\d:\d\d|Z)$/, '')
+}
+
+function formatBytes(value) {
+  const size = Number(value || 0)
+  if (!Number.isFinite(size) || size < 0) return '0 B'
+  if (size < 1024) return size + ' B'
+  if (size < 1024 * 1024) return (size / 1024).toFixed(1) + ' KB'
+  return (size / (1024 * 1024)).toFixed(2) + ' MB'
 }
 
 function safeSourceUrl(value) {
@@ -87,8 +174,142 @@ function safeSourceUrl(value) {
   return /^https?:\/\//i.test(text) ? text : null
 }
 
+function withQuery(path, query) {
+  if (!query) return path
+  const pairs = []
+  for (const name of Object.keys(query).sort()) {
+    const value = query[name]
+    if (value === undefined || value === null || value === '') continue
+    pairs.push(encodeURIComponent(name) + '=' + encodeURIComponent(String(value)))
+  }
+  return pairs.length ? path + '?' + pairs.join('&') : path
+}
+
+function copyText(text) {
+  const value = String(text === undefined || text === null ? '' : text)
+  if (!value) return Promise.reject(new Error('空内容'))
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    return navigator.clipboard.writeText(value).catch(() => fallbackCopy(value))
+  }
+  return fallbackCopy(value)
+}
+
+function fallbackCopy(value) {
+  try {
+    const area = document.createElement('textarea')
+    area.value = value
+    area.setAttribute('readonly', 'readonly')
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    document.body.appendChild(area)
+    area.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(area)
+    return ok ? Promise.resolve() : Promise.reject(new Error('copy failed'))
+  } catch (error) {
+    return Promise.reject(error)
+  }
+}
+
 function Metric(props) {
-  return h('div', { className: 'ds-metric' }, h('span', { className: 'ds-muted' }, props.label), h('b', null, props.value))
+  return h('div', { className: 'ds-metric' }, h('span', { className: 'ds-muted' }, props.label), h('b', null, String(props.value === undefined || props.value === null ? 0 : props.value)))
+}
+
+function CopyButton(props) {
+  return h(
+    'button',
+    {
+      type: 'button',
+      'data-testid': props.testId || 'copy-path',
+      disabled: props.busy,
+      onClick: () => {
+        copyText(props.value)
+          .then(() => props.onCopied && props.onCopied(props.value))
+          .catch((error) => props.onCopyError && props.onCopyError(errorText(error)))
+      },
+    },
+    props.label || '复制路径',
+  )
+}
+
+function safeLink(lead) {
+  const sourceText = lead.source_url === undefined || lead.source_url === null ? '' : String(lead.source_url)
+  if (!sourceText) return null
+  const sourceHref = safeSourceUrl(sourceText)
+  if (sourceHref) {
+    return h('a', { href: sourceHref, target: '_blank', rel: 'noopener noreferrer' }, sourceText)
+  }
+  return h('span', { className: 'ds-muted' }, sourceText)
+}
+
+function ReviewActions(props) {
+  const [customReason, setCustomReason] = React.useState('')
+  const busy = Boolean(props.busy)
+  const reject = (code, text) => {
+    if (!props.onReview || busy) return
+    props.onReview(props.lead, 'reject', code, text)
+  }
+  return h(
+    'div',
+    { className: 'ds-col' },
+    h(
+      'div',
+      { className: 'ds-split' },
+      h(
+        'button',
+        {
+          type: 'button',
+          'data-primary': 'true',
+          'data-testid': 'review-pass',
+          disabled: busy,
+          onClick: () => props.onReview && props.onReview(props.lead, 'pass'),
+        },
+        '通过（仅审核，进入待推送）',
+      ),
+    ),
+    h(
+      'div',
+      { className: 'ds-row' },
+      h('span', { className: 'ds-muted' }, '快捷拒因：'),
+      QUICK_REJECT_REASONS.map((item) =>
+        h(
+          'button',
+          {
+            key: item.code,
+            type: 'button',
+            'data-testid': 'quick-reject-' + item.code,
+            disabled: busy,
+            onClick: () => reject(item.code, item.label),
+          },
+          item.label,
+        ),
+      ),
+    ),
+    h(
+      'div',
+      { className: 'ds-split' },
+      h('input', {
+        value: customReason,
+        'data-testid': 'custom-reject-input',
+        placeholder: '自定义拒因（写入 reason_code=human_reject / reason_text）',
+        onChange: (event) => setCustomReason(event.target.value),
+      }),
+      h(
+        'button',
+        {
+          type: 'button',
+          'data-testid': 'custom-reject-button',
+          disabled: busy || !customReason.trim(),
+          onClick: () => {
+            const text = customReason.trim()
+            if (!text) return
+            reject('custom', text)
+          },
+        },
+        '自定义拒绝',
+      ),
+    ),
+  )
 }
 
 function LeadRow(props) {
@@ -98,39 +319,37 @@ function LeadRow(props) {
   const unknowns = (lead.claims && lead.claims.unknowns) || []
   const evidence = claims.map((claim) => claim.kind + '：' + claim.value + '（原文「' + claim.quote + '」）')
   const sourceText = lead.source_url === undefined || lead.source_url === null ? '' : String(lead.source_url)
-  const sourceHref = safeSourceUrl(sourceText)
+  const showActions = lead.state === 'pending_review' && typeof props.onReview === 'function'
   return h(
     'li',
-    { className: 'ds-lead' },
+    { className: 'ds-lead', 'data-testid': 'lead-' + lead.lead_code },
     h(
       'div',
       { className: 'ds-lead-head' },
       h('strong', null, lead.lead_code),
-      h('span', { className: 'ds-chip' }, lead.platform + '/' + lead.object_type),
+      h('span', { className: 'ds-chip' }, String(lead.platform || '') + '/' + String(lead.object_type || '')),
       h('span', { className: 'ds-chip' }, lead.state || ''),
+      lead.pack_name ? h('span', { className: 'ds-chip' }, String(lead.pack_name) + '@' + String(lead.pack_version || '')) : null,
       lead.decision_actor ? h('span', { className: 'ds-chip' }, '人工 ' + (lead.decision_scope || '')) : null,
       lead.feedback_code ? h('span', { className: 'ds-chip' }, '反馈 ' + lead.feedback_code) : null,
-      lead.delivery_count ? h('span', { className: 'ds-chip' }, '已发卡 ' + lead.delivery_count) : null,
+      lead.delivery_count ? h('span', { className: 'ds-chip' }, '已模拟交付 ' + lead.delivery_count) : null,
     ),
-    h('div', { className: 'ds-text' }, lead.text),
+    h('div', { className: 'ds-text' }, lead.text || ''),
     h(
       'div',
       { className: 'ds-row ds-muted' },
+      lead.task_id ? h('span', null, '任务 ' + lead.task_id) : null,
       lead.city ? h('span', null, '城市 ' + lead.city) : null,
       h('span', null, '版本 ' + (lead.content_revision || '')),
       h('span', null, '发布时间 ' + formatAge(lead.published_at)),
       h('span', null, '批次 ' + (lead.batches || []).join(', ')),
     ),
-    sourceHref
-      ? h('a', { href: sourceHref, target: '_blank', rel: 'noopener noreferrer' }, sourceText)
-      : sourceText
-        ? h('span', { className: 'ds-muted' }, sourceText)
-        : null,
+    safeLink(lead),
     extended && Object.keys(extended).length
       ? h('div', { className: 'ds-evidence' }, '扩展字段：' + JSON.stringify(extended))
       : null,
-    evidence.length ? h('div', { className: 'ds-evidence' }, evidence.join('\n')) : null,
-    unknowns.length ? h('div', { className: 'ds-muted' }, '未知项：' + unknowns.join(', ')) : null,
+    evidence.length ? h('div', { className: 'ds-evidence' }, '证据引用：\n' + evidence.join('\n')) : null,
+    unknowns.length ? h('div', { className: 'ds-muted' }, '未知项：' + unknowns.join('、')) : null,
     lead.reject_reason
       ? h(
           'div',
@@ -138,10 +357,480 @@ function LeadRow(props) {
           '判定依据：' + (lead.reject_reason.code || '') + ' ' + (lead.reject_reason.text || ''),
         )
       : null,
+    lead.decision && lead.decision.reason_text
+      ? h(
+          'div',
+          { className: 'ds-evidence' },
+          '人工拒因：' + (lead.decision.reason_code || '') + ' ' + (lead.decision.reason_text || ''),
+        )
+      : null,
     lead.failure_reason
       ? h('div', { className: 'ds-evidence' }, '技术失败：' + lead.failure_reason + '（待重判，不计质量拒绝）')
       : null,
-    lead.state === 'pending_review'
+    showActions ? h(ReviewActions, { lead, busy: props.busy, onReview: props.onReview }) : null,
+  )
+}
+
+function noticeClass(notice) {
+  return notice && notice.kind === 'error' ? 'ds-error' : 'ds-notice'
+}
+
+function noticeText(notice) {
+  if (!notice) return ''
+  return typeof notice === 'string' ? notice : String(notice.text || '')
+}
+
+function TasksView(props) {
+  const data = props.data
+  const packs = data.packs || []
+  const runs = data.runs || []
+  const [packKey, setPackKey] = React.useState('')
+  const [goal, setGoal] = React.useState('')
+  const [city, setCity] = React.useState('')
+  const [marker, setMarker] = React.useState('')
+  React.useEffect(() => {
+    if (!packKey && packs.length) setPackKey(packs[0].name + '@' + packs[0].version)
+  }, [packKey, packs])
+  const selected = packs.find((item) => item.name + '@' + item.version === packKey) || null
+  const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') || null
+  const start = () => {
+    if (!selected || props.busy) return
+    const payload = { pack: { name: selected.name, version: selected.version }, source: 'sample' }
+    if (goal.trim()) payload.goal = goal.trim()
+    if (city.trim()) payload.city = city.trim()
+    if (marker.trim()) payload.marker = marker.trim()
+    props.act(
+      () => requestJson(API + '/runs', { method: 'POST', body: payload }),
+      (doc) => '已启动异步样例跑批：' + doc.run_id + '（任务 ' + doc.run.task_id + '，离线样例源，未访问任何真实平台）',
+    ).then(() => {
+      setMarker('')
+    })
+  }
+  const stop = (run) => {
+    props.act(
+      () => requestJson(API + '/runs/' + encodeURIComponent(run.run_id) + '/stop', { method: 'POST', body: {} }),
+      (doc) => '已请求停止 ' + run.run_id + '（当前状态：' + (doc.run.status || '') + '）',
+    )
+  }
+  return h(
+    'div',
+    { className: 'ds-col' },
+    h(
+      'div',
+      { className: 'ds-card' },
+      h('div', { className: 'ds-title' }, '提需求与选行业包'),
+      packs.length
+        ? h(
+            'div',
+            { className: 'ds-col' },
+            h(
+              'div',
+              { className: 'ds-row' },
+              h('span', { className: 'ds-muted' }, '行业包'),
+              h(
+                'select',
+                {
+                  'data-testid': 'pack-select',
+                  value: packKey,
+                  onChange: (event) => setPackKey(event.target.value),
+                },
+                packs.map((item) =>
+                  h(
+                    'option',
+                    { key: item.name + '@' + item.version, value: item.name + '@' + item.version },
+                    item.display_name + '（' + item.name + '@' + item.version + '）' + (item.source === 'workspace' ? ' 工作区' : ' 内置'),
+                  ),
+                ),
+              ),
+            ),
+            h(
+              'div',
+              { className: 'ds-row' },
+              h('input', {
+                value: goal,
+                'data-testid': 'goal-input',
+                placeholder: '目标（选填）',
+                onChange: (event) => setGoal(event.target.value),
+              }),
+              h('input', {
+                value: city,
+                'data-testid': 'city-input',
+                placeholder: '目标城市（选填）',
+                onChange: (event) => setCity(event.target.value),
+              }),
+            ),
+            h(
+              'div',
+              { className: 'ds-row' },
+              h('input', {
+                value: marker,
+                'data-testid': 'marker-input',
+                placeholder: '本轮独有标记（选填，写入首条样例）',
+                onChange: (event) => setMarker(event.target.value),
+              }),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  'data-primary': 'true',
+                  'data-testid': 'start-run',
+                  disabled: props.busy || Boolean(activeRun),
+                  onClick: start,
+                },
+                activeRun ? '跑批进行中…' : '开始跑批（离线样例）',
+              ),
+            ),
+            h(
+              'div',
+              { className: 'ds-muted' },
+              '抓取源：离线样例（合成素材，未访问任何真实平台）。真实 BSK/TikHub 抓取与真实判官在 2B 接入，本版本不显示也不伪装。',
+            ),
+          )
+        : h(
+            'div',
+            { className: 'ds-error' },
+            '未发现可用行业包（无默认回退）。请在当前工作区 packs/ 下新增行业包文件夹，模板目录 _template 不展示。',
+          ),
+    ),
+    h(
+      'div',
+      { className: 'ds-card' },
+      h('div', { className: 'ds-title' }, '后台异步跑批'),
+      activeRun
+        ? h(
+            'div',
+            { className: 'ds-banner' },
+            h('span', { className: 'ds-chip ds-chip-warn' }, STAGE_LABELS[activeRun.stage] || activeRun.stage),
+            h('strong', null, activeRun.run_id),
+            h('span', { className: 'ds-muted' }, activeRun.pack.name + '@' + activeRun.pack.version),
+            h(
+              'button',
+              {
+                type: 'button',
+                'data-testid': 'stop-run',
+                disabled: props.busy,
+                onClick: () => stop(activeRun),
+              },
+              '立即停止',
+            ),
+          )
+        : h('div', { className: 'ds-muted' }, '当前没有进行中的后台任务。提交后立即返回 run_id，刷新页面不会丢失状态。'),
+      runs.length
+        ? h(
+            'ul',
+            null,
+            runs.map((run) => {
+              const counts = run.counts || {}
+              const active = run.status === 'queued' || run.status === 'running'
+              const label = STAGE_LABELS[run.stage] || run.stage || run.status
+              return h(
+                'li',
+                { key: run.run_id, className: 'ds-lead', 'data-testid': 'run-' + run.run_id },
+                h(
+                  'div',
+                  { className: 'ds-lead-head' },
+                  h('strong', null, run.run_id),
+                  h('span', { className: 'ds-chip' }, run.pack.name + '@' + run.pack.version),
+                  h('span', { className: 'ds-chip ' + (active ? 'ds-chip-warn' : run.status === 'failed' || run.status === 'interrupted' ? 'ds-chip-bad' : 'ds-chip-ok') }, label),
+                  h('span', { className: 'ds-chip' }, '离线样例'),
+                ),
+                h(
+                  'div',
+                  { className: 'ds-row ds-muted' },
+                  h('span', null, '任务 ' + run.task_id),
+                  h('span', null, '创建 ' + formatAge(run.created_at)),
+                  run.batch_id ? h('span', null, '批次 ' + run.batch_id) : null,
+                  run.marker ? h('span', null, '标记 ' + run.marker) : null,
+                ),
+                h(
+                  'div',
+                  { className: 'ds-grid' },
+                  h(Metric, { label: '已入库', value: String(counts.observations_ingested || 0) + '/' + String(counts.observations_total || 0) }),
+                  h(Metric, { label: '已判', value: String(counts.judged_total || 0) + '/' + String(counts.leads_total || 0) }),
+                  h(Metric, { label: '待审核', value: counts.pending_review || 0 }),
+                  h(Metric, { label: '自动拒绝', value: counts.rejected || 0 }),
+                  h(Metric, { label: '待重判', value: counts.needs_rejudge || 0 }),
+                  h(Metric, { label: '缓存命中', value: counts.cache_hits || 0 }),
+                ),
+                run.error ? h('div', { className: 'ds-error' }, '异常：' + run.error) : null,
+                run.status === 'interrupted' ? h('div', { className: 'ds-warn' }, '服务重启或停止导致任务中断，状态已明确记录；可重新发起样例跑批。') : null,
+                run.status === 'stopped' ? h('div', { className: 'ds-muted' }, '任务已按停止请求中途停止。') : null,
+                active
+                  ? h(
+                      'div',
+                      { className: 'ds-split' },
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          'data-testid': 'stop-run-' + run.run_id,
+                          disabled: props.busy,
+                          onClick: () => stop(run),
+                        },
+                        '立即停止',
+                      ),
+                    )
+                  : null,
+              )
+            }),
+          )
+        : h('div', { className: 'ds-muted' }, props.loading ? '载入中…' : '暂无跑批记录。'),
+    ),
+  )
+}
+
+function ReviewView(props) {
+  const data = props.data
+  const queue = data.queue || { queue: [], count: 0 }
+  const pending = data.leadsPending || []
+  const retry = () => {
+    props.act(
+      () => requestJson(API + '/rejudge/run', { method: 'POST', body: {} }),
+      (doc) => {
+        const rewritten = (doc.results || []).filter((item) => item.status === 'rewritten').length
+        const failing = (doc.results || []).filter((item) => item.status === 'still_failing').length
+        const skipped = (doc.results || []).filter((item) => item.status === 'skipped').length
+        const protectedCount = (doc.results || []).filter((item) => item.status === 'protected').length
+        return '重判完成：处理 ' + doc.processed + ' 条，成功回写 ' + rewritten + ' 条，仍失败 ' + failing + ' 条，跳过 ' + skipped + ' 条，保护 ' + protectedCount + ' 条（仅技术失败项）'
+      },
+    )
+  }
+  const review = (lead, decision, reasonCode, reasonText) => {
+    if (props.busy) return
+    const body = { actor: 'human', scope: 'review_only', decision }
+    if (decision === 'reject') {
+      body.reason_code = reasonCode || 'custom'
+      body.reason_text = reasonText || ''
+    }
+    props.act(
+      () => requestJson(API + '/leads/' + encodeURIComponent(lead.lead_code) + '/review', { method: 'POST', body }),
+      () =>
+        decision === 'pass'
+          ? '已通过（仅审核，进入待推送；未创建外发授权）：' + lead.lead_code
+          : '已拒绝并记录拒因（' + (reasonCode || 'custom') + '）：' + lead.lead_code,
+    )
+  }
+  return h(
+    'div',
+    { className: 'ds-col' },
+    h(
+      'div',
+      { className: queue.count > 0 ? 'ds-banner' : 'ds-card' },
+      h(
+        'div',
+        { className: 'ds-row' },
+        h('span', { className: 'ds-title' }, '待重判'),
+        h('span', { className: 'ds-chip' }, String(queue.count || 0) + ' 条技术失败'),
+        queue.count > 0
+          ? h(
+              'button',
+              {
+                type: 'button',
+                'data-primary': 'true',
+                'data-testid': 'rejudge-run',
+                disabled: props.busy,
+                onClick: retry,
+              },
+              '一键重试判定',
+            )
+          : null,
+      ),
+      h('div', { className: 'ds-muted' }, '仅重判超时/解析失败等技术失败项；已人审或已交付的线索受保护，不会覆盖。'),
+    ),
+    h(
+      'div',
+      { className: 'ds-card' },
+      h('div', { className: 'ds-title' }, '待审核线索（' + pending.length + '）'),
+      pending.length
+        ? h(
+            'ul',
+            null,
+            pending.map((lead) =>
+              h(LeadRow, {
+                key: lead.lead_id,
+                lead,
+                busy: props.busy,
+                onReview: review,
+              }),
+            ),
+          )
+        : h('div', { className: 'ds-muted' }, props.loading ? '载入中…' : '暂无待审核线索。先到「任务」视图发起一次离线样例跑批。'),
+    ),
+  )
+}
+
+function PushCard(props) {
+  const item = props.item
+  const targets = props.targets || []
+  const [target, setTarget] = React.useState(targets.length ? targets[0].id : 'simulated_local')
+  const [confirm, setConfirm] = React.useState(null)
+  const [feedbackBusy, setFeedbackBusy] = React.useState(false)
+  const busy = Boolean(props.busy) || feedbackBusy
+  const statusLabel = DELIVERY_STATUS_LABELS[item.status] || item.status
+  const chooseTarget = () => {
+    if (!targets.some((entry) => entry.id === target)) return targets.length ? targets[0].id : 'simulated_local'
+    return target
+  }
+  const targetLabel = (id) => {
+    const found = targets.find((entry) => entry.id === id)
+    if (found) return found.label
+    if (id === item.target && item.target_label) return item.target_label
+    return String(id || '（未指定）')
+  }
+  React.useEffect(() => {
+    setConfirm(null)
+  }, [item.lead_code, item.content_revision, item.target, item.task_ref, item.status])
+  const authorizeConfirmValid = Boolean(
+    confirm &&
+      confirm.mode === 'authorize' &&
+      confirm.lead_code === item.lead_code &&
+      confirm.target === chooseTarget() &&
+      confirm.content_revision === item.content_revision &&
+      confirm.quote === (item.quote || item.text || ''),
+  )
+  const executeConfirmValid = Boolean(
+    confirm &&
+      confirm.mode === 'execute' &&
+      confirm.lead_code === item.lead_code &&
+      confirm.task_ref === item.task_ref &&
+      confirm.target === item.target &&
+      confirm.content_revision === item.content_revision &&
+      confirm.quote === (item.quote || item.text || ''),
+  )
+  const authorize = () => {
+    if (busy || !authorizeConfirmValid || !confirm) return
+    const body = {
+      actor: 'human',
+      confirm: true,
+      lead_code: item.lead_code,
+      target: confirm.target,
+      scope: 'im_card',
+      content_revision: confirm.content_revision,
+    }
+    props.act(
+      () => requestJson(API + '/deliveries/authorize', { method: 'POST', body }),
+      (doc) => doc.status === 'delivered'
+        ? '模拟交付完成：' + (doc.delivery_ref || '') + '（本地模拟出口，无真实外发）'
+        : '已记录结果：' + (doc.status || '') + '（无真实外发）',
+    ).then(() => setConfirm(null))
+  }
+  const executePending = () => {
+    if (busy || !item.task_ref || !executeConfirmValid || !confirm) return
+    const snap = confirm
+    props.act(
+      () => requestJson(API + '/deliveries/' + encodeURIComponent(item.task_ref) + '/execute', {
+        method: 'POST',
+        body: {
+          actor: 'human',
+          confirm: true,
+          target: snap.target,
+          content_revision: snap.content_revision,
+        },
+      }),
+      (doc) => doc.status === 'delivered'
+        ? '模拟交付完成：' + (doc.delivery_ref || '') + '（无真实外发）'
+        : '执行结果：' + (doc.status || '') + (doc.reason ? '（' + doc.reason + '）' : ''),
+    ).then(() => setConfirm(null))
+  }
+  const cancel = () => {
+    if (busy || !item.task_ref) return
+    props.act(
+      () => requestJson(API + '/deliveries/' + encodeURIComponent(item.task_ref) + '/cancel', {
+        method: 'POST',
+        body: { actor: 'human', reason: 'sidebar_cancel' },
+      }),
+      (doc) => '已撤销待推送授权：' + (doc.authorization_id || item.task_ref || ''),
+    )
+  }
+  const feedback = (letter) => {
+    if (busy || !item.delivery_ref) return
+    setFeedbackBusy(true)
+    props.act(
+      () => requestJson(API + '/deliveries/' + encodeURIComponent(item.delivery_ref) + '/feedback', {
+        method: 'POST',
+        body: { actor: 'human', reply: letter },
+      }),
+      (doc) => '已登记回执 ' + letter + '（' + (doc.feedback && doc.feedback.state ? doc.feedback.state : '') + '）；A 不计入成交，仅 D 计为成交。',
+    ).then(() => setFeedbackBusy(false))
+  }
+  const preview = item.preview || {}
+  return h(
+    'li',
+    { className: 'ds-lead', 'data-testid': 'push-' + item.lead_code },
+    h(
+      'div',
+      { className: 'ds-lead-head' },
+      h('strong', null, item.lead_code),
+      h('span', { className: 'ds-chip ' + (item.status === 'delivered' ? 'ds-chip-ok' : item.status === 'needs_reconcile' || item.status === 'failed' ? 'ds-chip-bad' : 'ds-chip-warn') }, statusLabel),
+      h('span', { className: 'ds-chip' }, '本地模拟出口 · 无真实外发'),
+      item.feedback ? h('span', { className: 'ds-chip' }, '回执 ' + item.feedback.reply + ' / ' + item.feedback.state) : null,
+    ),
+    h(
+      'div',
+      { className: 'ds-row ds-muted' },
+      h('span', null, '任务 ' + item.task_id),
+      h('span', { 'data-testid': 'push-revision-' + item.lead_code }, '版本 ' + item.content_revision),
+      item.target
+        ? h('span', { 'data-testid': 'push-target-' + item.lead_code }, '实际目标 ' + targetLabel(item.target) + '（' + item.target + '）')
+        : h('span', null, '目标 ' + targetLabel(chooseTarget()) + '（' + chooseTarget() + '）'),
+      h('span', null, '批次 ' + item.batch_id),
+    ),
+    h('div', { className: 'ds-text' }, item.text || ''),
+    safeLink(item),
+    h(
+      'div',
+      { className: 'ds-evidence' },
+      '推送内容预览（原样引用）：\n' + String(item.quote || item.text || '') + '\n来源链接：' + String(item.source_url || '（无）'),
+    ),
+    item.status === 'awaiting_authorize'
+      ? h(
+          'div',
+          { className: 'ds-col' },
+          h(
+            'div',
+            { className: 'ds-row' },
+            h('span', { className: 'ds-muted' }, '模拟出口目标'),
+            h(
+              'select',
+              {
+                'data-testid': 'target-select-' + item.lead_code,
+                value: chooseTarget(),
+                disabled: busy || Boolean(confirm),
+                onChange: (event) => {
+                  setTarget(event.target.value)
+                  setConfirm(null)
+                },
+              },
+              targets.map((entry) => h('option', { key: entry.id, value: entry.id }, entry.label)),
+            ),
+          ),
+          h(
+            'div',
+            { className: 'ds-split' },
+            h(
+              'button',
+              {
+                type: 'button',
+                'data-primary': 'true',
+                'data-testid': 'push-confirm-open-' + item.lead_code,
+                disabled: busy || !targets.length,
+                onClick: () =>
+                  setConfirm({
+                    mode: 'authorize',
+                    lead_code: item.lead_code,
+                    target: chooseTarget(),
+                    target_label: targetLabel(chooseTarget()),
+                    content_revision: item.content_revision,
+                    quote: item.quote || item.text || '',
+                    source_url: item.source_url || '',
+                  }),
+              },
+              '确认推送执行卡',
+            ),
+          ),
+        )
+      : null,
+    item.can_execute && item.status !== 'awaiting_authorize'
       ? h(
           'div',
           { className: 'ds-split' },
@@ -150,88 +839,830 @@ function LeadRow(props) {
             {
               type: 'button',
               'data-primary': 'true',
-              disabled: props.busy,
-              onClick: () => props.onReview(lead, 'pass'),
+              'data-testid': 'push-execute-confirm-open-' + item.lead_code,
+              disabled: busy || !item.task_ref,
+              onClick: () =>
+                setConfirm({
+                  mode: 'execute',
+                  lead_code: item.lead_code,
+                  task_ref: item.task_ref,
+                  target: item.target,
+                  target_label: targetLabel(item.target),
+                  content_revision: item.content_revision,
+                  quote: item.quote || item.text || '',
+                  source_url: item.source_url || '',
+                }),
             },
-            '通过（仅审核）',
+            item.status === 'failed' ? '确认重试模拟推送（无真实外发）' : '确认执行模拟推送（无真实外发）',
+          ),
+          item.can_cancel
+            ? h('button', { type: 'button', 'data-testid': 'push-cancel-' + item.lead_code, disabled: busy, onClick: cancel }, '取消/撤销授权')
+            : null,
+        )
+      : null,
+    authorizeConfirmValid || executeConfirmValid
+      ? h(
+          'div',
+          { className: 'ds-confirm', 'data-testid': 'push-confirm-panel-' + item.lead_code },
+          h(
+            'div',
+            { className: 'ds-subtitle' },
+            executeConfirmValid ? '二次确认：执行/重试待推送任务（仅本地模拟出口，无真实外发）' : '二次确认：仅本地模拟出口，无真实外发',
           ),
           h(
-            'button',
+            'div',
+            { className: 'ds-evidence', 'data-testid': 'push-confirm-summary-' + item.lead_code },
+            '实际目标：' +
+              confirm.target_label +
+              '（' +
+              confirm.target +
+              '）\n内容版本：' +
+              confirm.content_revision +
+              '\n推送内容预览（原样引用）：\n' +
+              confirm.quote +
+              '\n来源链接：' +
+              (confirm.source_url || '（无）'),
+          ),
+          h('div', { className: 'ds-muted' }, '将按以上实际目标、内容与版本写入本工作区模拟交付记录；不会调用企微/飞书或任何外部服务，也不代表真实推送成功。切换目标或内容版本会使本确认失效，必须重新核对。'),
+          h(
+            'div',
+            { className: 'ds-split' },
+            h(
+              'button',
+              {
+                type: 'button',
+                'data-primary': 'true',
+                'data-testid': executeConfirmValid
+                  ? 'push-execute-confirm-final-' + item.lead_code
+                  : 'push-confirm-final-' + item.lead_code,
+                disabled: busy,
+                onClick: executeConfirmValid ? executePending : authorize,
+              },
+              '我已核对目标、内容与版本，确认模拟推送',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                'data-testid': 'push-confirm-cancel-' + item.lead_code,
+                disabled: busy,
+                onClick: () => setConfirm(null),
+              },
+              '取消',
+            ),
+          ),
+        )
+      : null,
+    item.status === 'needs_reconcile'
+      ? h(
+          'div',
+          { className: 'ds-banner' },
+          h('span', { className: 'ds-chip ds-chip-bad' }, '待核对（禁止盲发）'),
+          h('span', { className: 'ds-muted' }, '上次结果不明，不自动重发；可先核对后撤销授权。'),
+          item.can_cancel
+            ? h('button', { type: 'button', disabled: busy, onClick: cancel }, '取消/撤销授权')
+            : null,
+        )
+      : null,
+    item.can_cancel && item.status === 'awaiting_authorize'
+      ? h('div', { className: 'ds-muted' }, '普通通过仅进入待推送，未授权前不会产生任何交付记录。')
+      : null,
+    item.status === 'delivered'
+      ? h(
+          'div',
+          { className: 'ds-col' },
+          h(
+            'div',
+            { className: 'ds-row ds-muted' },
+            h('span', null, '交付编号 ' + (item.delivery_ref || '')),
+            h('span', null, '本地模拟交付（无真实外发）'),
+          ),
+          h(
+            'div',
+            { className: 'ds-split' },
+            h('button', { type: 'button', 'data-testid': 'feedback-A-' + item.lead_code, disabled: busy, onClick: () => feedback('A') }, 'A 已联系'),
+            h('button', { type: 'button', 'data-testid': 'feedback-B-' + item.lead_code, disabled: busy, onClick: () => feedback('B') }, 'B 未联系'),
+            h('button', { type: 'button', 'data-testid': 'feedback-C-' + item.lead_code, disabled: busy, onClick: () => feedback('C') }, 'C 不感兴趣'),
+            h('button', { type: 'button', 'data-testid': 'feedback-D-' + item.lead_code, disabled: busy, onClick: () => feedback('D') }, 'D 已成单'),
+          ),
+        )
+      : null,
+    item.status === 'revoked' || item.status === 'blocked'
+      ? h('div', { className: 'ds-muted' }, '该待推送授权已撤销或被阻断，不会再执行本地模拟出口。')
+      : null,
+    h('div', { className: 'ds-muted' }, '交付预览文本：' + String(preview.text || item.text || '').slice(0, 120)),
+  )
+}
+
+function PushView(props) {
+  const data = props.data
+  const deliveries = data.deliveries || { items: [], targets: [] }
+  const items = deliveries.items || []
+  return h(
+    'div',
+    { className: 'ds-col' },
+    h(
+      'div',
+      { className: 'ds-card' },
+      h('div', { className: 'ds-title' }, '待推送与本地模拟交付'),
+      h('div', { className: 'ds-muted' }, deliveries.notice || '本地模拟出口：仅写入本工作区记录，无真实外发。'),
+      h('div', { className: 'ds-muted' }, '普通通过仅进入待推送；需选择模拟目标、核对预览并二次确认后才会写入本地模拟交付记录。'),
+    ),
+    items.length
+      ? h(
+          'ul',
+          null,
+          items.map((item) =>
+            h(PushCard, {
+              key: item.lead_code + ':' + item.content_revision,
+              item,
+              targets: deliveries.targets || [],
+              busy: props.busy,
+              act: props.act,
+            }),
+          ),
+        )
+      : h('div', { className: 'ds-card ds-muted' }, props.loading ? '载入中…' : '暂无待推送线索。先到「待审核」通过一条线索；普通通过不会隐式授权或发卡。'),
+  )
+}
+
+function LeadsView(props) {
+  const data = props.data
+  const packs = data.packs || []
+  const runs = data.runs || []
+  const [stateFilter, setStateFilter] = React.useState('')
+  const [taskFilter, setTaskFilter] = React.useState('')
+  const [packFilter, setPackFilter] = React.useState('')
+  const [leads, setLeads] = React.useState(null)
+  const [loading, setLoading] = React.useState(false)
+  const [filterError, setFilterError] = React.useState(null)
+  const [exported, setExported] = React.useState([])
+  const loadLeads = React.useCallback(() => {
+    setLoading(true)
+    setFilterError(null)
+    return requestJson(
+      API +
+        '/leads' +
+        withQuery('', { limit: 300, state: stateFilter, task_id: taskFilter, pack: packFilter }),
+    )
+      .then((doc) => setLeads(doc.leads || []))
+      .catch((error) => setFilterError(errorText(error)))
+      .then(() => setLoading(false))
+  }, [stateFilter, taskFilter, packFilter])
+  React.useEffect(() => {
+    loadLeads()
+  }, [loadLeads, props.nonce])
+  const exportReport = (format) => {
+    const basename = 'leads-' + Date.now().toString(36)
+    props.act(
+      () => requestJson(API + '/export', { method: 'POST', body: { format, basename } }),
+      (doc) => {
+        const list = doc.exports || []
+        setExported(list)
+        return '导出完成：' + list.map((entry) => entry.relative_path + '（' + entry.rows + ' 条）').join('；')
+      },
+    )
+  }
+  const tasks = []
+  const seenTasks = {}
+  const addTask = (value) => {
+    if (!value || seenTasks[value]) return
+    seenTasks[value] = true
+    tasks.push(value)
+  }
+  ;(data.leads || []).forEach((lead) => addTask(lead.task_id))
+  runs.forEach((run) => addTask(run.task_id))
+  const rows = leads === null ? data.leads || [] : leads
+  return h(
+    'div',
+    { className: 'ds-col' },
+    h(
+      'div',
+      { className: 'ds-card' },
+      h('div', { className: 'ds-title' }, '线索库筛选与导出'),
+      h(
+        'div',
+        { className: 'ds-row' },
+        h(
+          'select',
+          { 'data-testid': 'leads-state-filter', value: stateFilter, onChange: (event) => setStateFilter(event.target.value) },
+          STATES.map((entry) => h('option', { key: entry.value, value: entry.value }, entry.label)),
+        ),
+        h(
+          'select',
+          { 'data-testid': 'leads-task-filter', value: taskFilter, onChange: (event) => setTaskFilter(event.target.value) },
+          h('option', { value: '' }, '全部任务'),
+          tasks.map((task) => h('option', { key: task, value: task }, task)),
+        ),
+        h(
+          'select',
+          { 'data-testid': 'leads-pack-filter', value: packFilter, onChange: (event) => setPackFilter(event.target.value) },
+          h('option', { value: '' }, '全部行业包'),
+          packs.map((item) => {
+            const value = item.name + '@' + item.version
+            return h('option', { key: value, value }, item.display_name + '（' + value + '）')
+          }),
+        ),
+      ),
+      h(
+        'div',
+        { className: 'ds-split' },
+        h(
+          'button',
+          { type: 'button', 'data-testid': 'export-csv', disabled: props.busy, onClick: () => exportReport('csv') },
+          '导出 CSV',
+        ),
+        h(
+          'button',
+          { type: 'button', 'data-testid': 'export-html', disabled: props.busy, onClick: () => exportReport('html') },
+          '导出 HTML',
+        ),
+        h('button', { type: 'button', disabled: props.busy || loading, onClick: loadLeads }, '重新筛选'),
+      ),
+      filterError ? h('div', { className: 'ds-error' }, '筛选失败：' + filterError) : null,
+      exported.length
+        ? h(
+            'div',
+            { className: 'ds-col' },
+            exported.map((entry) =>
+              h(
+                'div',
+                { key: entry.relative_path, className: 'ds-row' },
+                h('span', { className: 'ds-path' }, entry.path),
+                h(CopyButton, {
+                  value: entry.path,
+                  busy: props.busy,
+                  onCopied: () => props.setNotice('已复制导出路径：' + entry.relative_path),
+                  onCopyError: (reason) => props.setNotice({ kind: 'error', text: '复制失败：' + reason }),
+                }),
+              ),
+            ),
+          )
+        : null,
+    ),
+    h(
+      'div',
+      { className: 'ds-card' },
+      h('div', { className: 'ds-title' }, '线索列表（' + rows.length + ' 条）'),
+      loading
+        ? h('div', { className: 'ds-muted' }, '筛选中…')
+        : rows.length
+          ? h(
+              'ul',
+              null,
+              rows.map((lead) => h(LeadRow, { key: lead.lead_id, lead, busy: props.busy })),
+            )
+          : h('div', { className: 'ds-muted' }, props.loading ? '载入中…' : '当前筛选条件下暂无线索。'),
+    ),
+  )
+}
+
+function PreferencesPanel(props) {
+  const packs = props.packs || []
+  const [packKey, setPackKey] = React.useState('')
+  const [doc, setDoc] = React.useState(null)
+  const [loading, setLoading] = React.useState(false)
+  const [loadError, setLoadError] = React.useState(null)
+  const [form, setForm] = React.useState({ work_mode: 'any', contract_entity: 'any', excluded_subtypes: '', min_budget_note: '', extra_exclusions: '' })
+  const [selected, setSelected] = React.useState({})
+  React.useEffect(() => {
+    if (!packKey && packs.length) setPackKey(packs[0].name + '@' + packs[0].version)
+  }, [packKey, packs])
+  const selectedPack = packs.find((item) => item.name + '@' + item.version === packKey) || null
+  const load = React.useCallback(() => {
+    if (!selectedPack) return
+    setLoading(true)
+    setLoadError(null)
+    requestJson(
+      API +
+        '/packs/' +
+        encodeURIComponent(selectedPack.name) +
+        '/preferences' +
+        withQuery('', { version: selectedPack.version }),
+    )
+      .then((result) => {
+        setDoc(result)
+        const prefs = result.preferences || {}
+        setForm({
+          work_mode: prefs.work_mode || 'any',
+          contract_entity: prefs.contract_entity || 'any',
+          excluded_subtypes: (prefs.excluded_subtypes || []).join('\n'),
+          min_budget_note: prefs.min_budget_note || '',
+          extra_exclusions: (prefs.extra_exclusions || []).join('\n'),
+        })
+        setSelected({})
+      })
+      .catch((error) => setLoadError(errorText(error)))
+      .then(() => setLoading(false))
+  }, [selectedPack && selectedPack.name, selectedPack && selectedPack.version])
+  React.useEffect(() => {
+    if (selectedPack) load()
+  }, [load, props.nonce, selectedPack && selectedPack.name, selectedPack && selectedPack.version])
+  const splitLines = (text) =>
+    String(text || '')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+  const save = () => {
+    if (!selectedPack) return
+    const body = {
+      actor: 'human',
+      confirm: true,
+      preferences: {
+        work_mode: form.work_mode,
+        contract_entity: form.contract_entity,
+        excluded_subtypes: splitLines(form.excluded_subtypes),
+        min_budget_note: form.min_budget_note.trim(),
+        extra_exclusions: splitLines(form.extra_exclusions),
+      },
+    }
+    props.act(
+      () =>
+        requestJson(
+          API + '/packs/' + encodeURIComponent(selectedPack.name) + '/preferences' + withQuery('', { version: selectedPack.version }),
+          { method: 'POST', body },
+        ),
+      (result) => (result.applied ? '客户私有偏好已保存（仅本工作区当前包，留空项零额外限制）' : '偏好未写入（' + (result.result && result.result.no_op ? '无变化/已清空' : '无变化') + '）'),
+    ).then(() => load())
+  }
+  const clear = () => {
+    if (!selectedPack) return
+    props.act(
+      () =>
+        requestJson(
+          API + '/packs/' + encodeURIComponent(selectedPack.name) + '/preferences' + withQuery('', { version: selectedPack.version }),
+          { method: 'POST', body: { actor: 'human', confirm: true, clear: true } },
+        ),
+      () => '已清空本包客户私有偏好（恢复公共默认；已确认建议保留在覆盖文件中）',
+    ).then(() => load())
+  }
+  const confirmSuggestions = () => {
+    if (!selectedPack) return
+    const ids = Object.keys(selected).filter((key) => selected[key])
+    if (!ids.length) {
+      props.setNotice({ kind: 'error', text: '请显式勾选至少一条建议；空勾选不会应用任何建议。' })
+      return
+    }
+    props.act(
+      () =>
+        requestJson(
+          API +
+            '/packs/' +
+            encodeURIComponent(selectedPack.name) +
+            '/suggestions/confirm' +
+            withQuery('', { version: selectedPack.version }),
+          { method: 'POST', body: { actor: 'human', confirm: true, selected_suggestions: ids } },
+        ),
+      (result) => '已应用勾选的 ' + ids.length + ' 条建议（显式命中才排除；上限 8 条，底线优先）',
+    ).then(() => load())
+  }
+  const fields = (doc && doc.fields) || []
+  const fieldByKey = {}
+  fields.forEach((field) => {
+    fieldByKey[field.key] = field
+  })
+  const renderField = (key, control) => {
+    const field = fieldByKey[key]
+    return h(
+      'div',
+      { className: 'ds-field' },
+      h('span', { className: 'ds-subtitle' }, field ? field.label : key),
+      control,
+      field && field.placeholder ? h('span', { className: 'ds-muted' }, field.placeholder) : null,
+    )
+  }
+  const optionsFor = (key) => {
+    const field = fieldByKey[key]
+    if (field && field.options) return field.options
+    if (key === 'work_mode') {
+      return [
+        { value: 'any', label: '不限（默认）' },
+        { value: 'remote_only', label: '仅接远程' },
+      ]
+    }
+    return [
+      { value: 'any', label: '不限（默认）' },
+      { value: 'individual_only', label: '仅个人接单' },
+      { value: 'company_only', label: '仅公司主体对接' },
+    ]
+  }
+  const suggestions = (doc && doc.suggestions) || []
+  return h(
+    'div',
+    { className: 'ds-card', 'data-testid': 'preferences-panel' },
+    h('div', { className: 'ds-title' }, '客户私有偏好（五项选填底线卡）'),
+    h('div', { className: 'ds-muted' }, '留空 = 零侵入按公共底座正常运行；显式命中才排除，未写明不拒单；仅本工作区当前行业包生效。所有写入需人工确认。'),
+    packs.length
+      ? h(
+          'div',
+          { className: 'ds-row' },
+          h('span', { className: 'ds-muted' }, '当前行业包'),
+          h(
+            'select',
             {
-              type: 'button',
-              disabled: props.busy,
-              onClick: () => props.onReview(lead, 'reject'),
+              'data-testid': 'preferences-pack-select',
+              value: packKey,
+              onChange: (event) => setPackKey(event.target.value),
             },
-            '拒绝',
+            packs.map((item) => {
+              const value = item.name + '@' + item.version
+              return h('option', { key: value, value }, item.display_name + '（' + value + '）')
+            }),
+          ),
+          h('button', { type: 'button', disabled: props.busy || loading, onClick: load }, '刷新偏好与建议'),
+        )
+      : h('div', { className: 'ds-muted' }, '暂无可选行业包。'),
+    loadError ? h('div', { className: 'ds-error' }, '偏好读取失败：' + loadError) : null,
+    loading ? h('div', { className: 'ds-muted' }, '载入偏好中…') : null,
+    doc
+      ? h(
+          'div',
+          { className: 'ds-pref-grid' },
+          renderField(
+            'work_mode',
+            h(
+              'select',
+              {
+                'data-testid': 'pref-work_mode',
+                value: form.work_mode,
+                onChange: (event) => setForm(Object.assign({}, form, { work_mode: event.target.value })),
+              },
+              optionsFor('work_mode').map((option) => h('option', { key: option.value, value: option.value }, option.label)),
+            ),
+          ),
+          renderField(
+            'contract_entity',
+            h(
+              'select',
+              {
+                'data-testid': 'pref-contract_entity',
+                value: form.contract_entity,
+                onChange: (event) => setForm(Object.assign({}, form, { contract_entity: event.target.value })),
+              },
+              optionsFor('contract_entity').map((option) => h('option', { key: option.value, value: option.value }, option.label)),
+            ),
+          ),
+          renderField(
+            'excluded_subtypes',
+            h('textarea', {
+              'data-testid': 'pref-excluded_subtypes',
+              value: form.excluded_subtypes,
+              placeholder: '每行一项；留空表示不限制',
+              onChange: (event) => setForm(Object.assign({}, form, { excluded_subtypes: event.target.value })),
+            }),
+          ),
+          renderField(
+            'min_budget_note',
+            h('input', {
+              'data-testid': 'pref-min_budget_note',
+              value: form.min_budget_note,
+              placeholder: '例如：预算明确低于3000元；留空表示不限制',
+              onChange: (event) => setForm(Object.assign({}, form, { min_budget_note: event.target.value })),
+            }),
+          ),
+          renderField(
+            'extra_exclusions',
+            h('textarea', {
+              'data-testid': 'pref-extra_exclusions',
+              value: form.extra_exclusions,
+              placeholder: '每行一项；留空表示不限制',
+              onChange: (event) => setForm(Object.assign({}, form, { extra_exclusions: event.target.value })),
+            }),
+          ),
+          h(
+            'div',
+            { className: 'ds-split' },
+            h(
+              'button',
+              { type: 'button', 'data-primary': 'true', 'data-testid': 'preferences-save', disabled: props.busy || !selectedPack, onClick: save },
+              '保存偏好（显式确认写入）',
+            ),
+            h(
+              'button',
+              { type: 'button', 'data-testid': 'preferences-clear', disabled: props.busy || !selectedPack, onClick: clear },
+              '清空偏好（恢复公共默认）',
+            ),
+          ),
+          h(
+            'div',
+            { className: 'ds-muted' },
+            '当前生效提示词 ' + ((doc.overrides && doc.overrides.feedback_hints && doc.overrides.feedback_hints.length) || 0) + ' 条（上限 8 条，客户底线优先置顶）；反馈排除 ' + ((doc.overrides && doc.overrides.feedback_exclude && doc.overrides.feedback_exclude.length) || 0) + ' 条。',
+          ),
+          doc.overrides && doc.overrides.has_override
+            ? h(
+                'div',
+                { className: 'ds-evidence' },
+                '已生效提示词：\n' + (doc.overrides.feedback_hints || []).join('\n'),
+              )
+            : h('div', { className: 'ds-muted' }, '尚未写入任何私有偏好覆盖文件（零侵入）。'),
+          h('div', { className: 'ds-subtitle' }, '待确认建议（服务端按当前工作区包重算：至少 2 次有效重复，自动去噪）'),
+          suggestions.length
+            ? h(
+                'div',
+                { className: 'ds-prefs-list' },
+                suggestions.map((suggestion) =>
+                  h(
+                    'label',
+                    { key: suggestion.suggestion_id, className: 'ds-check', 'data-testid': 'suggestion-' + suggestion.suggestion_id },
+                    h('input', {
+                      type: 'checkbox',
+                      checked: Boolean(selected[suggestion.suggestion_id]),
+                      onChange: (event) =>
+                        setSelected(Object.assign({}, selected, { [suggestion.suggestion_id]: event.target.checked })),
+                    }),
+                    h(
+                      'span',
+                      null,
+                      h('strong', null, suggestion.label + '（' + suggestion.count + ' 次）'),
+                      h('span', { className: 'ds-chip' }, suggestion.apply_mode || 'explicit_only'),
+                      h('div', { className: 'ds-muted' }, suggestion.hint_text || ''),
+                    ),
+                  ),
+                ),
+              )
+            : h('div', { className: 'ds-muted' }, '暂无达到阈值的待确认建议（单次拒绝只记直方图，不会自动写入）。'),
+          h(
+            'div',
+            { className: 'ds-row' },
+            h(
+              'button',
+              {
+                type: 'button',
+                'data-testid': 'suggestions-confirm',
+                disabled: props.busy || !suggestions.length || !Object.keys(selected).some((key) => selected[key]),
+                onClick: confirmSuggestions,
+              },
+              '确认应用已勾选建议',
+            ),
+            h('span', { className: 'ds-muted' }, '只应用显式勾选的有效建议 ID；遗漏或空勾选不会退化成全量应用。'),
           ),
         )
       : null,
   )
 }
 
-function DeepSalePanel() {
-  const [view, setView] = React.useState({ state: 'loading', data: null, error: null })
-  const [marker, setMarker] = React.useState('')
-  const [busy, setBusy] = React.useState(false)
-  const [notice, setNotice] = React.useState(null)
+function InsightsView(props) {
+  const data = props.data
+  const workspace = data.workspace || {}
+  const readiness = data.readiness || {}
+  const status = data.status || {}
+  const funnel = (status.status && status.status.funnel) || status.funnel || {}
+  const feedback = funnel.feedback || {}
+  const risk = readiness.risk || {}
+  const copied = (value) => props.setNotice('已复制路径：' + value)
+  const copyError = (reason) => props.setNotice({ kind: 'error', text: '复制失败：' + reason })
+  const resumeRisk = () => {
+    props.act(
+      () => requestJson(API + '/risk/resume', { method: 'POST', body: { actor: 'human' } }),
+      (doc) =>
+        doc.changed
+          ? '已人工解除熔断；额度/冷却/累计计数保持不变' + (doc.risk && doc.risk.blocked_reason ? '；当前仍受 ' + doc.risk.blocked_reason + ' 限制' : '')
+          : '当前没有可解除的熔断墙（额度/冷却限制不会通过解除熔断重置）',
+    )
+  }
+  const risks = [
+    ['总线索', funnel.total_leads],
+    ['待审核', funnel.pending_review],
+    ['待重判', funnel.needs_rejudge],
+    ['自动拒绝', funnel.rejected_auto],
+    ['已通过', funnel.approved],
+    ['人工拒绝', funnel.rejected_human],
+    ['待推送', funnel.pending_push],
+    ['已模拟交付', funnel.delivered_cards],
+    ['待执行任务', funnel.pending_delivery_tasks],
+    ['A 已联系', feedback.A],
+    ['B 未联系', feedback.B],
+    ['C 不感兴趣', feedback.C],
+    ['D 已成单', feedback.D],
+    ['待反馈', feedback.pending_feedback],
+  ]
+  return h(
+    'div',
+    { className: 'ds-col' },
+    h(
+      'div',
+      { className: 'ds-card' },
+      h('div', { className: 'ds-title' }, '看板 · 漏斗与回执'),
+      h(
+        'div',
+        { className: 'ds-grid' },
+        risks.map((entry) => h(Metric, { key: entry[0], label: entry[0], value: entry[1] || 0 })),
+      ),
+      h('div', { className: 'ds-muted' }, 'A 已联系不计为成交；仅 D 自成单。回执登记经本工作区本地记录与防重校验。'),
+    ),
+    h(
+      'div',
+      { className: 'ds-card' },
+      h('div', { className: 'ds-title' }, '本机数据存放（路径可复制）'),
+      h(
+        'div',
+        { className: 'ds-col' },
+        (workspace.paths || []).map((entry) =>
+          h(
+            'div',
+            { key: entry.label, className: 'ds-row' },
+            h('span', { className: 'ds-muted' }, entry.label),
+            h('span', { className: 'ds-path', 'data-testid': 'path-' + entry.label }, entry.path),
+            h(CopyButton, { value: entry.path, busy: props.busy, onCopied: copied, onCopyError: copyError }),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'ds-row ds-muted' },
+          h('span', null, '数据库大小 ' + formatBytes(workspace.storage && workspace.storage.db_size_bytes)),
+          h('span', null, '导出历史 ' + ((workspace.exports && workspace.exports.length) || 0) + ' 条'),
+        ),
+        h('div', { className: 'ds-subtitle' }, '导出历史'),
+        (workspace.exports || []).length
+          ? h(
+              'ul',
+              null,
+              (workspace.exports || []).map((entry) =>
+                h(
+                  'li',
+                  { key: entry.export_id, className: 'ds-lead' },
+                  h(
+                    'div',
+                    { className: 'ds-lead-head' },
+                    h('span', { className: 'ds-chip' }, entry.kind),
+                    h('span', null, entry.relative_path),
+                    h('span', { className: 'ds-muted' }, entry.item_count + ' 条 · ' + formatBytes(entry.size_bytes)),
+                  ),
+                  h(
+                    'div',
+                    { className: 'ds-row' },
+                    h('span', { className: 'ds-path' }, entry.path),
+                    h(CopyButton, { value: entry.path, busy: props.busy, onCopied: copied, onCopyError: copyError }),
+                  ),
+                  h('span', { className: 'ds-muted' }, '导出时间 ' + formatAge(entry.exported_at)),
+                ),
+              ),
+            )
+          : h('div', { className: 'ds-muted' }, '暂无导出记录。可在「线索库」导出 CSV / HTML。'),
+      ),
+    ),
+    h(
+      'div',
+      { className: 'ds-card' },
+      h('div', { className: 'ds-title' }, '就绪体检与熔断状态'),
+      h(
+        'div',
+        { className: 'ds-row' },
+        h('span', { className: 'ds-chip ' + (risk.walled || risk.tripped || risk.blocked_reason ? 'ds-chip-bad' : 'ds-chip-ok') }, risk.walled || risk.tripped ? '已熔断（人工恢复）' : risk.blocked_reason ? '已阻断：' + risk.blocked_reason : '正常'),
+        h('span', { className: 'ds-chip' }, '累计命中 ' + (risk.risk_hits === undefined ? '—' : risk.risk_hits)),
+        h('span', { className: 'ds-chip' }, '今日 ' + (risk.rounds_today === undefined ? '—' : risk.rounds_today) + '/' + (risk.daily_limit === undefined ? '—' : risk.daily_limit)),
+        h('span', { className: 'ds-chip' }, '冷却 ' + (risk.cooldown_s === undefined ? '—' : risk.cooldown_s) + 's'),
+      ),
+      risk.wall_reason
+        ? h('div', { className: 'ds-error' }, '熔断原因：' + risk.wall_reason)
+        : risk.blocked_reason
+          ? h('div', { className: 'ds-warn' }, '阻断原因：' + risk.blocked_reason + '；人工恢复只清除熔断墙，不重置额度或冷却。')
+          : risk.abnormal
+            ? h('div', { className: 'ds-error' }, '风险状态异常：按不放行处理，不会自动清理。')
+            : h('div', { className: 'ds-muted' }, '当前无熔断；真实判官/抓取/IM 尚未接入，本版本仅离线样例与本地模拟出口可用。'),
+      risk.can_resume
+        ? h(
+            'div',
+            { className: 'ds-row' },
+            h(
+              'button',
+              {
+                type: 'button',
+                'data-testid': 'risk-resume',
+                disabled: props.busy,
+                onClick: resumeRisk,
+              },
+              '人工解除熔断',
+            ),
+            h('span', { className: 'ds-muted' }, '不会重置已用额度、冷却、当日计数与累计命中。'),
+          )
+        : null,
+      h(
+        'div',
+        { className: 'ds-col' },
+        (readiness.sources || []).map((source) =>
+          h(
+            'div',
+            { key: source.id, className: 'ds-row' },
+            h('span', { className: 'ds-chip ' + (source.available ? 'ds-chip-ok' : 'ds-chip-warn') }, source.available ? '可用' : '未接入'),
+            h('span', null, source.label),
+            h('span', { className: 'ds-muted' }, source.status + (source.configured ? ' · 已检测到配置项' : ' · 未配置') + (source.detail ? ' · ' + source.detail : '')),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'ds-row' },
+          h('span', { className: 'ds-chip ' + ((readiness.judge && readiness.judge.available) ? 'ds-chip-ok' : 'ds-chip-warn') }, '判官'),
+          h('span', null, '离线样例判官'),
+          h('span', { className: 'ds-muted' }, (readiness.judge && readiness.judge.detail) || ''),
+        ),
+        (readiness.sinks || []).map((sink) =>
+          h(
+            'div',
+            { key: sink.id, className: 'ds-row' },
+            h('span', { className: 'ds-chip ' + (sink.available ? 'ds-chip-ok' : 'ds-chip-warn') }, sink.available ? '可用' : '未接入'),
+            h('span', null, sink.label),
+            h('span', { className: 'ds-muted' }, sink.status + (sink.simulated ? ' · 仅本地模拟，无真实外发' : '') + (sink.configured ? ' · 已检测到配置项' : ' · 未配置')),
+          ),
+        ),
+      ),
+    ),
+    h(PreferencesPanel, {
+      packs: data.packs || [],
+      busy: props.busy,
+      nonce: props.nonce,
+      act: props.act,
+      setNotice: props.setNotice,
+    }),
+  )
+}
 
-  const load = React.useCallback(() => {
-    setView((previous) => ({ state: previous.data ? 'refreshing' : 'loading', data: previous.data, error: null }))
-    return requestJson(API + '/status')
-      .then((document) => setView({ state: 'ready', data: document, error: null }))
-      .catch((error) =>
-        setView({ state: 'error', data: null, error: String((error && error.message) || error) }),
-      )
+function DeepSalePanel() {
+  const [data, setData] = React.useState(null)
+  const [loading, setLoading] = React.useState(true)
+  const [busy, setBusy] = React.useState(false)
+  const [error, setError] = React.useState(null)
+  const [notice, setNotice] = React.useState(null)
+  const [view, setView] = React.useState('tasks')
+  const [nonce, setNonce] = React.useState(0)
+
+  const refresh = React.useCallback(() => {
+    setLoading(true)
+    return Promise.all([
+      requestJson(API + '/status'),
+      requestJson(API + '/packs'),
+      requestJson(API + '/runs'),
+      requestJson(API + '/rejudge/queue'),
+      requestJson(API + '/deliveries'),
+      requestJson(API + '/leads' + withQuery('', { state: 'pending_review', limit: 300 })),
+      requestJson(API + '/workspace'),
+      requestJson(API + '/readiness'),
+    ])
+      .then(([status, packs, runs, queue, deliveries, pending, workspace, readiness]) => {
+        setData({
+          status,
+          packs: packs.packs || [],
+          runs: runs.runs || [],
+          queue: queue || { queue: [], count: 0 },
+          deliveries: deliveries || { items: [], targets: [] },
+          leadsPending: pending.leads || [],
+          leads: pending.leads || [],
+          workspace,
+          readiness,
+        })
+        setError(null)
+        setNonce((value) => value + 1)
+      })
+      .catch((failure) => setError(errorText(failure)))
+      .then(() => setLoading(false))
   }, [])
 
   React.useEffect(() => {
-    load()
-  }, [load])
+    refresh()
+  }, [refresh])
 
-  const review = React.useCallback(
-    (lead, decision) => {
+  const activeRunId = data
+    ? (data.runs || []).filter((run) => run.status === 'queued' || run.status === 'running').map((run) => run.run_id)[0] || ''
+    : ''
+  React.useEffect(() => {
+    if (!activeRunId) return undefined
+    const timer = setInterval(() => {
+      requestJson(API + '/runs')
+        .then((doc) => {
+          setData((previous) => (previous ? Object.assign({}, previous, { runs: doc.runs || [] }) : previous))
+        })
+        .catch(() => {})
+    }, 500)
+    return () => clearInterval(timer)
+  }, [activeRunId])
+
+  const act = React.useCallback(
+    (operation, message) => {
       setBusy(true)
       setNotice(null)
-      requestJson(API + '/leads/' + encodeURIComponent(lead.lead_code) + '/review', {
-        method: 'POST',
-        body: { actor: 'human', scope: 'review_only', decision },
-      })
-        .then(() => {
-          setNotice((decision === 'pass' ? '已通过（仅审核，未创建外发任务）：' : '已拒绝：') + lead.lead_code)
-          return load()
+      return Promise.resolve()
+        .then(operation)
+        .then((document) => {
+          const text = typeof message === 'function' ? message(document) : message || '操作成功'
+          setNotice({ kind: 'info', text })
+          return refresh()
         })
-        .catch((error) => setNotice('操作失败：' + String((error && error.message) || error)))
+        .catch((failure) => setNotice({ kind: 'error', text: '操作失败：' + errorText(failure) }))
         .then(() => setBusy(false))
     },
-    [load],
+    [refresh],
   )
 
-  const runBatch = React.useCallback(() => {
-    setBusy(true)
-    setNotice(null)
-    const payload = {}
-    if (marker.trim()) payload.marker = marker.trim()
-    requestJson(API + '/batches/run', { method: 'POST', body: payload })
-      .then((document) => {
-        setNotice('已起批 ' + document.batch_id + '，共 ' + document.leads.length + ' 条线索（合成样例）')
-        return load()
-      })
-      .catch((error) => setNotice('起批失败：' + String((error && error.message) || error)))
-      .then(() => setBusy(false))
-  }, [load, marker])
+  const switchView = (next) => {
+    setView(next)
+    refresh()
+  }
 
-  const data = view.data
-  const identity = data ? (data.status ? data.status : data) : null
-  const funnel = identity && identity.funnel ? identity.funnel : null
-  const leads = identity && identity.recent_leads ? identity.recent_leads : []
-  const batches = identity && identity.batches ? identity.batches : []
-  const latest = batches.length ? batches[batches.length - 1] : null
-  const connected = view.state === 'ready' || view.state === 'refreshing'
-  const feedback = (funnel && funnel.feedback) || {}
-
+  const identity = data && data.status ? data.status : null
+  const connected = Boolean(data) && !error
   return h(
     'div',
-    { id: STYLE_ID },
+    { id: STYLE_ID, 'data-testid': 'deepsale-root' },
     h('style', null, STYLE),
     h(
       'div',
@@ -240,90 +1671,57 @@ function DeepSalePanel() {
         'div',
         { className: 'ds-row' },
         h('span', { className: 'ds-title' }, 'DeepSale OSS'),
-        identity ? h('span', { className: 'ds-chip' }, identity.mode + '/' + identity.client) : null,
-        h(
-          'span',
-          { className: connected ? 'ds-ok' : 'ds-bad' },
-          view.state === 'loading' ? '连接中…' : connected ? '● 已连接本实例引擎' : '● 引擎不可用',
-        ),
+        identity ? h('span', { className: 'ds-chip' }, String(identity.mode || '') + '/' + String(identity.client || '')) : null,
+        h('span', { className: connected ? 'ds-ok' : 'ds-bad' }, loading && !data ? '连接中…' : connected ? '● 已连接本实例引擎' : '● 引擎不可用'),
       ),
       identity
         ? h(
             'div',
             { className: 'ds-row ds-muted' },
-            h('span', null, '工作区 ' + identity.workspace),
-            h('span', null, '实例 ' + String(data.instance_id || '')),
-            h('span', null, '最新批次 ' + (latest ? latest.batch_id : '无')),
+            h('span', null, '工作区 ' + String(identity.workspace || '')),
+            h('span', null, '实例 ' + String(identity.instance_id || '')),
+            h('span', null, '离线样例模式'),
           )
         : h('div', { className: 'ds-muted' }, '尚未取得本实例身份。'),
       h(
         'div',
-        { className: 'ds-row' },
-        h('button', { type: 'button', onClick: () => load(), disabled: busy || view.state === 'loading' }, '刷新'),
+        { className: 'ds-tabs' },
+        VIEWS.map((entry) =>
+          h(
+            'button',
+            {
+              key: entry.id,
+              type: 'button',
+              'data-testid': 'tab-' + entry.id,
+              'data-active': view === entry.id ? 'true' : 'false',
+              onClick: () => switchView(entry.id),
+            },
+            entry.label,
+          ),
+        ),
+        h('button', { type: 'button', 'data-testid': 'refresh-all', disabled: busy || loading, onClick: refresh }, '刷新'),
       ),
     ),
-    view.error
-      ? h('div', { className: 'ds-error' }, 'DeepSale 引擎查询失败：' + view.error + '\n不会显示旧缓存，也不会假装成功。')
+    error
+      ? h('div', { className: 'ds-error' }, 'DeepSale 引擎查询失败：' + error + '\n不会显示旧缓存，也不会假装成功。')
       : null,
-    notice ? h('div', { className: 'ds-evidence' }, notice) : null,
-    h(
-      'div',
-      { className: 'ds-card' },
-      h('div', { className: 'ds-title' }, '起批'),
-      h(
-        'div',
-        { className: 'ds-row' },
-        h('input', {
-          value: marker,
-          placeholder: '本轮独有标记（写入首条合成帖子）',
-          onChange: (event) => setMarker(event.target.value),
-        }),
-        h('button', { type: 'button', 'data-primary': 'true', onClick: runBatch, disabled: busy }, '起批（样例任务）'),
-      ),
-      h('div', { className: 'ds-muted' }, '合成样例经同一条入库与判定主链运行；审核默认仅记录人工决定，不创建外发任务。'),
-    ),
-    funnel
+    notice ? h('div', { className: noticeClass(notice), 'data-testid': 'notice' }, noticeText(notice)) : null,
+    !data && loading ? h('div', { className: 'ds-card ds-muted' }, '载入本机工作区数据…') : null,
+    data
       ? h(
           'div',
-          { className: 'ds-card' },
-          h('div', { className: 'ds-title' }, '漏斗概览'),
-          h(
-            'div',
-            { className: 'ds-grid' },
-            h(Metric, { label: '待审核', value: funnel.pending_review }),
-            h(Metric, { label: '已通过待推送', value: funnel.pending_push }),
-            h(Metric, { label: '外发任务', value: funnel.pending_delivery_tasks }),
-            h(Metric, { label: '已发卡', value: funnel.delivered_cards }),
-            h(Metric, { label: '待重判', value: funnel.needs_rejudge }),
-            h(Metric, { label: '已联系(A)', value: feedback.contacted || 0 }),
-            h(Metric, { label: '已成单(D)', value: feedback.deal || 0 }),
-          ),
-          h(
-            'div',
-            { className: 'ds-row ds-muted' },
-            h('span', null, '线索 ' + funnel.total_leads),
-            h('span', null, '已通过 ' + funnel.approved),
-            h('span', null, '自动拒绝 ' + funnel.rejected_auto),
-            h('span', null, '人工拒绝 ' + funnel.rejected_human),
-            h('span', null, '待反馈 ' + (feedback.pending_feedback || 0)),
-            h('span', null, '已同步表行 ' + funnel.table_rows_synced),
-          ),
+          { className: 'ds-col', 'data-testid': 'view-' + view },
+          view === 'tasks'
+            ? h(TasksView, { data, busy, act, loading, nonce, setNotice })
+            : view === 'review'
+              ? h(ReviewView, { data, busy, act, loading })
+              : view === 'push'
+                ? h(PushView, { data, busy, act, loading })
+                : view === 'leads'
+                  ? h(LeadsView, { data, busy, act, loading, nonce, setNotice })
+                  : h(InsightsView, { data, busy, act, nonce, setNotice }),
         )
       : null,
-    h(
-      'div',
-      { className: 'ds-card' },
-      h('div', { className: 'ds-title' }, '证据与人工审核'),
-      leads.length
-        ? h(
-            'ul',
-            null,
-            leads.map((lead) =>
-              h(LeadRow, { key: lead.lead_id, lead, busy, onReview: review }),
-            ),
-          )
-        : h('div', { className: 'ds-muted' }, view.state === 'loading' ? '载入中…' : '暂无线索。'),
-    ),
   )
 }
 
@@ -382,6 +1780,10 @@ module.exports = {
   DeepSaleIcon,
   LeadRow,
   safeSourceUrl,
+  formatBytes,
   PANEL_ID,
+  VIEWS,
+  QUICK_REJECT_REASONS,
+  DELIVERY_STATUS_LABELS,
 }
 return module.exports}})

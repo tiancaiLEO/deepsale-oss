@@ -364,10 +364,13 @@ def rows(sql, params=()):
     return [dict(row) for row in connection.execute(sql, params).fetchall()]
 out = {
   "leads": rows("SELECT l.code, COALESCE(d.decision,'') AS decision, COALESCE(d.actor,'') AS actor, "
-                "COALESCE(d.scope,'') AS scope, c.text FROM leads l JOIN contents c ON c.content_id = l.content_id "
+                "COALESCE(d.scope,'') AS scope, COALESCE(d.reason_code,'') AS reason_code, "
+                "COALESCE(d.reason_text,'') AS reason_text, c.text FROM leads l JOIN contents c ON c.content_id = l.content_id "
                 "LEFT JOIN decisions d ON d.lead_id = l.lead_id AND d.content_id = l.content_id ORDER BY l.lead_id"),
-  "delivery_tasks": rows("SELECT delivery_task_id, status FROM delivery_tasks"),
-  "deliveries": rows("SELECT delivery_id, channel FROM deliveries"),
+  "delivery_tasks": rows("SELECT delivery_task_id, status, target, attempts FROM delivery_tasks"),
+  "deliveries": rows("SELECT delivery_id, channel, target, content_revision FROM deliveries"),
+  "feedback_events": rows("SELECT reply, state, delivery_ref FROM feedback_events ORDER BY event_id"),
+  "runs": rows("SELECT run_id, task_id, status, stage FROM runs ORDER BY rowid"),
   "batches": rows("SELECT batch_id FROM batches ORDER BY rowid"),
 }
 with open(sys.argv[2], "w", encoding="utf-8") as handle:
@@ -713,6 +716,290 @@ async function main() {
   const alphaDb = await snapshot(files.db, join(root, 'db-alpha.json'))
   check('scene 4: both databases hold only their own decision', betaDb.leads.filter((lead) => lead.decision === 'reject').length === 1 && alphaDb.leads.filter((lead) => lead.decision === 'reject').length === 0, { beta: betaDb.leads, alpha: alphaDb.leads })
   check('scene 4: no card and no outbound task anywhere', [alphaDb, betaDb].every((database) => database.delivery_tasks.length === 0 && database.deliveries.length === 0), null)
+
+  // 5. Phase 2A offline flow through the real DSH host proxy: packs, workspace,
+  // readiness, async runs (complete + stop), rejudge, review reasons,
+  // preferences, simulated execute/feedback and real exports.
+  const packsHost = await webTwo.call('/deepsale/api/v1/packs')
+  check(
+    'scene 5: packs discovery through real host lists builtin packs without templates',
+    packsHost.status === 200 &&
+      packsHost.json.packs.some((item) => item.name === 'design' && item.source === 'builtin') &&
+      packsHost.json.packs.some((item) => item.name === 'travel' && item.source === 'builtin') &&
+      packsHost.json.packs.every((item) => !item.name.startsWith('_') && !item.name.includes('template')),
+    packsHost.status,
+  )
+  const workspaceHost = await webTwo.call('/deepsale/api/v1/workspace')
+  check(
+    'scene 5: workspace keeps identity string and exposes copyable storage paths',
+    workspaceHost.status === 200 &&
+      workspaceHost.json.workspace === engineThree.record.workspace &&
+      workspaceHost.json.storage.base_dir === workspaceBase &&
+      workspaceHost.json.storage.db_path.endsWith('deepsale.db') &&
+      workspaceHost.json.storage.db_size_bytes > 0 &&
+      workspaceHost.json.paths.length >= 3,
+    workspaceHost.json && workspaceHost.json.storage,
+  )
+  const readinessHost = await webTwo.call('/deepsale/api/v1/readiness')
+  check(
+    'scene 5: readiness truthfully reports offline sample mode and unconfigured real integrations',
+    readinessHost.status === 200 &&
+      readinessHost.json.sample_mode === true &&
+      readinessHost.json.real_integrations_ready === false &&
+      readinessHost.json.risk.status === 'closed' &&
+      readinessHost.json.sources.some((item) => item.id === 'bsk' && item.available === false) &&
+      readinessHost.json.sinks.every((item) => item.real_outbound !== true),
+    readinessHost.json && readinessHost.json.sources,
+  )
+  const forbiddenSource = await webTwo.call('/deepsale/api/v1/runs', {
+    method: 'POST',
+    body: { pack: { name: 'design', version: '1.0.0' }, source: 'tikhub' },
+  })
+  check(
+    'scene 5: real paid source claim is refused by the host route',
+    forbiddenSource.status === 400 && forbiddenSource.json.error === 'source_not_available',
+    forbiddenSource.json,
+  )
+  const travelStarted = await webTwo.call('/deepsale/api/v1/runs', {
+    method: 'POST',
+    body: { pack: { name: 'travel', version: '1.0.0' }, source: 'sample', marker: 'DSH2A-TRAVEL', goal: '真宿主旅游样例' },
+  })
+  check(
+    'scene 5: async run returns run_id immediately through host proxy',
+    travelStarted.status === 200 &&
+      /^run-[0-9a-f]+$/.test(travelStarted.json.run_id) &&
+      ['queued', 'running'].includes(travelStarted.json.run.status),
+    travelStarted.json && travelStarted.json.run,
+  )
+  let travelRunId = travelStarted.json.run_id
+  let travelRunDoc = null
+  for (let attempt = 0; attempt < 220; attempt += 1) {
+    const answer = await webTwo.call('/deepsale/api/v1/runs/' + encodeURIComponent(travelRunId))
+    if (answer.status === 200) {
+      travelRunDoc = answer.json.run
+      if (['completed', 'stopped', 'failed', 'interrupted'].includes(travelRunDoc.status)) break
+    }
+    await sleep(60)
+  }
+  check(
+    'scene 5: travel sample run completes with 2 positive / 2 negative / 1 failure',
+    travelRunDoc &&
+      travelRunDoc.status === 'completed' &&
+      travelRunDoc.counts.pending_review === 2 &&
+      travelRunDoc.counts.rejected === 2 &&
+      travelRunDoc.counts.needs_rejudge === 1 &&
+      travelRunDoc.pack.name === 'travel',
+    travelRunDoc && { status: travelRunDoc.status, counts: travelRunDoc.counts },
+  )
+  const stopStarted = await webTwo.call('/deepsale/api/v1/runs', {
+    method: 'POST',
+    body: { pack: { name: 'design', version: '1.0.0' }, source: 'sample', marker: 'DSH2A-STOP', goal: '真宿主停止' },
+  })
+  const stopRunId = stopStarted.json.run_id
+  for (let attempt = 0; attempt < 160; attempt += 1) {
+    const answer = await webTwo.call('/deepsale/api/v1/runs/' + encodeURIComponent(stopRunId))
+    if (answer.status === 200 && answer.json.run.status === 'running' && answer.json.run.counts.judged_total >= 1) break
+    await sleep(25)
+  }
+  const stopAnswer = await webTwo.call('/deepsale/api/v1/runs/' + encodeURIComponent(stopRunId) + '/stop', {
+    method: 'POST',
+    body: {},
+  })
+  let stoppedRunDoc = null
+  for (let attempt = 0; attempt < 160; attempt += 1) {
+    const answer = await webTwo.call('/deepsale/api/v1/runs/' + encodeURIComponent(stopRunId))
+    if (answer.status === 200) {
+      stoppedRunDoc = answer.json.run
+      if (!['queued', 'running'].includes(stoppedRunDoc.status)) break
+    }
+    await sleep(30)
+  }
+  check(
+    'scene 5: stop mid-way is explicit with partial counts',
+    stopAnswer.status === 200 &&
+      stoppedRunDoc &&
+      stoppedRunDoc.status === 'stopped' &&
+      stoppedRunDoc.stage === 'stopped' &&
+      stoppedRunDoc.counts.judged_total >= 1 &&
+      stoppedRunDoc.counts.judged_total < 5,
+    stoppedRunDoc && { status: stoppedRunDoc.status, counts: stoppedRunDoc.counts },
+  )
+  const queueHost = await webTwo.call('/deepsale/api/v1/rejudge/queue')
+  const travelQueueItem =
+    queueHost.status === 200 && queueHost.json.queue
+      ? queueHost.json.queue.find((item) => item.task_id === travelRunDoc.task_id)
+      : null
+  check(
+    'scene 5: rejudge queue lists the technical failure only',
+    queueHost.status === 200 &&
+      queueHost.json.queue.every((item) => item.error_code === 'JUDGE_TIMEOUT') &&
+      Boolean(travelQueueItem) &&
+      travelQueueItem.pack.name === 'travel',
+    queueHost.json && queueHost.json.queue.map((item) => item.error_code),
+  )
+  const rejudgeHost = await webTwo.call('/deepsale/api/v1/rejudge/run', { method: 'POST', body: {} })
+  const travelRejudge =
+    rejudgeHost.status === 200 && rejudgeHost.json.results
+      ? rejudgeHost.json.results.find((item) => item.task_id === travelRunDoc.task_id)
+      : null
+  check(
+    'scene 5: rejudge writes back the recovered technical failure',
+    rejudgeHost.status === 200 &&
+      travelRejudge &&
+      travelRejudge.status === 'rewritten' &&
+      travelRejudge.disposition === 'pending_review' &&
+      rejudgeHost.json.remaining >= 0,
+    rejudgeHost.json,
+  )
+  const travelPendingLeads = await webTwo.call('/deepsale/api/v1/leads?state=pending_review&task_id=' + encodeURIComponent(travelRunDoc.task_id))
+  const pendingHostList = (travelPendingLeads.json && travelPendingLeads.json.leads) || []
+  check('scene 5: travel pending leads are pack-filtered', travelPendingLeads.status === 200 && pendingHostList.length === 3 && pendingHostList.every((lead) => lead.pack_name === 'travel'), pendingHostList.length)
+  const hostPass = pendingHostList[0]
+  const hostRejectA = pendingHostList[1]
+  const hostRejectB = pendingHostList[2]
+  const hostReview = await webTwo.call('/deepsale/api/v1/leads/' + encodeURIComponent(hostPass.lead_code) + '/review', {
+    method: 'POST',
+    body: { actor: 'human', scope: 'review_only', decision: 'pass' },
+  })
+  check(
+    'scene 5: normal pass stays review_only with no implicit authorization',
+    hostReview.status === 200 &&
+      hostReview.json.decision.scope === 'review_only' &&
+      hostReview.json.decision.authorization_id === null &&
+      hostReview.json.funnel.pending_push === 1 &&
+      hostReview.json.funnel.pending_delivery_tasks === 0,
+    hostReview.json && hostReview.json.decision,
+  )
+  for (const lead of [hostRejectA, hostRejectB]) {
+    const rejected = await webTwo.call('/deepsale/api/v1/leads/' + encodeURIComponent(lead.lead_code) + '/review', {
+      method: 'POST',
+      body: { actor: 'human', decision: 'reject', reason_code: 'advertising', reason_text: '同行广告' },
+    })
+    check('scene 5: quick reject reason stored for ' + lead.lead_code, rejected.status === 200 && rejected.json.lead.decision.reason_code === 'advertising' && rejected.json.lead.decision.reason_text === '同行广告', rejected.json && rejected.json.lead.decision)
+  }
+  const hostPref = await webTwo.call('/deepsale/api/v1/packs/travel/preferences?version=1.0.0')
+  const hostSuggestion = hostPref.status === 200 && hostPref.json.suggestions.find((item) => item.label === '同行广告')
+  check(
+    'scene 5: suggestions recomputed server-side with threshold and denoise',
+    hostPref.status === 200 && hostPref.json.suggestions.length === 1 && hostSuggestion && hostSuggestion.count === 2 && hostSuggestion.apply_mode === 'explicit_only',
+    hostPref.json && hostPref.json.suggestions,
+  )
+  const hostNoSelection = await webTwo.call('/deepsale/api/v1/packs/travel/suggestions/confirm?version=1.0.0', {
+    method: 'POST',
+    body: { actor: 'human', confirm: true },
+  })
+  check('scene 5: omitted suggestion selection is refused', hostNoSelection.status === 400 && hostNoSelection.json.error === 'selected_suggestions_required', hostNoSelection.json)
+  const hostConfirm = await webTwo.call('/deepsale/api/v1/packs/travel/suggestions/confirm?version=1.0.0', {
+    method: 'POST',
+    body: {
+      actor: 'human',
+      confirm: true,
+      selected_suggestions: [hostSuggestion.suggestion_id],
+      profile: { pending_suggestions: [{ suggestion_id: 'forged', hint_text: '伪造提示' }] },
+    },
+  })
+  check(
+    'scene 5: explicit suggestion id applied with explicit-only guard; forged profile ignored',
+    hostConfirm.status === 200 &&
+      hostConfirm.json.applied === true &&
+      hostConfirm.json.overrides.feedback_hints.length === 1 &&
+      hostConfirm.json.overrides.feedback_hints[0].includes('显式命中才排除') &&
+      hostConfirm.json.overrides.feedback_hints[0].includes('绝不拒单') &&
+      !JSON.stringify(hostConfirm.json).includes('伪造提示'),
+    hostConfirm.json && hostConfirm.json.overrides,
+  )
+  const hostPrefsSaved = await webTwo.call('/deepsale/api/v1/packs/travel/preferences?version=1.0.0', {
+    method: 'POST',
+    body: { actor: 'human', confirm: true, preferences: { work_mode: 'remote_only', contract_entity: 'individual_only', excluded_subtypes: ['低价拼团'], min_budget_note: '预算明确低于3000元', extra_exclusions: [] } },
+  })
+  check(
+    'scene 5: five preferences saved with baseline priority and cap',
+    hostPrefsSaved.status === 200 &&
+      hostPrefsSaved.json.applied === true &&
+      hostPrefsSaved.json.overrides.feedback_hints.length === 5 &&
+      hostPrefsSaved.json.overrides.feedback_hints.slice(0, 4).every((hint) => hint.startsWith('客户私有偏好（显式命中才排除）：')) &&
+      hostPrefsSaved.json.overrides.feedback_hints[4].includes('同行广告'),
+    hostPrefsSaved.json && hostPrefsSaved.json.overrides.feedback_hints,
+  )
+  const hostPendingAuth = await webTwo.call('/deepsale/api/v1/deliveries/authorize', {
+    method: 'POST',
+    body: { actor: 'human', confirm: true, lead_code: hostPass.lead_code, target: 'simulated_local', scope: 'im_card', content_revision: hostPass.content_revision, execute: false },
+  })
+  check('scene 5: authorize execute:false queues a pending simulated delivery', hostPendingAuth.status === 200 && hostPendingAuth.json.status === 'authorized' && hostPendingAuth.json.simulated === true && hostPendingAuth.json.real_outbound === false, hostPendingAuth.json && hostPendingAuth.json.status)
+  const hostTaskRef = hostPendingAuth.json.task_ref
+  const hostNoConfirm = await webTwo.call('/deepsale/api/v1/deliveries/' + encodeURIComponent(hostTaskRef) + '/execute', {
+    method: 'POST',
+    body: { actor: 'human' },
+  })
+  check('scene 5: execute without explicit boolean confirm is refused', hostNoConfirm.status === 400 && hostNoConfirm.json.error === 'confirm_required', hostNoConfirm.json)
+  const hostNoActor = await webTwo.call('/deepsale/api/v1/deliveries/' + encodeURIComponent(hostTaskRef) + '/execute', {
+    method: 'POST',
+    body: { confirm: true },
+  })
+  check('scene 5: execute without human actor is refused', hostNoActor.status === 403 && hostNoActor.json.error === 'unauthorized_actor', hostNoActor.json)
+  const hostExecuted = await webTwo.call('/deepsale/api/v1/deliveries/' + encodeURIComponent(hostTaskRef) + '/execute', {
+    method: 'POST',
+    body: { actor: 'human', confirm: true, target: 'simulated_local', content_revision: hostPass.content_revision },
+  })
+  check(
+    'scene 5: confirmed execute delivers only at the local simulated sink',
+    hostExecuted.status === 200 &&
+      hostExecuted.json.status === 'delivered' &&
+      hostExecuted.json.simulated === true &&
+      hostExecuted.json.real_outbound === false &&
+      hostExecuted.json.delivery.target === 'simulated_local',
+    hostExecuted.json && hostExecuted.json.delivery,
+  )
+  const hostDeliveryRef = hostExecuted.json.delivery_ref
+  const hostFeedbackA = await webTwo.call('/deepsale/api/v1/deliveries/' + encodeURIComponent(hostDeliveryRef) + '/feedback', {
+    method: 'POST',
+    body: { actor: 'human', reply: 'A' },
+  })
+  const hostFeedbackD = await webTwo.call('/deepsale/api/v1/deliveries/' + encodeURIComponent(hostDeliveryRef) + '/feedback', {
+    method: 'POST',
+    body: { actor: 'human', reply: 'D' },
+  })
+  check(
+    'scene 5: feedback A not deal, D deal and funnel dedupe',
+    hostFeedbackA.status === 200 &&
+      hostFeedbackA.json.funnel.feedback.A === 1 &&
+      hostFeedbackA.json.funnel.feedback.D === 0 &&
+      hostFeedbackD.status === 200 &&
+      hostFeedbackD.json.feedback.updated === true &&
+      hostFeedbackD.json.funnel.feedback.A === 0 &&
+      hostFeedbackD.json.funnel.feedback.D === 1,
+    { a: hostFeedbackA.json && hostFeedbackA.json.funnel.feedback, d: hostFeedbackD.json && hostFeedbackD.json.funnel.feedback },
+  )
+  const hostExported = await webTwo.call('/deepsale/api/v1/export', {
+    method: 'POST',
+    body: { format: 'both', basename: 'dsh-host-2a' },
+  })
+  const hostWorkspace = await webTwo.call('/deepsale/api/v1/workspace')
+  const hostCsvPath = join(workspaceBase, 'exports', 'dsh-host-2a.csv')
+  const hostHtmlPath = join(workspaceBase, 'exports', 'dsh-host-2a.html')
+  check(
+    'scene 5: CSV/HTML exports are real files and appear in workspace history',
+    hostExported.status === 200 &&
+      existsSync(hostCsvPath) &&
+      existsSync(hostHtmlPath) &&
+      readFileSync(hostCsvPath, 'utf8').includes(hostPass.lead_code) &&
+      !readFileSync(hostHtmlPath, 'utf8').toLowerCase().includes('<script') &&
+      hostWorkspace.status === 200 &&
+      hostWorkspace.json.exports.length === 2 &&
+      hostWorkspace.json.exports.every((entry) => entry.exists && entry.size_bytes > 0),
+    hostWorkspace.json && hostWorkspace.json.exports,
+  )
+  const hostDbFinal = await snapshot(files.db, join(root, 'db-2a-final.json'))
+  check(
+    'scene 5: SQLite agrees on simulated delivery, feedback, runs and reject reasons',
+    hostDbFinal.deliveries.length === 1 &&
+      hostDbFinal.deliveries[0].target === 'simulated_local' &&
+      hostDbFinal.feedback_events.length === 1 &&
+      hostDbFinal.runs.some((run) => run.status === 'completed') &&
+      hostDbFinal.runs.some((run) => run.status === 'stopped') &&
+      hostDbFinal.leads.some((lead) => lead.reason_code === 'advertising' && lead.reason_text === '同行广告'),
+    { deliveries: hostDbFinal.deliveries, feedback: hostDbFinal.feedback_events, runs: hostDbFinal.runs.map((run) => run.status) },
+  )
 
   // 7. Shut down and confirm nothing is left listening.
   for (const child of children.reverse()) {

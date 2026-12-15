@@ -20,6 +20,7 @@ affects a different task or client running in the same process.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -30,6 +31,7 @@ from ..workspace import WorkspaceContext, UnsafePath
 # no leading dot, no trailing dot/space (Windows would trim it), no control
 # characters and no pipe (the workspace separator).
 _PACK_ID = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+REPO_PACKS_DIR = Path(__file__).resolve().parents[3] / "packs"
 
 
 def _validated(kind: str, value) -> str:
@@ -214,3 +216,96 @@ class PackRegistry:
             raise PackNotFound("pack_not_found: %s@%s" % (name, version))
 
         return self._apply_feedback_override(pack, name)
+
+
+def _is_template_name(name: str) -> bool:
+    folded = str(name).casefold()
+    return folded.startswith("_") or folded == "template" or folded.startswith("template_") or folded.startswith("template-")
+
+
+def _iter_directory_packs(root: Path, *, context: WorkspaceContext | None):
+    """Yield validated packs under ``root/<folder>/*.json`` without following links."""
+    if root is None:
+        return
+    try:
+        real_root = Path(os.path.realpath(root))
+    except OSError:
+        return
+    if not real_root.is_dir():
+        return
+    try:
+        folders = sorted(real_root.iterdir(), key=lambda entry: entry.name)
+    except OSError:
+        return
+    for folder in folders:
+        folder_name = folder.name
+        if _is_template_name(folder_name):
+            continue
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        try:
+            candidates = sorted(folder.glob("*.json"), key=lambda entry: entry.name)
+        except OSError:
+            continue
+        for candidate in candidates:
+            try:
+                if context is not None:
+                    path = context.require_owned(candidate)
+                else:
+                    resolved = Path(os.path.realpath(candidate))
+                    if not resolved.is_relative_to(real_root):
+                        continue
+                    path = resolved
+                if not path.is_file():
+                    continue
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(payload, dict):
+                    continue
+                pack = IndustryPack.from_dict(payload)
+            except Exception:
+                continue
+            if pack.name != folder_name or _is_template_name(pack.name):
+                continue
+            if candidate.name != "pack.json" and pack.version != candidate.stem:
+                continue
+            yield pack
+
+
+def discover_packs(
+    context: WorkspaceContext,
+    builtin_packs_dir: Path | None = None,
+    *,
+    exclude_names=(),
+) -> list[dict]:
+    """List builtin and workspace packs grouped by ``name@version``.
+
+    Workspace definitions win over a builtin definition of the same identity.
+    Template folders (``_*`` or ``template*``) are excluded, as are any names
+    explicitly excluded by the caller. Nothing here reads a default industry or
+    falls back when the list is empty.
+    """
+    excluded = {str(name) for name in exclude_names if isinstance(name, str) and name}
+    found: dict[tuple[str, str], dict] = {}
+    sources = (
+        (builtin_packs_dir, "builtin", None),
+        (context.base_dir / "packs", "workspace", context),
+    )
+    for root, source, owner in sources:
+        if root is None:
+            continue
+        for pack in _iter_directory_packs(Path(root), context=owner):
+            if pack.name in excluded or _is_template_name(pack.name):
+                continue
+            found[(pack.name, pack.version)] = {
+                "name": pack.name,
+                "version": pack.version,
+                "display_name": pack.display_name or pack.name,
+                "source": source,
+                "status": "active",
+                "service_categories": sorted(pack.service_taxonomy.keys()),
+                "hard_rule_count": len(pack.hard_rules),
+                "soft_preference_count": len(pack.soft_preferences),
+                "boundary_example_count": len(pack.boundary_examples),
+                "rules_fingerprint": pack.rules_fingerprint,
+            }
+    return [found[key] for key in sorted(found)]

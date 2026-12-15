@@ -1,0 +1,59 @@
+# 第二期 2A · 离线全流程与客户私有偏好使用说明
+
+本阶段只提供**离线样例源 + 离线样例判官 + 本地模拟出口**，不连接真实平台、真实模型、企微/飞书或任何外部业务服务；所有真实集成在 2B 之后按阶段接入。接口与侧栏均沿用同一工作区 SQLite 主账本与同源代理 `/deepsale/api/v1`。
+
+## 启动隔离实例
+
+```powershell
+# 1. 在本工作区外的隔离目录创建显式实例根
+$root = "<绝对路径，仅本次隔离测试使用>"
+
+# 2. 启动引擎（仅绑定 127.0.0.1 动态端口，不占用保留端口）
+.venv\Scripts\python.exe -B -m deepsale.service --root $root --mode self-hosted
+
+# 3. 侧栏插件从显式环境变量读取本工作区，不读取默认 DSH 配置
+#    DEEPSALE_WORKSPACE_DIR=<实例根>/workspaces/default
+```
+
+在真实 DSH 宿主中安装插件时，请始终使用独立的 `DSH_HOME`、`DSH_AGENTS_HOME` 和全新浏览器配置。
+
+## 控制台接口（全部经同源代理）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/packs` | 动态发现内置与工作区行业包及版本，排除模板与内部样例包，无默认回退 |
+| GET | `/api/v1/workspace` | 本地工作区目录、`deepsale.db` 路径与大小、`exports/` 导出历史（路径可复制，不返回密钥） |
+| GET | `/api/v1/readiness` | 就绪体检：如实标识离线样例/未接入能力与熔断状态；风险事实源为 `gates.RiskGuard` 的 `run/risk.json` |
+| POST | `/api/v1/risk/resume` | 显式 `actor=human` 人工解除熔断；不清空额度、冷却、当日计数与累计命中，异常状态仍拒绝放行 |
+| POST | `/api/v1/runs` | 立即返回 `run_id`；仅支持 `source=sample` 与显式行业包；按工作区互斥并冻结任务与包版本 |
+| GET | `/api/v1/runs`、`/api/v1/runs/{id}` | 阶段、计数、异常与结果；重启后遗留任务明确标记 `interrupted` |
+| POST | `/api/v1/runs/{id}/stop` | 中途停止；已入库/已判计数保留 |
+| GET | `/api/v1/rejudge/queue`、POST `/api/v1/rejudge/run` | 仅技术失败项；复用原任务/版本与 `rejudge.apply`；已人审/交付/过期版本不覆盖 |
+| GET | `/api/v1/deliveries` | 待推送/待执行/失败/待核对/已模拟交付列表，预览内容与版本 |
+| POST | `/api/v1/deliveries/authorize` | 显式选择本地模拟目标、预览内容、`actor=human` + 布尔 `confirm=true` 后仅走本地模拟出口（可选 `execute=false` 生成待执行任务） |
+| POST | `/api/v1/deliveries/{id}/execute` | 执行待执行/重试任务：一律要求 `actor=human` + 布尔 `confirm=true`，可带 `target` / `content_revision` 校验；仅本地模拟出口 |
+| POST | `/api/v1/deliveries/{id}/cancel` | 撤销待推送授权；已模拟交付不可撤销 |
+| POST | `/api/v1/deliveries/{id}/feedback` | 已模拟交付后登记 A/B/C/D；A 不计成交，仅 D 计成交，重复回执不重复累计 |
+| GET/POST | `/api/v1/packs/{pack}/preferences` | 读取/保存五项选填客户私有偏好（编辑、清空、留空零侵入）；写入需显式 `actor=human` + 布尔 `confirm=true` |
+| GET | `/api/v1/packs/{pack}/suggestions` | 服务端按当前工作区包重算 `pending_suggestions`（≥2 次、自动去噪） |
+| POST | `/api/v1/packs/{pack}/suggestions/confirm` | 仅接受显式勾选的有效建议 ID；遗漏/空勾选不会退化成全量应用；不采信客户端伪造 `profile` |
+| GET | `/api/v1/leads` | 支持 `state`、`task_id`、`pack`（`name@version`）、`batch_id`、`limit` 筛选 |
+| POST | `/api/v1/export` | 导出真实 CSV/HTML 到工作区 `exports/`，并在 `/workspace` 导出历史可查 |
+
+审核路由为 `POST /api/v1/leads/{code}/review`：普通通过默认 `scope=review_only`，只进入待推送，不隐式授权或发卡；快捷与自定义拒因通过 `reason_code` / `reason_text` 入库。
+
+## 客户私有偏好规则
+
+- 五项：协作方式（`work_mode`）、签约与开票主体（`contract_entity`）、明确不接的细分品类或服务形态（`excluded_subtypes`）、最低客单价红线（`min_budget_note`）、其他明确地域或硬性资质红线（`extra_exclusions`）。
+- 全部选填：留空不产生任何覆盖文件或额外限制。
+- 所有编译提示词都附带 `EXPLICIT_ONLY` 防误杀护栏：仅作者原文明确写出禁忌条件才排除，未写明只在 `missing_fields`/`unknowns` 提醒，绝不因路人评论或竞争吐槽拒单。
+- 已确认建议最多保留 8 条，客户底线提示词优先置顶；配置只写入当前工作区 `config/feedback_overrides/<pack>.json`，不修改公共行业包。
+- 新批使用新规则指纹；旧批判定与重判队列按原指纹保护，过期版本重判会被跳过。
+
+## 侧栏五视图
+
+`任务`（选包/起批/进度/停止）、`待审核`（证据/链接/未知项/通过/快捷与自定义拒因/一键重判）、`待推送`（模拟目标/预览/二次确认/执行/取消/A-D 回执）、`线索库`（状态/任务/包筛选与 CSV/HTML 导出）、`看板与设置`（漏斗、本机路径复制、导出历史、就绪体检、熔断恢复、五项偏好与建议勾选）。窄屏自适应，加载/空态/错误均有反馈，来源链接仅允许 `http(s)`。
+
+## 本地模拟出口说明
+
+所有交付记录的目标限定为 `simulated_local`，响应始终标记 `simulated=true`、`real_outbound=false` 并附带“无真实外发”提示；不伪造企微/飞书成功。待执行/重试的二次确认面板会展示并锁定实际目标、内容与版本，切换目标或版本会使确认失效并需重新核对。

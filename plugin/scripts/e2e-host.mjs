@@ -163,12 +163,16 @@ def rows(sql, params=()):
 out = {
   "leads": rows("SELECT l.lead_id, l.code, l.task_id, l.content_id, c.text, "
                 "COALESCE(d.decision,'') AS decision, COALESCE(d.actor,'') AS actor, "
-                "COALESCE(d.scope,'') AS scope FROM leads l "
+                "COALESCE(d.scope,'') AS scope, COALESCE(d.reason_code,'') AS reason_code, "
+                "COALESCE(d.reason_text,'') AS reason_text FROM leads l "
                 "JOIN contents c ON c.content_id = l.content_id "
                 "LEFT JOIN decisions d ON d.lead_id = l.lead_id AND d.content_id = l.content_id "
                 "ORDER BY l.lead_id"),
-  "delivery_tasks": rows("SELECT delivery_task_id, status, target FROM delivery_tasks ORDER BY delivery_task_id"),
-  "deliveries": rows("SELECT delivery_id, channel, target FROM deliveries ORDER BY delivery_id"),
+  "delivery_tasks": rows("SELECT delivery_task_id, status, target, attempts, authorization_id FROM delivery_tasks ORDER BY delivery_task_id"),
+  "deliveries": rows("SELECT delivery_id, channel, target, content_revision FROM deliveries ORDER BY delivery_id"),
+  "authorizations": rows("SELECT authorization_id, scope, target, revoked_at FROM authorizations ORDER BY rowid"),
+  "feedback_events": rows("SELECT reply, state, delivery_ref FROM feedback_events ORDER BY event_id"),
+  "runs": rows("SELECT run_id, task_id, status, stage, counts_json FROM runs ORDER BY rowid"),
   "table_outbox": rows("SELECT outbox_id, status FROM table_outbox ORDER BY outbox_id"),
   "judgments": rows("SELECT disposition, COUNT(*) AS n FROM judgments GROUP BY disposition"),
   "batches": rows("SELECT batch_id, task_id FROM batches ORDER BY rowid"),
@@ -749,6 +753,585 @@ async function scenarioModules() {
   }
   check('artifacts: ops treats 8520 only as a refusal', texts[0].text.includes('RESERVED_PORT = 8520') && !/fallback[^\n]*8520/i.test(texts[0].text), null)
   check('artifacts: built client bundle uses LF line endings only', !texts[3].text.includes('\r'), null)
+  check(
+    'client: five views are registered (tasks, review, push, leads, insights)',
+    Array.isArray(exports.VIEWS) &&
+      exports.VIEWS.length === 5 &&
+      ['tasks', 'review', 'push', 'leads', 'insights'].every((id) => exports.VIEWS.some((view) => view.id === id)),
+    exports.VIEWS,
+  )
+  check(
+    'client: execute/retry confirmation shows target, content and version and invalidates on change',
+    texts[3].text.includes('push-execute-confirm-final-') &&
+      texts[3].text.includes('push-confirm-summary-') &&
+      texts[3].text.includes('实际目标：') &&
+      texts[3].text.includes('内容版本：') &&
+      texts[3].text.includes('切换目标或内容版本会使本确认失效'),
+    null,
+  )
+  check(
+    'client: five-field preference form and suggestion selection are present',
+    texts[3].text.includes('pref-work_mode') &&
+      texts[3].text.includes('pref-contract_entity') &&
+      texts[3].text.includes('pref-excluded_subtypes') &&
+      texts[3].text.includes('pref-min_budget_note') &&
+      texts[3].text.includes('pref-extra_exclusions') &&
+      texts[3].text.includes('suggestions-confirm') &&
+      texts[3].text.includes('preferences-save') &&
+      texts[3].text.includes('risk-resume'),
+    null,
+  )
+}
+
+async function scenarioTwoA(root) {
+  rmSync(root, { recursive: true, force: true })
+  mkdirSync(root, { recursive: true })
+  const files = engineFiles(root, 'self-hosted', 'default')
+  const engine = spawnEngine(root)
+  const record = await waitForService(files)
+  files.workspace = record.workspace
+  files.client = record.client
+  useEnv(clientEnv(files))
+  try {
+    const packs = await ops.packs()
+    check(
+      '2a: packs discovery lists builtin packs without templates',
+      packs.ok &&
+        packs.body.packs.some((p) => p.name === 'design' && p.source === 'builtin') &&
+        packs.body.packs.some((p) => p.name === 'travel' && p.source === 'builtin') &&
+        packs.body.packs.every((p) => !p.name.startsWith('_') && !p.name.includes('template')),
+      packs.ok ? packs.body.packs.map((p) => p.name) : packs,
+    )
+    const readiness = await ops.readiness()
+    check(
+      '2a: readiness reports sample-only and closed risk truthfully',
+      readiness.ok &&
+        readiness.body.sample_mode === true &&
+        readiness.body.real_integrations_ready === false &&
+        readiness.body.risk.status === 'closed' &&
+        readiness.body.sources.some((s) => s.id === 'bsk' && s.available === false) &&
+        readiness.body.sinks.every((s) => s.real_outbound !== true),
+      readiness.ok ? { judge: readiness.body.judge, risk: readiness.body.risk } : readiness,
+    )
+    const workspace = await ops.workspace()
+    check(
+      '2a: workspace exposes copyable paths and database size',
+      workspace.ok &&
+        workspace.body.storage.base_dir === files.base &&
+        workspace.body.storage.db_path.endsWith('deepsale.db') &&
+        workspace.body.storage.db_size_bytes > 0 &&
+        workspace.body.paths.length >= 3,
+      workspace.ok ? workspace.body.paths : workspace,
+    )
+    const fakeSource = await ops.startRun({ pack: { name: 'design', version: '1.0.0' }, source: 'bsk' })
+    check(
+      '2a: claiming a real source is refused before any write',
+      !fakeSource.ok && fakeSource.status === 400 && fakeSource.code === 'source_not_available',
+      fakeSource,
+    )
+    const emptyRuns = await ops.runs()
+    check('2a: refused source wrote no run row', emptyRuns.ok && emptyRuns.body.runs.length === 0, emptyRuns.body && emptyRuns.body.runs)
+
+    const startedAt = Date.now()
+    const started = await ops.startRun({
+      pack: { name: 'design', version: '1.0.0' },
+      source: 'sample',
+      marker: 'E2E2A-DESIGN',
+      goal: '2A 端到端',
+    })
+    check(
+      '2a: async run returns run_id immediately',
+      started.ok &&
+        /^run-[0-9a-f]+$/.test(started.body.run_id) &&
+        Date.now() - startedAt < 2000 &&
+        ['queued', 'running'].includes(started.body.run.status),
+      started.ok ? started.body.run : started,
+    )
+    const runId = started.body.run_id
+    const mutex = await ops.startRun({ pack: { name: 'travel', version: '1.0.0' }, source: 'sample' })
+    check(
+      '2a: workspace mutex rejects an overlapping run',
+      !mutex.ok && mutex.status === 409 && mutex.code === 'run_in_progress' && mutex.detail === runId,
+      mutex,
+    )
+    const statusBegan = Date.now()
+    const statusDuring = await ops.status()
+    check(
+      '2a: a running batch does not hold the HTTP/database lock',
+      statusDuring.ok && Date.now() - statusBegan < 800,
+      { ms: Date.now() - statusBegan, ok: statusDuring.ok },
+    )
+    let designRun = null
+    for (let attempt = 0; attempt < 180; attempt += 1) {
+      const answer = await ops.run(runId)
+      if (!answer.ok) break
+      designRun = answer.body.run
+      if (['completed', 'stopped', 'failed', 'interrupted'].includes(designRun.status)) break
+      await sleep(60)
+    }
+    check(
+      '2a: design sample run completes with 2 positive / 2 negative / 1 failure',
+      designRun &&
+        designRun.status === 'completed' &&
+        designRun.synthetic === true &&
+        designRun.counts.pending_review === 2 &&
+        designRun.counts.rejected === 2 &&
+        designRun.counts.needs_rejudge === 1 &&
+        designRun.counts.observations_total === 5,
+      designRun && { status: designRun.status, counts: designRun.counts, error: designRun.error },
+    )
+    const designLeads = await ops.leads({ task_id: designRun.task_id })
+    const markedDesign = designLeads.ok ? designLeads.body.leads.filter((lead) => String(lead.text).includes('E2E2A-DESIGN')) : []
+    check('2a: design run marker is visible in exactly one lead', markedDesign.length === 1, markedDesign.length)
+    const travelLeadsBefore = await ops.leads({ pack: 'travel@1.0.0' })
+    check(
+      '2a: design leads are isolated from the travel pack filter',
+      travelLeadsBefore.ok &&
+        travelLeadsBefore.body.leads.length === 0 &&
+        designLeads.body.leads.every((lead) => lead.pack_name === 'design'),
+      travelLeadsBefore.ok ? travelLeadsBefore.body.leads.length : travelLeadsBefore,
+    )
+
+    const startedStop = await ops.startRun({
+      pack: { name: 'design', version: '1.0.0' },
+      source: 'sample',
+      marker: 'E2E2A-STOP',
+      goal: '停止测试',
+    })
+    let stopRunDoc = null
+    for (let attempt = 0; attempt < 120; attempt += 1) {
+      const answer = await ops.run(startedStop.body.run_id)
+      if (answer.ok) {
+        stopRunDoc = answer.body.run
+        if (stopRunDoc.status === 'running' && stopRunDoc.counts.judged_total >= 1) break
+        if (!['queued', 'running'].includes(stopRunDoc.status)) break
+      }
+      await sleep(30)
+    }
+    const stopped = await ops.stopRun(startedStop.body.run_id)
+    check('2a: stop request is accepted for an active run', stopped.ok && stopped.body.stop_requested === true, stopped.ok ? stopped.body.run : stopped)
+    let stoppedFinal = null
+    for (let attempt = 0; attempt < 120; attempt += 1) {
+      const answer = await ops.run(startedStop.body.run_id)
+      if (answer.ok) {
+        stoppedFinal = answer.body.run
+        if (!['queued', 'running'].includes(stoppedFinal.status)) break
+      }
+      await sleep(40)
+    }
+    check(
+      '2a: stopped run has explicit stopped status and partial counts',
+      stoppedFinal &&
+        stoppedFinal.status === 'stopped' &&
+        stoppedFinal.stage === 'stopped' &&
+        stoppedFinal.counts.judged_total >= 1 &&
+        stoppedFinal.counts.judged_total < 5,
+      stoppedFinal && { status: stoppedFinal.status, counts: stoppedFinal.counts },
+    )
+
+    const queue = await ops.rejudgeQueue()
+    check(
+      '2a: rejudge queue lists only the technical failure',
+      queue.ok &&
+        queue.body.count === 1 &&
+        queue.body.queue[0].error_code === 'JUDGE_TIMEOUT' &&
+        queue.body.queue[0].pack.name === 'design',
+      queue.ok ? queue.body.queue.map((item) => ({ code: item.lead_code, error: item.error_code })) : queue,
+    )
+    const failedItem = queue.body.queue[0]
+    const failedRetry = await ops.rejudgeRun({
+      replies: {
+        [failedItem.object_key]: {
+          transport: { outcome: 'timeout', attempts: 3, error_code: 'JUDGE_TIMEOUT' },
+          material: null,
+        },
+      },
+    })
+    check(
+      '2a: rejudge failure stays needs_rejudge without overwrite',
+      failedRetry.ok &&
+        failedRetry.body.processed === 1 &&
+        failedRetry.body.results[0].status === 'still_failing' &&
+        failedRetry.body.remaining === 1 &&
+        failedRetry.body.model_calls === 1,
+      failedRetry.ok ? failedRetry.body : failedRetry,
+    )
+    const recovered = await ops.rejudgeRun({})
+    check(
+      '2a: rejudge recovery writes back pending_review',
+      recovered.ok &&
+        recovered.body.results[0].status === 'rewritten' &&
+        recovered.body.results[0].disposition === 'pending_review' &&
+        recovered.body.remaining === 0,
+      recovered.ok ? recovered.body : recovered,
+    )
+    const pendingAfterRejudge = await ops.leads({ state: 'pending_review', task_id: designRun.task_id })
+    check(
+      '2a: recovered failure is now reviewable',
+      pendingAfterRejudge.ok && pendingAfterRejudge.body.leads.length === 3,
+      pendingAfterRejudge.ok ? pendingAfterRejudge.body.leads.map((lead) => lead.lead_code) : pendingAfterRejudge,
+    )
+    const pendingList = pendingAfterRejudge.body.leads
+    const passLead = pendingList[0]
+    const rejectA = pendingList[1]
+    const rejectB = pendingList[2]
+    const reviewed = await ops.reviewLead(passLead.lead_code, { actor: 'human', scope: 'review_only', decision: 'pass' })
+    check(
+      '2a: review pass is review_only with no implicit authorization',
+      reviewed.ok &&
+        reviewed.body.decision.scope === 'review_only' &&
+        reviewed.body.decision.authorization_id === null &&
+        reviewed.body.funnel.pending_push === 1 &&
+        reviewed.body.funnel.pending_delivery_tasks === 0,
+      reviewed.ok ? reviewed.body.decision : reviewed,
+    )
+    const rejectOne = await ops.reviewLead(rejectA.lead_code, {
+      actor: 'human',
+      decision: 'reject',
+      reason_code: 'advertising',
+      reason_text: '同行广告',
+    })
+    const rejectTwo = await ops.reviewLead(rejectB.lead_code, {
+      actor: 'human',
+      decision: 'reject',
+      reason_code: 'advertising',
+      reason_text: '同行广告',
+    })
+    check(
+      '2a: quick reject reasons are stored via reason_code/reason_text',
+      rejectOne.ok &&
+        rejectTwo.ok &&
+        rejectOne.body.lead.decision.reason_code === 'advertising' &&
+        rejectOne.body.lead.decision.reason_text === '同行广告',
+      rejectOne.ok ? rejectOne.body.lead.decision : rejectOne,
+    )
+
+    const pref = await ops.packPreferences('design', { version: '1.0.0' })
+    const suggestion = pref.ok && pref.body.suggestions.find((item) => item.label === '同行广告')
+    check(
+      '2a: server recomputes threshold suggestions and denoises noise',
+      pref.ok &&
+        pref.body.suggestions.length === 1 &&
+        suggestion &&
+        suggestion.count === 2 &&
+        suggestion.apply_mode === 'explicit_only' &&
+        pref.body.explicit_only === true,
+      pref.ok ? pref.body.suggestions : pref,
+    )
+    const noSelection = await ops.confirmSuggestions('design', { actor: 'human', confirm: true }, { version: '1.0.0' })
+    check(
+      '2a: missing suggestion selection is refused instead of full apply',
+      !noSelection.ok && noSelection.status === 400 && noSelection.code === 'selected_suggestions_required',
+      noSelection,
+    )
+    const emptySelection = await ops.confirmSuggestions(
+      'design',
+      { actor: 'human', confirm: true, selected_suggestions: [] },
+      { version: '1.0.0' },
+    )
+    check(
+      '2a: empty suggestion selection writes nothing',
+      emptySelection.ok &&
+        emptySelection.body.applied === false &&
+        emptySelection.body.overrides.feedback_hints.length === 0,
+      emptySelection.ok ? emptySelection.body.applied : emptySelection,
+    )
+    const forgedSelection = await ops.confirmSuggestions(
+      'design',
+      {
+        actor: 'human',
+        confirm: true,
+        selected_suggestions: ['sug_forged'],
+        profile: { pending_suggestions: [{ suggestion_id: 'sug_forged', hint_text: '伪造' }] },
+      },
+      { version: '1.0.0' },
+    )
+    check(
+      '2a: forged client profile suggestion id is rejected',
+      !forgedSelection.ok && forgedSelection.status === 400 && forgedSelection.code === 'unknown_selected_suggestion',
+      forgedSelection,
+    )
+    const confirmed = await ops.confirmSuggestions(
+      'design',
+      {
+        actor: 'human',
+        confirm: true,
+        selected_suggestions: [suggestion.suggestion_id],
+        profile: { pending_suggestions: [{ suggestion_id: 'sug_forged', hint_text: '伪造提示' }] },
+      },
+      { version: '1.0.0' },
+    )
+    check(
+      '2a: explicit valid suggestion applies with explicit-only guard',
+      confirmed.ok &&
+        confirmed.body.applied === true &&
+        confirmed.body.overrides.feedback_hints.length === 1 &&
+        confirmed.body.overrides.feedback_hints[0].includes('同行广告') &&
+        confirmed.body.overrides.feedback_hints[0].includes('绝不拒单') &&
+        !JSON.stringify(confirmed.body).includes('伪造提示'),
+      confirmed.ok ? confirmed.body.overrides.feedback_hints : confirmed,
+    )
+    const savedPref = await ops.savePackPreferences(
+      'design',
+      {
+        actor: 'human',
+        confirm: true,
+        preferences: {
+          work_mode: 'remote_only',
+          contract_entity: 'individual_only',
+          excluded_subtypes: ['游戏UI设计'],
+          min_budget_note: '预算明确低于3000元',
+          extra_exclusions: [],
+        },
+      },
+      { version: '1.0.0' },
+    )
+    check(
+      '2a: five-field preferences saved with baseline priority and cap',
+      savedPref.ok &&
+        savedPref.body.applied === true &&
+        savedPref.body.overrides.feedback_hints.length === 5 &&
+        savedPref.body.overrides.feedback_hints.slice(0, 4).every((hint) => hint.startsWith('客户私有偏好（显式命中才排除）：')) &&
+        savedPref.body.overrides.feedback_hints[4].includes('同行广告') &&
+        savedPref.body.overrides.feedback_hints.every((hint) => hint.includes('绝不拒单')),
+      savedPref.ok ? savedPref.body.overrides.feedback_hints : savedPref,
+    )
+    const travelPref = await ops.packPreferences('travel', { version: '1.0.0' })
+    check(
+      '2a: preferences stay isolated per pack',
+      travelPref.ok &&
+        travelPref.body.overrides.feedback_hints.length === 0 &&
+        travelPref.body.preferences.work_mode === 'any',
+      travelPref.ok ? travelPref.body.overrides : travelPref,
+    )
+
+    const deliveriesBefore = await ops.deliveries()
+    const pushItem = deliveriesBefore.ok && deliveriesBefore.body.items.find((item) => item.lead_code === passLead.lead_code)
+    check(
+      '2a: approved lead waits in pending push with no authorization yet',
+      deliveriesBefore.ok &&
+        pushItem &&
+        pushItem.status === 'awaiting_authorize' &&
+        pushItem.review_only === true &&
+        pushItem.simulated === true &&
+        pushItem.real_outbound === false,
+      deliveriesBefore.ok ? deliveriesBefore.body.counts : deliveriesBefore,
+    )
+    const pendingAuth = await ops.authorizeDelivery({
+      actor: 'human',
+      confirm: true,
+      lead_code: passLead.lead_code,
+      target: 'simulated_local',
+      scope: 'im_card',
+      content_revision: passLead.content_revision,
+      execute: false,
+    })
+    check(
+      '2a: authorize execute:false creates one pending simulated task',
+      pendingAuth.ok &&
+        pendingAuth.body.status === 'authorized' &&
+        pendingAuth.body.simulated === true &&
+        pendingAuth.body.real_outbound === false,
+      pendingAuth.ok ? pendingAuth.body.status : pendingAuth,
+    )
+    const taskRef = pendingAuth.body.task_ref
+    const noConfirmExec = await ops.executeDelivery(taskRef, { actor: 'human' })
+    check(
+      '2a: execute without boolean confirm is refused with zero write',
+      !noConfirmExec.ok && noConfirmExec.status === 400 && noConfirmExec.code === 'confirm_required',
+      noConfirmExec,
+    )
+    const noActorExec = await ops.executeDelivery(taskRef, { confirm: true })
+    check(
+      '2a: execute without human actor is refused',
+      !noActorExec.ok && noActorExec.status === 403 && noActorExec.code === 'unauthorized_actor',
+      noActorExec,
+    )
+    const staleExec = await ops.executeDelivery(taskRef, {
+      actor: 'human',
+      confirm: true,
+      content_revision: 'rev-999',
+    })
+    check(
+      '2a: execute with stale content revision is refused',
+      !staleExec.ok && staleExec.status === 409 && staleExec.code === 'content_revision_stale',
+      staleExec,
+    )
+    const pendingDb = await dbSnapshot(files)
+    check(
+      '2a: refused executes left the task pending with zero attempts',
+      pendingDb.delivery_tasks.length === 1 &&
+        pendingDb.delivery_tasks[0].status === 'pending' &&
+        pendingDb.delivery_tasks[0].attempts === 0 &&
+        pendingDb.deliveries.length === 0,
+      pendingDb.delivery_tasks,
+    )
+    const executed = await ops.executeDelivery(taskRef, {
+      actor: 'human',
+      confirm: true,
+      target: 'simulated_local',
+      content_revision: passLead.content_revision,
+    })
+    check(
+      '2a: explicitly confirmed execute delivers only at the local simulated sink',
+      executed.ok &&
+        executed.body.status === 'delivered' &&
+        executed.body.simulated === true &&
+        executed.body.real_outbound === false &&
+        executed.body.dispatches === 1 &&
+        executed.body.delivery.target === 'simulated_local',
+      executed.ok ? { status: executed.body.status, delivery: executed.body.delivery } : executed,
+    )
+    const duplicateAuth = await ops.authorizeDelivery({
+      actor: 'human',
+      confirm: true,
+      lead_code: passLead.lead_code,
+      target: 'simulated_local',
+      scope: 'im_card',
+      content_revision: passLead.content_revision,
+    })
+    const duplicateDb = await dbSnapshot(files)
+    check(
+      '2a: duplicate authorization cannot double deliver',
+      duplicateDb.deliveries.length === 1 &&
+        duplicateDb.delivery_tasks.length === 1 &&
+        duplicateAuth.ok === true &&
+        duplicateAuth.body.duplicate === true,
+      { ok: duplicateAuth.ok, duplicate: duplicateAuth.body && duplicateAuth.body.duplicate, deliveries: duplicateDb.deliveries.length },
+    )
+    const deliveryRef = executed.body.delivery_ref
+    const fbA = await ops.deliveryFeedback(deliveryRef, { actor: 'human', reply: 'A' })
+    check(
+      '2a: A feedback is recorded and never counted as a deal',
+      fbA.ok &&
+        fbA.body.feedback.state === 'contacted' &&
+        fbA.body.funnel.feedback.A === 1 &&
+        fbA.body.funnel.feedback.D === 0 &&
+        fbA.body.funnel.feedback.deal === 0,
+      fbA.ok ? fbA.body.funnel.feedback : fbA,
+    )
+    const fbDup = await ops.deliveryFeedback(deliveryRef, { actor: 'human', reply: 'A' })
+    const fbD = await ops.deliveryFeedback(deliveryRef, { actor: 'human', reply: 'D' })
+    const fbDb = await dbSnapshot(files)
+    check(
+      '2a: feedback dedupe updates one row and only D is a deal',
+      fbDup.ok &&
+        fbDup.body.feedback.duplicate === true &&
+        fbD.ok &&
+        fbD.body.feedback.updated === true &&
+        fbD.body.funnel.feedback.D === 1 &&
+        fbD.body.funnel.feedback.A === 0 &&
+        fbDb.feedback_events.length === 1,
+      fbD.ok ? fbD.body.funnel.feedback : fbD,
+    )
+    const exported = await ops.exportReport({ format: 'both', basename: 'e2e-2a' })
+    const exportCsv = readFileSync(join(files.base, 'exports', 'e2e-2a.csv'), 'utf8')
+    const exportHtml = readFileSync(join(files.base, 'exports', 'e2e-2a.html'), 'utf8')
+    check(
+      '2a: CSV and HTML exports are real files containing the approved lead',
+      exported.ok &&
+        exported.body.exports.length === 2 &&
+        exportCsv.includes(passLead.lead_code) &&
+        exportCsv.includes(passLead.text) &&
+        exportHtml.includes(passLead.lead_code) &&
+        !exportHtml.toLowerCase().includes('<script'),
+      exported.ok ? exported.body.exports.map((entry) => entry.relative_path) : exported,
+    )
+    const wsAfter = await ops.workspace()
+    check(
+      '2a: workspace export history lists both real exports',
+      wsAfter.ok &&
+        wsAfter.body.exports.length === 2 &&
+        wsAfter.body.exports.every((entry) => entry.exists && entry.size_bytes > 0 && entry.relative_path.startsWith('exports/')),
+      wsAfter.ok ? wsAfter.body.exports : wsAfter,
+    )
+
+    const travelStarted = await ops.startRun({
+      pack: { name: 'travel', version: '1.0.0' },
+      source: 'sample',
+      marker: 'E2E2A-TRAVEL',
+      goal: '旅游包独立跑批',
+    })
+    let travelRun = null
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      const answer = await ops.run(travelStarted.body.run_id)
+      if (!answer.ok) break
+      travelRun = answer.body.run
+      if (['completed', 'stopped', 'failed', 'interrupted'].includes(travelRun.status)) break
+      await sleep(60)
+    }
+    check(
+      '2a: travel sample run completes separately with its own pack version',
+      travelRun &&
+        travelRun.status === 'completed' &&
+        travelRun.pack.name === 'travel' &&
+        travelRun.counts.pending_review === 2 &&
+        travelRun.counts.rejected === 2 &&
+        travelRun.counts.needs_rejudge === 1,
+      travelRun && { status: travelRun.status, counts: travelRun.counts, pack: travelRun.pack },
+    )
+    const travelLeads = await ops.leads({ task_id: travelRun.task_id })
+    const travelPending = travelLeads.ok && travelLeads.body.leads.find((lead) => lead.state === 'pending_review')
+    check(
+      '2a: travel leads stay separate from design leads',
+      travelLeads.ok &&
+        travelLeads.body.leads.length === 5 &&
+        travelLeads.body.leads.every((lead) => lead.pack_name === 'travel') &&
+        travelLeads.body.leads.some((lead) => String(lead.text).includes('E2E2A-TRAVEL')) &&
+        (await ops.leads({ pack: 'design@1.0.0' })).body.leads.length >= 5 &&
+        (await ops.leads({ pack: 'design@1.0.0' })).body.leads.every((lead) => lead.pack_name === 'design'),
+      travelLeads.ok ? travelLeads.body.leads.length : travelLeads,
+    )
+    await ops.reviewLead(travelPending.lead_code, { actor: 'human', decision: 'pass' })
+    const cancellable = await ops.authorizeDelivery({
+      actor: 'human',
+      confirm: true,
+      lead_code: travelPending.lead_code,
+      target: 'simulated_local',
+      scope: 'im_card',
+      content_revision: travelPending.content_revision,
+      execute: false,
+    })
+    const cancelled = await ops.cancelDelivery(cancellable.body.task_ref, { actor: 'human', reason: 'e2e_cancel' })
+    const afterCancelExec = await ops.executeDelivery(cancellable.body.task_ref, {
+      actor: 'human',
+      confirm: true,
+      target: 'simulated_local',
+      content_revision: travelPending.content_revision,
+    })
+    const cancelDb = await dbSnapshot(files)
+    check(
+      '2a: cancelled authorization cannot execute and keeps zero delivery',
+      cancelled.ok &&
+        cancelled.body.cancelled === true &&
+        afterCancelExec.ok &&
+        afterCancelExec.body.status === 'suppressed' &&
+        afterCancelExec.body.dispatches === 0 &&
+        cancelDb.deliveries.length === 1,
+      { cancelled: cancelled.ok && cancelled.body.cancelled, exec: afterCancelExec.ok ? afterCancelExec.body.status : afterCancelExec, deliveries: cancelDb.deliveries.length },
+    )
+    const finalDb = await dbSnapshot(files)
+    const runStates = finalDb.runs.map((row) => row.status)
+    check(
+      '2a: SQLite records completed, stopped and travel runs explicitly',
+      finalDb.runs.length >= 3 && runStates.includes('completed') && runStates.includes('stopped'),
+      runStates,
+    )
+    check(
+      '2a: SQLite decisions store quick reject reason_code/reason_text',
+      finalDb.leads.some((lead) => lead.reason_code === 'advertising' && lead.reason_text === '同行广告'),
+      finalDb.leads.filter((lead) => lead.reason_code),
+    )
+    check(
+      '2a: SQLite holds one simulated delivery and one feedback event',
+      finalDb.deliveries.length === 1 &&
+        finalDb.deliveries[0].target === 'simulated_local' &&
+        finalDb.feedback_events.length === 1,
+      { deliveries: finalDb.deliveries, feedback: finalDb.feedback_events },
+    )
+  } finally {
+    await shutdownEngine(engine, files)
+  }
 }
 
 async function scenarioSecurity(root) {
@@ -870,13 +1453,14 @@ async function main() {
   const single = await scenarioSingle(join(root, 'single'))
   const agency = await scenarioAgency(join(root, 'agency'))
   const security = await scenarioSecurity(join(root, 'security'))
+  const twoA = await scenarioTwoA(join(root, 'two-a'))
 
   const summary = {
     schema: 'deepsale.p1e.host-e2e/1',
     generated_at: new Date().toISOString(),
     runner: 'plugin/scripts/e2e-host.mjs',
     engine: { implementation: 'core/deepsale/service.py', transport: '127.0.0.1 dynamic port' },
-    scenarios: { single, agency, security },
+    scenarios: { single, agency, security, two_a: twoA },
     checks: results,
     failures,
     ok: failures === 0,

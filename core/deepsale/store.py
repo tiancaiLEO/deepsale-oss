@@ -271,6 +271,32 @@ CREATE TABLE IF NOT EXISTS export_logs(
     execution_card_delta INTEGER NOT NULL,
     exported_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS runs(
+    run_id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    pack_name TEXT NOT NULL,
+    pack_version TEXT NOT NULL,
+    source TEXT NOT NULL,
+    status TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    marker TEXT,
+    batch_id TEXT,
+    task_json TEXT NOT NULL,
+    batch_json TEXT NOT NULL,
+    pack_json TEXT NOT NULL,
+    replies_json TEXT NOT NULL,
+    recovery_replies_json TEXT NOT NULL,
+    counts_json TEXT NOT NULL,
+    error TEXT,
+    stop_requested INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS runs_workspace ON runs(workspace_id, created_at);
 """
 
 _STATEMENTS = [statement.strip() for statement in SCHEMA.split(";") if statement.strip()]
