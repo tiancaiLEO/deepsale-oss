@@ -26,6 +26,10 @@
 - 同一外部阻碍第一次出现：`6e419e5` 独立复审在 Windows 长测试夹具路径下触发长度限制失败；已通过短夹具与调词状态文件名修订（`af17753`/`c702eea`）修正并复验通过。
 - 同一类阻碍第二次出现：`cce8dcc` 在独立干净副本复验得 718 通过、4 失败；新增回归中 3 项付费缓存用例因 `state.py` 把缓存全名再追加 `.tmp-` 与随机串，临时路径达 262–268 字符超出 Windows 长度限制而 `FileNotFoundError`；同因导致 `test_concurrent_rejudge_and_source_rerun_claim_once_either_order` 首次付费缓存落盘失败（首跑 `failed`）。按 Lock 4 已停止原条件重复重试并上报；随后从根因将 `state.py` 改为同目录排他创建与目标文件名无关的固定短随机临时文件（16 位 hex + `.tmp`），保留随机性、防跨户 guard、防覆盖排他创建、原子替换与异常清理，并同步核查文件锁/调词临时写入与短夹具；不记录任何真实路径、凭据或私有信息。修复与更深独立副本验证证据见 `.tmp/2B-length.md`。
 
+#### 2B 链接标识修复 Lock 4 外部工具阻塞记录（2026-12-16）
+
+外部工具阻塞：原会话上下文压缩后仍高于阈值，第二次摘要未能缩短；已停用原会话并同模型新上下文接力，继续执行已批准的 2B 最小链接标识修复。全部验证仅本树合成离线，无外联、真实凭据、默认环境或其他工作树。
+
 ### 历史阶段与交接记录
 - **Phase 0: Repository Foundation** — Completed (`main` initialized, public GitHub repo created, governance & plan committed).
 - **Phase 1 approved** — The owner approved [v7](phase1_design.md) on 2026-12-13. [Product decisions](EXECUTION_PLAN.md#decisions) and [packages 1A–1F](PHASE1_TASKS.md#packages) govern this phase.

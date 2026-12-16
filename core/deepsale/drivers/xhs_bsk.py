@@ -1940,6 +1940,14 @@ def _note_id_from_path(value, *, allow_relative: bool = True) -> str | None:
     return match.group(1) if match else None
 
 
+def _used_ref_matches(used_ref, ref) -> bool:
+    if not isinstance(used_ref, str) or not isinstance(ref, str):
+        return False
+    if _REF_RE.fullmatch(ref) is None:
+        return False
+    return used_ref == ref or used_ref == ref[1:]
+
+
 def _author_id_from_href(value) -> str | None:
     path = _safe_official_path(value, allow_relative=True)
     if path is None:
@@ -3393,7 +3401,7 @@ class BskDriver:
             key in payload
             for key in ("tab_id", "session_id", "context_id", "observation_id")
         )
-        if "used_ref" in payload and payload.get("used_ref") != ref:
+        if "used_ref" in payload and not _used_ref_matches(payload.get("used_ref"), ref):
             raise BskHumanRequired("click_ref_mismatch")
         if error_text:
             if has_identity:
@@ -3405,7 +3413,7 @@ class BskDriver:
                 raise BskCliError("bsk_cli_exit", session_missing=True)
             raise BskEnvironmentError("bsk_page_error")
         self._validate_click_identity(payload)
-        if payload.get("used_ref") != ref:
+        if not _used_ref_matches(payload.get("used_ref"), ref):
             raise BskHumanRequired("click_ref_mismatch")
         self._page_kind = "detail"
         self._page_note_id = note_id

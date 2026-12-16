@@ -315,7 +315,11 @@ class FakeBsk:
             return self._ok(payload)
         if command == "click":
             target = argv[2]
-            used = self.click_used_ref_override if self.click_used_ref_override is not None else target
+            used = (
+                self.click_used_ref_override
+                if self.click_used_ref_override is not None
+                else (target[1:] if target.startswith("@") else target)
+            )
             self.page_kind = "detail"
             self.page_url = self.detail_url()
             self._next_observation()
