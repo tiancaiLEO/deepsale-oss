@@ -88,7 +88,10 @@ _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
 _MAX_TAB_ID = (1 << 53) - 1
 _READ_DOM_SCOPE = "current_dom"
 _REF_RE = re.compile(r"^@e[0-9]{1,6}$")
-_LINK_LINE_RE = re.compile(r"(@e[0-9]{1,6})\s+link\s+[\"']([^\"']*)[\"']", re.IGNORECASE)
+_LINK_LINE_RE = re.compile(
+    r"(@e[0-9]{1,6})\s+link(?:\s+[\"']([^\"']*)[\"'])?(?=\s|$)",
+    re.IGNORECASE,
+)
 _NOTE_PATH_RE = re.compile(r"^/(?:search_result|explore)/([A-Za-z0-9_-]{24})$")
 _AUTHOR_PATH_RE = re.compile(r"^/user/profile/([A-Za-z0-9_-]{6,64})/?$")
 _COMMENT_ID_RE = re.compile(r"^(?:comment-)?([A-Za-z0-9_-]{24})$")
@@ -1670,6 +1673,39 @@ def _link_refs_from_text(text: str) -> list[tuple[str, str]]:
     return found
 
 
+def _ordered_search_refs(refs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Order search refs by likely result group, tail first, without index/word rules."""
+    if not refs:
+        return []
+    bare_indices = [
+        index for index, (_ref, label) in enumerate(refs) if not label.strip()
+    ]
+    if not bare_indices:
+        return list(refs)
+    ordered: list[tuple[str, str]] = []
+    used: set[str] = set()
+
+    def add(index: int) -> None:
+        if index < 0 or index >= len(refs):
+            return
+        ref, label = refs[index]
+        if ref in used:
+            return
+        used.add(ref)
+        ordered.append((ref, label))
+
+    for index in reversed(bare_indices):
+        add(index)
+        add(index + 1)
+        add(index - 1)
+    for index in range(len(refs) - 1, -1, -1):
+        _ref, label = refs[index]
+        if label.strip() and _is_generic_link_label(label):
+            continue
+        add(index)
+    return ordered
+
+
 def _is_generic_link_label(label: str) -> bool:
     text = " ".join((label or "").split()).strip()
     return not text or text in _GENERIC_LINK_LABELS
@@ -1933,7 +1969,7 @@ class BskDriver:
         self._search_candidates: dict[str, dict] = {}
         self._search_url = None
         self._search_link_reads_left = 0
-        self._search_refs_seen: set[tuple[str, str]] = set()
+        self._search_refs_seen: set[str] = set()
         self._sleep = sleep_fn or time.sleep
         self._scope_fingerprint = _scope_fingerprint(self.config)
         self._lease = _BrowserLease(self.config.home, self.config.browser)
@@ -2828,15 +2864,25 @@ class BskDriver:
         self, payload: dict, *, max_reads: int | None = None
     ) -> list[dict]:
         text = _vom_text(payload)
-        refs = _link_refs_from_text(text)
+        raw_refs = _link_refs_from_text(text)
+        ref_positions = {}
+        for index, (ref, _label) in enumerate(raw_refs):
+            ref_positions.setdefault(ref, index)
+        preferred_refs: set[str] = set()
+        for index, (ref, label) in enumerate(raw_refs):
+            if label.strip():
+                continue
+            for neighbor in (index - 1, index, index + 1):
+                if 0 <= neighbor < len(raw_refs):
+                    preferred_refs.add(raw_refs[neighbor][0])
+        refs = _ordered_search_refs(raw_refs)
         notes: list[dict] = []
         seen_ids: set[str] = set()
         reads = 0
         for ref, label in refs:
-            if _is_generic_link_label(label):
+            if label.strip() and _is_generic_link_label(label):
                 continue
-            observation_tag = self._observation_id or ""
-            if (observation_tag, ref) in self._search_refs_seen:
+            if ref in self._search_refs_seen:
                 continue
             if max_reads is not None and reads >= max_reads:
                 break
@@ -2846,8 +2892,10 @@ class BskDriver:
                 raise BskBlocked("stopped")
             reads += 1
             self._search_link_reads_left -= 1
-            self._search_refs_seen.add((observation_tag, ref))
+            self._search_refs_seen.add(ref)
             href = self._read_href(ref)
+            if callable(self.should_stop) and self.should_stop():
+                raise BskBlocked("stopped")
             if not href:
                 continue
             note_id = _note_id_from_path(href, allow_relative=True)
@@ -2859,10 +2907,20 @@ class BskDriver:
                 "context_id": self._context_id,
                 "observation_id": self._observation_id,
             }
+            title_hint = label
+            if not title_hint.strip():
+                position = ref_positions.get(ref)
+                if position is not None:
+                    for neighbor in (position + 1, position - 1):
+                        if 0 <= neighbor < len(raw_refs):
+                            candidate_label = raw_refs[neighbor][1].strip()
+                            if candidate_label:
+                                title_hint = candidate_label
+                                break
             notes.append(
                 {
                     "note_id": note_id,
-                    "title": label,
+                    "title": title_hint,
                     "body": "",
                     "cover_text": "",
                     "author_id": "",
@@ -2871,6 +2929,8 @@ class BskDriver:
                     "comments": [],
                 }
             )
+            if ref in preferred_refs:
+                break
         return notes
 
     def search_notes(self, keyword: str, *, page: int = 1) -> list[dict]:
