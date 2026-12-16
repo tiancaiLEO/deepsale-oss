@@ -41,7 +41,6 @@ from ..adapters.xiaohongshu import (
     extract_note_and_comments,
     extract_notes_from_payload,
     minimal_comment_mapping,
-    payload_data,
     validate_note_id,
 )
 from ..gates import (
@@ -1274,7 +1273,9 @@ class TikHubDriver:
             SEARCH_PATH,
             {"keyword": cleaned, "page": page, "sort_type": "general"},
         )
-        data = payload_data(payload)
+        if not isinstance(payload, dict) or "data" not in payload:
+            raise TikHubRequestError("search_unparseable", fatal=True)
+        data = payload.get("data")
         valid_items = isinstance(data, list) or (
             isinstance(data, dict)
             and any(isinstance(data.get(key), list) for key in ("items", "notes", "list", "results", "note_list"))
@@ -1324,15 +1325,15 @@ class TikHubDriver:
                 or not isinstance(detail_payload.get("data"), (dict, list))
             ):
                 raise TikHubRequestError("detail_unparseable", fatal=True)
-            detail_data = detail_payload.get("data")
-            declared_ids = _declared_note_ids(detail_data)
-            if not declared_ids or note_id not in declared_ids or any(
-                value != note_id for value in declared_ids
-            ):
-                raise TikHubRequestError("note_identity_mismatch", fatal=True)
-            extracted, _embedded = extract_note_and_comments(
-                detail_payload, note_id
-            )
+            try:
+                extracted, _embedded = extract_note_and_comments(
+                    detail_payload, note_id
+                )
+            except ValueError as error:
+                reason = str(error) or "detail_unparseable"
+                if reason != "note_identity_mismatch":
+                    reason = "detail_unparseable"
+                raise TikHubRequestError(reason, fatal=True) from None
             if extracted is None:
                 raise TikHubRequestError("detail_unparseable", fatal=True)
             if (

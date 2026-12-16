@@ -20,6 +20,7 @@ import json
 import hashlib
 import os
 import secrets
+import stat
 import threading
 import time
 from pathlib import Path
@@ -255,38 +256,55 @@ class StateStore:
             probe = None
             try:
                 self._check_guard()
-                scratch = self.path.with_name(_scratch_name(self.path))
-                if len(str(scratch)) > _MAX_PATH_LEN:
+                scratch_candidate = self.path.with_name(_scratch_name(self.path))
+                if len(str(scratch_candidate)) > _MAX_PATH_LEN:
                     raise StateError("path_too_long: %s" % self.path.name)
                 handle = os.open(
-                    str(scratch), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                    str(scratch_candidate),
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
                 )
+                # Only an exclusively created scratch is ours to clean up.
+                scratch = scratch_candidate
                 try:
                     os.write(handle, b"{}")
                 finally:
                     os.close(handle)
                 if self.path.exists():
                     try:
-                        with self.path.open("rb") as stream:
-                            stream.read(1)
+                        info = os.lstat(self.path)
+                        if not stat.S_ISREG(info.st_mode):
+                            raise StateError(
+                                "target_not_regular: %s" % self.path.name
+                            )
+                        if getattr(info, "st_file_attributes", 0) & getattr(
+                            stat, "FILE_ATTRIBUTE_READONLY", 0x1
+                        ):
+                            raise StateError(
+                                "target_read_only: %s" % self.path.name
+                            )
+                        fd = os.open(str(self.path), os.O_RDWR)
+                        os.close(fd)
+                    except StateError:
+                        raise
                     except OSError:
                         raise StateError(
-                            "target_not_readable: %s" % self.path.name
+                            "target_not_writable: %s" % self.path.name
                         ) from None
                 for _ in range(_SCRATCH_ATTEMPTS):
-                    probe = self.path.with_name(_scratch_name(self.path))
-                    if len(str(probe)) > _MAX_PATH_LEN:
+                    probe_candidate = self.path.with_name(_scratch_name(self.path))
+                    if len(str(probe_candidate)) > _MAX_PATH_LEN:
                         raise StateError("path_too_long: %s" % self.path.name)
                     try:
                         probe_handle = os.open(
-                            str(probe),
+                            str(probe_candidate),
                             os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                             0o600,
                         )
-                        os.close(probe_handle)
                     except FileExistsError:
-                        probe = None
                         continue
+                    probe = probe_candidate
+                    os.close(probe_handle)
                     os.replace(scratch, probe)
                     scratch = None
                     break

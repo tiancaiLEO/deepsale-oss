@@ -525,36 +525,118 @@ def extract_note_and_comments(payload, note_id: str) -> tuple[dict | None, list]
     best: dict | None = None
     best_score = -1
     comments: list = []
-    for candidate in iter_dicts(data):
-        if not isinstance(candidate, dict):
-            continue
-        declared = declared_note_ids(candidate)
-        if not declared or any(value != note_id for value in declared):
-            continue
+    for candidate in _note_body_candidates(data):
         normalized = normalize_note_mapping(candidate)
-        if (
-            normalized is not None
-            and normalized["note_id"] == note_id
+        if normalized is None:
+            continue
+        identity_values = _note_body_identities(candidate)
+        if not identity_values:
+            # Anonymous payload items are never assigned the requested id.
+            continue
+        if any(value == "__invalid__" for value in identity_values) or any(
+            value != note_id for value in identity_values
         ):
-            score = sum(1 for key in ("title", "body", "cover_text", "published_at") if normalized.get(key))
-            if score > best_score:
-                best = normalized
-                best_score = score
-            if normalized.get("comments"):
-                comments = list(normalized["comments"])
+            raise ValueError("note_identity_mismatch")
+        score = sum(
+            1
+            for key in ("title", "body", "cover_text", "published_at")
+            if normalized.get(key)
+        )
+        if score > best_score:
+            best = normalized
+            best_score = score
+        if normalized.get("comments") and not comments:
+            comments = list(normalized["comments"])
     if best is not None:
         best = dict(best)
         best.pop("comments", None)
     if not comments:
-        for candidate in iter_dicts(data):
-            for key in ("comments", "comment_list", "commentList", "comment_data"):
+        for candidate in _note_body_candidates(data):
+            for key in _COMMENT_LIST_KEYS:
                 value = candidate.get(key)
-                if isinstance(value, list) and value:
+                if isinstance(value, list):
                     comments = list(value)
                     break
             if comments:
                 break
     return best, comments
+
+
+_NOTE_LIST_KEYS = (
+    "items",
+    "notes",
+    "list",
+    "results",
+    "note_list",
+    "noteList",
+    "note",
+    "item",
+    "detail",
+    "note_info",
+    "noteInfo",
+    "note_detail",
+    "noteDetail",
+    "data",
+)
+
+
+def _is_comment_node(node: dict) -> bool:
+    if any(key in node for key in ("comment_id", "commentId", "cid")):
+        return True
+    if node.get("object_type") == "comment":
+        return True
+    ident = node.get("id")
+    if isinstance(ident, str) and ident.strip().casefold().startswith("comment-"):
+        return True
+    return False
+
+
+def _note_body_candidates(node, depth: int = 0):
+    """Yield only likely note-body containers, never comments/authors/params."""
+    if depth > 4:
+        return
+    if isinstance(node, list):
+        for item in node:
+            if isinstance(item, dict):
+                yield from _note_body_candidates(item, depth + 1)
+        return
+    if not isinstance(node, dict) or _is_comment_node(node):
+        return
+    yield node
+    for key in _NOTE_LIST_KEYS:
+        value = node.get(key)
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, dict):
+                    yield from _note_body_candidates(item, depth + 1)
+        elif isinstance(value, dict):
+            yield from _note_body_candidates(value, depth + 1)
+
+
+def _note_body_identities(node: dict) -> list[str]:
+    """Read direct note identity fields of one candidate body node."""
+    values: list[str] = []
+    for key in ("note_id", "noteId", "noteID"):
+        if key not in node:
+            continue
+        value = node.get(key)
+        if isinstance(value, str) and value.strip():
+            try:
+                values.append(validate_note_id(value))
+            except ValueError:
+                values.append("__invalid__")
+        elif value is not None:
+            values.append("__invalid__")
+    if "id" in node:
+        value = node.get("id")
+        if isinstance(value, str) and value.strip():
+            try:
+                values.append(validate_note_id(value))
+            except ValueError:
+                values.append("__invalid__")
+        elif value is not None:
+            values.append("__invalid__")
+    return values
 
 
 def minimal_comment_mapping(mapping, *, note_id: str) -> dict | None:
