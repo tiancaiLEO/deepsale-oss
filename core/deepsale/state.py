@@ -17,6 +17,7 @@ sneak between another instance's read and write.
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import secrets
 import threading
@@ -31,6 +32,7 @@ _REPLACE_BACKOFF_MAX_S = 0.1
 _ACQUIRE_ATTEMPTS = 400
 _ACQUIRE_INTERVAL_S = 0.01
 _SCRATCH_ATTEMPTS = 10
+_MAX_PATH_LEN = 259
 
 _LOCKS_GUARD = threading.Lock()
 _LOCKS: dict[str, threading.RLock] = {}
@@ -65,11 +67,26 @@ def _scratch_name(path=None) -> str:
     return "%s.tmp" % secrets.token_hex(8)
 
 
+def _lock_path_for(path: Path) -> Path:
+    """A deterministic lock sibling that stays within the path-length limit."""
+    path = Path(path)
+    legacy = path.with_name(path.name + ".lock")
+    budget = _MAX_PATH_LEN - len(str(path.parent)) - 1
+    if len(legacy.name) <= budget:
+        return legacy
+    digest = hashlib.sha256(_lock_key(path).encode("utf-8")).hexdigest()
+    if budget >= 1 + 8 + 2:
+        return path.with_name("~%s.l" % digest[: min(16, budget - 3)])
+    if budget >= 6:
+        return path.with_name("~" + digest[: budget - 1])
+    raise StateError("lock_path_too_long: %s" % path.name)
+
+
 class StateStore:
     def __init__(self, path: Path, *, guard=None) -> None:
         self.path = Path(path)
         self._lock = _shared_lock(self.path)
-        self._lock_path = self.path.with_name(self.path.name + ".lock")
+        self._lock_path = _lock_path_for(self.path)
         self._guard = guard
 
     def _check_guard(self) -> None:

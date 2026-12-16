@@ -52,7 +52,7 @@ from ..gates import (
     GateError,
     RiskGuard,
 )
-from ..state import StateError, StateStore
+from ..state import StateError, StateStore, _lock_path_for
 from ..workspace import WorkspaceError
 
 DRIVER_ID = "tikhub-paid"
@@ -577,9 +577,7 @@ class _PaidCache:
         target = path
         try:
             self.context.require_owned(target)
-            self.context.require_owned(
-                target.with_name(target.name + ".lock")
-            )
+            self.context.require_owned(_lock_path_for(target))
         except (WorkspaceError, OSError):
             raise TikHubRequestError("cache_state_abnormal", fatal=True) from None
 

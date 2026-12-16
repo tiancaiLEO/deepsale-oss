@@ -161,6 +161,23 @@ def test_state_scratch_is_short_exclusive_cleaned_and_near_limit_writable(
     state_module.StateStore(target).update(lambda data: {**data, "v": 1})
     assert state_module.StateStore(target).read() == {"v": 1}
     assert list(deep.iterdir()) == [target]
+    assert state_module._lock_path_for(tmp_path / "short.json").name == (
+        "short.json.lock"
+    )
+    pad_lock = 227 - len(str(tmp_path)) - 1
+    assert pad_lock > 0
+    deep_lock = tmp_path / ("l" * pad_lock)
+    deep_lock.mkdir()
+    target_lock = deep_lock / ("b" * 24 + ".json")
+    assert len(str(target_lock)) == 257
+    assert len(str(target_lock.with_name(target_lock.name + ".lock"))) > 259
+    lock_a = state_module._lock_path_for(target_lock)
+    lock_b = state_module._lock_path_for(target_lock)
+    assert lock_a == lock_b
+    assert len(str(lock_a)) <= 259 and target_lock.name not in lock_a.name
+    state_module.StateStore(target_lock).update(lambda data: {**data, "w": 1})
+    assert state_module.StateStore(target_lock).read() == {"w": 1}
+    assert sorted(item.name for item in deep_lock.iterdir()) == [target_lock.name]
 
     values = iter(["0" * 16, "0" * 16, "1" * 16])
     monkeypatch.setattr(state_module.secrets, "token_hex", lambda size=8: next(values))
@@ -1248,8 +1265,10 @@ def test_normal_workspace_keeps_budget_history_beyond_42_and_trial_cap_is_atomic
         )
         for i in range(2)
     ]
-    outputs = [child.communicate(timeout=30)[0].strip() for child in children]
-    assert all(child.returncode == 0 for child in children)
+    results = [child.communicate(timeout=30) for child in children]
+    outputs = [out.strip() for out, _err in results]
+    errors = [err.strip() for _out, err in results]
+    assert all(child.returncode == 0 for child in children), (outputs, errors)
     assert sorted(outputs) in (
         ["blocked:budget_exhausted", "ok"],
         ["blocked:request_limit_reached", "ok"],
