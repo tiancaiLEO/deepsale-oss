@@ -85,6 +85,7 @@ _FORBIDDEN_FLAGS = frozenset(
 _SAFE_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
+_IDLE_SESSION_REASONS = frozenset({"session_idle_timeout"})
 _MAX_TAB_ID = (1 << 53) - 1
 _READ_DOM_SCOPE = "current_dom"
 _REF_RE = re.compile(r"^@e[0-9]{1,6}$")
@@ -429,8 +430,17 @@ class BskEnvironmentError(RuntimeError):
 class BskCliError(BskEnvironmentError):
     code = "bsk_cli_error"
 
-    def __init__(self, reason: str, *, session_missing: bool = False) -> None:
+    def __init__(
+        self,
+        reason: str,
+        *,
+        session_missing: bool = False,
+        session_idle_timeout: bool = False,
+        idle_sid: str | None = None,
+    ) -> None:
         self.session_missing = bool(session_missing)
+        self.session_idle_timeout = bool(session_idle_timeout)
+        self.idle_sid = idle_sid
         super().__init__(reason)
 
 
@@ -1206,6 +1216,52 @@ def _looks_like_missing_session(text) -> bool:
     )
 
 
+def _payload_structured_reason(payload) -> bool:
+    return (
+        isinstance(payload, dict)
+        and isinstance(payload.get("data"), dict)
+        and "reason" in payload["data"]
+    )
+
+
+def _idle_timeout_session(payload, configured_scope) -> str | None:
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(configured_scope, str)
+        or not configured_scope
+    ):
+        return None
+    code = payload.get("code")
+    if not isinstance(code, str) or code.strip() != "not_found":
+        return None
+    if "ok" in payload and payload.get("ok") is not False:
+        return None
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return None
+    reason = data.get("reason")
+    if not isinstance(reason, str) or reason not in _IDLE_SESSION_REASONS:
+        return None
+    for container in (payload, data):
+        if "scope" in container:
+            scope_value = container.get("scope")
+            if not isinstance(scope_value, str) or scope_value != configured_scope:
+                return None
+    idle_sid = _strict_session_id(data.get("session_id"))
+    if idle_sid is None:
+        return None
+    message = payload.get("message")
+    if not isinstance(message, str):
+        return None
+    pattern = (
+        r"\bsession\s+[\"']?%s[\"']?\s+in\s+scope\s+[\"']?%s[\"']?\s+has\s+ended\s+"
+        r"\(session_idle_timeout\)"
+    ) % (re.escape(idle_sid), re.escape(configured_scope))
+    if re.search(pattern, message) is None:
+        return None
+    return idle_sid
+
+
 def _string_values(payload) -> list[str]:
     values: list[str] = []
 
@@ -1471,6 +1527,26 @@ class BskCliRunner:
         if signal:
             raise BskHumanRequired(signal)
         if returncode != 0:
+            error_payload = None
+            for text in (stdout, combined):
+                try:
+                    parsed = _parse_json_output(text)
+                except BskCliError:
+                    continue
+                if isinstance(parsed, dict):
+                    error_payload = parsed
+                    break
+            if _payload_structured_reason(error_payload):
+                idle_sid = _idle_timeout_session(
+                    error_payload, self.config.scope
+                )
+                if idle_sid is not None:
+                    raise BskCliError(
+                        "bsk_cli_exit",
+                        session_idle_timeout=True,
+                        idle_sid=idle_sid,
+                    )
+                raise BskCliError("bsk_cli_exit")
             if _looks_like_missing_session(combined):
                 raise BskCliError("bsk_cli_exit", session_missing=True)
             raise BskCliError("bsk_cli_exit")
@@ -2550,12 +2626,37 @@ class BskDriver:
             if not found or (expected_note_id and found != expected_note_id):
                 raise BskHumanRequired("page_identity_changed")
 
-    def _probe_sync(self) -> dict | None:
+    def _idle_session_owned(self, session_id) -> bool:
+        if _strict_session_id(session_id) is None:
+            return False
+        record = self.usage.session_record()
+        if not isinstance(record, dict):
+            return False
+        if record.get("scope_fingerprint") != self._scope_fingerprint:
+            return False
+        stored_session = _strict_session_id(record.get("session_id"))
+        stored_tab = _strict_tab_id(record.get("tab_id"))
+        if stored_session is None or stored_tab is None:
+            return False
+        if stored_session != session_id:
+            return False
+        if self._session_id is not None and self._session_id != stored_session:
+            return False
+        return True
+
+    def _probe_sync(self, *, allow_idle_timeout: bool = False) -> dict | None:
         try:
             payload = self._invoke(self.runner.sync)
         except BskCliError as error:
             if error.session_missing:
                 return None
+            if error.session_idle_timeout:
+                if (
+                    allow_idle_timeout
+                    and self._idle_session_owned(error.idle_sid)
+                ):
+                    return None
+                raise BskCliError("bsk_cli_exit") from None
             raise
         except BskHumanRequired:
             raise
@@ -2568,6 +2669,18 @@ class BskDriver:
             signal = _signed_out_signal(payload)
         if signal:
             raise BskHumanRequired(signal)
+        if _payload_structured_reason(payload):
+            error_text = _payload_error_text(payload)
+            signal = _detect_human_required(error_text)
+            if signal:
+                raise BskHumanRequired(signal)
+            raise BskCliError("bsk_cli_exit")
+        if "session_idle_timeout" in _payload_error_text(payload).casefold():
+            error_text = _payload_error_text(payload)
+            signal = _detect_human_required(error_text)
+            if signal:
+                raise BskHumanRequired(signal)
+            raise BskCliError("bsk_cli_exit")
         if _payload_missing_session(payload):
             return None
         code = payload.get("code")
@@ -2737,6 +2850,7 @@ class BskDriver:
         *,
         kind: str,
         expected_note_id: str | None = None,
+        allow_idle_timeout: bool = False,
     ) -> dict:
         if not is_official_url(url):
             raise BskEnvironmentError("unexpected_host")
@@ -2750,7 +2864,7 @@ class BskDriver:
             if not target_id or (expected_note_id and target_id != expected_note_id):
                 raise BskEnvironmentError("navigation_target_forbidden")
         self.preflight()
-        existing = self._probe_sync()
+        existing = self._probe_sync(allow_idle_timeout=allow_idle_timeout)
         if existing is not None:
             self._validate_owned_session(existing)
             self._refresh_session(existing, require_identity=True, check_stored=True)
@@ -2947,6 +3061,7 @@ class BskDriver:
             raise BskBlocked("keyword_invalid") from None
         if self.searches_made >= self.max_searches:
             raise BskBlocked("search_limit_reached")
+        new_batch_preflight = not self._batch_started
         self._ensure_browser_lease()
         self._ensure_batch_started()
         self.searches_made += 1
@@ -2957,7 +3072,11 @@ class BskDriver:
         self._search_refs_seen = set()
         self._page_kind = "search"
         self._page_note_id = None
-        payload = self._open_url(url, kind="search")
+        payload = self._open_url(
+            url,
+            kind="search",
+            allow_idle_timeout=new_batch_preflight,
+        )
         per_pass = (
             max(
                 1,
