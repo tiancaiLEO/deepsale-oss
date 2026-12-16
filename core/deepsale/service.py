@@ -161,6 +161,7 @@ API_SETTINGS_TEST_LLM_ROUTE = "/api/v1/settings/test-llm"
 API_SETTINGS_SOURCES_ROUTE = "/api/v1/settings/sources"
 API_VERIFY_ROUTE = re.compile(r"^/api/v1/leads/([^/]+)/verify$")
 MAX_LIMIT = 500
+REJUDGE_SYNC_BUDGET_S = 45.0
 TOKEN_FILENAME = "instance.token"
 EXPORTS_DIR = "exports"
 BASENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -1063,6 +1064,114 @@ def _task_snapshot(store, task_id: str) -> dict | None:
     return dict(task) if isinstance(task, dict) else None
 
 
+def _frozen_task_binding_store(store, workspace: str, task_id: str) -> tuple:
+    """Return the frozen task document and every pack seen for this task."""
+    rows = store._connection.execute(
+        "SELECT task_json, pack_name, pack_version FROM runs "
+        "WHERE workspace_id = ? AND task_id = ? ORDER BY rowid",
+        (workspace, task_id),
+    ).fetchall()
+    packs: set[tuple[str, str]] = set()
+    latest_doc = None
+    for row in rows:
+        name = row["pack_name"]
+        version = row["pack_version"]
+        if (
+            isinstance(name, str)
+            and name.strip()
+            and isinstance(version, str)
+            and version.strip()
+        ):
+            packs.add((name.strip(), version.strip()))
+        try:
+            document = json.loads(row["task_json"])
+        except (TypeError, ValueError):
+            document = None
+        if isinstance(document, dict):
+            latest_doc = document
+            declared = document.get("pack")
+            if isinstance(declared, dict):
+                name = declared.get("name")
+                version = declared.get("version")
+                if isinstance(name, str) and name.strip() and isinstance(version, str) and version.strip():
+                    packs.add((name.strip(), version.strip()))
+    snapshot = _task_snapshot(store, task_id)
+    if isinstance(snapshot, dict):
+        latest_doc = snapshot
+        name, version = _pack_reference(snapshot, {})
+        if name and version:
+            packs.add((name, version))
+    return (latest_doc if isinstance(latest_doc, dict) else None), packs
+
+
+def _frozen_task_binding(state: _State, task_id: str) -> tuple:
+    with state.db_lock:
+        store = Store.open(state.context)
+        try:
+            return _frozen_task_binding_store(
+                store, state.context.workspace, task_id
+            )
+        finally:
+            store.close()
+
+
+def _task_has_real_run(state: _State, task_id: str) -> bool:
+    with state.db_lock:
+        store = Store.open(state.context)
+        try:
+            row = store._connection.execute(
+                "SELECT 1 FROM runs WHERE workspace_id = ? AND task_id = ? "
+                "AND source != ? LIMIT 1",
+                (state.context.workspace, task_id, runs_module.SAMPLE_SOURCE),
+            ).fetchone()
+            return row is not None
+        finally:
+            store.close()
+
+
+def _check_task_pack_match(
+    requested: tuple[str, str], packs: set[tuple[str, str]]
+) -> None:
+    if not packs:
+        return
+    if packs == {requested}:
+        return
+    names = sorted(packs)
+    first = names[0]
+    raise ApiError(
+        400,
+        "task_pack_mismatch",
+        "%s@%s != %s@%s"
+        % (first[0], first[1], requested[0], requested[1]),
+    )
+
+
+def _task_from_frozen(
+    frozen: dict,
+    pack: IndustryPack,
+    context: WorkspaceContext,
+    *,
+    source_platform: str,
+) -> dict:
+    task = dict(frozen)
+    task["task_id"] = frozen.get("task_id")
+    task["workspace_id"] = context.client
+    task["client_id"] = context.client
+    task["pack"] = {"name": pack.name, "version": pack.version}
+    platforms = task.get("platforms")
+    if not isinstance(platforms, list) or not platforms:
+        task["platforms"] = [source_platform]
+    elif all(
+        isinstance(item, str) and item == runs_module.SAMPLE_PLATFORM
+        for item in platforms
+    ):
+        task["platforms"] = [source_platform]
+    if task.get("time_window_days") is None:
+        task["time_window_days"] = int(pack.time_window_days)
+    task.setdefault("review_required", True)
+    return task
+
+
 def resolve_task_document(state: _State, store, task, payload: dict) -> dict:
     """The task this run is for, with this instance's client stamped on it."""
     if isinstance(task, dict):
@@ -1911,8 +2020,13 @@ def query_plan_payload(state: _State, fields: dict) -> dict:
             store = Store.open(state.context)
             try:
                 snapshot = _task_snapshot(store, task_id)
+                frozen_doc, frozen_packs = _frozen_task_binding_store(
+                    store, state.context.workspace, task_id
+                )
             finally:
                 store.close()
+        if snapshot is None and isinstance(frozen_doc, dict):
+            snapshot = frozen_doc
         if snapshot is None:
             raise ApiError(404, "task_not_found", task_id)
         task = snapshot
@@ -1939,6 +2053,8 @@ def query_plan_payload(state: _State, fields: dict) -> dict:
                     "%s@%s != %s@%s"
                     % (snap_name.strip(), snap_version, pack.name, pack.version),
                 )
+        elif frozen_packs:
+            _check_task_pack_match((pack.name, pack.version), frozen_packs)
     else:
         task = {"goal": goal, "city": city, "task_id": task_id or "query-plan-preview"}
     with state.db_lock:
@@ -2315,6 +2431,12 @@ def start_run(state: _State, payload: dict) -> dict:
         raise ApiError(409, "risk_blocked", detail)
     pack = _load_pack(state, pack_name, pack_version)
     task_id = _run_task_id(payload, pack)
+    frozen_task, frozen_packs = _frozen_task_binding(state, task_id)
+    requested_pack = {(pack.name, pack.version)}
+    if frozen_packs and frozen_packs != requested_pack and _task_has_real_run(state, task_id):
+        _check_task_pack_match((pack.name, pack.version), frozen_packs)
+    # Synthetic sample keeps its 2A behavior of running a second pack under the
+    # same task id for original-batch rejudge tests; real source runs are frozen.
     task = runs_module.sample_task_document(
         pack, task_id=task_id, client=state.context.client, goal=goal, city=city
     )
@@ -2425,17 +2547,31 @@ def _start_real_run(state: _State, payload: dict, source: str) -> dict:
     city = _text_field(payload.get("city"), "city", limit=64)
     pack = _load_pack(state, pack_name, pack_version)
     task_id = _run_task_id(payload, pack)
-    try:
-        task = source_runs.build_real_task(
+    frozen_task, frozen_packs = _frozen_task_binding(state, task_id)
+    _check_task_pack_match((pack.name, pack.version), frozen_packs)
+    if isinstance(frozen_task, dict):
+        for field, provided in (("goal", goal), ("city", city)):
+            if provided is not None and provided != frozen_task.get(field):
+                raise ApiError(400, "task_context_mismatch", field)
+        task = _task_from_frozen(
+            frozen_task,
             pack,
-            task_id=task_id,
-            client=state.context.client,
-            source=source,
-            goal=goal,
-            city=city,
+            state.context,
+            source_platform=drivers_module.source_platform(source),
         )
-    except drivers_module.DriverBuildError as error:
-        raise ApiError(400, "source_not_available", error.reason) from None
+        task["task_id"] = task_id
+    else:
+        try:
+            task = source_runs.build_real_task(
+                pack,
+                task_id=task_id,
+                client=state.context.client,
+                source=source,
+                goal=goal,
+                city=city,
+            )
+        except drivers_module.DriverBuildError as error:
+            raise ApiError(400, "source_not_available", error.reason) from None
     try:
         install_pack(state.context, runs_module.pack_snapshot(pack))
     except Exception as error:
@@ -2702,7 +2838,9 @@ def _rejudge_apply_claimed(store, item: dict, spec, judge_client) -> dict:
             "reason": "rejudge_in_progress",
         }
     try:
-        return rejudge_module.apply(store, item, spec, judge_client)
+        return rejudge_module.apply(
+            store, item, spec, judge_client, claim_id=claim_id
+        )
     finally:
         try:
             store.release_rejudge_claim(judgment_id, claim_id)
@@ -2728,6 +2866,7 @@ def rejudge_run_payload(state: _State, payload: dict) -> dict:
         raise ApiError(400, "replies_must_be_an_object")
     workspace = state.context.workspace
     now = datetime.now().astimezone()
+    started = time.monotonic()
     results = []
     total_calls = 0
     with state.db_lock:
@@ -2777,6 +2916,11 @@ def rejudge_run_payload(state: _State, payload: dict) -> dict:
                 except LLMConfigError:
                     real_client = None
             for item in items:
+                if results and time.monotonic() - started >= REJUDGE_SYNC_BUDGET_S:
+                    # Keep one synchronous rejudge request bounded well below
+                    # the sidebar proxy timeout; the rest stay queued for the
+                    # next explicit human request.
+                    break
                 lead_row = store._connection.execute(
                     "SELECT code, task_id FROM leads WHERE lead_id = ?",
                     (item["lead_id"],),

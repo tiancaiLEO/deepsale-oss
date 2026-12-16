@@ -338,7 +338,7 @@ class FakeBsk:
                 href = self._href_for_ref(ref)
                 return self._ok(
                     self._read_payload(
-                        "https://www.xiaohongshu.com/search_result?keyword=test",
+                        self.page_url or self.search_url(),
                         [{"values": {"href": href}}],
                     )
                 )

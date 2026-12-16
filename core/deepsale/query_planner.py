@@ -331,30 +331,23 @@ def tune_queries(
 
 
 def _plan_state_path(context, pack, task_id=None):
-    pack_identity = "%s@%s" % (pack.name, pack.version)
-    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", pack_identity)
-    safe_task = (
-        re.sub(r"[^A-Za-z0-9._-]", "_", str(task_id).strip())[:80]
+    task_text = (
+        task_id.strip()
         if isinstance(task_id, str) and task_id.strip()
-        else "_default"
+        else None
     )
-    legacy_name = "%s__%s.json" % (safe_name, safe_task)
-    if len(legacy_name) <= 48:
-        filename = legacy_name
-    else:
-        # Fixed-length digest names keep every user-controlled task/pack value
-        # bounded well below Windows MAX_PATH for the state and scratch files.
-        pack_digest = hashlib.sha1(
-            pack_identity.encode("utf-8")
-        ).hexdigest()[:12]
-        if isinstance(task_id, str) and task_id.strip():
-            task_digest = hashlib.sha1(
-                task_id.strip().encode("utf-8")
-            ).hexdigest()[:16]
-            task_key = "t" + task_digest
-        else:
-            task_key = "d"
-        filename = "%s__%s.json" % (pack_digest, task_key)
+    identity = json.dumps(
+        {
+            "version": 1,
+            "pack": {"name": str(pack.name), "version": str(pack.version)},
+            "task_id": task_text,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+    filename = "qp-%s.json" % digest
     return (
         context.base_dir
         / "config"
@@ -363,7 +356,20 @@ def _plan_state_path(context, pack, task_id=None):
     )
 
 
-def _load_plan_state(context, pack, task_id=None) -> dict:
+def _plan_task_identity(task_id):
+    return (
+        task_id.strip()
+        if isinstance(task_id, str) and task_id.strip()
+        else None
+    )
+
+
+def _load_plan_state(context, pack, task_id=None, *, strict: bool = False) -> dict:
+    def invalid():
+        if strict:
+            raise ValueError("query_plan_state_abnormal")
+        return {}
+
     try:
         path = _plan_state_path(context, pack, task_id)
         owned = context.require_owned(path)
@@ -371,23 +377,40 @@ def _load_plan_state(context, pack, task_id=None) -> dict:
             return {}
         payload = json.loads(owned.read_text(encoding="utf-8"))
     except Exception:
-        return {}
+        return invalid()
     if not isinstance(payload, dict):
-        return {}
+        return invalid()
+    if payload.get("version") != 1:
+        return invalid()
+    declared = payload.get("pack")
+    if (
+        not isinstance(declared, dict)
+        or declared.get("name") != pack.name
+        or declared.get("version") != pack.version
+        or payload.get("task_id") != _plan_task_identity(task_id)
+    ):
+        return invalid()
     queries = payload.get("queries")
     if not isinstance(queries, dict):
-        return {}
+        return invalid()
     cleaned: dict[str, dict] = {}
     for name, stats in queries.items():
         if not isinstance(name, str) or not isinstance(stats, dict):
             continue
+        runs = max(0, int(stats.get("runs", 0) or 0))
+        kept = max(0, int(stats.get("kept", 0) or 0))
+        if "zero_streak" in stats:
+            zero_streak = max(0, int(stats.get("zero_streak", 0) or 0))
+        else:
+            zero_streak = 0 if kept > 0 else runs
         cleaned[name] = {
-            "runs": max(0, int(stats.get("runs", 0) or 0)),
+            "runs": runs,
             "discovered": max(0, int(stats.get("discovered", 0) or 0)),
             "fetched": max(0, int(stats.get("fetched", 0) or 0)),
-            "kept": max(0, int(stats.get("kept", 0) or 0)),
+            "kept": kept,
             "rejected": max(0, int(stats.get("rejected", 0) or 0)),
             "last_used": stats.get("last_used") if isinstance(stats.get("last_used"), str) else None,
+            "zero_streak": zero_streak,
         }
     return cleaned
 
@@ -400,7 +423,7 @@ def _reconcile_queries(
         for query, stats in state.items()
         if isinstance(stats, dict)
         and int(stats.get("runs", 0) or 0) >= 2
-        and int(stats.get("kept", 0) or 0) == 0
+        and int(stats.get("zero_streak", 0) or 0) >= 2
     )
     zero_yield = [query for query in queries if query in zero_yield_all]
     removed: list[str] = []
@@ -487,7 +510,7 @@ def record_run(
     directory.mkdir(parents=True, exist_ok=True)
     if not os.path.realpath(directory).startswith(base_real + os.sep) and os.path.realpath(directory) != base_real:
         raise ValueError("query_plan_directory_outside_workspace")
-    state = _load_plan_state(context, pack, task_id)
+    state = _load_plan_state(context, pack, task_id, strict=True)
     for query, stats in outcomes.items():
         cleaned = _clean_text(query, 64)
         if not cleaned or not isinstance(stats, dict):
@@ -501,19 +524,34 @@ def record_run(
                 "kept": 0,
                 "rejected": 0,
                 "last_used": None,
+                "zero_streak": 0,
             },
         )
+        kept_added = max(0, int(stats.get("kept", 0) or 0))
         entry["runs"] += 1
         entry["discovered"] += max(0, int(stats.get("discovered", 0) or 0))
         entry["fetched"] += max(0, int(stats.get("fetched", 0) or 0))
-        entry["kept"] += max(0, int(stats.get("kept", 0) or 0))
+        entry["kept"] += kept_added
         entry["rejected"] += max(0, int(stats.get("rejected", 0) or 0))
         entry["last_used"] = stamp
+        if kept_added > 0:
+            entry["zero_streak"] = 0
+        else:
+            entry["zero_streak"] = int(entry.get("zero_streak", 0) or 0) + 1
     owned = context.require_owned(path)
     scratch = owned.with_name("%s.tmp-%s" % (owned.name, secrets.token_hex(6)))
     try:
         scratch.write_text(
-            json.dumps({"queries": state}, ensure_ascii=False, sort_keys=True),
+            json.dumps(
+                {
+                    "version": 1,
+                    "pack": {"name": pack.name, "version": pack.version},
+                    "task_id": _plan_task_identity(task_id),
+                    "queries": state,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            ),
             encoding="utf-8",
         )
         os.replace(scratch, owned)

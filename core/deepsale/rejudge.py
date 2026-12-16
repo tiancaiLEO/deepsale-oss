@@ -13,6 +13,8 @@ the rule identity, the judge version and the human/delivery lock a second time.
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from .admission import signal_digest
 from .backoff import next_retry_at as compute_next_retry_at
 from .errors import JudgmentProtected
@@ -39,6 +41,7 @@ def _refresh_failure(
     evidence: dict | None = None,
     now=None,
     previous_failures: int = 0,
+    claim_id: str | None = None,
 ) -> tuple[dict | None, int | None]:
     """Advance the failure counter in place, or report a newly found protection."""
     try:
@@ -55,6 +58,7 @@ def _refresh_failure(
                 if now is not None
                 else None
             ),
+            expected_claim_id=claim_id,
         )
     except JudgmentProtected as protected:
         return (
@@ -64,7 +68,7 @@ def _refresh_failure(
     return None, attempts
 
 
-def apply(store, item: dict, spec, judge_client) -> dict:
+def apply(store, item: dict, spec, judge_client, *, claim_id: str | None = None) -> dict:
     """Re-run the judge and evidence check for one queued failure, then write back."""
     judgment_id = item["judgment_id"]
     lead_id = item["lead_id"]
@@ -95,14 +99,16 @@ def apply(store, item: dict, spec, judge_client) -> dict:
     if transport.get("outcome") != "ok":
         error_code = transport.get("error_code") or "JUDGE_ERROR"
         failure_reason = "transport: %s" % transport.get("outcome")
+        failure_at = datetime.now().astimezone()
         protected, attempts = _refresh_failure(
             store,
             judgment_id,
             error_code=error_code,
             failure_reason=failure_reason,
             evidence={"transport": transport},
-            now=spec.now,
+            now=failure_at,
             previous_failures=item.get("failure_count") or 0,
+            claim_id=claim_id,
         )
         if protected is not None:
             return protected
@@ -118,14 +124,16 @@ def apply(store, item: dict, spec, judge_client) -> dict:
         packet = build_evidence_packet(signal, reply.get("material"))
     except MaterialInvalid as failure:
         failure_reason = str(failure)
+        failure_at = datetime.now().astimezone()
         protected, attempts = _refresh_failure(
             store,
             judgment_id,
             error_code="MATERIAL_UNVERIFIABLE",
             failure_reason=failure_reason,
             evidence={"material_error": failure_reason},
-            now=spec.now,
+            now=failure_at,
             previous_failures=item.get("failure_count") or 0,
+            claim_id=claim_id,
         )
         if protected is not None:
             return protected
@@ -155,6 +163,7 @@ def apply(store, item: dict, spec, judge_client) -> dict:
             reject_text=reject_text,
             expected_rules_fingerprint=spec.rules_fingerprint,
             expected_judge_version=judge_client.version,
+            expected_claim_id=claim_id,
         )
     except JudgmentProtected as protected:
         return _outcome(judgment_id, "protected", model_calls=1, reason=str(protected))
