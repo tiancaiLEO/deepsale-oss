@@ -11,6 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from deepsale import state as state_module
+from deepsale.adapters.xiaohongshu import extract_note_and_comments
 from deepsale.drivers import xhs_tikhub as tikhub
 from deepsale.gates import EgressGate
 from deepsale.workspace import WorkspaceContext
@@ -147,6 +148,209 @@ def test_paid_detail_body_excludes_comments_and_rejects_conflicts(tmp_path):
             expected_spent = 2
         assert gate.budget.snapshot()["spent"] == expected_spent
         assert gate.budget.snapshot()["reserved"] == 0
+
+
+def test_paid_detail_container_path_identity_and_exclusions():
+    alt_id = "alt-note-id-0000000000"
+    body = {
+        "note_id": NOTE_A,
+        "title": "A_TITLE",
+        "desc": "A_BODY_MARKER",
+        "user": {"user_id": AUTHOR_A},
+    }
+    decoy_notes = {
+        "user": {
+            "note_id": NOTE_B,
+            "title": "USER_DECOY",
+            "desc": "USER_DECOY",
+            "user_id": AUTHOR_B,
+        },
+        "params": {
+            "note_id": NOTE_B,
+            "title": "ECHO_DECOY",
+            "desc": "ECHO_DECOY",
+        },
+        "comments": [
+            {
+                "note_id": NOTE_B,
+                "comment_id": COMMENT_B,
+                "content": "COMMENT_DECOY",
+            }
+        ],
+        "share": {
+            "note_id": NOTE_B,
+            "title": "SHARE_DECOY",
+            "desc": "SHARE_DECOY",
+        },
+        "recommend": [
+            {
+                "note_id": NOTE_B,
+                "title": "RECOMMEND_DECOY",
+                "desc": "RECOMMEND_DECOY",
+            }
+        ],
+    }
+    valid_cases = {
+        "direct": body,
+        "anonymous_wrapper": {"note": dict(body)},
+        "matching_wrapper": {"note_id": NOTE_A, "items": [dict(body)]},
+        "matching_id_wrapper": {"id": NOTE_A, "items": [dict(body)]},
+        "nested_matching": {
+            "note_id": NOTE_A,
+            "items": [{"note_id": NOTE_A, "note": dict(body)}],
+        },
+        "decoys_ignored": {**body, **decoy_notes},
+        "typed_decoys_ignored": {
+            "note_id": NOTE_A,
+            "items": [
+                dict(body),
+                {
+                    "type": "recommend",
+                    "note_id": NOTE_B,
+                    "title": "REC_TYPED",
+                    "desc": "REC_TYPED",
+                },
+                {
+                    "type": "share",
+                    "note_id": NOTE_B,
+                    "title": "SHARE_TYPED",
+                    "desc": "SHARE_TYPED",
+                },
+            ],
+        },
+    }
+    for name, data in valid_cases.items():
+        note, _comments = extract_note_and_comments({"data": data}, NOTE_A)
+        assert note is not None and note["note_id"] == NOTE_A, name
+        assert note["body"] == "A_BODY_MARKER", name
+
+    conflict_cases = {
+        "parent_b_child_a": {"note_id": NOTE_B, "items": [dict(body)]},
+        "parent_a_child_b": {
+            "note_id": NOTE_A,
+            "items": [{**body, "note_id": NOTE_B}],
+        },
+        "nested_b_note_a": {
+            "items": [{"note_id": NOTE_B, "note": dict(body)}]
+        },
+        "nested_a_note_b": {
+            "items": [
+                {"note_id": NOTE_A, "note": {**body, "note_id": NOTE_B}}
+            ]
+        },
+        "same_level_wrapper_conflict": {
+            "note_id": NOTE_B,
+            "noteId": alt_id,
+            "items": [dict(body)],
+        },
+        "same_level_body_conflict": {
+            "note_id": NOTE_A,
+            "items": [{**body, "noteId": NOTE_B}],
+        },
+        "ancestor_id_b": {"id": NOTE_B, "items": [dict(body)]},
+    }
+    for name, data in conflict_cases.items():
+        with pytest.raises(ValueError) as caught:
+            extract_note_and_comments({"data": data}, NOTE_A)
+        assert str(caught.value) == "note_identity_mismatch", name
+
+    only_decoys = {
+        "params": decoy_notes["params"],
+        "user": decoy_notes["user"],
+        "comments": decoy_notes["comments"],
+        "share": decoy_notes["share"],
+        "recommend": decoy_notes["recommend"],
+    }
+    note, _comments = extract_note_and_comments({"data": only_decoys}, NOTE_B)
+    assert note is None
+
+
+def test_paid_detail_parent_conflicts_stop_before_comments_model_and_cache(
+    tmp_path,
+):
+    results = {}
+    for name in ("matching", "parent_b_child_a", "parent_a_child_b"):
+        context = _service_workspace(tmp_path / name)
+        llm = FakeLLM(quote="预算充足")
+
+        def handler(path, params, headers, timeout, name=name):
+            reply = FakeTikHub().get(path, params, headers, timeout)
+            if path == tikhub.DETAIL_PATH:
+                body = reply["json"]["data"]
+                if name == "matching":
+                    reply["json"]["data"] = {
+                        "note_id": NOTE_A,
+                        "items": [body],
+                    }
+                elif name == "parent_b_child_a":
+                    reply["json"]["data"] = {
+                        "note_id": NOTE_B,
+                        "items": [body],
+                    }
+                else:
+                    reply["json"]["data"] = {
+                        "note_id": NOTE_A,
+                        "items": [{**body, "note_id": NOTE_B}],
+                    }
+            return reply
+
+        transport = FakeTikHub(handler=handler)
+        handle = start_single(
+            context.root,
+            settings=service_settings(
+                bsk_exec_fn=FakeBsk(),
+                tikhub_transport=transport,
+                llm_opener=llm,
+            ),
+        )
+        try:
+            client = handle.client()
+            client.v1_configure_source(
+                {
+                    "actor": "human",
+                    "confirm": True,
+                    "source": "tikhub",
+                    "enabled": True,
+                    "budget_cents": 4,
+                }
+            )
+            started = client.v1_start_run(
+                {
+                    "pack": {"name": "design", "version": "1.0.0"},
+                    "source": "tikhub",
+                    "task_id": "close5-" + name,
+                    "options": {"include_comments": True},
+                }
+            )
+            run = wait_run(client, started["run_id"], timeout=20)
+            cache_dir = handle.context.base_dir / "cache" / "tikhub_paid"
+            cached = any(
+                NOTE_A in json.loads(path.read_text(encoding="utf-8")).get("notes", {})
+                for path in cache_dir.glob("*.json")
+            )
+            results[name] = (
+                run.get("status"),
+                run.get("error"),
+                [call["path"] for call in transport.calls],
+                llm.calls,
+                cached,
+            )
+        finally:
+            handle.stop()
+    assert results["matching"][0] == "completed"
+    assert results["matching"][2] == [
+        tikhub.SEARCH_PATH,
+        tikhub.DETAIL_PATH,
+        tikhub.COMMENTS_PATH,
+    ]
+    assert results["matching"][3] >= 1 and results["matching"][4] is True
+    for name in ("parent_b_child_a", "parent_a_child_b"):
+        status, error, calls, model_calls, cached = results[name]
+        assert status == "failed", name
+        assert "note_identity_mismatch" in (error or ""), name
+        assert calls == [tikhub.SEARCH_PATH, tikhub.DETAIL_PATH], name
+        assert model_calls == 0, name
+        assert cached is False, name
 
 
 def test_search_without_data_is_rejected_before_detail_and_model(tmp_path):

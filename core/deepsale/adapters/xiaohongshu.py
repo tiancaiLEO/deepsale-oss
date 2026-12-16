@@ -525,7 +525,11 @@ def extract_note_and_comments(payload, note_id: str) -> tuple[dict | None, list]
     best: dict | None = None
     best_score = -1
     comments: list = []
-    for candidate in _note_body_candidates(data):
+    for candidate, path in _note_body_candidates(data):
+        for container in path:
+            container_ids = _note_body_identities(container)
+            if any(value == "__invalid__" or value != note_id for value in container_ids):
+                raise ValueError("note_identity_mismatch")
         normalized = normalize_note_mapping(candidate)
         if normalized is None:
             continue
@@ -533,10 +537,6 @@ def extract_note_and_comments(payload, note_id: str) -> tuple[dict | None, list]
         if not identity_values:
             # Anonymous payload items are never assigned the requested id.
             continue
-        if any(value == "__invalid__" for value in identity_values) or any(
-            value != note_id for value in identity_values
-        ):
-            raise ValueError("note_identity_mismatch")
         score = sum(
             1
             for key in ("title", "body", "cover_text", "published_at")
@@ -551,7 +551,7 @@ def extract_note_and_comments(payload, note_id: str) -> tuple[dict | None, list]
         best = dict(best)
         best.pop("comments", None)
     if not comments:
-        for candidate in _note_body_candidates(data):
+        for candidate, _path in _note_body_candidates(data):
             for key in _COMMENT_LIST_KEYS:
                 value = candidate.get(key)
                 if isinstance(value, list):
@@ -591,26 +591,52 @@ def _is_comment_node(node: dict) -> bool:
     return False
 
 
-def _note_body_candidates(node, depth: int = 0):
+_DECOY_NOTE_TYPES = frozenset(
+    {
+        "comment",
+        "user",
+        "author",
+        "share",
+        "recommend",
+        "recommendation",
+        "related",
+        "ad",
+        "advertisement",
+    }
+)
+
+
+def _is_excluded_note_node(node: dict) -> bool:
+    if _is_comment_node(node):
+        return True
+    for key in ("object_type", "type", "kind", "node_type"):
+        value = node.get(key)
+        if isinstance(value, str) and value.strip().casefold() in _DECOY_NOTE_TYPES:
+            return True
+    return False
+
+
+def _note_body_candidates(node, depth: int = 0, ancestors: tuple = ()):
     """Yield only likely note-body containers, never comments/authors/params."""
     if depth > 4:
         return
     if isinstance(node, list):
         for item in node:
             if isinstance(item, dict):
-                yield from _note_body_candidates(item, depth + 1)
+                yield from _note_body_candidates(item, depth + 1, ancestors)
         return
-    if not isinstance(node, dict) or _is_comment_node(node):
+    if not isinstance(node, dict) or _is_excluded_note_node(node):
         return
-    yield node
+    path = ancestors + (node,)
+    yield node, path
     for key in _NOTE_LIST_KEYS:
         value = node.get(key)
         if isinstance(value, list):
             for item in value:
                 if isinstance(item, dict):
-                    yield from _note_body_candidates(item, depth + 1)
+                    yield from _note_body_candidates(item, depth + 1, path)
         elif isinstance(value, dict):
-            yield from _note_body_candidates(value, depth + 1)
+            yield from _note_body_candidates(value, depth + 1, path)
 
 
 def _note_body_identities(node: dict) -> list[str]:
