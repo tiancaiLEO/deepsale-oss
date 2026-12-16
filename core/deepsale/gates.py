@@ -25,8 +25,8 @@ import threading
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 
-from .state import StateError, StateStore
-from .workspace import WorkspaceContext
+from .state import StateError, StateStore, owned_state_store
+from .workspace import WorkspaceContext, WorkspaceError
 
 
 class GateError(RuntimeError):
@@ -160,7 +160,7 @@ class BudgetLedger:
     """
 
     def __init__(self, context: WorkspaceContext) -> None:
-        self.state = StateStore(context.base_dir / "run" / "budget.json")
+        self.state = owned_state_store(context, context.base_dir / "run" / "budget.json")
 
     def _validated(self, data) -> dict:
         ok, normalized = _validate_budget_state(data)
@@ -178,7 +178,7 @@ class BudgetLedger:
             return self.state.update(apply, strict=True)
         except BudgetExceeded:
             raise
-        except StateError:
+        except (StateError, WorkspaceError):
             raise BudgetExceeded("budget_state_abnormal") from None
 
     def set_budget(self, amount: int) -> None:
@@ -196,7 +196,10 @@ class BudgetLedger:
         self._update(mutate)
 
     def snapshot(self) -> dict:
-        probe = self.state.inspect()
+        try:
+            probe = self.state.inspect()
+        except (StateError, WorkspaceError, OSError):
+            return _abnormal_budget_snapshot({})
         if not probe["exists"]:
             return {
                 "budget": 0,
@@ -345,7 +348,9 @@ class EgressGate:
 
     def __init__(self, context: WorkspaceContext) -> None:
         self.context = context
-        self.ledger = StateStore(context.base_dir / "run" / "egress.json")
+        self.ledger = owned_state_store(
+            context, context.base_dir / "run" / "egress.json"
+        )
         self.budget = BudgetLedger(context)
         self._lock = _egress_lock(self.ledger.path)
 
@@ -386,7 +391,7 @@ class EgressGate:
 
             try:
                 self.ledger.update(mutate, strict=True)
-            except StateError:
+            except (StateError, WorkspaceError):
                 raise GateError("egress_state_abnormal") from None
             self._mark_closing(False)
 
@@ -401,11 +406,14 @@ class EgressGate:
 
             try:
                 self.ledger.update(mutate, strict=True)
-            except StateError:
+            except (StateError, WorkspaceError):
                 raise GateError("egress_state_abnormal") from None
 
     def is_open(self) -> bool:
-        probe = self.ledger.inspect()
+        try:
+            probe = self.ledger.inspect()
+        except (StateError, WorkspaceError, OSError):
+            return False
         if not probe["exists"] or not probe["valid"]:
             return False
         try:
@@ -415,7 +423,10 @@ class EgressGate:
         return data.get("enabled") is True
 
     def outbound_count(self) -> int:
-        probe = self.ledger.inspect()
+        try:
+            probe = self.ledger.inspect()
+        except (StateError, WorkspaceError, OSError):
+            raise GateError("egress_state_abnormal") from None
         if not probe["exists"]:
             return 0
         if not probe["valid"]:
@@ -448,7 +459,7 @@ class EgressGate:
 
         try:
             self.ledger.update(mutate)
-        except StateError:
+        except (StateError, WorkspaceError):
             raise GateError("egress_state_abnormal") from None
 
     def check(
@@ -479,7 +490,10 @@ class EgressGate:
                     raise EgressBlocked("egress_closed")
                 if callable(pre_send):
                     pre_send()
-                probe = self.ledger.inspect()
+                try:
+                    probe = self.ledger.inspect()
+                except (StateError, WorkspaceError, OSError):
+                    raise GateError("egress_state_abnormal") from None
                 if not probe["valid"]:
                     raise GateError("egress_state_abnormal")
                 self._validate_ledger_data(probe["data"])
@@ -487,7 +501,7 @@ class EgressGate:
                     self.ledger.update(
                         lambda d: self._bump_outbound(d, outbound_limit)
                     )
-                except StateError:
+                except (StateError, WorkspaceError):
                     raise GateError("egress_state_abnormal") from None
                 bumped = True
                 if self._is_closing() or not self.is_open():
@@ -556,7 +570,10 @@ class EgressGate:
                     raise EgressBlocked("egress_closed")
                 if callable(pre_send):
                     pre_send()
-                probe = self.ledger.inspect()
+                try:
+                    probe = self.ledger.inspect()
+                except (StateError, WorkspaceError, OSError):
+                    raise GateError("egress_state_abnormal") from None
                 if not probe["valid"]:
                     raise GateError("egress_state_abnormal")
                 self._validate_ledger_data(probe["data"])
@@ -566,7 +583,7 @@ class EgressGate:
                         self.ledger.update(
                             lambda d: self._bump_outbound(d, outbound_limit)
                         )
-                    except StateError:
+                    except (StateError, WorkspaceError):
                         raise GateError("egress_state_abnormal") from None
                     bumped = True
                     # The ledger update may have waited on another writer's
@@ -600,7 +617,7 @@ class RiskGuard:
     """Daily limit, round cooldown and a risk wall, with monotonic hit counters."""
 
     def __init__(self, context: WorkspaceContext) -> None:
-        self.state = StateStore(context.base_dir / "run" / "risk.json")
+        self.state = owned_state_store(context, context.base_dir / "run" / "risk.json")
 
     def configure(self, *, daily_limit: int = 100, cooldown_s: int = 0) -> None:
         def mutate(data: dict) -> dict:
@@ -608,13 +625,19 @@ class RiskGuard:
             data["cooldown_s"] = int(cooldown_s)
             return data
 
-        self.state.update(mutate)
+        try:
+            self.state.update(mutate)
+        except (StateError, WorkspaceError):
+            raise GateError("risk_state_abnormal") from None
 
     def _read(self) -> dict:
         return self.state.read()
 
     def _inspect_valid(self) -> tuple[bool, dict]:
-        probe = self.state.inspect()
+        try:
+            probe = self.state.inspect()
+        except (StateError, WorkspaceError, OSError):
+            return False, {}
         if not probe["valid"]:
             return False, {}
         return self._normalize_valid(probe["data"])
@@ -759,7 +782,7 @@ class RiskGuard:
             self.state.update(mutate, strict=True)
         except _NoChange:
             changed = False
-        except StateError:
+        except (StateError, WorkspaceError):
             raise GateError("risk_state_abnormal") from None
         return {"changed": changed, "risk": self.status()}
 
@@ -782,7 +805,10 @@ class RiskGuard:
             data["last_round_at"] = moment.isoformat()
             return data
 
-        self.state.update(mutate)
+        try:
+            self.state.update(mutate)
+        except (StateError, WorkspaceError):
+            raise GateError("risk_state_abnormal") from None
 
     def mark_wall(self, reason: str = "") -> None:
         def mutate(data: dict) -> dict:
@@ -791,7 +817,10 @@ class RiskGuard:
             data["risk_hits"] = int(data.get("risk_hits", 0)) + 1
             return data
 
-        self.state.update(mutate)
+        try:
+            self.state.update(mutate)
+        except (StateError, WorkspaceError):
+            raise GateError("risk_state_abnormal") from None
 
     def walled(self) -> bool:
         valid, data = self._inspect_valid()
@@ -827,7 +856,9 @@ class RunGuard:
     """
 
     def __init__(self, context: WorkspaceContext) -> None:
-        self.state = StateStore(context.base_dir / "run" / "run_guard.json")
+        self.state = owned_state_store(
+            context, context.base_dir / "run" / "run_guard.json"
+        )
         self.state.update(_seed_missing(**RUN_DEFAULTS))
 
     def configure(

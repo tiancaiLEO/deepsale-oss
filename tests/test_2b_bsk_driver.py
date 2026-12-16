@@ -487,9 +487,10 @@ def test_bsk_page_url_mismatch_click_mismatch_and_ambiguous_author(tmp_path) -> 
     fake = FakeBsk(page_url_override="https://www.xiaohongshu.com/explore/%s" % NOTE_B)
     driver = _driver(context, fake)
     driver.search_notes("设计")
-    with pytest.raises(bsk.BskEnvironmentError) as caught:
+    with pytest.raises(bsk.BskHumanRequired) as caught:
         driver.fetch_note(NOTE_A)
-    assert caught.value.reason == "page_url_mismatch"
+    assert caught.value.reason == "page_identity_changed"
+    assert RiskGuard(context).walled() is True
     assert driver.usage.seen(NOTE_A) is False
     assert driver.usage.loads() == 2
 
@@ -497,9 +498,10 @@ def test_bsk_page_url_mismatch_click_mismatch_and_ambiguous_author(tmp_path) -> 
     fake2 = FakeBsk(click_used_ref_override="@e999")
     driver2 = _driver(context2, fake2)
     driver2.search_notes("设计")
-    with pytest.raises(bsk.BskEnvironmentError) as caught:
+    with pytest.raises(bsk.BskHumanRequired) as caught:
         driver2.fetch_note(NOTE_A)
     assert caught.value.reason == "click_ref_mismatch"
+    assert RiskGuard(context2).walled() is True
     assert not any(
         c["argv"][0] == "read" and "--selector" in c["argv"] for c in fake2.calls
     )
@@ -789,9 +791,10 @@ def test_bsk_detail_wait_stops_immediately_on_human_or_identity_change(tmp_path)
     )
     driver2 = _driver(context2, fake2)
     driver2.search_notes("设计")
-    with pytest.raises(bsk.BskEnvironmentError) as caught:
+    with pytest.raises(bsk.BskHumanRequired) as caught:
         driver2.fetch_note(NOTE_A)
-    assert caught.value.reason == "navigation_mismatch"
+    assert caught.value.reason == "page_identity_changed"
+    assert RiskGuard(context2).walled() is True
     assert driver2.loads_used == 2
     assert not any(
         c["argv"][0] == "read" and "--selector" in c["argv"]

@@ -14,8 +14,9 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta
 
-from .gates import RiskGuard
-from .state import StateStore
+from .gates import GateError, RiskGuard
+from .state import StateError, StateStore, owned_state_store
+from .workspace import WorkspaceError
 
 STATE_FILENAME = "env_guard.json"
 DEFAULT_THRESHOLD = 2
@@ -51,7 +52,9 @@ class EnvironmentGuard:
     ) -> None:
         self.context = context
         self.risk = RiskGuard(context)
-        self.state = StateStore(context.base_dir / "run" / STATE_FILENAME)
+        self.state = owned_state_store(
+            context, context.base_dir / "run" / STATE_FILENAME
+        )
         self.threshold = max(1, int(threshold))
         try:
             self.cooldown_s = (
@@ -70,7 +73,13 @@ class EnvironmentGuard:
         return current
 
     def _data(self) -> dict:
-        raw = self.state.read()
+        try:
+            probe = self.state.inspect()
+        except (StateError, WorkspaceError, OSError):
+            raise GateError("risk_state_abnormal") from None
+        if not probe["valid"]:
+            raise GateError("risk_state_abnormal")
+        raw = probe["data"]
         try:
             streak = max(0, int(raw.get("streak", 0)))
         except (TypeError, ValueError):
@@ -108,7 +117,13 @@ class EnvironmentGuard:
             data["cooldown_until"] = None
             return data
 
-        self.state.update(mutate)
+        self._update(mutate)
+
+    def _update(self, mutate) -> dict:
+        try:
+            return self.state.update(mutate)
+        except (StateError, WorkspaceError, OSError):
+            raise GateError("risk_state_abnormal") from None
 
     def record_environment_error(self, code: str) -> dict:
         normalized = _safe_code(code)
@@ -134,7 +149,7 @@ class EnvironmentGuard:
             outcome["cooldown_until"] = data["cooldown_until"]
             return data
 
-        self.state.update(mutate)
+        self._update(mutate)
         if outcome["streak"] >= self.threshold:
             risk = self.risk.status()
             if not risk.get("walled"):
@@ -169,7 +184,7 @@ class EnvironmentGuard:
             outcome["streak"] = data["streak"]
             return data
 
-        self.state.update(mutate)
+        self._update(mutate)
         reason = "human_required:%s" % normalized
         if not risk.get("walled"):
             self.risk.mark_wall(reason)
@@ -184,10 +199,24 @@ class EnvironmentGuard:
             data["human_required"] = False
             return data
 
-        self.state.update(mutate)
+        self._update(mutate)
 
     def status(self) -> dict:
-        data = self._data()
+        try:
+            data = self._data()
+        except GateError:
+            return {
+                "threshold": self.threshold,
+                "streak": 0,
+                "last_error": None,
+                "last_error_at": None,
+                "cooldown_remaining_s": 0,
+                "walled": True,
+                "wall_reason": "risk_state_abnormal",
+                "risk_hits": 0,
+                "human_required": True,
+                "abnormal": True,
+            }
         risk = self.risk.status()
         return {
             "threshold": self.threshold,
@@ -198,5 +227,6 @@ class EnvironmentGuard:
             "walled": bool(risk.get("walled")),
             "wall_reason": risk.get("wall_reason"),
             "risk_hits": risk.get("risk_hits"),
-            "human_required": bool(self.state.read().get("human_required")),
+            "human_required": bool(data.get("human_required")),
+            "abnormal": False,
         }

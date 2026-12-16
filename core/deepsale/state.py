@@ -62,9 +62,25 @@ def _shared_lock(path: Path) -> threading.RLock:
 
 
 def _scratch_name(path=None) -> str:
-    """A short same-directory scratch name independent of the target name."""
-    del path
-    return "%s.tmp" % secrets.token_hex(8)
+    """A short same-directory scratch name independent of the target name.
+
+    The fixed 20-character name fits a normal path, but near the Windows
+    259-character limit it would push the scratch file over the boundary while
+    the target itself is still legal. Shorten the random part to the remaining
+    budget (keeping enough entropy for an exclusive create) instead of failing
+    only after a write has already been paid for.
+    """
+    if path is None:
+        return "%s.tmp" % secrets.token_hex(8)
+    parent = Path(path).parent
+    budget = _MAX_PATH_LEN - len(str(parent)) - 1
+    if budget >= 20:
+        return "%s.tmp" % secrets.token_hex(8)
+    if budget < 6:
+        raise StateError("scratch_path_too_long: %s" % Path(path).name)
+    hex_len = budget - 4
+    raw = secrets.token_hex((hex_len + 1) // 2)[:hex_len]
+    return "%s.tmp" % raw
 
 
 def _lock_path_for(path: Path) -> Path:
@@ -80,6 +96,21 @@ def _lock_path_for(path: Path) -> Path:
     if budget >= 6:
         return path.with_name("~" + digest[: budget - 1])
     raise StateError("lock_path_too_long: %s" % path.name)
+
+
+def workspace_guard(context):
+    """Guard both a workspace state target and its deterministic lock sibling."""
+
+    def guard(path) -> None:
+        context.require_owned(path)
+        context.require_owned(_lock_path_for(Path(path)))
+
+    return guard
+
+
+def owned_state_store(context, path) -> "StateStore":
+    """A StateStore bound to one workspace's physical ownership rules."""
+    return StateStore(path, guard=workspace_guard(context))
 
 
 class StateStore:
@@ -156,6 +187,7 @@ class StateStore:
         for _ in range(_SCRATCH_ATTEMPTS):
             candidate = self.path.with_name(_scratch_name(self.path))
             try:
+                self._check_guard()
                 handle = os.open(
                     str(candidate),
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL,
@@ -197,6 +229,82 @@ class StateStore:
                 except OSError:
                     pass
             raise
+
+    def preflight(self) -> None:
+        """Verify the target, lock and same-directory scratch/replace can work.
+
+        Callers that spend money before writing state (the paid cache) use this
+        before the first outbound request. It creates only short-lived owned
+        probe entries, never touches an existing target file, and always cleans
+        up the lock, scratch and probe before returning or raising.
+        """
+        with self._lock:
+            self._check_guard()
+            if len(str(self.path)) > _MAX_PATH_LEN:
+                raise StateError("path_too_long: %s" % self.path.name)
+            if len(str(self._lock_path)) > _MAX_PATH_LEN:
+                raise StateError("lock_path_too_long: %s" % self.path.name)
+            parent = self.path.parent
+            try:
+                parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                raise StateError("parent_not_writable: %s" % self.path.name) from None
+            self._check_guard()
+            self._acquire()
+            scratch = None
+            probe = None
+            try:
+                self._check_guard()
+                scratch = self.path.with_name(_scratch_name(self.path))
+                if len(str(scratch)) > _MAX_PATH_LEN:
+                    raise StateError("path_too_long: %s" % self.path.name)
+                handle = os.open(
+                    str(scratch), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                )
+                try:
+                    os.write(handle, b"{}")
+                finally:
+                    os.close(handle)
+                if self.path.exists():
+                    try:
+                        with self.path.open("rb") as stream:
+                            stream.read(1)
+                    except OSError:
+                        raise StateError(
+                            "target_not_readable: %s" % self.path.name
+                        ) from None
+                for _ in range(_SCRATCH_ATTEMPTS):
+                    probe = self.path.with_name(_scratch_name(self.path))
+                    if len(str(probe)) > _MAX_PATH_LEN:
+                        raise StateError("path_too_long: %s" % self.path.name)
+                    try:
+                        probe_handle = os.open(
+                            str(probe),
+                            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                            0o600,
+                        )
+                        os.close(probe_handle)
+                    except FileExistsError:
+                        probe = None
+                        continue
+                    os.replace(scratch, probe)
+                    scratch = None
+                    break
+                if probe is None:
+                    raise StateError("scratch_name_exhausted: %s" % self.path.name)
+                self._check_guard()
+            finally:
+                if scratch is not None:
+                    try:
+                        scratch.unlink()
+                    except OSError:
+                        pass
+                if probe is not None:
+                    try:
+                        probe.unlink()
+                    except OSError:
+                        pass
+                self._release()
 
     def update(self, fn, *, strict: bool = False) -> dict:
         """Atomically apply ``fn`` to the current state and return the new state.

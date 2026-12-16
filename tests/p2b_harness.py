@@ -140,6 +140,7 @@ class FakeBsk:
         self.observation_id = "obs-0"
         self.page_kind = None
         self.page_url = None
+        self.last_search_url = None
         self.logged_in = True
 
     # -- helpers -------------------------------------------------------
@@ -239,7 +240,11 @@ class FakeBsk:
                     "session_id": self.session_id,
                     "tab_id": self.tab_id,
                     "title": "搜索",
-                    "url": self.detail_sync_url_override or self.search_url(),
+                    "url": (
+                        self.detail_sync_url_override
+                        or self.last_search_url
+                        or self.search_url()
+                    ),
                     "text": "",
                 }
                 return self._ok(payload)
@@ -277,6 +282,7 @@ class FakeBsk:
                 }
                 return self._ok(payload)
             self.page_kind = "search"
+            self.last_search_url = url
             payload = {
                 "context_id": self.context_id,
                 "observation_id": self.observation_id,
@@ -347,7 +353,9 @@ class FakeBsk:
                 if self._pending_detail_reads > 0:
                     self._pending_detail_reads -= 1
                     return self._ok(
-                        self._read_payload(self.search_url(), [])
+                        self._read_payload(
+                            self.last_search_url or self.search_url(), []
+                        )
                     )
                 page_url = self.page_url_override or self.detail_url()
                 return self._ok(

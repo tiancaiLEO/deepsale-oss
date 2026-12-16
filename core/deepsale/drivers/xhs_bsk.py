@@ -58,8 +58,9 @@ from ..adapters.xiaohongshu import (
     validate_note_id,
 )
 from ..env_guard import EnvironmentGuard
-from ..gates import RiskGuard
-from ..state import StateError, StateStore
+from ..gates import GateError, RiskGuard
+from ..state import StateError, StateStore, owned_state_store
+from ..workspace import WorkspaceError
 
 DRIVER_ID = "bsk-readonly"
 SOURCE_ID = "bsk"
@@ -758,7 +759,9 @@ class BskUsage:
     """Persisted workspace-scoped load counter, batch clock and read ledger."""
 
     def __init__(self, context) -> None:
-        self.state = StateStore(context.base_dir / "run" / _USAGE_FILENAME)
+        self.state = owned_state_store(
+            context, context.base_dir / "run" / _USAGE_FILENAME
+        )
 
     @staticmethod
     def _normalize(raw, *, initial: bool = False) -> dict:
@@ -832,7 +835,10 @@ class BskUsage:
         }
 
     def _data(self) -> dict:
-        probe = self.state.inspect()
+        try:
+            probe = self.state.inspect()
+        except (StateError, WorkspaceError, OSError):
+            raise BskBlocked("usage_state_abnormal") from None
         if not probe["valid"]:
             raise BskBlocked("usage_state_abnormal")
         try:
@@ -854,7 +860,7 @@ class BskUsage:
             self.state.update(apply, strict=True)
         except BskBlocked:
             raise
-        except StateError:
+        except (StateError, WorkspaceError, OSError):
             raise BskBlocked("usage_state_abnormal") from None
 
     def snapshot(self) -> dict:
@@ -995,7 +1001,8 @@ def bsk_status(context) -> dict:
         }
     now = _now_local()
     guard = EnvironmentGuard(context, cooldown_s=config.cooldown_s)
-    risk = guard.status()
+    env_status = guard.status()
+    risk = RiskGuard(context).status(now)
     usage = BskUsage(context)
     usage_abnormal = False
     login_status = "not_checked"
@@ -1008,12 +1015,15 @@ def bsk_status(context) -> dict:
         batch_remaining = 0
         usage_abnormal = True
     remaining_loads = max(0, int(config.max_total_loads) - used)
-    cooldown_remaining = guard.cooldown_remaining()
+    cooldown_remaining = env_status.get("cooldown_remaining_s", 0)
     status = "ready"
     reason = None
     if usage_abnormal:
         status = "state_abnormal"
         reason = "usage_state_abnormal"
+    elif env_status.get("abnormal") or risk.get("abnormal"):
+        status = "state_abnormal"
+        reason = "risk_state_abnormal"
     elif risk.get("walled"):
         status = "risk_wall"
         reason = str(risk.get("wall_reason") or "risk_wall")
@@ -1977,9 +1987,18 @@ class BskDriver:
     def _check_before_call(self) -> None:
         if callable(self.should_stop) and self.should_stop():
             raise BskBlocked("stopped")
-        if RiskGuard(self.context).walled():
+        try:
+            risk = RiskGuard(self.context).status()
+        except GateError:
+            raise BskBlocked("risk_state_abnormal") from None
+        if risk.get("abnormal"):
+            raise BskBlocked("risk_state_abnormal")
+        if risk.get("walled"):
             raise BskBlocked("risk_wall")
-        if self.env_guard.cooldown_remaining() > 0:
+        env_status = self.env_guard.status()
+        if env_status.get("abnormal"):
+            raise BskBlocked("risk_state_abnormal")
+        if env_status.get("cooldown_remaining_s", 0) > 0:
             raise BskBlocked("cooldown_active")
         if self.max_requests is not None and self.requests_made >= int(self.max_requests):
             raise BskBlocked("request_limit_reached")
@@ -2240,6 +2259,101 @@ class BskDriver:
             raise BskCliError("bsk_output_invalid")
         return tab_id
 
+    @staticmethod
+    def _classify_read_url(value: str) -> tuple[str, str | None]:
+        path = _safe_official_path(value, allow_relative=True)
+        if path is None:
+            raise BskEnvironmentError("unexpected_host")
+        marker = _url_human_signal(value)
+        if marker:
+            raise BskHumanRequired(marker)
+        if path == "/search_result":
+            return "search", None
+        note_id = _note_id_from_path(value, allow_relative=True)
+        if note_id is not None:
+            return "note", note_id
+        raise BskHumanRequired("page_identity_changed")
+
+    def _validate_read_page_identity(
+        self,
+        payload: dict,
+        *,
+        expected_note_id: str | None = None,
+        require_page_url: bool = False,
+    ) -> None:
+        page_url = payload.get("page_url")
+        frame_url = payload.get("frame_url")
+        expected = expected_note_id
+        if expected is None and self._page_kind == "detail":
+            expected = self._page_note_id
+        mode = None
+        page_note = None
+        if page_url is not None and not isinstance(page_url, str):
+            raise BskHumanRequired("page_identity_changed")
+        if isinstance(page_url, str) and page_url.strip():
+            page_kind, page_note = self._classify_read_url(page_url)
+            if self._page_kind == "search":
+                if page_kind != "search":
+                    raise BskHumanRequired("page_identity_changed")
+                if self._search_keyword and not _search_url_matches_keyword(
+                    page_url, self._search_keyword
+                ):
+                    raise BskHumanRequired("page_identity_changed")
+                mode = "search"
+            else:
+                if page_kind == "search":
+                    if self._search_keyword and not _search_url_matches_keyword(
+                        page_url, self._search_keyword
+                    ):
+                        raise BskHumanRequired("page_identity_changed")
+                    if require_page_url:
+                        raise BskHumanRequired("page_identity_changed")
+                    mode = "pending_search"
+                else:
+                    if expected is not None and page_note != expected:
+                        raise BskHumanRequired("page_identity_changed")
+                    if (
+                        self._page_note_id is not None
+                        and page_note != self._page_note_id
+                    ):
+                        raise BskHumanRequired("page_identity_changed")
+                    mode = "note"
+        else:
+            if require_page_url:
+                raise BskHumanRequired("page_identity_changed")
+            if frame_url is not None and isinstance(frame_url, str) and frame_url.strip():
+                if self._page_kind == "search":
+                    mode = "search"
+                elif expected is not None or self._page_kind == "detail":
+                    mode = "note"
+                else:
+                    mode = "search" if self._search_keyword else "note"
+        if frame_url is not None:
+            if not isinstance(frame_url, str):
+                raise BskHumanRequired("page_identity_changed")
+            if frame_url.strip():
+                frame_kind, frame_note = self._classify_read_url(frame_url)
+                if mode == "search":
+                    if frame_kind != "search":
+                        raise BskHumanRequired("page_identity_changed")
+                    if self._search_keyword and not _search_url_matches_keyword(
+                        frame_url, self._search_keyword
+                    ):
+                        raise BskHumanRequired("page_identity_changed")
+                elif mode == "pending_search":
+                    if frame_kind != "search":
+                        raise BskHumanRequired("page_identity_changed")
+                    if self._search_keyword and not _search_url_matches_keyword(
+                        frame_url, self._search_keyword
+                    ):
+                        raise BskHumanRequired("page_identity_changed")
+                else:
+                    target = page_note if mode == "note" and page_note else expected
+                    if frame_kind != "note" or (
+                        target is not None and frame_note != target
+                    ):
+                        raise BskHumanRequired("page_identity_changed")
+
     def _precheck_read(
         self,
         payload: dict,
@@ -2256,63 +2370,23 @@ class BskDriver:
         signed_out = _signed_out_signal(payload)
         if signed_out:
             raise BskHumanRequired(signed_out)
+        for key in ("page_url", "frame_url"):
+            candidate = payload.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                marker = _url_human_signal(candidate)
+                if marker:
+                    raise BskHumanRequired(marker)
         page_url = payload.get("page_url")
         if isinstance(page_url, str) and page_url.strip():
             marker = _url_human_signal(page_url)
             if marker:
                 raise BskHumanRequired(marker)
         self._validate_read_identity(payload)
-        if page_url is None or (
-            isinstance(page_url, str) and not page_url.strip()
-        ):
-            if require_page_url:
-                raise BskHumanRequired("page_identity_changed")
-            return
-        if not isinstance(page_url, str):
-            raise BskHumanRequired("page_identity_changed")
-        path = _safe_official_path(page_url, allow_relative=True)
-        if path is None:
-            raise BskEnvironmentError("unexpected_host")
-        marker = _url_human_signal(page_url)
-        if marker:
-            raise BskHumanRequired(marker)
-        if (
-            self._page_kind == "search"
-            and self._search_keyword
-            and path == "/search_result"
-            and not _search_url_matches_keyword(
-                page_url, self._search_keyword
-            )
-        ):
-            raise BskHumanRequired("page_identity_changed")
-        frame_url = payload.get("frame_url")
-        if isinstance(frame_url, str) and frame_url.strip():
-            frame_path = _safe_official_path(frame_url, allow_relative=True)
-            if frame_path is None:
-                raise BskEnvironmentError("unexpected_host")
-            frame_note = _note_id_from_path(frame_url, allow_relative=True)
-            page_note = _note_id_from_path(page_url, allow_relative=True)
-            if (
-                self._page_note_id is not None
-                and page_note == self._page_note_id
-                and frame_note is not None
-                and frame_note != self._page_note_id
-            ):
-                raise BskHumanRequired("page_identity_changed")
-            if (
-                self._page_kind == "search"
-                and self._search_keyword
-                and path == "/search_result"
-                and frame_path == "/search_result"
-                and not _search_url_matches_keyword(
-                    frame_url, self._search_keyword
-                )
-            ):
-                raise BskHumanRequired("page_identity_changed")
-        if expected_note_id is not None:
-            found = _note_id_from_path(page_url, allow_relative=True)
-            if not found or found != expected_note_id:
-                raise BskHumanRequired("page_identity_changed")
+        self._validate_read_page_identity(
+            payload,
+            expected_note_id=expected_note_id,
+            require_page_url=require_page_url,
+        )
 
     def _record_open_session(self) -> None:
         self.usage.record_session(
@@ -2337,6 +2411,67 @@ class BskDriver:
         marker = _detect_human_required(marker_text)
         if marker:
             raise BskHumanRequired(marker)
+        url = payload.get("url")
+        if isinstance(url, str) and url.strip():
+            path = _safe_official_path(url, allow_relative=False)
+            if path is None:
+                raise BskEnvironmentError("unexpected_host")
+            marker = _url_human_signal(url)
+            if marker:
+                raise BskHumanRequired(marker)
+            if kind == "search":
+                if path != "/search_result":
+                    raise BskHumanRequired("page_identity_changed")
+                if self._search_keyword and not _search_url_matches_keyword(
+                    url, self._search_keyword
+                ):
+                    raise BskHumanRequired("page_identity_changed")
+            elif kind == "detail":
+                if path == "/search_result":
+                    if not allow_pending_detail:
+                        raise BskHumanRequired("page_identity_changed")
+                    if self._search_keyword and not _search_url_matches_keyword(
+                        url, self._search_keyword
+                    ):
+                        raise BskHumanRequired("page_identity_changed")
+                else:
+                    found = _note_id_from_path(url)
+                    if not found:
+                        raise BskHumanRequired("page_identity_changed")
+                    if expected_note_id and found != expected_note_id:
+                        raise BskHumanRequired("page_identity_changed")
+        frame_url = payload.get("frame_url")
+        if frame_url is not None:
+            if not isinstance(frame_url, str):
+                raise BskHumanRequired("page_identity_changed")
+            if frame_url.strip():
+                frame_path = _safe_official_path(frame_url, allow_relative=True)
+                if frame_path is None:
+                    raise BskEnvironmentError("unexpected_host")
+                marker = _url_human_signal(frame_url)
+                if marker:
+                    raise BskHumanRequired(marker)
+                if kind == "search":
+                    if frame_path != "/search_result":
+                        raise BskHumanRequired("page_identity_changed")
+                    if self._search_keyword and not _search_url_matches_keyword(
+                        frame_url, self._search_keyword
+                    ):
+                        raise BskHumanRequired("page_identity_changed")
+                elif kind == "detail":
+                    if frame_path == "/search_result":
+                        if not allow_pending_detail:
+                            raise BskHumanRequired("page_identity_changed")
+                        if self._search_keyword and not _search_url_matches_keyword(
+                            frame_url, self._search_keyword
+                        ):
+                            raise BskHumanRequired("page_identity_changed")
+                    else:
+                        frame_note = _note_id_from_path(frame_url)
+                        if not frame_note or (
+                            expected_note_id and frame_note != expected_note_id
+                        ):
+                            raise BskHumanRequired("page_identity_changed")
         if _page_error_signal(payload, marker_text):
             raise BskEnvironmentError("error_page")
         unavailable = detect_note_unavailable(marker_text)
@@ -2350,23 +2485,6 @@ class BskDriver:
             if _looks_like_missing_session(error_text) or _payload_missing_session(payload):
                 raise BskCliError("bsk_cli_exit", session_missing=True)
             raise BskEnvironmentError("bsk_page_error")
-        url = payload.get("url")
-        if isinstance(url, str) and url.strip():
-            path = _safe_official_path(url, allow_relative=False)
-            if path is None:
-                raise BskEnvironmentError("unexpected_host")
-            marker = _url_human_signal(url)
-            if marker:
-                raise BskHumanRequired(marker)
-            if kind == "search":
-                if path != "/search_result":
-                    raise BskEnvironmentError("navigation_mismatch")
-            elif kind == "detail":
-                if path == "/search_result" and allow_pending_detail:
-                    return
-                found = _note_id_from_path(url)
-                if not found or (expected_note_id and found != expected_note_id):
-                    raise BskEnvironmentError("navigation_mismatch")
         if payload.get("reached") is False:
             raise BskEnvironmentError("navigation_not_reached")
 
@@ -2386,11 +2504,15 @@ class BskDriver:
             raise BskHumanRequired(marker)
         if kind == "search":
             if path != "/search_result":
-                raise BskEnvironmentError("navigation_mismatch")
+                raise BskHumanRequired("page_identity_changed")
+            if self._search_keyword and not _search_url_matches_keyword(
+                final_url, self._search_keyword
+            ):
+                raise BskHumanRequired("page_identity_changed")
         elif kind == "detail":
             found = _note_id_from_path(final_url)
             if not found or (expected_note_id and found != expected_note_id):
-                raise BskEnvironmentError("navigation_mismatch")
+                raise BskHumanRequired("page_identity_changed")
 
     def _probe_sync(self) -> dict | None:
         try:
@@ -2812,7 +2934,7 @@ class BskDriver:
                 ],
             )
         )
-        self._precheck_read(payload)
+        self._precheck_read(payload, expected_note_id=note_id)
         error_text = _payload_error_text(payload)
         if error_text:
             marker = _detect_human_required(error_text)
@@ -2828,11 +2950,11 @@ class BskDriver:
         path = _safe_official_path(page_url, allow_relative=True)
         if path is None:
             raise BskEnvironmentError("page_url_mismatch")
-        if path == "/search_result" or path.startswith("/search_result/"):
+        if path == "/search_result":
             raise BskRenderPending("old_page")
         found_id = _note_id_from_path(page_url, allow_relative=True)
         if found_id is None or found_id != note_id:
-            raise BskEnvironmentError("page_url_mismatch")
+            raise BskHumanRequired("page_identity_changed")
         items = payload.get("items")
         if not isinstance(items, list) or not items:
             raise BskRenderPending("detail_empty")
@@ -3071,18 +3193,41 @@ class BskDriver:
             marker = _url_human_signal(page_url)
             if marker:
                 raise BskHumanRequired(marker)
+            page_note = _note_id_from_path(page_url, allow_relative=True)
+            if page_note is not None and page_note != note_id:
+                raise BskHumanRequired("page_identity_changed")
+        frame_url = payload.get("frame_url")
+        if frame_url is not None:
+            if not isinstance(frame_url, str):
+                raise BskHumanRequired("page_identity_changed")
+            if frame_url.strip():
+                if _safe_official_path(frame_url, allow_relative=True) is None:
+                    raise BskEnvironmentError("unexpected_host")
+                marker = _url_human_signal(frame_url)
+                if marker:
+                    raise BskHumanRequired(marker)
+                frame_note = _note_id_from_path(frame_url, allow_relative=True)
+                if frame_note != note_id:
+                    raise BskHumanRequired("page_identity_changed")
         error_text = _payload_error_text(payload)
+        has_identity = any(
+            key in payload
+            for key in ("tab_id", "session_id", "context_id", "observation_id")
+        )
+        if "used_ref" in payload and payload.get("used_ref") != ref:
+            raise BskHumanRequired("click_ref_mismatch")
         if error_text:
+            if has_identity:
+                self._validate_click_identity(payload)
             marker = _detect_human_required(error_text)
             if marker:
                 raise BskHumanRequired(marker)
             if _looks_like_missing_session(error_text):
                 raise BskCliError("bsk_cli_exit", session_missing=True)
             raise BskEnvironmentError("bsk_page_error")
-        used_ref = payload.get("used_ref")
-        if used_ref != ref:
-            raise BskEnvironmentError("click_ref_mismatch")
         self._validate_click_identity(payload)
+        if payload.get("used_ref") != ref:
+            raise BskHumanRequired("click_ref_mismatch")
         self._page_kind = "detail"
         self._page_note_id = note_id
         self._sync_existing(allow_pending_detail=True)
@@ -3198,12 +3343,20 @@ class BskDriver:
             return {**base, "ok": False, "status": "unconfirmed", "reason": "stopped"}
         if RiskGuard(self.context).walled():
             return {**base, "ok": False, "status": "unconfirmed", "reason": "risk_wall"}
-        if self.env_guard.cooldown_remaining() > 0:
+        try:
+            if self.env_guard.cooldown_remaining() > 0:
+                return {
+                    **base,
+                    "ok": False,
+                    "status": "unconfirmed",
+                    "reason": "cooldown_active",
+                }
+        except GateError:
             return {
                 **base,
                 "ok": False,
                 "status": "unconfirmed",
-                "reason": "cooldown_active",
+                "reason": "risk_state_abnormal",
             }
         try:
             self._ensure_browser_lease()
