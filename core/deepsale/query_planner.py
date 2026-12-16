@@ -79,6 +79,11 @@ def _clean_text(value, limit: int = 40) -> str:
     return text
 
 
+def _scratch_name(path=None) -> str:
+    del path
+    return "%s.tmp" % secrets.token_hex(8)
+
+
 def _dedupe(items, limit: int | None = None) -> list[str]:
     result: list[str] = []
     seen: set[str] = set()
@@ -539,27 +544,50 @@ def record_run(
         else:
             entry["zero_streak"] = int(entry.get("zero_streak", 0) or 0) + 1
     owned = context.require_owned(path)
-    scratch = owned.with_name("%s.tmp-%s" % (owned.name, secrets.token_hex(6)))
+    text = json.dumps(
+        {
+            "version": 1,
+            "pack": {"name": pack.name, "version": pack.version},
+            "task_id": _plan_task_identity(task_id),
+            "queries": state,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    scratch = None
+    handle = None
+    for _ in range(10):
+        candidate = owned.with_name(_scratch_name(owned))
+        try:
+            context.require_owned(candidate)
+            handle = os.open(
+                str(candidate),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+            )
+        except FileExistsError:
+            continue
+        scratch = candidate
+        break
+    if handle is None or scratch is None:
+        raise ValueError("query_plan_scratch_name_exhausted")
     try:
-        scratch.write_text(
-            json.dumps(
-                {
-                    "version": 1,
-                    "pack": {"name": pack.name, "version": pack.version},
-                    "task_id": _plan_task_identity(task_id),
-                    "queries": state,
-                },
-                ensure_ascii=False,
-                sort_keys=True,
-            ),
-            encoding="utf-8",
-        )
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            handle = None
+            stream.write(text)
+        context.require_owned(owned)
         os.replace(scratch, owned)
     except BaseException:
-        try:
-            scratch.unlink()
-        except OSError:
-            pass
+        if handle is not None:
+            try:
+                os.close(handle)
+            except OSError:
+                pass
+        if scratch is not None:
+            try:
+                scratch.unlink()
+            except OSError:
+                pass
         raise
     return state
 

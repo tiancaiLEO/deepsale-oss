@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from deepsale import query_planner
+from deepsale import state as state_module
 from deepsale.drivers import xhs_bsk as bsk
 from deepsale.drivers import xhs_tikhub as tikhub
 from deepsale.gates import EgressGate, GateError, RiskGuard
@@ -139,6 +140,53 @@ def _post_run(handle, payload):
         payload,
         credential=handle.credential(),
     )
+
+
+def test_state_scratch_is_short_exclusive_cleaned_and_near_limit_writable(
+    tmp_path, monkeypatch
+):
+    name = state_module._scratch_name(tmp_path / "cache-target.json")
+    assert name.endswith(".tmp") and len(name) == 20
+    assert all(ch in "0123456789abcdef" for ch in name[:-4])
+    assert "cache-target" not in name
+    target_name = "a" * 24 + ".json"
+    pad = 239 - len(str(tmp_path)) - 2 - len(target_name)
+    assert pad > 0
+    deep = tmp_path / ("d" * pad)
+    deep.mkdir()
+    target = deep / target_name
+    assert len(str(target)) == 239
+    assert len(str(deep / ("%s.tmp-%s" % (target.name, "0" * 16)))) > 259
+    assert len(str(target.with_name(target.name + ".lock"))) <= 259
+    state_module.StateStore(target).update(lambda data: {**data, "v": 1})
+    assert state_module.StateStore(target).read() == {"v": 1}
+    assert list(deep.iterdir()) == [target]
+
+    values = iter(["0" * 16, "0" * 16, "1" * 16])
+    monkeypatch.setattr(state_module.secrets, "token_hex", lambda size=8: next(values))
+    occupied = deep / ("0" * 16 + ".tmp")
+    occupied.write_text("occupied", encoding="utf-8")
+    target2 = deep / "b.json"
+    state_module.StateStore(target2).update(lambda data: {**data, "ok": True})
+    assert state_module.StateStore(target2).read() == {"ok": True}
+    assert occupied.read_text(encoding="utf-8") == "occupied"
+    assert not list(deep.glob("1" * 16 + ".tmp"))
+    occupied.unlink()
+    monkeypatch.undo()
+
+    target3 = deep / "c.json"
+    target3.write_text('{"old": 1}', encoding="utf-8")
+
+    def guard(path):
+        if target3.exists() and any(item.suffix == ".tmp" for item in deep.iterdir()):
+            raise RuntimeError("guard_stop")
+
+    with pytest.raises(RuntimeError):
+        state_module.StateStore(target3, guard=guard).update(
+            lambda data: {**data, "new": 1}
+        )
+    assert target3.read_text(encoding="utf-8") == '{"old": 1}'
+    assert not list(deep.glob("*.tmp"))
 
 
 # --- P0: cache physical ownership, stop/wait recheck, incomplete ledgers ----

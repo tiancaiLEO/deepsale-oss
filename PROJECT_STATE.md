@@ -21,6 +21,11 @@
 
 复审退回 `244e1ce` 的七个新变体，DSH 返修至 `477d127`。独立 Codex 6.3 Extra high 第三轮审查通过，总控干净克隆验证 536 项、隐私与硬编码 45 项、定向反例 43 项、Node 122 项、真宿主 66 项、Playwright 50 项均通过。浏览器阻塞已由全新隔离 Playwright 配置及按状态处理首次引导解决。[2A 中文回执](docs/verification/2A.md)记录原始证据与边界。2B 先接独立 BSK 只读免费链路与真判官，TikHub 未获单独预算批准前保持零请求。
 
+#### 2B 二次返修 Lock 4 记录（2026-12-16）
+
+- 同一外部阻碍第一次出现：`6e419e5` 独立复审在 Windows 长测试夹具路径下触发长度限制失败；已通过短夹具与调词状态文件名修订（`af17753`/`c702eea`）修正并复验通过。
+- 同一类阻碍第二次出现：`cce8dcc` 在独立干净副本复验得 718 通过、4 失败；新增回归中 3 项付费缓存用例因 `state.py` 把缓存全名再追加 `.tmp-` 与随机串，临时路径达 262–268 字符超出 Windows 长度限制而 `FileNotFoundError`；同因导致 `test_concurrent_rejudge_and_source_rerun_claim_once_either_order` 首次付费缓存落盘失败（首跑 `failed`）。按 Lock 4 已停止原条件重复重试并上报；随后从根因将 `state.py` 改为同目录排他创建与目标文件名无关的固定短随机临时文件（16 位 hex + `.tmp`），保留随机性、防跨户 guard、防覆盖排他创建、原子替换与异常清理，并同步核查文件锁/调词临时写入与短夹具；不记录任何真实路径、凭据或私有信息。修复与更深独立副本验证证据见 `.tmp/2B-length.md`。
+
 ### 历史阶段与交接记录
 - **Phase 0: Repository Foundation** — Completed (`main` initialized, public GitHub repo created, governance & plan committed).
 - **Phase 1 approved** — The owner approved [v7](phase1_design.md) on 2026-12-13. [Product decisions](EXECUTION_PLAN.md#decisions) and [packages 1A–1F](PHASE1_TASKS.md#packages) govern this phase.

@@ -30,6 +30,7 @@ _REPLACE_BACKOFF_S = 0.005
 _REPLACE_BACKOFF_MAX_S = 0.1
 _ACQUIRE_ATTEMPTS = 400
 _ACQUIRE_INTERVAL_S = 0.01
+_SCRATCH_ATTEMPTS = 10
 
 _LOCKS_GUARD = threading.Lock()
 _LOCKS: dict[str, threading.RLock] = {}
@@ -56,6 +57,12 @@ def _shared_lock(path: Path) -> threading.RLock:
             lock = threading.RLock()
             _LOCKS[key] = lock
         return lock
+
+
+def _scratch_name(path=None) -> str:
+    """A short same-directory scratch name independent of the target name."""
+    del path
+    return "%s.tmp" % secrets.token_hex(8)
 
 
 class StateStore:
@@ -126,12 +133,28 @@ class StateStore:
         self._check_guard()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._check_guard()
-        scratch = self.path.with_name("%s.tmp-%s" % (self.path.name, secrets.token_hex(8)))
-        scratch.write_text(
-            json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding="utf-8"
-        )
-        delay = _REPLACE_BACKOFF_S
+        text = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        scratch = None
+        handle = None
+        for _ in range(_SCRATCH_ATTEMPTS):
+            candidate = self.path.with_name(_scratch_name(self.path))
+            try:
+                handle = os.open(
+                    str(candidate),
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                )
+            except FileExistsError:
+                continue
+            scratch = candidate
+            break
+        if handle is None or scratch is None:
+            raise StateError("scratch_name_exhausted: %s" % self.path.name)
         try:
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                handle = None
+                stream.write(text)
+            delay = _REPLACE_BACKOFF_S
             for attempt in range(_REPLACE_RETRIES):
                 try:
                     self._check_guard()
@@ -146,10 +169,16 @@ class StateStore:
                     time.sleep(delay)
                     delay = min(delay * 2, _REPLACE_BACKOFF_MAX_S)
         except BaseException:
-            try:
-                scratch.unlink()
-            except OSError:
-                pass
+            if handle is not None:
+                try:
+                    os.close(handle)
+                except OSError:
+                    pass
+            if scratch is not None:
+                try:
+                    scratch.unlink()
+                except OSError:
+                    pass
             raise
 
     def update(self, fn, *, strict: bool = False) -> dict:
