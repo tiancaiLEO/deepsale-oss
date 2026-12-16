@@ -470,12 +470,27 @@ class FakeLLM:
 
     def __call__(self, request, timeout=None):
         self.calls += 1
+        body = {}
+        raw = getattr(request, "data", None)
+        if isinstance(raw, (bytes, bytearray)):
+            try:
+                parsed_body = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError, TypeError):
+                parsed_body = {}
+            body = parsed_body if isinstance(parsed_body, dict) else {}
+        elif isinstance(raw, str):
+            try:
+                parsed_body = json.loads(raw)
+            except (ValueError, TypeError):
+                parsed_body = {}
+            body = parsed_body if isinstance(parsed_body, dict) else {}
         self.requests.append(
             {
                 "url": getattr(request, "full_url", ""),
                 "method": getattr(request, "method", "POST"),
                 "has_auth": bool(getattr(request, "headers", {}).get("Authorization")),
                 "timeout": timeout,
+                "body": body,
             }
         )
         if self.calls <= self.timeout_times:
@@ -484,7 +499,15 @@ class FakeLLM:
             return FakeLLMResponse(self.status, {"error": {"message": "synthetic"}})
         if self.error_payload is not None:
             return FakeLLMResponse(200, self.error_payload)
-        content = semantic_content(self.quote)
+        messages = body.get("messages")
+        is_probe = (
+            isinstance(messages, list)
+            and len(messages) == 1
+            and isinstance(messages[0], dict)
+            and messages[0].get("role") == "user"
+            and messages[0].get("content") == "Reply only OK"
+        )
+        content = "OK" if is_probe else semantic_content(self.quote)
         return FakeLLMResponse(
             200,
             {

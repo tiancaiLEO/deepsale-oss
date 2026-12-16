@@ -92,6 +92,135 @@ def test_llm_config_workspace_only_redacted_and_probe_error_classes(tmp_path, mo
     assert SECRET not in repr(client)
 
 
+def test_probe_uses_short_prompt_small_budget_and_provider_thinking_rules() -> None:
+    base = "http://127.0.0.1:9/v1"
+
+    def capture(content="OK"):
+        seen = []
+
+        def opener(request, timeout=None):
+            body = json.loads((getattr(request, "data", b"") or b"").decode("utf-8"))
+            seen.append(
+                {
+                    "body": body,
+                    "authorization": getattr(request, "headers", {}).get(
+                        "Authorization"
+                    ),
+                }
+            )
+            return FakeLLMResponse(
+                200,
+                {
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": content},
+                            "finish_reason": "stop",
+                        }
+                    ]
+                },
+            )
+
+        return opener, seen
+
+    generic = LLMJudgeConfig(
+        base_url=base, api_key=SECRET, model="generic-model"
+    )
+    opener, seen = capture("OK")
+    result = probe_connectivity(generic, opener=opener)
+    assert result == {
+        **result,
+        "ok": True,
+        "configured": True,
+        "reachable": True,
+        "error_code": None,
+    }
+    assert set(result) == {
+        "ok",
+        "configured",
+        "reachable",
+        "error_code",
+        "latency_ms",
+    }
+    dumped = json.dumps(result, ensure_ascii=False)
+    assert SECRET not in dumped and base not in dumped
+    assert "generic-model" not in dumped and "Reply only OK" not in dumped
+    assert seen[0]["authorization"] == "Bearer " + SECRET
+    body = seen[0]["body"]
+    assert body["model"] == "generic-model"
+    assert body["messages"] == [{"role": "user", "content": "Reply only OK"}]
+    assert body["max_tokens"] == 32
+    assert body["temperature"] == 0
+    assert body["stream"] is False
+    assert "thinking" not in body
+    assert "response_format" not in body
+
+    disabled_configs = (
+        LLMJudgeConfig(
+            base_url=base, api_key=SECRET, model="any-model", provider_hint="magpie"
+        ),
+        LLMJudgeConfig(
+            base_url=base, api_key=SECRET, model="any-model", provider_hint="DeepSeek"
+        ),
+        LLMJudgeConfig(base_url=base, api_key=SECRET, model="deepseek-chat"),
+        LLMJudgeConfig(base_url=base, api_key=SECRET, model="magpie-chat"),
+        LLMJudgeConfig(
+            base_url=base,
+            api_key=SECRET,
+            model="generic-model",
+            disable_thinking=True,
+        ),
+    )
+    for config in disabled_configs:
+        opener, seen = capture("OK")
+        outcome = probe_connectivity(config, opener=opener)
+        assert outcome["ok"] is True and outcome["reachable"] is True
+        body = seen[0]["body"]
+        assert body["messages"] == [{"role": "user", "content": "Reply only OK"}]
+        assert body["max_tokens"] == 32
+        assert body["thinking"] == {"type": "disabled"}
+
+    generic_hint = LLMJudgeConfig(
+        base_url=base,
+        api_key=SECRET,
+        model="generic-model",
+        provider_hint="openai",
+    )
+    opener, seen = capture("OK")
+    assert probe_connectivity(generic_hint, opener=opener)["ok"] is True
+    assert "thinking" not in seen[0]["body"]
+
+    invalid_payloads = (
+        ({}, "invalid_response"),
+        ({"choices": []}, "invalid_response"),
+        ({"choices": None}, "invalid_response"),
+        ({"choices": [{"message": {}}]}, "invalid_response"),
+        ({"choices": [{"message": {"content": "   "}}]}, "invalid_response"),
+        ({"choices": [{"message": {"content": "{}"}}]}, "invalid_response"),
+        ({"choices": [{"message": {"content": "[]"}}]}, "invalid_response"),
+        ({"choices": [{"message": {"content": "null"}}]}, "invalid_response"),
+        (
+            {"choices": [{"message": {"content": "", "reasoning_content": "OK"}}]},
+            "invalid_response",
+        ),
+        ({"choices": [{"message": {"content": 123}}]}, "invalid_response"),
+        ({"error": {"message": "synthetic"}}, "api_error"),
+    )
+    for payload, expected_error in invalid_payloads:
+        rejected = probe_connectivity(
+            disabled_configs[0],
+            opener=lambda request, timeout=None, payload=payload: FakeLLMResponse(
+                200, payload
+            ),
+        )
+        assert rejected["ok"] is False
+        assert rejected["reachable"] is True
+        assert rejected["error_code"] == expected_error
+        rejected_text = json.dumps(rejected, ensure_ascii=False)
+        assert SECRET not in rejected_text and base not in rejected_text
+        assert "synthetic" not in rejected_text
+
+
 def test_backoff_is_bounded_and_monotonic() -> None:
     delays = [backoff.bounded_delay_s(count) for count in range(1, 15)]
     assert delays == sorted(delays)

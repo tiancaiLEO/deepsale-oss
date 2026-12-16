@@ -563,10 +563,11 @@ def test_magpie_and_deepseek_request_body_quirks(tmp_path) -> None:
         signal = signals_from_batch(batch)[0]
 
         configurations = [
-            (LLMJudgeConfig(base_url=server.base_url, api_key=SECRET, model="any-model", provider_hint="magpie"), True, False, 0),
+            (LLMJudgeConfig(base_url=server.base_url, api_key=SECRET, model="any-model", provider_hint="magpie"), True, True, 0),
             (LLMJudgeConfig(base_url=server.base_url, api_key=SECRET, model="deepseek-chat", provider_hint="deepseek"), True, True, 0),
-            (LLMJudgeConfig(base_url=server.base_url, api_key=SECRET, model="deepseek-chat"), True, False, 0),
+            (LLMJudgeConfig(base_url=server.base_url, api_key=SECRET, model="deepseek-chat"), True, True, 0),
             (LLMJudgeConfig(base_url=server.base_url, api_key=SECRET, model="generic-model"), False, False, 0.0),
+            (LLMJudgeConfig(base_url=server.base_url, api_key=SECRET, model="generic-model", provider_hint="openai"), False, False, 0.0),
             (LLMJudgeConfig(base_url=server.base_url, api_key=SECRET, model="generic-model", disable_thinking=True), False, True, 0.0),
             (
                 LLMJudgeConfig(
@@ -578,7 +579,7 @@ def test_magpie_and_deepseek_request_body_quirks(tmp_path) -> None:
                     response_format={"type": "json_object", "note": "explicit"},
                 ),
                 True,
-                False,
+                True,
                 0.3,
             ),
         ]

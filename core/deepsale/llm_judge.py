@@ -38,6 +38,8 @@ _RESERVED_PORT = 8520
 _DEFAULT_SEPARATOR = "="
 _FENCE_OPEN_RE = re.compile(r"^```[A-Za-z0-9_-]*\s*")
 _FENCE_CLOSE_RE = re.compile(r"\s*```$")
+_PROBE_PROMPT = "Reply only OK"
+_PROBE_MAX_TOKENS = 32
 
 _FALLBACK_ENV = "DEEPSALE_LLM_FALLBACK_MODELS"
 _BASE_URL_ENV = "DEEPSALE_LLM_BASE_URL"
@@ -421,6 +423,34 @@ def extract_content_only(response_payload: dict) -> str:
     return content
 
 
+def _provider_family_and_thinking(config: LLMJudgeConfig, model: str) -> tuple:
+    """Shared provider-family recognition for probe and judge request quirks."""
+    hint = (config.provider_hint or "").strip().lower()
+    folded_model = (model or "").strip().lower()
+    magpie_or_deepseek = (
+        hint.startswith("magpie")
+        or hint.startswith("deepseek")
+        or "deepseek" in folded_model
+        or "magpie" in folded_model
+    )
+    thinking = None
+    if magpie_or_deepseek or config.disable_thinking:
+        thinking = {"type": "disabled"}
+    return magpie_or_deepseek, thinking
+
+
+def _probe_content_valid(content) -> bool:
+    """Only a non-empty ordinary message content counts as a live probe."""
+    if not isinstance(content, str):
+        return False
+    text = content.strip()
+    if not text:
+        return False
+    if text in ("{}", "[]") or text.casefold() == "null":
+        return False
+    return True
+
+
 def build_judge_client_from_workspace(
     context,
     *,
@@ -457,13 +487,16 @@ def probe_connectivity(
         timeout = min(config.timeout_s, 10.0)
     if timeout <= 0:
         timeout = min(config.timeout_s, 10.0)
+    _, thinking = _provider_family_and_thinking(config, config.model)
     body = {
         "model": config.model,
-        "messages": [{"role": "user", "content": "ping"}],
-        "max_tokens": 1,
+        "messages": [{"role": "user", "content": _PROBE_PROMPT}],
+        "max_tokens": _PROBE_MAX_TOKENS,
         "temperature": 0,
         "stream": False,
     }
+    if thinking is not None:
+        body["thinking"] = thinking
     request = urllib.request.Request(
         config.base_url + "/chat/completions",
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -534,7 +567,7 @@ def probe_connectivity(
         if not isinstance(message, dict):
             return result(False, True, "invalid_response")
         content = message.get("content")
-        if not isinstance(content, str) or not content.strip():
+        if not _probe_content_valid(content):
             return result(False, True, "invalid_response")
         return result(True, True, None)
     except urllib.error.HTTPError as error:
@@ -726,13 +759,8 @@ class OpenAICompatibleJudgeClient:
         return all_models
 
     def _model_quirks(self, model: str) -> tuple[bool, dict | None, float, dict | None]:
-        hint = (self.config.provider_hint or "").strip().lower()
-        folded_model = model.lower()
-        magpie_or_deepseek = (
-            hint.startswith("magpie")
-            or hint.startswith("deepseek")
-            or "deepseek" in folded_model
-            or "magpie" in folded_model
+        magpie_or_deepseek, thinking = _provider_family_and_thinking(
+            self.config, model
         )
         if magpie_or_deepseek:
             response_format = (
@@ -756,9 +784,6 @@ class OpenAICompatibleJudgeClient:
                 if self.config.temperature is not None
                 else 0.0
             )
-        thinking = None
-        if hint == "deepseek" or self.config.disable_thinking:
-            thinking = {"type": "disabled"}
         return magpie_or_deepseek, response_format, temperature, thinking
 
     def build_request_body(

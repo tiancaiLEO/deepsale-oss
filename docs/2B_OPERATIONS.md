@@ -15,7 +15,7 @@
 
 | 键 | 适用 | 说明 |
 |---|---|---|
-| `DEEPSALE_LLM_BASE_URL` / `DEEPSALE_LLM_API_KEY` / `DEEPSALE_LLM_MODEL` | 真实判官 | 标准 OpenAI 兼容接口；Magpie `DeepSeek V4.1 Flash` 由总控在真机环境配置。可选 `DEEPSALE_LLM_FALLBACK_MODELS`、`DEEPSALE_LLM_TIMEOUT_S` 等既有键。 |
+| `DEEPSALE_LLM_BASE_URL` / `DEEPSALE_LLM_API_KEY` / `DEEPSALE_LLM_MODEL` | 真实判官 | 标准 OpenAI 兼容接口；Magpie `DeepSeek V4.1 Flash` 由总控在真机环境配置。可选 `DEEPSALE_LLM_FALLBACK_MODELS`、`DEEPSALE_LLM_TIMEOUT_S`、`DEEPSALE_LLM_MAX_ATTEMPTS`、`DEEPSALE_LLM_PROVIDER`（提供方提示，如 `magpie`/`deepseek` 走兼容请求参数）与 `DEEPSALE_LLM_DISABLE_THINKING`（显式关闭思考）等既有键；代码不硬编码具体个人模型名。 |
 | `DEEPSALE_BSK_HOME` | BSK 免费线 | 绝对路径、已存在的独立 BSK 数据目录；不得为默认 `~/.bsk`、不得位于其他工作区目录；外部目录首次使用会原子绑定归属标记，已被其他工作区绑定时拒绝且不写租约。 |
 | `DEEPSALE_BSK_BROWSER` | BSK 免费线 | 已确认专属的浏览器 `instance_id`（来自 `bsk status --json` 的 `browsers[].instance_id`），必须按该字段唯一匹配且 `version_skew=false`、`unresponsive=false`，不自动取第一个。 |
 | `DEEPSALE_BSK_SCOPE` | BSK 免费线 | 本工作区专属 scope 名称。 |
@@ -72,8 +72,9 @@
 ## 5. 真判官、重判、缓存与 2C 预留
 
 - 真实来源运行强制使用 `llm_judge.OpenAICompatibleJudgeClient`，复用 `prompt_builder`、`feedback_profile` 生效后的行业包、`judge`、`claims` 逐字证据核验、`admission` 缓存与 `rejudge.apply`；未配置真实模型时直接拒绝真实来源运行（`judge_not_configured`），**绝不回退样例判官**。
-- `POST /api/v1/settings/test-llm` 仅检测本工作区配置的模型端点，返回 `ok/configured/reachable/error_code/latency_ms`，不回传密钥、地址、模型名或响应原文。
-- 判官探测与判定默认禁用重定向（不把 Bearer 转发到其他端口），探测校验 `choices[0].message.content` 非空，空对象不算连通；判定校验响应契约，3xx 记 `redirect_forbidden` 不重试。
+- `POST /api/v1/settings/test-llm` 仅检测本工作区配置的模型端点，返回 `ok/configured/reachable/error_code/latency_ms`，不回传密钥、地址、模型名、提示或响应原文。
+- 连通探测使用短确定性提示 `Reply only OK`、`max_tokens=32`、`temperature=0`、`stream=false`；按配置 `DEEPSALE_LLM_DISABLE_THINKING=1` 或既有提供方识别（`DEEPSALE_LLM_PROVIDER` 以 `magpie`/`deepseek` 开头，或模型名含 `magpie`/`deepseek` 家族标识）与判官共用同一逻辑发送 `thinking: {"type": "disabled"}`，其余通用 OpenAI 兼容端点不附加未知思考字段，避免真实思考模型只返回推理内容/空正文。探测严格要求正常响应为 `choices[0].message.content` 非空普通文本（忽略推理字段），空对象、空/空白正文、`{}`/`[]`/`null` 内容与错误信封均不算连通；判官判定同样只解析普通 `content` 并按同一提供方规则禁用思考，确保真实模型返回可解析的普通 JSON 内容。
+- 判官探测与判定默认禁用重定向（不把 Bearer 转发到其他端口），`3xx` 记 `redirect_forbidden` 不重试；探测与判定均校验响应契约，不向接口或日志回显响应正文、提示、密钥、地址或模型配置。
 - 超时/传输错误/不可核验材料（含空材料 `{}` 缺契约、伪造引用）进入 `needs_rejudge`，记录 `error_code`、`failure_reason`、`failure_count`、`last_failure_at`、`next_retry_at`（有界指数退避 30s 起、上限 900s，仅预留 2C 使用，2B 不自动调度重试）；同条多次失败累计计数并在每次失败发生时取真实时点计算 `last_failure_at`/`next_retry_at`（保留原任务判定基准时间用于时间窗与规则）；错误只保留固定分类与内部序号，不回显模型响应或模型自填 `claim_id`。
 - `POST /api/v1/rejudge/run` 只重判技术失败项，按原任务快照/规则指纹/判官版本回写；人工重判与同任务来源重跑在调用模型前对同一判定身份共享同一原子领取，写回时复核领取身份/规则/判官版本/人工与交付保护，任一先进入时另一入口跳过且不重复计模型调用或失败次数；真模型项拒绝调用者传入 `replies`（400 `replies_not_allowed_for_real_judge`）；已人审或已交付项受保护，不覆盖；真模型配置缺失时跳过而非改走样例。单次同步重判请求有约 45 秒处理预算，剩余项留在队列由下一次显式请求继续，避免长时间队列超过侧栏代理超时；停止/关闸在各等待后与实际外发前生效，末态服从已确认停止。
 - 重跑同一对象且同工作区/规则/判官版本命中 `admission_cache`，`model_calls=0`、`cache_hits>0`；跨 BSK/TikHub 同一帖经同一个 `XiaohongshuAdapter` 规范化，同一任务下去重为同一 source/content/lead，评论与父帖分开且评论 ID 归一化。
