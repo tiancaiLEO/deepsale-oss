@@ -59,15 +59,22 @@ def _shared_lock(path: Path) -> threading.RLock:
 
 
 class StateStore:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, guard=None) -> None:
         self.path = Path(path)
         self._lock = _shared_lock(self.path)
         self._lock_path = self.path.with_name(self.path.name + ".lock")
+        self._guard = guard
+
+    def _check_guard(self) -> None:
+        if callable(self._guard):
+            self._guard(self.path)
 
     def _acquire(self) -> None:
         # The lock file is a sibling of the state file, so its directory has to
         # exist before the very first reservation of a fresh workspace.
+        self._check_guard()
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._check_guard()
         for _ in range(_ACQUIRE_ATTEMPTS):
             try:
                 handle = os.open(str(self._lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -93,6 +100,7 @@ class StateStore:
     def read(self) -> dict:
         """Read the state under the shared lock, never mid-replacement."""
         with self._lock:
+            self._check_guard()
             return self._read_unlocked()
 
     def inspect(self) -> dict:
@@ -103,6 +111,7 @@ class StateStore:
         instead of silently treating it as an empty state.
         """
         with self._lock:
+            self._check_guard()
             if not self.path.exists():
                 return {"exists": False, "valid": True, "data": {}}
             try:
@@ -114,28 +123,34 @@ class StateStore:
             return {"exists": True, "valid": True, "data": data}
 
     def _write(self, payload: dict) -> None:
+        self._check_guard()
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._check_guard()
         scratch = self.path.with_name("%s.tmp-%s" % (self.path.name, secrets.token_hex(8)))
         scratch.write_text(
             json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding="utf-8"
         )
         delay = _REPLACE_BACKOFF_S
-        for attempt in range(_REPLACE_RETRIES):
+        try:
+            for attempt in range(_REPLACE_RETRIES):
+                try:
+                    self._check_guard()
+                    os.replace(scratch, self.path)
+                    return
+                except PermissionError as error:
+                    # A short-lived handle elsewhere (an antivirus scan, a second
+                    # process finishing its own replace) refuses the swap. Back off
+                    # and retry instead of failing the whole reservation.
+                    if attempt == _REPLACE_RETRIES - 1:
+                        raise StateError("write_failed: %s" % self.path.name) from error
+                    time.sleep(delay)
+                    delay = min(delay * 2, _REPLACE_BACKOFF_MAX_S)
+        except BaseException:
             try:
-                os.replace(scratch, self.path)
-                return
-            except PermissionError as error:
-                # A short-lived handle elsewhere (an antivirus scan, a second
-                # process finishing its own replace) refuses the swap. Back off
-                # and retry instead of failing the whole reservation.
-                if attempt == _REPLACE_RETRIES - 1:
-                    try:
-                        scratch.unlink()
-                    except OSError:
-                        pass
-                    raise StateError("write_failed: %s" % self.path.name) from error
-                time.sleep(delay)
-                delay = min(delay * 2, _REPLACE_BACKOFF_MAX_S)
+                scratch.unlink()
+            except OSError:
+                pass
+            raise
 
     def update(self, fn, *, strict: bool = False) -> dict:
         """Atomically apply ``fn`` to the current state and return the new state.
@@ -146,6 +161,7 @@ class StateStore:
         treated as an empty state.
         """
         with self._lock:
+            self._check_guard()
             self._acquire()
             try:
                 if strict and self.path.exists():

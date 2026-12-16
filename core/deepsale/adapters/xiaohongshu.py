@@ -337,6 +337,56 @@ def declared_note_id(mapping) -> str | None:
     return None
 
 
+_NOTE_ID_KEYS = ("note_id", "noteId", "noteID")
+_NOTE_LIKE_KEYS = (
+    "title",
+    "display_title",
+    "displayTitle",
+    "note_title",
+    "desc",
+    "body",
+    "note_content",
+)
+
+
+def declared_note_ids(mapping) -> list[str]:
+    """Every explicit note identity value declared by one node.
+
+    A node may disagree with itself (``note_id`` beside ``noteId``) or declare
+    its identity through ``id`` while carrying note fields. All of those are
+    returned so callers can reject conflicts instead of picking one silently.
+    """
+    if not isinstance(mapping, dict):
+        return []
+    found: list[str] = []
+    for key in _NOTE_ID_KEYS:
+        if key not in mapping:
+            continue
+        candidate = mapping.get(key)
+        if isinstance(candidate, str) and candidate.strip():
+            try:
+                found.append(validate_note_id(candidate))
+            except ValueError:
+                found.append("__invalid__")
+        elif candidate is not None:
+            found.append("__invalid__")
+    looks_note = (
+        "comment_id" not in mapping
+        and "cid" not in mapping
+        and any(key in mapping for key in _NOTE_LIKE_KEYS)
+    )
+    if looks_note and "id" in mapping:
+        candidate = mapping.get("id")
+        if isinstance(candidate, str) and candidate.strip():
+            try:
+                found.append(validate_note_id(candidate))
+            except ValueError:
+                found.append("__invalid__")
+        elif candidate is not None:
+            found.append("__invalid__")
+    return found
+
+
 def normalize_note_mapping(mapping, *, fallback_id: str | None = None) -> dict | None:
     if not isinstance(mapping, dict):
         return None
@@ -442,6 +492,9 @@ def extract_notes_from_payload(payload) -> list[dict]:
     for candidate in items:
         if not isinstance(candidate, dict):
             continue
+        declared = declared_note_ids(candidate)
+        if declared and len(set(declared)) > 1:
+            continue
         # A search item must carry its own note identity at the item level;
         # nested author/user objects are never treated as notes.
         if declared_note_id(candidate) is None and not (
@@ -471,8 +524,15 @@ def extract_note_and_comments(payload, note_id: str) -> tuple[dict | None, list]
     for candidate in iter_dicts(data):
         if not isinstance(candidate, dict):
             continue
+        declared = declared_note_ids(candidate)
+        if declared and any(value != note_id for value in declared):
+            continue
         normalized = normalize_note_mapping(candidate)
-        if normalized is not None and normalized["note_id"] == note_id:
+        if (
+            normalized is not None
+            and normalized["note_id"] == note_id
+            and (not declared or declared_note_id(candidate) == note_id)
+        ):
             score = sum(1 for key in ("title", "body", "cover_text", "published_at") if normalized.get(key))
             if score > best_score:
                 best = normalized
@@ -481,6 +541,10 @@ def extract_note_and_comments(payload, note_id: str) -> tuple[dict | None, list]
                 comments = list(normalized["comments"])
     if best is None:
         for candidate in iter_dicts(data):
+            if not isinstance(candidate, dict):
+                continue
+            if declared_note_ids(candidate):
+                continue
             keys = set(candidate.keys())
             if keys & {"title", "display_title", "desc", "content", "body"} and keys & {
                 "user",
@@ -494,6 +558,9 @@ def extract_note_and_comments(payload, note_id: str) -> tuple[dict | None, list]
                     if normalized.get("comments"):
                         comments = list(normalized["comments"])
                     break
+    if best is not None:
+        best = dict(best)
+        best.pop("comments", None)
     if not comments:
         for candidate in iter_dicts(data):
             for key in ("comments", "comment_list", "commentList", "comment_data"):
@@ -504,6 +571,22 @@ def extract_note_and_comments(payload, note_id: str) -> tuple[dict | None, list]
             if comments:
                 break
     return best, comments
+
+
+def minimal_comment_mapping(mapping, *, note_id: str) -> dict | None:
+    """Keep only the whitelisted comment fields needed for records/caching."""
+    normalized = normalize_comment_mapping(
+        mapping, note_id=note_id, note_author_id=None
+    )
+    if normalized is None:
+        return None
+    return {
+        "comment_id": normalized["comment_id"],
+        "content": normalized["text"],
+        "user_id": normalized["author_id"],
+        "nickname": normalized["author_display"],
+        "published_at": normalized["published_at"],
+    }
 
 
 def extract_comments_from_payload(payload) -> list:

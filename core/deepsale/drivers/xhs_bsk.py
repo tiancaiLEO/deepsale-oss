@@ -43,7 +43,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from ..adapters.xiaohongshu import (
     PLATFORM,
@@ -761,9 +761,19 @@ class BskUsage:
         self.state = StateStore(context.base_dir / "run" / _USAGE_FILENAME)
 
     @staticmethod
-    def _normalize(raw) -> dict:
+    def _normalize(raw, *, initial: bool = False) -> dict:
         if not isinstance(raw, dict):
             raise ValueError("usage_not_object")
+        if not initial:
+            required = {
+                "loads",
+                "last_batch_at",
+                "read_notes",
+                "session",
+                "login_status",
+            }
+            if not required <= set(raw):
+                raise ValueError("usage_incomplete")
         loads = raw.get("loads", 0)
         if isinstance(loads, bool) or not isinstance(loads, int) or loads < 0:
             raise ValueError("usage_loads_invalid")
@@ -826,14 +836,16 @@ class BskUsage:
         if not probe["valid"]:
             raise BskBlocked("usage_state_abnormal")
         try:
-            return self._normalize(probe["data"])
+            return self._normalize(probe["data"], initial=not probe["exists"])
         except ValueError:
             raise BskBlocked("usage_state_abnormal") from None
 
     def _update(self, mutate):
         def apply(data: dict) -> dict:
             try:
-                normalized = self._normalize(data)
+                normalized = self._normalize(
+                    data, initial=not self.state.path.exists()
+                )
             except ValueError:
                 raise BskBlocked("usage_state_abnormal") from None
             return mutate(normalized)
@@ -1706,6 +1718,25 @@ def _url_human_signal(value) -> str | None:
     return None
 
 
+def _search_url_keyword(value) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parts = urlsplit(value.strip())
+        values = parse_qs(parts.query, keep_blank_values=True).get("keyword")
+    except ValueError:
+        return None
+    if not isinstance(values, list) or len(values) != 1:
+        return None
+    return values[0]
+
+
+def _search_url_matches_keyword(value, keyword) -> bool:
+    if not isinstance(keyword, str) or not keyword.strip():
+        return False
+    return _search_url_keyword(value) == keyword.strip()
+
+
 def _signed_out_signal(payload) -> str | None:
     if not isinstance(payload, dict):
         return None
@@ -2193,7 +2224,8 @@ class BskDriver:
             if not isinstance(frame_url, str):
                 raise BskHumanRequired("page_identity_changed")
             if frame_url.strip():
-                if _safe_official_path(frame_url, allow_relative=True) is None:
+                frame_path = _safe_official_path(frame_url, allow_relative=True)
+                if frame_path is None:
                     raise BskEnvironmentError("unexpected_host")
                 marker = _url_human_signal(frame_url)
                 if marker:
@@ -2207,6 +2239,80 @@ class BskDriver:
         if "truncated" in payload and not isinstance(payload.get("truncated"), bool):
             raise BskCliError("bsk_output_invalid")
         return tab_id
+
+    def _precheck_read(
+        self,
+        payload: dict,
+        *,
+        expected_note_id: str | None = None,
+        require_page_url: bool = False,
+    ) -> None:
+        """Check login/risk/page/identity before any ordinary read failure."""
+        if not isinstance(payload, dict):
+            raise BskCliError("bsk_output_invalid")
+        signal = _payload_human_signal(payload)
+        if signal:
+            raise BskHumanRequired(signal)
+        signed_out = _signed_out_signal(payload)
+        if signed_out:
+            raise BskHumanRequired(signed_out)
+        page_url = payload.get("page_url")
+        if isinstance(page_url, str) and page_url.strip():
+            marker = _url_human_signal(page_url)
+            if marker:
+                raise BskHumanRequired(marker)
+        self._validate_read_identity(payload)
+        if page_url is None or (
+            isinstance(page_url, str) and not page_url.strip()
+        ):
+            if require_page_url:
+                raise BskHumanRequired("page_identity_changed")
+            return
+        if not isinstance(page_url, str):
+            raise BskHumanRequired("page_identity_changed")
+        path = _safe_official_path(page_url, allow_relative=True)
+        if path is None:
+            raise BskEnvironmentError("unexpected_host")
+        marker = _url_human_signal(page_url)
+        if marker:
+            raise BskHumanRequired(marker)
+        if (
+            self._page_kind == "search"
+            and self._search_keyword
+            and path == "/search_result"
+            and not _search_url_matches_keyword(
+                page_url, self._search_keyword
+            )
+        ):
+            raise BskHumanRequired("page_identity_changed")
+        frame_url = payload.get("frame_url")
+        if isinstance(frame_url, str) and frame_url.strip():
+            frame_path = _safe_official_path(frame_url, allow_relative=True)
+            if frame_path is None:
+                raise BskEnvironmentError("unexpected_host")
+            frame_note = _note_id_from_path(frame_url, allow_relative=True)
+            page_note = _note_id_from_path(page_url, allow_relative=True)
+            if (
+                self._page_note_id is not None
+                and page_note == self._page_note_id
+                and frame_note is not None
+                and frame_note != self._page_note_id
+            ):
+                raise BskHumanRequired("page_identity_changed")
+            if (
+                self._page_kind == "search"
+                and self._search_keyword
+                and path == "/search_result"
+                and frame_path == "/search_result"
+                and not _search_url_matches_keyword(
+                    frame_url, self._search_keyword
+                )
+            ):
+                raise BskHumanRequired("page_identity_changed")
+        if expected_note_id is not None:
+            found = _note_id_from_path(page_url, allow_relative=True)
+            if not found or found != expected_note_id:
+                raise BskHumanRequired("page_identity_changed")
 
     def _record_open_session(self) -> None:
         self.usage.record_session(
@@ -2365,6 +2471,9 @@ class BskDriver:
         signal = _payload_human_signal(payload)
         if signal:
             raise BskHumanRequired(signal)
+        signed_out = _signed_out_signal(payload)
+        if signed_out:
+            raise BskHumanRequired(signed_out)
         error_text = _payload_error_text(payload)
         if error_text:
             signal = _detect_human_required(error_text)
@@ -2396,6 +2505,19 @@ class BskDriver:
                 pass
             raise BskEnvironmentError("browser_identity_ambiguous")
         match = matches[0]
+        if "logged_in" in match:
+            if not isinstance(match.get("logged_in"), bool):
+                try:
+                    self.usage.record_login_status("browser_unavailable")
+                except Exception:
+                    pass
+                raise BskEnvironmentError("browser_state_invalid")
+            if match.get("logged_in") is False:
+                try:
+                    self.usage.record_login_status("login_required")
+                except Exception:
+                    pass
+                raise BskHumanRequired("login_required")
         version_skew = match.get("version_skew")
         unresponsive = match.get("unresponsive")
         if not isinstance(version_skew, bool) or not isinstance(unresponsive, bool):
@@ -2427,19 +2549,16 @@ class BskDriver:
             except Exception:
                 pass
             raise BskEnvironmentError("browser_endpoint_unavailable")
-        try:
-            if "logged_in" in match and not isinstance(match.get("logged_in"), bool):
-                raise BskEnvironmentError("browser_state_invalid")
-            if isinstance(match.get("logged_in"), bool):
-                self.usage.record_login_status(
-                    "session_active" if match.get("logged_in") else "login_required"
-                )
-            else:
+        if "logged_in" in match:
+            try:
+                self.usage.record_login_status("session_active")
+            except Exception:
+                pass
+        else:
+            try:
                 self.usage.record_login_status("connected")
-        except BskEnvironmentError:
-            raise
-        except Exception:
-            pass
+            except Exception:
+                pass
         self._preflight_ok = True
         return {
             "ok": True,
@@ -2487,8 +2606,15 @@ class BskDriver:
                 signal = _signed_out_signal(payload)
             if signal:
                 raise BskHumanRequired(signal)
+            if isinstance(payload, dict):
+                marker = _detect_human_required(_payload_error_text(payload))
+                if marker:
+                    raise BskHumanRequired(marker)
             self._validate_final_url(payload, kind, expected_note_id)
             self._validate_page(payload, kind, expected_note_id)
+            self._checked_identity(
+                payload, require=False, check_stored=True
+            )
             if "context_id" in payload or "observation_id" in payload:
                 self._refresh_session(
                     payload, require_identity=False, check_stored=True
@@ -2511,6 +2637,10 @@ class BskDriver:
             signal = _signed_out_signal(payload)
         if signal:
             raise BskHumanRequired(signal)
+        if isinstance(payload, dict):
+            marker = _detect_human_required(_payload_error_text(payload))
+            if marker:
+                raise BskHumanRequired(marker)
         self._validate_page(payload, kind, expected_note_id)
         self._refresh_session(payload, require_identity=True, check_stored=False)
         self._record_open_session()
@@ -2530,18 +2660,13 @@ class BskDriver:
                 fields=[{"key": "href", "read": "attribute", "attribute": "href"}],
             )
         )
-        signal = _payload_human_signal(payload)
-        if signal:
-            raise BskHumanRequired(signal)
-        if not isinstance(payload, dict):
-            raise BskCliError("bsk_output_invalid")
+        self._precheck_read(payload)
         error_text = _payload_error_text(payload)
         if error_text:
             signal = _detect_human_required(error_text)
             if signal:
                 raise BskHumanRequired(signal)
             return None
-        self._validate_read_identity(payload)
         page_url = payload.get("page_url")
         if not isinstance(page_url, str) or not page_url.strip():
             raise BskHumanRequired("page_identity_changed")
@@ -2552,6 +2677,10 @@ class BskDriver:
         if marker:
             raise BskHumanRequired(marker)
         if path != "/search_result":
+            raise BskHumanRequired("page_identity_changed")
+        if self._search_keyword and not _search_url_matches_keyword(
+            page_url, self._search_keyword
+        ):
             raise BskHumanRequired("page_identity_changed")
         items = payload.get("items")
         if not isinstance(items, list) or not items:
@@ -2623,11 +2752,9 @@ class BskDriver:
         return notes
 
     def search_notes(self, keyword: str, *, page: int = 1) -> list[dict]:
-        result = self._with_human_wall(
+        return self._with_human_wall(
             lambda: self._search_notes_unwrapped(keyword, page=page)
         )
-        self._record_success()
-        return result
 
     def _search_notes_unwrapped(self, keyword: str, *, page: int = 1) -> list[dict]:
         if isinstance(page, bool) or not isinstance(page, int) or page != 1:
@@ -2685,18 +2812,13 @@ class BskDriver:
                 ],
             )
         )
-        signal = _payload_human_signal(payload)
-        if signal:
-            raise BskHumanRequired(signal)
-        if not isinstance(payload, dict):
-            raise BskCliError("bsk_output_invalid")
+        self._precheck_read(payload)
         error_text = _payload_error_text(payload)
         if error_text:
             marker = _detect_human_required(error_text)
             if marker:
                 raise BskHumanRequired(marker)
             raise BskEnvironmentError("detail_unparseable")
-        self._validate_read_identity(payload)
         page_url = payload.get("page_url")
         if not isinstance(page_url, str) or not page_url.strip():
             raise BskRenderPending("page_url_missing")
@@ -2764,18 +2886,17 @@ class BskDriver:
                 fields=[{"key": "href", "read": "attribute", "attribute": "href"}],
             )
         )
-        signal = _payload_human_signal(payload)
-        if signal:
-            raise BskHumanRequired(signal)
-        if not isinstance(payload, dict):
-            raise BskCliError("bsk_output_invalid")
+        self._precheck_read(
+            payload,
+            expected_note_id=self._page_note_id,
+            require_page_url=True,
+        )
         error_text = _payload_error_text(payload)
         if error_text:
             marker = _detect_human_required(error_text)
             if marker:
                 raise BskHumanRequired(marker)
             return "", ""
-        self._validate_read_identity(payload)
         self._validate_read_page(payload)
         items = payload.get("items")
         ids: set[str] = set()
@@ -2811,18 +2932,15 @@ class BskDriver:
                 ],
             )
         )
-        signal = _payload_human_signal(payload)
-        if signal:
-            raise BskHumanRequired(signal)
-        if not isinstance(payload, dict):
-            raise BskCliError("bsk_output_invalid")
+        self._precheck_read(
+            payload, expected_note_id=note_id, require_page_url=True
+        )
         error_text = _payload_error_text(payload)
         if error_text:
             marker = _detect_human_required(error_text)
             if marker:
                 raise BskHumanRequired(marker)
             raise BskEnvironmentError("comments_unparseable")
-        self._validate_read_identity(payload)
         self._validate_read_page(payload, expected_note_id=note_id)
         items = payload.get("items")
         if not isinstance(items, list):
@@ -2943,6 +3061,16 @@ class BskDriver:
             raise BskHumanRequired(signal)
         if not isinstance(payload, dict):
             raise BskCliError("bsk_output_invalid")
+        signed_out = _signed_out_signal(payload)
+        if signed_out:
+            raise BskHumanRequired(signed_out)
+        page_url = payload.get("page_url")
+        if isinstance(page_url, str) and page_url.strip():
+            if _safe_official_path(page_url, allow_relative=True) is None:
+                raise BskEnvironmentError("unexpected_host")
+            marker = _url_human_signal(page_url)
+            if marker:
+                raise BskHumanRequired(marker)
         error_text = _payload_error_text(payload)
         if error_text:
             marker = _detect_human_required(error_text)

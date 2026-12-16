@@ -71,10 +71,15 @@ def _seed_missing(**defaults):
 # while a call is being admitted, and no call can be admitted after it closes.
 _EGRESS_LOCKS_GUARD = threading.Lock()
 _EGRESS_LOCKS: dict[str, threading.RLock] = {}
+_EGRESS_CLOSING: set[str] = set()
+
+
+def _egress_key(path) -> str:
+    return os.path.normcase(os.path.abspath(os.fspath(path)))
 
 
 def _egress_lock(path) -> threading.RLock:
-    key = os.path.normcase(os.path.abspath(os.fspath(path)))
+    key = _egress_key(path)
     with _EGRESS_LOCKS_GUARD:
         lock = _EGRESS_LOCKS.get(key)
         if lock is None:
@@ -96,12 +101,15 @@ def _validate_budget_state(data) -> tuple[bool, dict]:
     """Strict shape and book-consistency check for the paid budget ledger."""
     if not isinstance(data, dict):
         return False, {}
+    required = {"budget", "reserved", "spent", "reservations"}
+    if not required <= set(data):
+        return False, {}
     try:
         budget = _int_field(data, "budget")
         reserved = _int_field(data, "reserved")
         spent = _int_field(data, "spent")
-        raw_reservations = data.get("reservations", {})
-        if "reservations" in data and not isinstance(raw_reservations, dict):
+        raw_reservations = data.get("reservations")
+        if not isinstance(raw_reservations, dict):
             return False, {}
         reservations: dict[str, int] = {}
         for key, value in (raw_reservations or {}).items():
@@ -161,8 +169,13 @@ class BudgetLedger:
         return normalized
 
     def _update(self, mutate):
+        def apply(data: dict) -> dict:
+            if not self.state.path.exists():
+                data = {"budget": 0, "reserved": 0, "spent": 0, "reservations": {}}
+            return mutate(data)
+
         try:
-            return self.state.update(mutate, strict=True)
+            return self.state.update(apply, strict=True)
         except BudgetExceeded:
             raise
         except StateError:
@@ -184,6 +197,13 @@ class BudgetLedger:
 
     def snapshot(self) -> dict:
         probe = self.state.inspect()
+        if not probe["exists"]:
+            return {
+                "budget": 0,
+                "reserved": 0,
+                "spent": 0,
+                "available": 0,
+            }
         if not probe["valid"]:
             return _abnormal_budget_snapshot(probe["data"])
         ok, data = _validate_budget_state(probe["data"])
@@ -202,10 +222,16 @@ class BudgetLedger:
     def is_abnormal(self) -> bool:
         return bool(self.snapshot().get("abnormal"))
 
-    def reserve(self, amount: int) -> str:
+    def reserve(self, amount: int, *, max_committed: int | None = None) -> str:
         """Atomically reserve ``amount``; raises before any spend on shortfall."""
         if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
             raise BudgetExceeded("amount_must_be_positive")
+        if max_committed is not None and (
+            isinstance(max_committed, bool)
+            or not isinstance(max_committed, int)
+            or max_committed < 0
+        ):
+            raise BudgetExceeded("budget_state_abnormal")
         reservation_id = secrets.token_hex(8)
 
         def mutate(data: dict) -> dict:
@@ -215,6 +241,8 @@ class BudgetLedger:
             spent = normalized["spent"]
             available = budget - spent - reserved
             if amount > available:
+                raise BudgetExceeded("budget_insufficient")
+            if max_committed is not None and spent + reserved + amount > max_committed:
                 raise BudgetExceeded("budget_insufficient")
             data["reserved"] = reserved + amount
             data["reservations"] = {
@@ -321,40 +349,79 @@ class EgressGate:
         self.budget = BudgetLedger(context)
         self._lock = _egress_lock(self.ledger.path)
 
+    def _key(self) -> str:
+        return _egress_key(self.ledger.path)
+
+    def _mark_closing(self, value: bool) -> None:
+        key = self._key()
+        with _EGRESS_LOCKS_GUARD:
+            if value:
+                _EGRESS_CLOSING.add(key)
+            else:
+                _EGRESS_CLOSING.discard(key)
+
+    def _is_closing(self) -> bool:
+        key = self._key()
+        with _EGRESS_LOCKS_GUARD:
+            return key in _EGRESS_CLOSING
+
+    @staticmethod
+    def _validate_ledger_data(data) -> dict:
+        if not isinstance(data, dict):
+            raise GateError("egress_state_abnormal")
+        if "enabled" not in data or not isinstance(data.get("enabled"), bool):
+            raise GateError("egress_state_abnormal")
+        if "outbound" not in data:
+            raise GateError("egress_state_abnormal")
+        EgressGate._safe_outbound(data)
+        return data
+
     def open(self) -> None:
         with self._lock:
+            def mutate(d: dict) -> dict:
+                if not self.ledger.path.exists():
+                    return {"enabled": True, "outbound": 0}
+                self._validate_ledger_data(d)
+                return {**d, "enabled": True}
+
             try:
-                self.ledger.update(
-                    lambda d: (
-                        self._safe_outbound(d),
-                        {**d, "enabled": True},
-                    )[1],
-                    strict=True,
-                )
+                self.ledger.update(mutate, strict=True)
             except StateError:
                 raise GateError("egress_state_abnormal") from None
+            self._mark_closing(False)
 
     def close(self) -> None:
+        self._mark_closing(True)
         with self._lock:
+            def mutate(d: dict) -> dict:
+                if not self.ledger.path.exists():
+                    return {"enabled": False, "outbound": 0}
+                self._validate_ledger_data(d)
+                return {**d, "enabled": False}
+
             try:
-                self.ledger.update(
-                    lambda d: (
-                        self._safe_outbound(d),
-                        {**d, "enabled": False},
-                    )[1],
-                    strict=True,
-                )
+                self.ledger.update(mutate, strict=True)
             except StateError:
                 raise GateError("egress_state_abnormal") from None
 
     def is_open(self) -> bool:
-        return self.ledger.read().get("enabled") is True
+        probe = self.ledger.inspect()
+        if not probe["exists"] or not probe["valid"]:
+            return False
+        try:
+            data = self._validate_ledger_data(probe["data"])
+        except GateError:
+            return False
+        return data.get("enabled") is True
 
     def outbound_count(self) -> int:
         probe = self.ledger.inspect()
+        if not probe["exists"]:
+            return 0
         if not probe["valid"]:
             raise GateError("egress_state_abnormal")
-        return self._safe_outbound(probe["data"])
+        data = self._validate_ledger_data(probe["data"])
+        return self._safe_outbound(data)
 
     @staticmethod
     def _normalize_max_outbound(value) -> int | None:
@@ -365,10 +432,24 @@ class EgressGate:
         return value
 
     def _bump_outbound(self, data: dict, max_outbound: int | None) -> dict:
+        self._validate_ledger_data(data)
         current = self._safe_outbound(data)
         if max_outbound is not None and current >= max_outbound:
             raise EgressLimitExceeded("outbound_limit_reached")
         return {**data, "outbound": current + 1}
+
+    def _rollback_outbound(self) -> None:
+        def mutate(d: dict) -> dict:
+            self._validate_ledger_data(d)
+            current = self._safe_outbound(d)
+            if current <= 0:
+                raise GateError("egress_state_abnormal")
+            return {**d, "outbound": current - 1}
+
+        try:
+            self.ledger.update(mutate)
+        except StateError:
+            raise GateError("egress_state_abnormal") from None
 
     def check(
         self,
@@ -377,44 +458,64 @@ class EgressGate:
         amount: int = 0,
         pre_send=None,
         max_outbound: int | None = None,
+        max_committed: int | None = None,
     ) -> str | None:
         """Gate one outbound call; returns a reservation id for a paid call."""
         outbound_limit = self._normalize_max_outbound(max_outbound)
-        if not self.is_open():
+        if self._is_closing() or not self.is_open():
             raise EgressBlocked("egress_closed")
         reservation_id = None
         if paid:
-            reservation_id = self.budget.reserve(amount)
+            if max_committed is None:
+                reservation_id = self.budget.reserve(amount)
+            else:
+                reservation_id = self.budget.reserve(
+                    amount, max_committed=max_committed
+                )
+        bumped = False
         try:
             with self._lock:
-                if not self.is_open():
+                if self._is_closing() or not self.is_open():
                     raise EgressBlocked("egress_closed")
                 if callable(pre_send):
                     pre_send()
                 probe = self.ledger.inspect()
                 if not probe["valid"]:
                     raise GateError("egress_state_abnormal")
-                self._safe_outbound(probe["data"])
+                self._validate_ledger_data(probe["data"])
                 try:
                     self.ledger.update(
                         lambda d: self._bump_outbound(d, outbound_limit)
                     )
                 except StateError:
                     raise GateError("egress_state_abnormal") from None
+                bumped = True
+                if self._is_closing() or not self.is_open():
+                    raise EgressBlocked("egress_closed")
+                if callable(pre_send):
+                    pre_send()
+                bumped = False
         except BaseException:
+            if bumped:
+                try:
+                    self._rollback_outbound()
+                except Exception:
+                    pass
             # The outbound was never counted, so the reservation must not stay
             # claimed: release it before surfacing the failure.
             if reservation_id is not None:
                 try:
                     self.budget.release(reservation_id)
-                except (StateError, GateError):
+                except Exception:
                     pass
             raise
         return reservation_id
 
     @staticmethod
     def _safe_outbound(data) -> int:
-        value = data.get("outbound", 0)
+        if not isinstance(data, dict) or "outbound" not in data:
+            raise GateError("egress_state_abnormal")
+        value = data.get("outbound")
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise GateError("egress_state_abnormal")
         return value
@@ -426,7 +527,9 @@ class EgressGate:
         paid: bool = False,
         amount: int = 0,
         pre_send=None,
+        post_wait_check=None,
         max_outbound: int | None = None,
+        max_committed: int | None = None,
     ):
         """Admit one outbound call and hold the gate while it is in flight.
 
@@ -436,33 +539,59 @@ class EgressGate:
         entered the reservation is the caller's to settle conservatively.
         """
         outbound_limit = self._normalize_max_outbound(max_outbound)
-        if not self.is_open():
+        if self._is_closing() or not self.is_open():
             raise EgressBlocked("egress_closed")
         reservation_id = None
         if paid:
-            reservation_id = self.budget.reserve(amount)
+            if max_committed is None:
+                reservation_id = self.budget.reserve(amount)
+            else:
+                reservation_id = self.budget.reserve(
+                    amount, max_committed=max_committed
+                )
         committed = False
         try:
             with self._lock:
-                if not self.is_open():
+                if self._is_closing() or not self.is_open():
                     raise EgressBlocked("egress_closed")
                 if callable(pre_send):
                     pre_send()
                 probe = self.ledger.inspect()
                 if not probe["valid"]:
                     raise GateError("egress_state_abnormal")
-                self._safe_outbound(probe["data"])
+                self._validate_ledger_data(probe["data"])
+                bumped = False
                 try:
-                    self.ledger.update(lambda d: self._bump_outbound(d, outbound_limit))
-                except StateError:
-                    raise GateError("egress_state_abnormal") from None
-                committed = True
-                yield reservation_id
+                    try:
+                        self.ledger.update(
+                            lambda d: self._bump_outbound(d, outbound_limit)
+                        )
+                    except StateError:
+                        raise GateError("egress_state_abnormal") from None
+                    bumped = True
+                    # The ledger update may have waited on another writer's
+                    # lock file. Re-check stop/close/limits only after every
+                    # wait has finished and immediately before the transport.
+                    if self._is_closing() or not self.is_open():
+                        raise EgressBlocked("egress_closed")
+                    if callable(post_wait_check):
+                        post_wait_check()
+                    elif callable(pre_send):
+                        pre_send()
+                    committed = True
+                    yield reservation_id
+                except BaseException:
+                    if bumped and not committed:
+                        try:
+                            self._rollback_outbound()
+                        except Exception:
+                            pass
+                    raise
         except BaseException:
             if reservation_id is not None and not committed:
                 try:
                     self.budget.release(reservation_id)
-                except (StateError, GateError):
+                except Exception:
                     pass
             raise
 
