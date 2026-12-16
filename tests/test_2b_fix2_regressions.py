@@ -1080,27 +1080,57 @@ def test_concurrent_rejudge_and_source_rerun_claim_once_either_order(tmp_path):
             handle.stop()
 
 
-def test_failure_timestamps_and_backoff_use_actual_failure_moment(tmp_path):
-    model = _BlockingLLM()
-    original = model.inner
+def test_failure_timestamps_and_backoff_use_actual_failure_moment(
+    tmp_path, monkeypatch
+):
+    from deepsale import judge as judge_module
+    from deepsale import rejudge as rejudge_module
 
-    class Slow:
+    # Controlled clock: both responses return just before a second boundary and
+    # the product handles each failure just after it. The stored timestamps have
+    # second granularity, so the stored failure second may legitimately be
+    # slightly later than the simulated response-return time.
+    real_now = datetime.now().astimezone()
+    base = real_now.replace(microsecond=0) + timedelta(minutes=5)
+    first_end = base + timedelta(seconds=0, microseconds=992218)
+    first_failure = base + timedelta(seconds=1, microseconds=7218)
+    second_end = base + timedelta(seconds=60, microseconds=992218)
+    second_failure = base + timedelta(seconds=61, microseconds=7218)
+    clock = {"now": None}
+    ends = []
+
+    class ControlledDateTime:
+        @staticmethod
+        def now():
+            assert clock["now"] is not None
+            return clock["now"]
+
+    class ControlledFailureLLM:
         def __init__(self):
-            self.ends = model.ends
-            model.ends = self.ends
+            self.inner = FakeLLM(quote="假引用")
+            self.calls = 0
 
         def __call__(self, request, timeout=None):
-            time.sleep(1.2)
-            response = original(request, timeout)
-            self.ends.append(datetime.now().astimezone())
+            self.calls += 1
+            response = self.inner(request, timeout)
+            if self.calls == 1:
+                ends.append(first_end)
+                clock["now"] = first_failure
+            elif self.calls == 2:
+                ends.append(second_end)
+                clock["now"] = second_failure
+            else:
+                raise AssertionError("unexpected extra model call")
             return response
 
-    slow = Slow()
+    monkeypatch.setattr(judge_module, "datetime", ControlledDateTime)
+    monkeypatch.setattr(rejudge_module, "datetime", ControlledDateTime)
+    model = ControlledFailureLLM()
     handle, client = _start_service(
         tmp_path / "timing",
         fake_bsk=FakeBsk(),
         fake_tikhub=FakeTikHub(),
-        fake_llm=slow,
+        fake_llm=model,
     )
     try:
         first = _started_run(
@@ -1108,28 +1138,40 @@ def test_failure_timestamps_and_backoff_use_actual_failure_moment(tmp_path):
         )
         assert first["status"] == "completed"
         assert first["counts"]["needs_rejudge"] == 1
+        assert model.calls == 1
         row = rows(
             handle,
             "SELECT failure_count, last_failure_at, next_retry_at FROM judgments",
         )[0]
-        end = slow.ends[-1]
         last = datetime.fromisoformat(row["last_failure_at"])
         nxt = datetime.fromisoformat(row["next_retry_at"])
         assert row["failure_count"] == 1
-        assert 0 <= (end - last).total_seconds() <= 1.2
-        assert 28.5 <= (nxt - end).total_seconds() <= 30.5
+        assert ends == [first_end]
+        assert first_end < first_failure  # response returned before processing
+        assert last <= first_failure  # stored value is truncated to seconds
+        assert first_failure - last < timedelta(seconds=1)
+        assert last == first_failure.replace(microsecond=0)
+        assert last > first_end  # deterministic cross-second boundary case
+        assert nxt == last + timedelta(seconds=30)
+        assert nxt == (first_failure + timedelta(seconds=30)).replace(microsecond=0)
         manual = client.v1_rejudge_run({"actor": "human"})
         assert manual["results"][0]["status"] == "still_failing"
+        assert model.calls == 2
         row = rows(
             handle,
             "SELECT failure_count, last_failure_at, next_retry_at FROM judgments",
         )[0]
-        end = slow.ends[-1]
         last = datetime.fromisoformat(row["last_failure_at"])
         nxt = datetime.fromisoformat(row["next_retry_at"])
         assert row["failure_count"] == 2
-        assert 0 <= (end - last).total_seconds() <= 1.2
-        assert 58.5 <= (nxt - end).total_seconds() <= 60.5
+        assert ends == [first_end, second_end]
+        assert second_end < second_failure
+        assert last <= second_failure
+        assert second_failure - last < timedelta(seconds=1)
+        assert last == second_failure.replace(microsecond=0)
+        assert last > second_end
+        assert nxt == last + timedelta(seconds=60)
+        assert nxt == (second_failure + timedelta(seconds=60)).replace(microsecond=0)
     finally:
         handle.stop()
 
