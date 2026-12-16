@@ -560,20 +560,28 @@ def _web_v3_envelope_ok(envelope) -> bool:
     return True
 
 
-def _web_v3_item_identities(item: dict) -> list[str]:
+def _web_v3_layer_identities(node, *, require_id: bool = False) -> list[str]:
+    if not isinstance(node, dict):
+        return ["__invalid__"]
     values: list[str] = []
+    if require_id and "id" not in node:
+        values.append("__invalid__")
     for key in ("id", "note_id", "noteId", "noteID"):
-        if key not in item:
+        if key not in node:
             continue
-        candidate = item.get(key)
+        candidate = node.get(key)
         if isinstance(candidate, str) and candidate.strip():
             try:
                 values.append(validate_note_id(candidate))
             except ValueError:
                 values.append("__invalid__")
-        elif candidate is not None:
+        else:
             values.append("__invalid__")
     return values
+
+
+def _web_v3_item_identities(item: dict) -> list[str]:
+    return _web_v3_layer_identities(item, require_id=True)
 
 
 def _web_v3_count(value) -> str:
@@ -600,7 +608,7 @@ def _web_v3_note_card(card, note_id: str) -> dict | None:
         raise ValueError("note_identity_mismatch")
     if any(
         value == "__invalid__" or value != note_id
-        for value in declared_note_ids(card)
+        for value in _web_v3_layer_identities(card)
     ):
         raise ValueError("note_identity_mismatch")
     if card.get("type") not in ("normal", "video"):
@@ -658,6 +666,12 @@ def extract_web_v3_note_detail(payload, note_id: str) -> dict | None:
     inner = envelope.get("data")
     if not isinstance(inner, dict):
         return None
+    for layer in (payload, envelope, inner):
+        if any(
+            value == "__invalid__" or value != note_id
+            for value in _web_v3_layer_identities(layer)
+        ):
+            raise ValueError("note_identity_mismatch")
     items = inner.get("items")
     if not isinstance(items, list):
         return None

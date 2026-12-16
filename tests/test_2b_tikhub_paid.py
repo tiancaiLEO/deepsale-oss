@@ -252,12 +252,57 @@ def test_tikhub_web_v3_detail_contract_and_sensitive_fields(
     ).fetch_note(NOTE_A, include_comments=False)
     assert fetched2["note"]["note_id"] == NOTE_A
 
+
+def test_tikhub_web_v3_detail_ignores_identity_decoys_outside_body_path(
+    tmp_path,
+) -> None:
+    context = _workspace(tmp_path / "v3-decoys")
+    _open_with_budget(context, 10)
+    detail = web_v3_detail_data(NOTE_A)
+    detail["params"] = {"note_id": NOTE_B}
+    detail["user"] = {"note_id": NOTE_B, "id": NOTE_B, "user_id": NOTE_B}
+    detail["data"]["params"] = {"note_id": NOTE_B}
+    detail["data"]["user"] = {"note_id": NOTE_B, "user_id": NOTE_B}
+    card = detail["data"]["items"][0]["note_card"]
+    card["user"].update(note_id=NOTE_B, id=NOTE_B, noteId=NOTE_B)
+    card["comments"] = [
+        {"note_id": NOTE_B, "id": NOTE_B, "noteId": NOTE_B, "content": "DECOY"}
+    ]
+    card["params"] = {"note_id": NOTE_B}
+    fake = FakeTikHub(
+        handler=lambda path, params, headers, timeout: {
+            "status": 200,
+            "json": {
+                "code": 200,
+                "params": {"note_id": NOTE_B},
+                "data": detail,
+            },
+            "error": None,
+        }
+    )
+    driver = tikhub.TikHubDriver(context, transport=fake)
+    fetched = driver.fetch_note(NOTE_A, include_comments=False)
+    assert fetched["note"]["note_id"] == NOTE_A
+    assert fetched["note"]["title"] == "设计需求"
+    assert fetched["note"]["author_id"] == AUTHOR_A
+    assert NOTE_B not in json.dumps(fetched, ensure_ascii=False)
+    assert len(fake.calls) == 1
+
+
 @pytest.mark.parametrize(
     ("name", "mutate", "reason"),
     [
         ("parent_child_conflict", lambda d: d.update(
             **{"data": {"items": [{**d["data"]["items"][0], "id": NOTE_B}]}}
         ), "note_identity_mismatch"),
+        ("item_id_missing", lambda d: d["data"]["items"][0].pop("id"), "note_identity_mismatch"),
+        ("item_id_null", lambda d: d["data"]["items"][0].update(id=None), "note_identity_mismatch"),
+        ("item_id_alias_only", lambda d: (
+            d["data"]["items"][0].pop("id", None),
+            d["data"]["items"][0].update(note_id=NOTE_A),
+        ), "note_identity_mismatch"),
+        ("ancestor_data_note_id_conflict", lambda d: d.update(note_id=NOTE_B), "note_identity_mismatch"),
+        ("ancestor_inner_note_id_conflict", lambda d: d["data"].update(note_id=NOTE_B), "note_identity_mismatch"),
         ("card_wrong_id", lambda d: d["data"]["items"][0]["note_card"].update(
             note_id=NOTE_B
         ), "note_identity_mismatch"),
@@ -302,6 +347,7 @@ def test_tikhub_web_v3_detail_rejects_conflicts_and_bad_envelopes(
     assert caught.value.fatal is True
     assert len(fake.calls) == 1
     assert fake.calls[0]["path"] == tikhub.DETAIL_PATH
+    assert driver.requests_made == 1 and driver.billable_requests == 1
     snapshot = EgressGate(context).budget.snapshot()
     assert snapshot["spent"] == 1 and snapshot["reserved"] == 0
 
@@ -353,6 +399,7 @@ def test_tikhub_web_v3_detail_400_403_stop_once_without_fallback(
     with pytest.raises(tikhub.TikHubRequestError) as caught:
         driver.fetch_note(NOTE_A, include_comments=True)
     assert caught.value.reason == reason
+    assert caught.value.fatal is (status_code == 403)
     assert len(fake.calls) == 1
     assert fake.calls[0]["path"] == tikhub.DETAIL_PATH
     assert fake.calls[0]["params"] == {"note_id": NOTE_A}
@@ -365,6 +412,7 @@ def test_tikhub_web_v3_detail_400_403_stop_once_without_fallback(
         for call in fake.calls
     )
     assert driver.requests_made == 1 and driver.failed_requests == 1
+    assert driver.billable_requests == 1
     snapshot = EgressGate(context).budget.snapshot()
     assert snapshot["spent"] == 1 and snapshot["reserved"] == 0
 
