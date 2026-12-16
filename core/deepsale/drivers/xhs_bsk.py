@@ -437,10 +437,12 @@ class BskCliError(BskEnvironmentError):
         session_missing: bool = False,
         session_idle_timeout: bool = False,
         idle_sid: str | None = None,
+        error_payload: dict | None = None,
     ) -> None:
         self.session_missing = bool(session_missing)
         self.session_idle_timeout = bool(session_idle_timeout)
         self.idle_sid = idle_sid
+        self.error_payload = error_payload
         super().__init__(reason)
 
 
@@ -1545,11 +1547,16 @@ class BskCliRunner:
                         "bsk_cli_exit",
                         session_idle_timeout=True,
                         idle_sid=idle_sid,
+                        error_payload=error_payload,
                     )
-                raise BskCliError("bsk_cli_exit")
+                raise BskCliError("bsk_cli_exit", error_payload=error_payload)
             if _looks_like_missing_session(combined):
-                raise BskCliError("bsk_cli_exit", session_missing=True)
-            raise BskCliError("bsk_cli_exit")
+                raise BskCliError(
+                    "bsk_cli_exit",
+                    session_missing=True,
+                    error_payload=error_payload,
+                )
+            raise BskCliError("bsk_cli_exit", error_payload=error_payload)
         try:
             payload = _parse_json_output(stdout)
         except BskCliError:
@@ -2652,10 +2659,61 @@ class BskDriver:
             return False
         return True
 
+    def _validate_idle_preflight_payload(self, payload: dict) -> None:
+        if not isinstance(payload, dict):
+            return
+        data = payload.get("data")
+        containers = [payload]
+        if isinstance(data, dict):
+            containers.append(data)
+        for container in containers:
+            signal = _payload_human_signal(container)
+            if not signal:
+                signal = _signed_out_signal(container)
+            if signal:
+                raise BskHumanRequired(signal)
+        record = self.usage.session_record()
+        stored_session = None
+        stored_tab = None
+        if isinstance(record, dict):
+            stored_session = _strict_session_id(record.get("session_id"))
+            stored_tab = _strict_tab_id(record.get("tab_id"))
+        seen_session = None
+        seen_tab = None
+        for container in containers:
+            if "session_id" in container:
+                value = _normalize_session_field(
+                    container.get("session_id"), required=True
+                )
+                if (
+                    (stored_session is not None and value != stored_session)
+                    or (seen_session is not None and value != seen_session)
+                    or (self._session_id is not None and value != self._session_id)
+                ):
+                    raise BskHumanRequired("session_identity_changed")
+                seen_session = value
+            if "tab_id" in container:
+                value = _normalize_tab_field(
+                    container.get("tab_id"), required=True
+                )
+                if (
+                    (stored_tab is not None and value != stored_tab)
+                    or (seen_tab is not None and value != seen_tab)
+                    or (self._tab_id is not None and value != self._tab_id)
+                ):
+                    raise BskHumanRequired("session_identity_changed")
+                seen_tab = value
+            if "scope" in container:
+                value = container.get("scope")
+                if not isinstance(value, str) or value != self.config.scope:
+                    raise BskHumanRequired("scope_mismatch")
+
     def _probe_sync(self, *, allow_idle_timeout: bool = False) -> dict | None:
         try:
             payload = self._invoke(self.runner.sync)
         except BskCliError as error:
+            if allow_idle_timeout and isinstance(error.error_payload, dict):
+                self._validate_idle_preflight_payload(error.error_payload)
             if error.session_missing:
                 return None
             if error.session_idle_timeout:

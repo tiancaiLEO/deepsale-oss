@@ -373,3 +373,86 @@ def test_mid_run_sync_idle_timeout_does_not_retry_or_reload(tmp_path):
         )
     assert detail_fake.commands() == ["status", "sync"]
     assert detail_driver.usage.loads() == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected_reason"),
+    [
+        ("session_id", "sess-other", "session_identity_changed"),
+        ("session_id", None, "session_identity_missing"),
+        ("session_id", True, "session_identity_invalid"),
+        ("session_id", "", "session_identity_invalid"),
+        ("tab_id", 2, "session_identity_changed"),
+        ("tab_id", None, "session_identity_missing"),
+        ("tab_id", True, "session_identity_invalid"),
+        ("tab_id", "1", "session_identity_invalid"),
+        ("tab_id", 0, "session_identity_invalid"),
+        ("scope", "scope-other", "scope_mismatch"),
+        ("scope", None, "scope_mismatch"),
+        ("scope", 1, "scope_mismatch"),
+        ("data.session_id", "sess-other", "session_identity_changed"),
+        ("data.session_id", None, "session_identity_missing"),
+        ("data.session_id", 123, "session_identity_invalid"),
+        ("data.tab_id", 2, "session_identity_changed"),
+        ("data.tab_id", True, "session_identity_invalid"),
+        ("data.tab_id", "1", "session_identity_invalid"),
+        ("data.tab_id", None, "session_identity_missing"),
+        ("data.scope", "scope-other", "scope_mismatch"),
+        ("data.scope", None, "scope_mismatch"),
+        ("data.scope", 1, "scope_mismatch"),
+        ("logged_in", False, "login_required"),
+        ("data.logged_in", False, "login_required"),
+        ("title", "登录", "login_required"),
+        ("error", "login_required", "login_required"),
+        ("data.error", "risk_limited", "restricted_page"),
+        ("risk_limited", True, "restricted_page"),
+    ],
+)
+def test_idle_preflight_explicit_login_risk_and_identity_conflicts_wall_before_open(
+    tmp_path, field, value, expected_reason
+):
+    context = _workspace(tmp_path)
+    _prepare_second_batch(context)
+    payload = _idle_payload()
+    target = payload
+    parts = field.split(".")
+    for part in parts[:-1]:
+        target = target[part]
+    target[parts[-1]] = value
+    fake = IdleErrorFakeBsk(idle_payload=payload, idle_sync_calls={1})
+    driver = _driver(context, fake)
+    with pytest.raises(bsk.BskHumanRequired) as caught:
+        driver.search_notes("设计")
+    assert caught.value.reason == expected_reason
+    assert fake.commands() == ["status", "sync"]
+    assert driver.usage.loads() == 1
+    assert RiskGuard(context).walled() is True
+    record = driver.usage.session_record()
+    assert record["session_id"] == "sess-1" and record["tab_id"] == 1
+
+
+def test_idle_preflight_accepts_matching_explicit_identity_fields_and_opens(tmp_path):
+    context = _workspace(tmp_path, max_total_loads=10)
+    _prepare_second_batch(context)
+    payload = _idle_payload(data_scope="scope-1")
+    payload.update(
+        session_id="sess-1",
+        tab_id=1,
+        scope="scope-1",
+    )
+    payload["data"]["tab_id"] = 1
+    fake = IdleErrorFakeBsk(
+        idle_payload=payload,
+        idle_sync_calls={1},
+        search_links=[("@e315", "设计需求")],
+    )
+    fake.session_id = "sess-new"
+    fake.tab_id = 3
+    driver = _driver(context, fake)
+    notes = driver.search_notes("设计")
+    assert [note["note_id"] for note in notes] == [NOTE_A]
+    assert fake.commands()[:3] == ["status", "sync", "open"]
+    assert driver.usage.loads() == 2
+    assert RiskGuard(context).walled() is False
+    session = driver.usage.session_record()
+    assert session["session_id"] == "sess-new" and session["tab_id"] == 3
