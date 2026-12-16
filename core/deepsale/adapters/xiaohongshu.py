@@ -515,154 +515,169 @@ def extract_notes_from_payload(payload) -> list[dict]:
     return notes
 
 
-def extract_note_and_comments(payload, note_id: str) -> tuple[dict | None, list]:
-    note_id = validate_note_id(note_id)
-    if not isinstance(payload, dict) or "data" not in payload:
-        return None, []
-    data = payload.get("data")
-    if not isinstance(data, (dict, list)):
-        return None, []
-    best: dict | None = None
-    best_score = -1
-    comments: list = []
-    for candidate, path in _note_body_candidates(data):
-        for container in path:
-            container_ids = _note_body_identities(container)
-            if any(value == "__invalid__" or value != note_id for value in container_ids):
-                raise ValueError("note_identity_mismatch")
-        normalized = normalize_note_mapping(candidate)
-        if normalized is None:
-            continue
-        identity_values = _note_body_identities(candidate)
-        if not identity_values:
-            # Anonymous payload items are never assigned the requested id.
-            continue
-        score = sum(
-            1
-            for key in ("title", "body", "cover_text", "published_at")
-            if normalized.get(key)
-        )
-        if score > best_score:
-            best = normalized
-            best_score = score
-        if normalized.get("comments") and not comments:
-            comments = list(normalized["comments"])
-    if best is not None:
-        best = dict(best)
-        best.pop("comments", None)
-    if not comments:
-        for candidate, _path in _note_body_candidates(data):
-            for key in _COMMENT_LIST_KEYS:
-                value = candidate.get(key)
-                if isinstance(value, list):
-                    comments = list(value)
-                    break
-            if comments:
-                break
-    return best, comments
-
-
-_NOTE_LIST_KEYS = (
-    "items",
-    "notes",
-    "list",
-    "results",
-    "note_list",
-    "noteList",
-    "note",
-    "item",
-    "detail",
-    "note_info",
-    "noteInfo",
-    "note_detail",
-    "noteDetail",
-    "data",
+_WEB_V3_SUCCESS_VALUES = frozenset({"0", "200", "ok", "success"})
+_INTERACTION_COUNT_KEYS = (
+    "liked_count",
+    "collected_count",
+    "comment_count",
+    "share_count",
 )
 
 
-def _is_comment_node(node: dict) -> bool:
-    if any(key in node for key in ("comment_id", "commentId", "cid")):
-        return True
-    if node.get("object_type") == "comment":
-        return True
-    ident = node.get("id")
-    if isinstance(ident, str) and ident.strip().casefold().startswith("comment-"):
-        return True
+def _web_v3_success_code(value) -> bool:
+    if isinstance(value, bool) or value is None:
+        return False
+    if isinstance(value, int):
+        return value in (0, 200)
+    if isinstance(value, str):
+        return value.strip().casefold() in _WEB_V3_SUCCESS_VALUES
     return False
 
 
-_DECOY_NOTE_TYPES = frozenset(
-    {
-        "comment",
-        "user",
-        "author",
-        "share",
-        "recommend",
-        "recommendation",
-        "related",
-        "ad",
-        "advertisement",
-    }
-)
-
-
-def _is_excluded_note_node(node: dict) -> bool:
-    if _is_comment_node(node):
+def _web_v3_success_status(value) -> bool:
+    if value is True:
         return True
-    for key in ("object_type", "type", "kind", "node_type"):
-        value = node.get(key)
-        if isinstance(value, str) and value.strip().casefold() in _DECOY_NOTE_TYPES:
-            return True
-    return False
+    if value is False or value is None:
+        return False
+    return _web_v3_success_code(value)
 
 
-def _note_body_candidates(node, depth: int = 0, ancestors: tuple = ()):
-    """Yield only likely note-body containers, never comments/authors/params."""
-    if depth > 4:
-        return
-    if isinstance(node, list):
-        for item in node:
-            if isinstance(item, dict):
-                yield from _note_body_candidates(item, depth + 1, ancestors)
-        return
-    if not isinstance(node, dict) or _is_excluded_note_node(node):
-        return
-    path = ancestors + (node,)
-    yield node, path
-    for key in _NOTE_LIST_KEYS:
-        value = node.get(key)
-        if isinstance(value, list):
-            for item in value:
-                if isinstance(item, dict):
-                    yield from _note_body_candidates(item, depth + 1, path)
-        elif isinstance(value, dict):
-            yield from _note_body_candidates(value, depth + 1, path)
+def _web_v3_envelope_ok(envelope) -> bool:
+    if not isinstance(envelope, dict):
+        return False
+    if not any(key in envelope for key in ("ok", "status", "code", "success")):
+        return False
+    if "ok" in envelope and envelope.get("ok") is not True:
+        return False
+    if "success" in envelope and envelope.get("success") is not True:
+        return False
+    if "code" in envelope and not _web_v3_success_code(envelope.get("code")):
+        return False
+    if "status" in envelope and not _web_v3_success_status(
+        envelope.get("status")
+    ):
+        return False
+    return True
 
 
-def _note_body_identities(node: dict) -> list[str]:
-    """Read direct note identity fields of one candidate body node."""
+def _web_v3_item_identities(item: dict) -> list[str]:
     values: list[str] = []
-    for key in ("note_id", "noteId", "noteID"):
-        if key not in node:
+    for key in ("id", "note_id", "noteId", "noteID"):
+        if key not in item:
             continue
-        value = node.get(key)
-        if isinstance(value, str) and value.strip():
+        candidate = item.get(key)
+        if isinstance(candidate, str) and candidate.strip():
             try:
-                values.append(validate_note_id(value))
+                values.append(validate_note_id(candidate))
             except ValueError:
                 values.append("__invalid__")
-        elif value is not None:
-            values.append("__invalid__")
-    if "id" in node:
-        value = node.get("id")
-        if isinstance(value, str) and value.strip():
-            try:
-                values.append(validate_note_id(value))
-            except ValueError:
-                values.append("__invalid__")
-        elif value is not None:
+        elif candidate is not None:
             values.append("__invalid__")
     return values
+
+
+def _web_v3_count(value) -> str:
+    if isinstance(value, bool) or value is None:
+        return ""
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        return _clean_text(value, 64)
+    return ""
+
+
+def _web_v3_note_card(card, note_id: str) -> dict | None:
+    if not isinstance(card, dict):
+        return None
+    declared = card.get("note_id")
+    if not isinstance(declared, str) or not declared.strip():
+        return None
+    try:
+        card_id = validate_note_id(declared)
+    except ValueError:
+        return None
+    if card_id != note_id:
+        raise ValueError("note_identity_mismatch")
+    if any(
+        value == "__invalid__" or value != note_id
+        for value in declared_note_ids(card)
+    ):
+        raise ValueError("note_identity_mismatch")
+    if card.get("type") not in ("normal", "video"):
+        return None
+    title_value = card.get("title", "")
+    if title_value is None:
+        title_value = ""
+    if not isinstance(title_value, str):
+        return None
+    if "desc" not in card or not isinstance(card.get("desc"), str):
+        return None
+    title = _clean_text(title_value, 300)
+    body = _clean_text(card.get("desc"))
+    if not title and not body:
+        return None
+    user = card.get("user")
+    if user is not None and not isinstance(user, dict):
+        return None
+    author_id, author_display = normalize_author(user)
+    published_at = None
+    for key in ("time", "last_update_time"):
+        if card.get(key) is not None:
+            published_at = normalize_timestamp(card.get(key))
+            if published_at:
+                break
+    raw_interactions = card.get("interact_info")
+    if raw_interactions is None:
+        raw_interactions = {}
+    if not isinstance(raw_interactions, dict):
+        return None
+    interactions = {
+        key: _web_v3_count(raw_interactions.get(key))
+        for key in _INTERACTION_COUNT_KEYS
+    }
+    return {
+        "note_id": card_id,
+        "title": title,
+        "body": body,
+        "cover_text": "",
+        "author_id": author_id,
+        "author_display": author_display,
+        "published_at": published_at,
+        "interactions": interactions,
+    }
+
+
+def extract_web_v3_note_detail(payload, note_id: str) -> dict | None:
+    """Parse only the verified Web V3 note-detail envelope and note card."""
+    note_id = validate_note_id(note_id)
+    if not isinstance(payload, dict) or "data" not in payload:
+        return None
+    envelope = payload.get("data")
+    if not _web_v3_envelope_ok(envelope):
+        return None
+    inner = envelope.get("data")
+    if not isinstance(inner, dict):
+        return None
+    items = inner.get("items")
+    if not isinstance(items, list):
+        return None
+    selected = None
+    for item in items:
+        if not isinstance(item, dict):
+            return None
+        if item.get("model_type") != "note":
+            continue
+        if any(
+            value == "__invalid__" or value != note_id
+            for value in _web_v3_item_identities(item)
+        ):
+            raise ValueError("note_identity_mismatch")
+        note = _web_v3_note_card(item.get("note_card"), note_id)
+        if note is None:
+            return None
+        if selected is None:
+            selected = note
+    return selected
 
 
 def minimal_comment_mapping(mapping, *, note_id: str) -> dict | None:

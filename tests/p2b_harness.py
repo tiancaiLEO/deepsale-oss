@@ -2,7 +2,8 @@
 
 All fixtures are synthetic (no real accounts, posts, URLs with tokens, keys or
 network calls). They emulate the documented BSK 0.6.0 CLI output contract and
-the OpenAI-compatible / TikHub App V2 response shapes.
+the OpenAI-compatible / TikHub App V2 search+comments and Web V3 detail
+response shapes.
 """
 
 from __future__ import annotations
@@ -535,8 +536,62 @@ class FakeLLM:
         )
 
 
+def web_v3_detail_data(
+    note_id: str,
+    *,
+    title: str = "设计需求",
+    body: str = "想找靠谱团队做方案，预算充足，欢迎推荐。",
+    author_id: str = AUTHOR_A,
+    date_ms: int | None = None,
+    card_type: str = "normal",
+) -> dict:
+    """Synthetic Web V3 detail inner envelope with ignored sensitive fields."""
+    stamp = date_ms if date_ms is not None else recent_epoch_ms()
+    return {
+        "ok": True,
+        "status": 0,
+        "code": 0,
+        "success": True,
+        "msg": "success",
+        "data": {
+            "cursor_score": "0",
+            "items": [
+                {
+                    "id": note_id,
+                    "model_type": "note",
+                    "note_card": {
+                        "note_id": note_id,
+                        "type": card_type,
+                        "title": title,
+                        "desc": body,
+                        "time": str(stamp),
+                        "last_update_time": stamp,
+                        "user": {
+                            "nickname": "作者",
+                            "user_id": author_id,
+                            "xsec_token": TOKEN_MARK,
+                        },
+                        "interact_info": {
+                            "liked_count": "12",
+                            "collected_count": "3",
+                            "comment_count": "4",
+                            "share_count": "5",
+                        },
+                        "image_list": [
+                            {
+                                "url_default": "https://synthetic.invalid/%s"
+                                % TOKEN_MARK
+                            }
+                        ],
+                    },
+                }
+            ],
+        },
+    }
+
+
 class FakeTikHub:
-    """Auditable synthetic transport for the three App V2 GET endpoints."""
+    """Auditable synthetic transport for the three read-only TikHub GET routes."""
 
     def __init__(
         self,
@@ -581,7 +636,7 @@ class FakeTikHub:
                     }
                 )
             return {"status": 200, "json": {"code": 200, "data": {"items": items}}, "error": None}
-        if path.endswith("/get_image_note_detail"):
+        if path.endswith("/fetch_note_detail"):
             note_id = params.get("note_id")
             if note_id not in self.note_ids:
                 return {"status": 404, "json": {"code": 404}, "error": None}
@@ -589,13 +644,13 @@ class FakeTikHub:
                 "status": 200,
                 "json": {
                     "code": 200,
-                    "data": {
-                        "note_id": note_id,
-                        "title": self.title,
-                        "desc": self.body,
-                        "user": {"user_id": self.author_id, "nickname": "作者"},
-                        "time": self.date_ms,
-                    },
+                    "data": web_v3_detail_data(
+                        note_id,
+                        title=self.title,
+                        body=self.body,
+                        author_id=self.author_id,
+                        date_ms=self.date_ms,
+                    ),
                 },
                 "error": None,
             }

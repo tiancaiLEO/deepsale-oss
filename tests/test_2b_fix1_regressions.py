@@ -41,6 +41,7 @@ from p2b_harness import (
     make_bsk_home,
     recent_date,
     rewind_bsk_batch_clock,
+    web_v3_detail_data,
 )
 
 
@@ -588,17 +589,11 @@ def test_tikhub_identity_limited_to_data_node_and_comments_parent(tmp_path) -> N
                 "error": None,
             }
         if path == tikhub.DETAIL_PATH:
+            detail = web_v3_detail_data(NOTE_A, title="B", body="B-only")
+            detail["data"]["items"][0]["note_card"]["note_id"] = NOTE_B
             return {
                 "status": 200,
-                "json": {
-                    "params": {"note_id": NOTE_A},
-                    "data": {
-                        "note_id": NOTE_B,
-                        "title": "B",
-                        "desc": "B-only",
-                        "user": {"user_id": "synth"},
-                    },
-                },
+                "json": {"code": 200, "data": detail},
                 "error": None,
             }
         return {
@@ -621,7 +616,7 @@ def test_tikhub_identity_limited_to_data_node_and_comments_parent(tmp_path) -> N
         driver.fetch_note(NOTE_A)
     assert caught.value.reason == "note_identity_mismatch"
     assert caught.value.fatal is True
-    assert seen_paths == ["search_notes", "get_image_note_detail"]
+    assert seen_paths == ["search_notes", "fetch_note_detail"]
     assert gate.budget.snapshot()["spent"] == 2
     assert gate.budget.snapshot()["reserved"] == 0
 
@@ -634,12 +629,7 @@ def test_tikhub_identity_limited_to_data_node_and_comments_parent(tmp_path) -> N
                 "status": 200,
                 "json": {
                     "code": 200,
-                    "data": {
-                        "note_id": NOTE_A,
-                        "title": "A",
-                        "desc": "A-body",
-                        "user": {"user_id": "synth"},
-                    },
+                    "data": web_v3_detail_data(NOTE_A),
                 },
                 "error": None,
             }

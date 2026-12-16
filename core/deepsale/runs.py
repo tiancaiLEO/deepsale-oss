@@ -44,7 +44,7 @@ RUN_STAGES = (
 RUN_NOTICE = "离线样例运行（合成素材，未访问任何真实平台）"
 REAL_SOURCE_NOTICES = {
     "bsk": "真实只读免费线运行（BSK 隔离浏览器会话，仅打开公开搜索/详情/首屏评论，无任何写操作）",
-    "tikhub": "付费只读接口运行（TikHub App V2，逐请求预留并扣减预算，默认锁闭）",
+    "tikhub": "付费只读接口运行（TikHub App V2 搜索/评论与 Web V3 详情，逐请求预留并扣减预算，默认锁闭）",
 }
 
 

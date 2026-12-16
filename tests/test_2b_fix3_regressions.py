@@ -39,6 +39,7 @@ from p2b_harness import (
     bsk_secrets_lines,
     llm_secrets_lines,
     make_bsk_home,
+    web_v3_detail_data,
 )
 
 REPO = Path(__file__).resolve().parent.parent
@@ -470,15 +471,31 @@ def test_paid_detail_and_comments_require_explicit_exact_identity(tmp_path):
     valid_detail = {
         "code": 200,
         "data": {
-            "note_id": NOTE_A,
-            "title": "A",
-            "desc": "A_BODY",
-            "user": {"user_id": "u"},
+            "ok": True,
+            "status": 0,
+            "code": 0,
+            "success": True,
+            "msg": "success",
+            "data": {
+                "items": [
+                    {
+                        "id": NOTE_A,
+                        "model_type": "note",
+                        "note_card": {
+                            "note_id": NOTE_A,
+                            "type": "normal",
+                            "title": "A",
+                            "desc": "A_BODY",
+                            "user": {"user_id": "u"},
+                        },
+                    }
+                ]
+            },
         },
     }
     status, result, transport = run_case(
         "own_id_only",
-        {"code": 200, "data": {"id": NOTE_A, "title": "A", "desc": "A_BODY", "user": {"user_id": "u"}}},
+        valid_detail,
     )
     assert status == "accepted" and result["note"]["note_id"] == NOTE_A
     assert result["note"]["body"] == "A_BODY"
@@ -488,8 +505,17 @@ def test_paid_detail_and_comments_require_explicit_exact_identity(tmp_path):
         {
             "code": 200,
             "data": {
-                "params": {"note_id": NOTE_A},
-                "items": [{"title": "anonymous", "desc": "UNKNOWN", "user": {"user_id": "u"}}],
+                "ok": True,
+                "status": 0,
+                "code": 0,
+                "success": True,
+                "msg": "success",
+                "data": {
+                    "params": {"note_id": NOTE_A},
+                    "items": [
+                        {"title": "anonymous", "desc": "UNKNOWN", "user": {"user_id": "u"}}
+                    ],
+                },
             },
         },
     )
@@ -528,20 +554,14 @@ def test_paid_detail_and_comments_require_explicit_exact_identity(tmp_path):
 
     def handler(path, params, headers, timeout):
         if path == tikhub.DETAIL_PATH:
+            detail = web_v3_detail_data(NOTE_A)
+            detail["data"]["items"][0]["note_card"].pop("note_id")
+            detail["data"]["items"][0]["note_card"]["desc"] = anonymous
             return {
                 "status": 200,
                 "json": {
                     "code": 200,
-                    "data": {
-                        "params": {"note_id": params["note_id"]},
-                        "items": [
-                            {
-                                "title": "匿名",
-                                "desc": anonymous,
-                                "user": {"user_id": AUTHOR_B},
-                            }
-                        ],
-                    },
+                    "data": detail,
                 },
                 "error": None,
             }

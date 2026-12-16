@@ -33,6 +33,7 @@ from p2b_harness import (
     llm_secrets_lines,
     make_bsk_home,
     rewind_bsk_batch_clock,
+    web_v3_detail_data,
 )
 
 REPO = Path(__file__).resolve().parent.parent
@@ -593,8 +594,38 @@ def test_bsk_login_risk_and_identity_signals_beat_ordinary_errors(tmp_path):
 
 
 def test_paid_detail_and_comment_identity_reject_conflicts_and_bad_shapes(tmp_path):
+    def mutated(change):
+        detail = web_v3_detail_data(NOTE_A)
+        change(detail)
+        return detail
+
     cases = {
-        "inner_echo": (
+        "nested_other": (
+            mutated(
+                lambda d: d["data"]["items"][0]["note_card"].update(
+                    note_id=NOTE_B
+                )
+            ),
+            "note_identity_mismatch",
+            1,
+        ),
+        "parent_other": (
+            mutated(
+                lambda d: d["data"]["items"][0].update(id=NOTE_B)
+            ),
+            "note_identity_mismatch",
+            1,
+        ),
+        "mixed": (
+            mutated(
+                lambda d: d["data"]["items"][0]["note_card"].update(
+                    noteId=NOTE_B
+                )
+            ),
+            "note_identity_mismatch",
+            1,
+        ),
+        "old_echo_payload": (
             {
                 "params": {"note_id": NOTE_A},
                 "items": [
@@ -606,27 +637,7 @@ def test_paid_detail_and_comment_identity_reject_conflicts_and_bad_shapes(tmp_pa
                     }
                 ],
             },
-            "note_identity_mismatch",
-            1,
-        ),
-        "bare_id": (
-            {
-                "note_id": NOTE_A,
-                "items": [
-                    {
-                        "id": NOTE_B,
-                        "title": "B",
-                        "desc": "B_ONLY",
-                        "user": {"user_id": "other"},
-                    }
-                ],
-            },
-            "note_identity_mismatch",
-            1,
-        ),
-        "mixed": (
-            {"note_id": NOTE_A, "noteId": NOTE_B, "title": "B", "desc": "B_ONLY"},
-            "note_identity_mismatch",
+            "detail_unparseable",
             1,
         ),
     }
@@ -672,12 +683,7 @@ def test_paid_detail_and_comment_identity_reject_conflicts_and_bad_shapes(tmp_pa
             "comment_unparseable",
         ),
     }
-    valid_detail = {
-        "note_id": NOTE_A,
-        "title": "A",
-        "desc": "A_BODY",
-        "user": {"user_id": "synth"},
-    }
+    valid_detail = web_v3_detail_data(NOTE_A)
     for name, (comment_data, reason) in comment_cases.items():
         context, gate = _paid_workspace(tmp_path / ("cshape-" + name), budget=20)
         calls = []
@@ -717,13 +723,7 @@ def test_paid_detail_and_comment_identity_reject_conflicts_and_bad_shapes(tmp_pa
                 "status": 200,
                 "json": {
                     "code": 200,
-                    "data": {
-                        "params": {"note_id": NOTE_A},
-                        "note_id": NOTE_A,
-                        "title": "A",
-                        "desc": "A_BODY",
-                        "user": {"user_id": "synth"},
-                    },
+                    "data": web_v3_detail_data(NOTE_A),
                 },
                 "error": None,
             }
@@ -731,7 +731,8 @@ def test_paid_detail_and_comment_identity_reject_conflicts_and_bad_shapes(tmp_pa
     )
     fetched = driver.fetch_note(NOTE_A, include_comments=False)
     assert fetched["note"]["note_id"] == NOTE_A
-    assert fetched["note"]["body"] == "A_BODY"
+    assert fetched["note"]["body"] == "想找靠谱团队做方案，预算充足，欢迎推荐。"
+    assert fetched["note"]["interactions"]["liked_count"] == "12"
     assert gate.budget.snapshot()["spent"] == 1
 
 
@@ -742,9 +743,12 @@ def test_paid_cache_minimizes_fields_and_refuses_bad_refresh_before_spend(tmp_pa
     def handler(path, params, headers, timeout):
         result = FakeTikHub().get(path, params, headers, timeout)
         if path == tikhub.DETAIL_PATH:
-            result["json"]["data"]["comments"] = [
+            card = result["json"]["data"]["data"]["items"][0]["note_card"]
+            card["comments"] = [
                 {"content": "SYNTHETIC_EMBEDDED", tag_key: "SYNTHETIC_TAG"}
             ]
+            card["content"] = "SYNTHETIC_EMBEDDED"
+            card["user"][tag_key] = "SYNTHETIC_TAG"
         if path == tikhub.COMMENTS_PATH:
             result["json"]["data"]["comments"][0][tag_key] = (
                 "SYNTHETIC_COMMENT_TAG"

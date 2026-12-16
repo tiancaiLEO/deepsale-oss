@@ -11,7 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from deepsale import state as state_module
-from deepsale.adapters.xiaohongshu import extract_note_and_comments
+from deepsale.adapters.xiaohongshu import extract_web_v3_note_detail
 from deepsale.drivers import xhs_tikhub as tikhub
 from deepsale.gates import EgressGate
 from deepsale.workspace import WorkspaceContext
@@ -31,6 +31,7 @@ from p2b_harness import (
     llm_secrets_lines,
     make_bsk_home,
     recent_epoch_ms,
+    web_v3_detail_data,
 )
 
 
@@ -81,27 +82,58 @@ def test_paid_detail_body_excludes_comments_and_rejects_conflicts(tmp_path):
         "user": {"user_id": AUTHOR_B},
         "time": recent_epoch_ms(),
     }
-    parent_short = {
-        "note_id": NOTE_A,
-        "desc": "PARENT_BODY_MARKER，想找靠谱团队做方案，预算充足。",
-        "user": {"user_id": AUTHOR_A},
-        "comments": [nested_comment],
-    }
+    parent_short = web_v3_detail_data(
+        NOTE_A,
+        title="",
+        body="PARENT_BODY_MARKER，想找靠谱团队做方案，预算充足。",
+    )
+    card = parent_short["data"]["items"][0]["note_card"]
+    card["comments"] = [nested_comment]
+    card["content"] = "NESTED_COMMENT_MARKER_IGNORED"
+    wrapped_parent = web_v3_detail_data(
+        NOTE_A,
+        title="SLASH_TITLE",
+        body="DESC_PARENT_BODY，预算充足。",
+    )
+    wrapped_parent["data"]["items"][0]["note_card"]["image_list"] = [
+        {"url_default": "https://synthetic.invalid/NESTED_COMMENT_MARKER"}
+    ]
     cases = {
         "short_parent": (parent_short, None),
-        "wrapped_parent": ({"note": dict(parent_short)}, None),
-        "comment_only": ({"comments": [nested_comment]}, "detail_unparseable"),
+        "wrapped_parent": (wrapped_parent, None),
+        "comment_only": (
+            {
+                "ok": True,
+                "status": 0,
+                "code": 0,
+                "success": True,
+                "msg": "success",
+                "data": {
+                    "items": [
+                        {
+                            "id": NOTE_A,
+                            "model_type": "note",
+                            "note_card": {"comments": [nested_comment]},
+                        }
+                    ]
+                },
+            },
+            "detail_unparseable",
+        ),
         "conflict": (
             {
-                "items": [
-                    {
-                        "note_id": NOTE_A,
-                        "id": NOTE_B,
-                        "content": "CONFLICT_BODY_MARKER，想找团队，预算充足。",
-                        "user": {"user_id": AUTHOR_B},
-                        "time": recent_epoch_ms(),
-                    }
-                ]
+                **parent_short,
+                "data": {
+                    "items": [
+                        {
+                            **parent_short["data"]["items"][0],
+                            "note_card": {
+                                **parent_short["data"]["items"][0]["note_card"],
+                                "note_id": NOTE_B,
+                            },
+                        }
+                    ]
+                },
             },
             "note_identity_mismatch",
         ),
@@ -125,7 +157,11 @@ def test_paid_detail_body_excludes_comments_and_rejects_conflicts(tmp_path):
         else:
             fetched = driver.fetch_note(NOTE_A, include_comments=False)
             assert fetched["note"]["note_id"] == NOTE_A
-            assert fetched["note"]["body"] == parent_short["desc"]
+            assert fetched["note"]["body"] == (
+                "DESC_PARENT_BODY，预算充足。"
+                if name == "wrapped_parent"
+                else parent_short["data"]["items"][0]["note_card"]["desc"]
+            )
             assert fetched["note"]["author_id"] == AUTHOR_A
             assert "NESTED_COMMENT_MARKER" not in fetched["note"]["body"]
         cache_file = next(
@@ -140,7 +176,7 @@ def test_paid_detail_body_excludes_comments_and_rejects_conflicts(tmp_path):
             )
             expected_spent = 2  # search + detail attempt, no cache/model write
         else:
-            assert stored["note"]["body"] == parent_short["desc"]
+            assert stored["note"]["body"] == fetched["note"]["body"]
             assert stored["note"]["author_id"] == AUTHOR_A
             assert "NESTED_COMMENT_MARKER" not in cache_file.read_text(
                 encoding="utf-8"
@@ -152,117 +188,91 @@ def test_paid_detail_body_excludes_comments_and_rejects_conflicts(tmp_path):
 
 def test_paid_detail_container_path_identity_and_exclusions():
     alt_id = "alt-note-id-0000000000"
-    body = {
-        "note_id": NOTE_A,
-        "title": "A_TITLE",
-        "desc": "A_BODY_MARKER",
-        "user": {"user_id": AUTHOR_A},
-    }
-    decoy_notes = {
-        "user": {
-            "note_id": NOTE_B,
-            "title": "USER_DECOY",
-            "desc": "USER_DECOY",
-            "user_id": AUTHOR_B,
-        },
-        "params": {
-            "note_id": NOTE_B,
-            "title": "ECHO_DECOY",
-            "desc": "ECHO_DECOY",
-        },
-        "comments": [
-            {
-                "note_id": NOTE_B,
-                "comment_id": COMMENT_B,
-                "content": "COMMENT_DECOY",
-            }
-        ],
-        "share": {
-            "note_id": NOTE_B,
-            "title": "SHARE_DECOY",
-            "desc": "SHARE_DECOY",
-        },
-        "recommend": [
-            {
-                "note_id": NOTE_B,
-                "title": "RECOMMEND_DECOY",
-                "desc": "RECOMMEND_DECOY",
-            }
-        ],
-    }
+    base = web_v3_detail_data(NOTE_A, title="A_TITLE", body="A_BODY_MARKER")
+    video = web_v3_detail_data(
+        NOTE_A, title="A_TITLE", body="A_BODY_MARKER", card_type="video"
+    )
+    decoys = web_v3_detail_data(NOTE_A, title="A_TITLE", body="A_BODY_MARKER")
+    decoys["params"] = {"note_id": NOTE_B}
+    decoys["user"] = {"note_id": NOTE_B, "user_id": AUTHOR_B}
+    decoys["comments"] = [
+        {"note_id": NOTE_B, "comment_id": COMMENT_B, "content": "COMMENT_DECOY"}
+    ]
+    decoys["share"] = {"note_id": NOTE_B, "desc": "SHARE_DECOY"}
+    decoys["recommend"] = [{"note_id": NOTE_B, "title": "REC_DECOY"}]
+    desc_only = web_v3_detail_data(NOTE_A, title="A_TITLE", body="A_BODY_MARKER")
+    card = desc_only["data"]["items"][0]["note_card"]
+    card["content"] = "IGNORED_CONTENT"
+    card["body"] = "IGNORED_BODY"
+    card["comments"] = [{"content": "COMMENT_DECOY"}]
+    code_zero = web_v3_detail_data(NOTE_A, title="A_TITLE", body="A_BODY_MARKER")
+    for key in ("ok", "status", "success"):
+        code_zero.pop(key)
     valid_cases = {
-        "direct": body,
-        "anonymous_wrapper": {"note": dict(body)},
-        "matching_wrapper": {"note_id": NOTE_A, "items": [dict(body)]},
-        "matching_id_wrapper": {"id": NOTE_A, "items": [dict(body)]},
-        "nested_matching": {
-            "note_id": NOTE_A,
-            "items": [{"note_id": NOTE_A, "note": dict(body)}],
-        },
-        "decoys_ignored": {**body, **decoy_notes},
-        "typed_decoys_ignored": {
-            "note_id": NOTE_A,
-            "items": [
-                dict(body),
-                {
-                    "type": "recommend",
-                    "note_id": NOTE_B,
-                    "title": "REC_TYPED",
-                    "desc": "REC_TYPED",
-                },
-                {
-                    "type": "share",
-                    "note_id": NOTE_B,
-                    "title": "SHARE_TYPED",
-                    "desc": "SHARE_TYPED",
-                },
-            ],
-        },
+        "normal": base,
+        "video": video,
+        "decoys_ignored": decoys,
+        "desc_only": desc_only,
+        "nested_code_zero": code_zero,
     }
     for name, data in valid_cases.items():
-        note, _comments = extract_note_and_comments({"data": data}, NOTE_A)
+        note = extract_web_v3_note_detail({"data": data}, NOTE_A)
         assert note is not None and note["note_id"] == NOTE_A, name
         assert note["body"] == "A_BODY_MARKER", name
+        assert note["interactions"]["liked_count"] == "12", name
+
+    def conflicted(change):
+        data = web_v3_detail_data(NOTE_A, title="A_TITLE", body="A_BODY_MARKER")
+        change(data)
+        return data
 
     conflict_cases = {
-        "parent_b_child_a": {"note_id": NOTE_B, "items": [dict(body)]},
-        "parent_a_child_b": {
-            "note_id": NOTE_A,
-            "items": [{**body, "note_id": NOTE_B}],
-        },
-        "nested_b_note_a": {
-            "items": [{"note_id": NOTE_B, "note": dict(body)}]
-        },
-        "nested_a_note_b": {
-            "items": [
-                {"note_id": NOTE_A, "note": {**body, "note_id": NOTE_B}}
-            ]
-        },
-        "same_level_wrapper_conflict": {
-            "note_id": NOTE_B,
-            "noteId": alt_id,
-            "items": [dict(body)],
-        },
-        "same_level_body_conflict": {
-            "note_id": NOTE_A,
-            "items": [{**body, "noteId": NOTE_B}],
-        },
-        "ancestor_id_b": {"id": NOTE_B, "items": [dict(body)]},
+        "parent_b_child_a": conflicted(
+            lambda d: d["data"]["items"][0].update(id=NOTE_B)
+        ),
+        "parent_a_child_b": conflicted(
+            lambda d: d["data"]["items"][0]["note_card"].update(note_id=NOTE_B)
+        ),
+        "same_level_wrapper_conflict": conflicted(
+            lambda d: d["data"]["items"][0].update(note_id=NOTE_B)
+        ),
+        "same_level_body_conflict": conflicted(
+            lambda d: d["data"]["items"][0]["note_card"].update(noteId=NOTE_B)
+        ),
+        "second_other_note": conflicted(
+            lambda d: d["data"]["items"].append({
+                **d["data"]["items"][0],
+                "id": NOTE_B,
+                "note_card": {
+                    **d["data"]["items"][0]["note_card"],
+                    "note_id": NOTE_B,
+                },
+            })
+        ),
+        "invalid_child_alt": conflicted(
+            lambda d: d["data"]["items"][0]["note_card"].update(id=alt_id)
+        ),
     }
     for name, data in conflict_cases.items():
         with pytest.raises(ValueError) as caught:
-            extract_note_and_comments({"data": data}, NOTE_A)
+            extract_web_v3_note_detail({"data": data}, NOTE_A)
         assert str(caught.value) == "note_identity_mismatch", name
 
     only_decoys = {
-        "params": decoy_notes["params"],
-        "user": decoy_notes["user"],
-        "comments": decoy_notes["comments"],
-        "share": decoy_notes["share"],
-        "recommend": decoy_notes["recommend"],
+        "params": {"note_id": NOTE_A},
+        "user": {"note_id": NOTE_A},
+        "comments": [{"note_id": NOTE_A, "content": "DECOY"}],
+        "share": {"note_id": NOTE_A},
+        "recommend": [{"note_id": NOTE_A, "title": "DECOY"}],
     }
-    note, _comments = extract_note_and_comments({"data": only_decoys}, NOTE_B)
-    assert note is None
+    assert extract_web_v3_note_detail({"data": only_decoys}, NOTE_B) is None
+    old_payload = {
+        "note_id": NOTE_A,
+        "title": "OLD_TITLE",
+        "desc": "OLD_BODY",
+        "user": {"user_id": AUTHOR_A},
+    }
+    assert extract_web_v3_note_detail({"data": old_payload}, NOTE_A) is None
 
 
 def test_paid_detail_parent_conflicts_stop_before_comments_model_and_cache(
@@ -276,22 +286,11 @@ def test_paid_detail_parent_conflicts_stop_before_comments_model_and_cache(
         def handler(path, params, headers, timeout, name=name):
             reply = FakeTikHub().get(path, params, headers, timeout)
             if path == tikhub.DETAIL_PATH:
-                body = reply["json"]["data"]
-                if name == "matching":
-                    reply["json"]["data"] = {
-                        "note_id": NOTE_A,
-                        "items": [body],
-                    }
-                elif name == "parent_b_child_a":
-                    reply["json"]["data"] = {
-                        "note_id": NOTE_B,
-                        "items": [body],
-                    }
-                else:
-                    reply["json"]["data"] = {
-                        "note_id": NOTE_A,
-                        "items": [{**body, "note_id": NOTE_B}],
-                    }
+                detail = reply["json"]["data"]
+                if name == "parent_b_child_a":
+                    detail["data"]["items"][0]["id"] = NOTE_B
+                elif name == "parent_a_child_b":
+                    detail["data"]["items"][0]["note_card"]["note_id"] = NOTE_B
             return reply
 
         transport = FakeTikHub(handler=handler)
@@ -449,10 +448,11 @@ def test_paid_detail_comment_never_reaches_judge_in_short_or_no_post_case(tmp_pa
     }
 
     def short_parent(data):
-        data.pop("time", None)
-        data.pop("title", None)
-        data["desc"] = "PARENT_BODY_MARKER，想找团队做方案，预算充足。"
-        data["comments"] = [dict(nested)]
+        card = data["data"]["items"][0]["note_card"]
+        card.pop("time", None)
+        card.pop("title", None)
+        card["desc"] = "PARENT_BODY_MARKER，想找团队做方案，预算充足。"
+        card["comments"] = [dict(nested)]
         return data
 
     run, transport, llm, cache_text = run_case("short", short_parent)
@@ -463,7 +463,7 @@ def test_paid_detail_comment_never_reaches_judge_in_short_or_no_post_case(tmp_pa
     assert not any("JUDGE_COMMENT_MARKER" in str(req["body"]) for req in llm.requests)
 
     def no_post(data):
-        data.clear()
+        data["data"]["items"] = []
         data["comments"] = [dict(nested)]
         return data
 

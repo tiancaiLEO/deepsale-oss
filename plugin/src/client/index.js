@@ -612,7 +612,7 @@ function TasksView(props) {
                       (sourceInfo && sourceInfo.reason ? '（' + sourceInfo.reason + '）' : '') +
                       (source === 'bsk'
                         ? '；每轮仅 1 次搜索、1 篇详情、最多 4 条首屏评论，不翻页不重试，批间至少 40 分钟，加载总上限持久化。'
-                        : '；逐请求原子预留并扣减预算，单次调用有明确上界；仅 App V2 只读 GET，不翻页不重试。') +
+                        : '；逐请求原子预留并扣减预算，单次调用有明确上界；仅 App V2 搜索/评论与 Web V3 详情三个只读 GET，不翻页不重试。') +
                       (sourceInfo && sourceInfo.detail ? ' ' + sourceInfo.detail : ''),
                   )
                 : h(

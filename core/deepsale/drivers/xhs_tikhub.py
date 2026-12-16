@@ -1,4 +1,5 @@
-"""Optional paid read-only line: TikHub App V2 GET endpoints, fail-closed.
+"""Optional paid read-only line: TikHub App V2 search/comments + Web V3
+note-detail GET endpoints, fail-closed.
 
 Every request must pass the workspace's ``EgressGate`` and reserve its exact
 per-call cost in the workspace's ``BudgetLedger`` *before* the transport is
@@ -9,8 +10,8 @@ workspace's ``secrets.env``, and a paid run explicitly selects this source.
 
 The documented unit price for this endpoint family is 0.01 USD per successful
 request (1 cent). ``DEEPSALE_TIKHUB_CALL_COST_CENTS`` may raise that ceiling,
-but never lower it below one cent. Only the three read-only App V2 GET routes
-are reachable, by note id/keyword only; no URL, share link or redirect is
+but never lower it below one cent. Only three read-only GET routes are
+reachable, by note id/keyword only; no URL, share link or redirect is
 followed. Every attempt that reaches the transport reserves and settles its
 own cost before any retry; no failed, timed-out, redirected or ambiguous
 attempt is refunded.
@@ -38,7 +39,7 @@ from ..adapters.xiaohongshu import (
     comment_items_from_payload,
     declared_note_id,
     declared_note_ids,
-    extract_note_and_comments,
+    extract_web_v3_note_detail,
     extract_notes_from_payload,
     minimal_comment_mapping,
     validate_note_id,
@@ -59,7 +60,7 @@ SOURCE_ID = "tikhub"
 API_HOST = "api.tikhub.io"
 API_BASE = "https://%s" % API_HOST
 SEARCH_PATH = "/api/v1/xiaohongshu/app_v2/search_notes"
-DETAIL_PATH = "/api/v1/xiaohongshu/app_v2/get_image_note_detail"
+DETAIL_PATH = "/api/v1/xiaohongshu/web_v3/fetch_note_detail"
 COMMENTS_PATH = "/api/v1/xiaohongshu/app_v2/get_note_comments"
 ALLOWED_PATHS = frozenset({SEARCH_PATH, DETAIL_PATH, COMMENTS_PATH})
 DEFAULT_COST_CENTS = 1
@@ -365,7 +366,7 @@ def tikhub_status(context) -> dict:
         reason = "budget_below_unit_cost"
     return {
         "id": "tikhub",
-        "label": "TikHub 付费线（App V2 只读）",
+        "label": "TikHub 付费线（App V2 搜索/评论 + Web V3 详情）",
         "available": status == "ready",
         "configured": configured,
         "enabled": enabled,
@@ -386,9 +387,9 @@ def tikhub_status(context) -> dict:
             "available_usd": cents_to_usd(effective_available),
         },
         "endpoints": {
-            "mode": "app_v2_get_only",
+            "mode": "app_v2_search_comments_web_v3_detail",
             "search": "search_notes",
-            "detail": "get_image_note_detail",
+            "detail": "fetch_note_detail",
             "comments": "get_note_comments",
             "sort_type": "general",
             "pagination_default_pages": 1,
@@ -404,7 +405,7 @@ def tikhub_status(context) -> dict:
         "detail": (
             "默认锁闭：需人工显式开闸、选择付费来源、配置本工作区凭据并设置正数预算上限后才会发起请求。"
             if not (status == "ready")
-            else "已就绪：仅 App V2 只读 GET，逐请求原子预留并扣减预算，按显式预算累计消耗与单批请求上限执行。"
+            else "已就绪：仅 App V2 搜索/评论与 Web V3 详情三个只读 GET，逐请求原子预留并扣减预算，按显式预算累计消耗与单批请求上限执行。"
         ),
     }
 
@@ -521,7 +522,14 @@ _CACHE_NOTE_KEYS = frozenset(
         "author_id",
         "author_display",
         "published_at",
+        "interactions",
     }
+)
+_INTERACTION_KEYS = (
+    "liked_count",
+    "collected_count",
+    "comment_count",
+    "share_count",
 )
 _CACHE_COMMENT_KEYS = frozenset(
     {"comment_id", "content", "user_id", "nickname", "published_at"}
@@ -544,6 +552,20 @@ def _sanitize_note(note) -> dict:
     if published is not None and not isinstance(published, str):
         raise ValueError("cache_note_invalid")
     clean["published_at"] = published
+    interactions = note.get("interactions")
+    if interactions is None:
+        interactions = {}
+    if not isinstance(interactions, dict):
+        raise ValueError("cache_note_invalid")
+    clean_interactions = {}
+    for key in _INTERACTION_KEYS:
+        value = interactions.get(key, "")
+        if value is None:
+            value = ""
+        if not isinstance(value, str):
+            raise ValueError("cache_note_invalid")
+        clean_interactions[key] = value
+    clean["interactions"] = clean_interactions
     return clean
 
 
@@ -1319,16 +1341,10 @@ class TikHubDriver:
             if self._cache is not None:
                 self._cache.ensure_writable()
             detail_payload = self._request(DETAIL_PATH, {"note_id": note_id})
-            if (
-                not isinstance(detail_payload, dict)
-                or "data" not in detail_payload
-                or not isinstance(detail_payload.get("data"), (dict, list))
-            ):
+            if not isinstance(detail_payload, dict) or "data" not in detail_payload:
                 raise TikHubRequestError("detail_unparseable", fatal=True)
             try:
-                extracted, _embedded = extract_note_and_comments(
-                    detail_payload, note_id
-                )
+                extracted = extract_web_v3_note_detail(detail_payload, note_id)
             except ValueError as error:
                 reason = str(error) or "detail_unparseable"
                 if reason != "note_identity_mismatch":
