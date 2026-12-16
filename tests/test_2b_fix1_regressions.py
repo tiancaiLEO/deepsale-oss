@@ -621,7 +621,7 @@ def test_tikhub_identity_limited_to_data_node_and_comments_parent(tmp_path) -> N
         driver.fetch_note(NOTE_A)
     assert caught.value.reason == "note_identity_mismatch"
     assert caught.value.fatal is True
-    assert seen_paths == ["search_notes", "get_note_detail"]
+    assert seen_paths == ["search_notes", "get_image_note_detail"]
     assert gate.budget.snapshot()["spent"] == 2
     assert gate.budget.snapshot()["reserved"] == 0
 

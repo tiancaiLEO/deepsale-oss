@@ -59,7 +59,7 @@ SOURCE_ID = "tikhub"
 API_HOST = "api.tikhub.io"
 API_BASE = "https://%s" % API_HOST
 SEARCH_PATH = "/api/v1/xiaohongshu/app_v2/search_notes"
-DETAIL_PATH = "/api/v1/xiaohongshu/app_v2/get_note_detail"
+DETAIL_PATH = "/api/v1/xiaohongshu/app_v2/get_image_note_detail"
 COMMENTS_PATH = "/api/v1/xiaohongshu/app_v2/get_note_comments"
 ALLOWED_PATHS = frozenset({SEARCH_PATH, DETAIL_PATH, COMMENTS_PATH})
 DEFAULT_COST_CENTS = 1
@@ -388,7 +388,7 @@ def tikhub_status(context) -> dict:
         "endpoints": {
             "mode": "app_v2_get_only",
             "search": "search_notes",
-            "detail": "get_note_detail",
+            "detail": "get_image_note_detail",
             "comments": "get_note_comments",
             "sort_type": "general",
             "pagination_default_pages": 1,

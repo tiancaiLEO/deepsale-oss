@@ -80,7 +80,7 @@ def test_tikhub_request_builder_get_no_body_fixed_host_and_no_redirect(tmp_path,
 
     request = tikhub.UrllibTikHubTransport.build_request(
         tikhub.DETAIL_PATH,
-        {"note_id": NOTE_A, "cursor": ""},
+        {"note_id": NOTE_A},
         {"Authorization": "Bearer " + FAKE_KEY, "Accept": "application/json"},
     )
     assert request is not None
@@ -89,7 +89,7 @@ def test_tikhub_request_builder_get_no_body_fixed_host_and_no_redirect(tmp_path,
     parts = urllib.parse.urlsplit(request.full_url)
     assert parts.scheme == "https" and parts.hostname == "api.tikhub.io"
     assert parts.path == tikhub.DETAIL_PATH
-    assert parts.query == "note_id=" + NOTE_A + "&cursor="
+    assert parts.query == "note_id=" + NOTE_A
     assert request.get_header("Authorization") == "Bearer " + FAKE_KEY
     assert request.get_header("Accept") == "application/json"
     assert tikhub.UrllibTikHubTransport.build_request(
@@ -208,6 +208,112 @@ def test_tikhub_payload_identity_fields_and_comment_request_shape(tmp_path) -> N
     assert len(wrong.calls) == 1
     assert bad_driver.billable_requests == 1
     assert EgressGate(bad_context).budget.snapshot()["spent"] == 1
+
+
+@pytest.mark.parametrize(
+    ("shape", "item_type", "title", "body"),
+    [
+        ("data.data[0].note_list[0]", "normal", "图文标题", "图文正文，预算充足。"),
+        ("data.data.note_list[0]", "video", "视频标题", "视频正文，预算充足。"),
+    ],
+)
+def test_tikhub_image_detail_note_list_shapes_extract_body(
+    tmp_path, shape, item_type, title, body
+) -> None:
+    context = _workspace(tmp_path / ("shape-" + shape.replace(".", "_")))
+    _open_with_budget(context, 10)
+    item = {
+        "note_id": NOTE_A,
+        "type": item_type,
+        "title": title,
+        "desc": body,
+        "user": {"user_id": AUTHOR_A},
+    }
+    data = (
+        {"data": [{"note_list": [item]}]}
+        if shape == "data.data[0].note_list[0]"
+        else {"data": {"note_list": [item]}}
+    )
+    fake = FakeTikHub(
+        handler=lambda path, params, headers, timeout: {
+            "status": 200,
+            "json": {"code": 200, "data": data},
+            "error": None,
+        }
+    )
+    driver = tikhub.TikHubDriver(context, transport=fake)
+    fetched = driver.fetch_note(NOTE_A, include_comments=False)
+    assert fetched["note"]["note_id"] == NOTE_A
+    assert fetched["note"]["title"] == title
+    assert fetched["note"]["body"] == body
+    assert fetched["comments"] == []
+    assert [call["path"] for call in fake.calls] == [tikhub.DETAIL_PATH]
+    assert fake.calls[0]["params"] == {"note_id": NOTE_A}
+    assert "xsec_token" not in fake.calls[0]["params"]
+    assert set(fake.calls[0]["headers"]) == {"Authorization", "Accept"}
+    assert tikhub.tikhub_status(context)["endpoints"]["detail"] == "get_image_note_detail"
+
+
+@pytest.mark.parametrize(
+    "shape", ["data.data[0].note_list[0]", "data.data.note_list[0]"]
+)
+def test_tikhub_image_detail_note_list_wrong_id_rejected(tmp_path, shape) -> None:
+    context = _workspace(tmp_path / ("wrong-" + shape.replace(".", "_")))
+    _open_with_budget(context, 10)
+    item = {
+        "note_id": NOTE_B,
+        "title": "错帖",
+        "desc": "错帖正文",
+        "user": {"user_id": AUTHOR_A},
+    }
+    data = (
+        {"data": [{"note_list": [item]}]}
+        if shape == "data.data[0].note_list[0]"
+        else {"data": {"note_list": [item]}}
+    )
+    fake = FakeTikHub(
+        handler=lambda path, params, headers, timeout: {
+            "status": 200,
+            "json": {"code": 200, "data": data},
+            "error": None,
+        }
+    )
+    driver = tikhub.TikHubDriver(context, transport=fake)
+    with pytest.raises(tikhub.TikHubRequestError) as caught:
+        driver.fetch_note(NOTE_A, include_comments=False)
+    assert caught.value.reason == "note_identity_mismatch"
+    assert caught.value.fatal is True
+    assert len(fake.calls) == 1
+    assert fake.calls[0]["path"] == tikhub.DETAIL_PATH
+    snapshot = EgressGate(context).budget.snapshot()
+    assert snapshot["spent"] == 1 and snapshot["reserved"] == 0
+
+
+def test_tikhub_image_detail_403_stops_once_without_fallback(tmp_path) -> None:
+    context = _workspace(tmp_path / "403")
+    _open_with_budget(context, 10)
+    fake = FakeTikHub(
+        handler=lambda path, params, headers, timeout: {
+            "status": 403,
+            "json": {"code": 403},
+            "error": None,
+        }
+    )
+    driver = tikhub.TikHubDriver(context, transport=fake, max_retries=2)
+    with pytest.raises(tikhub.TikHubRequestError) as caught:
+        driver.fetch_note(NOTE_A, include_comments=True)
+    assert caught.value.reason == "auth_failed"
+    assert caught.value.fatal is True
+    assert len(fake.calls) == 1
+    assert fake.calls[0]["path"] == tikhub.DETAIL_PATH
+    assert fake.calls[0]["params"] == {"note_id": NOTE_A}
+    assert all(
+        call["path"] != "/api/v1/xiaohongshu/app_v2/get_note_detail"
+        for call in fake.calls
+    )
+    assert driver.requests_made == 1 and driver.failed_requests == 1
+    snapshot = EgressGate(context).budget.snapshot()
+    assert snapshot["spent"] == 1 and snapshot["reserved"] == 0
 
 
 def test_tikhub_redirect_status_is_billed_once_and_never_retried(tmp_path) -> None:
@@ -594,16 +700,48 @@ def test_tikhub_stop_prevents_retry_and_further_requests(tmp_path) -> None:
     assert EgressGate(context).budget.snapshot()["spent"] == 1
 
 
-def test_tikhub_transport_allowlist_rejects_unknown_path_without_network() -> None:
+def test_tikhub_transport_allowlist_rejects_unknown_path_without_network(
+    tmp_path,
+) -> None:
     transport = tikhub.UrllibTikHubTransport()
-    for path in ("/api/v1/other", "https://evil.example/x", "//evil.example/x", ""):
+    old_detail = "/api/v1/xiaohongshu/app_v2/get_note_detail"
+    for path in (
+        "/api/v1/other",
+        old_detail,
+        "https://evil.example/x",
+        "//evil.example/x",
+        "",
+    ):
         result = transport.get(path, {}, {}, 1.0)
         assert result["status"] == 0 and result["error"] == "path_forbidden"
+        assert (
+            tikhub.UrllibTikHubTransport.build_request(
+                path, {"note_id": NOTE_A}, {}
+            )
+            is None
+        )
     assert tikhub.API_HOST == "api.tikhub.io"
+    assert (
+        tikhub.DETAIL_PATH
+        == "/api/v1/xiaohongshu/app_v2/get_image_note_detail"
+    )
     assert tikhub.ALLOWED_PATHS == {
         "/api/v1/xiaohongshu/app_v2/search_notes",
-        "/api/v1/xiaohongshu/app_v2/get_note_detail",
+        "/api/v1/xiaohongshu/app_v2/get_image_note_detail",
         "/api/v1/xiaohongshu/app_v2/get_note_comments",
     }
+    assert len(tikhub.ALLOWED_PATHS) == 3
+    assert old_detail not in tikhub.ALLOWED_PATHS
+    assert not any(
+        "video" in path or "play" in path for path in tikhub.ALLOWED_PATHS
+    )
+    context = _workspace(tmp_path / "old-detail")
+    fake = FakeTikHub()
+    driver = tikhub.TikHubDriver(context, transport=fake)
+    with pytest.raises(tikhub.TikHubRequestError) as caught:
+        driver._request(old_detail, {"note_id": NOTE_A})
+    assert caught.value.reason == "path_forbidden"
+    assert fake.calls == []
+    assert EgressGate(context).budget.snapshot()["spent"] == 0
     request = type("Request", (), {"full_url": "https://api.tikhub.io/x"})()
     assert tikhub._NoRedirect().redirect_request(request, None, 302, "", {}, "https://evil.example") is None

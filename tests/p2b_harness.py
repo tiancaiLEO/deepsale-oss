@@ -581,7 +581,7 @@ class FakeTikHub:
                     }
                 )
             return {"status": 200, "json": {"code": 200, "data": {"items": items}}, "error": None}
-        if path.endswith("/get_note_detail"):
+        if path.endswith("/get_image_note_detail"):
             note_id = params.get("note_id")
             if note_id not in self.note_ids:
                 return {"status": 404, "json": {"code": 404}, "error": None}
