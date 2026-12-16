@@ -341,11 +341,16 @@ def _redacted_readiness(readiness: dict) -> dict:
 
 def _redacted_run(pack: str, version: str, source: str, document: dict) -> dict:
     counts = document.get("counts") if isinstance(document.get("counts"), dict) else {}
+    terminal = document.get("status") in TERMINAL_STATUSES
     selected_counts = {}
     for key in dict.fromkeys(COUNT_KEYS):
         if key in counts:
             value = counts.get(key)
-            selected_counts[key] = value if isinstance(value, bool) else int(value or 0)
+            selected_counts[key] = (
+                (value if isinstance(value, bool) else int(value or 0))
+                if terminal
+                else None
+            )
     return {
         "pack": pack,
         "version": version,
@@ -356,6 +361,7 @@ def _redacted_run(pack: str, version: str, source: str, document: dict) -> dict:
         "synthetic": bool(document.get("synthetic")),
         "error": _safe_text(document.get("error")),
         "counts": selected_counts,
+        "counts_complete": terminal,
         "stop_requested": bool(document.get("stop_requested")),
         "created_at": _safe_text(document.get("created_at")),
         "started_at": _safe_text(document.get("started_at")),
@@ -488,6 +494,61 @@ def _write_summary(path: Path, payload: dict) -> None:
     os.replace(scratch, path)
 
 
+def _reconcile_final_state(context, readiness, paid_state, runs) -> None:
+    """Refresh summary counters from the settled workspace ledger after stop."""
+    from deepsale import drivers as drivers_module
+    from deepsale import runs as runs_module
+    from deepsale.store import Store
+
+    if runs:
+        try:
+            store = Store.open(context)
+            try:
+                for entry in runs:
+                    run_id = entry.get("run_id")
+                    if not run_id:
+                        continue
+                    final_doc = runs_module.get_run(store, run_id, context.workspace)
+                    if isinstance(final_doc, dict) and final_doc:
+                        updated = _redacted_run(
+                            entry.get("pack"),
+                            entry.get("version"),
+                            entry.get("source") or "bsk",
+                            final_doc,
+                        )
+                        updated["run_id"] = run_id
+                        entry.clear()
+                        entry.update(updated)
+            finally:
+                store.close()
+        except Exception:
+            pass
+    if not isinstance(readiness, dict):
+        return
+    sources = readiness.get("sources")
+    if not isinstance(sources, list):
+        sources = []
+        readiness["sources"] = sources
+    for source_id in ("bsk", "tikhub"):
+        try:
+            status = drivers_module.source_status(source_id, context)
+            view = _redacted_readiness({"sources": [status]})["sources"][0]
+        except Exception:
+            continue
+        for index, item in enumerate(sources):
+            if isinstance(item, dict) and item.get("id") == source_id:
+                sources[index] = view
+                break
+        else:
+            sources.append(view)
+        if source_id == "tikhub" and isinstance(paid_state, dict):
+            paid_state["budget"] = view.get("budget")
+            paid_state["trial"] = view.get("trial")
+            for key in ("configured", "available", "status", "reason", "enabled"):
+                if key in view:
+                    paid_state[key] = view.get(key)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, help="Absolute isolated instance root")
@@ -525,6 +586,28 @@ def main(argv=None) -> int:
             return 2
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
+
+    raw_packs = (
+        [item.strip() for item in args.packs.split(",") if item.strip()]
+        if args.packs
+        else ([] if args.status_only else list(SAFE_PACKS))
+    )
+    packs = list(dict.fromkeys(raw_packs))
+    invalid = [name for name in packs if name not in SAFE_PACKS]
+    if invalid:
+        print(json.dumps({"ok": False, "error": "pack_not_allowed", "packs": invalid}, ensure_ascii=False))
+        return 2
+    if not args.status_only and not packs:
+        print(json.dumps({"ok": False, "error": "no_packs_requested"}, ensure_ascii=False))
+        return 2
+    if args.task_id and len(packs) > 1:
+        print(
+            json.dumps(
+                {"ok": False, "error": "task_id_multiple_packs"},
+                ensure_ascii=False,
+            )
+        )
+        return 2
 
     from deepsale.launcher import ServiceError, start_service
     from deepsale.service import _Settings
@@ -609,14 +692,6 @@ def main(argv=None) -> int:
                 )
             )
             return 2
-
-    packs = [item.strip() for item in args.packs.split(",") if item.strip()] if args.packs else (
-        [] if args.status_only else list(SAFE_PACKS)
-    )
-    invalid = [name for name in packs if name not in SAFE_PACKS]
-    if invalid:
-        print(json.dumps({"ok": False, "error": "pack_not_allowed", "packs": invalid}, ensure_ascii=False))
-        return 2
 
     handle = None
     exit_code = 0
@@ -762,6 +837,15 @@ def main(argv=None) -> int:
                     break
                 run_id = started.get("run_id")
                 document = _wait_for_run(client, run_id, max(1.0, float(args.run_timeout)))
+                if document.get("status") not in TERMINAL_STATUSES:
+                    try:
+                        client.v1_stop_run(run_id, {})
+                    except Exception:
+                        try:
+                            client.v1_stop_run(run_id)
+                        except Exception:
+                            pass
+                    document = _wait_for_run(client, run_id, 5.0)
                 normalized = _redacted_run(pack, version, args.source, document)
                 normalized["run_id"] = run_id
                 runs_out.append(normalized)
@@ -775,29 +859,30 @@ def main(argv=None) -> int:
         if blocked is None and not args.status_only and not packs:
             blocked = "no_packs_requested"
 
-        for lead_code in args.verify_lead:
-            try:
-                result = client.v1_verify_lead(lead_code, {})
-                verification = result.get("verification") or {}
-                verify_out.append(
-                    {
-                        "lead_code": _safe_text(result.get("lead_code") or lead_code),
-                        "allowed": bool(result.get("allowed")),
-                        "status": _safe_text(verification.get("status")),
-                        "reason": _safe_text(verification.get("reason")),
-                        "checked_at": _safe_text(verification.get("checked_at")),
-                        "source": _safe_text(verification.get("source")),
-                    }
-                )
-            except Exception as error:
-                verify_out.append(
-                    {
-                        "lead_code": _safe_text(lead_code),
-                        "allowed": False,
-                        "status": "unconfirmed",
-                        "reason": _safe_text(getattr(error, "code", None) or type(error).__name__),
-                    }
-                )
+        if blocked is None:
+            for lead_code in args.verify_lead:
+                try:
+                    result = client.v1_verify_lead(lead_code, {})
+                    verification = result.get("verification") or {}
+                    verify_out.append(
+                        {
+                            "lead_code": _safe_text(result.get("lead_code") or lead_code),
+                            "allowed": bool(result.get("allowed")),
+                            "status": _safe_text(verification.get("status")),
+                            "reason": _safe_text(verification.get("reason")),
+                            "checked_at": _safe_text(verification.get("checked_at")),
+                            "source": _safe_text(verification.get("source")),
+                        }
+                    )
+                except Exception as error:
+                    verify_out.append(
+                        {
+                            "lead_code": _safe_text(lead_code),
+                            "allowed": False,
+                            "status": "unconfirmed",
+                            "reason": _safe_text(getattr(error, "code", None) or type(error).__name__),
+                        }
+                    )
         readiness = client.v1_readiness()
         workspace = client.v1_workspace()
     except KeyboardInterrupt:
@@ -812,6 +897,15 @@ def main(argv=None) -> int:
         if handle is not None:
             try:
                 handle.stop()
+            except Exception:
+                pass
+            try:
+                _reconcile_final_state(
+                    context,
+                    readiness if "readiness" in locals() else {},
+                    paid_state,
+                    runs_out,
+                )
             except Exception:
                 pass
 

@@ -506,8 +506,8 @@ def test_tikhub_4xx_auth_429_and_404_are_bounded_and_settled(tmp_path) -> None:
         with pytest.raises(tikhub.TikHubRequestError) as caught:
             driver.search_notes("设计")
         assert caught.value.reason == expected
-        # 429 retries up to configured attempts; auth/404/400 do not retry.
-        expected_calls = 3 if status_code == 429 else 1
+        # Rate limits stop on the first response; no attempt retries a 429.
+        expected_calls = 1
         assert len(fake.calls) == expected_calls
         snapshot = EgressGate(context).budget.snapshot()
         assert snapshot["spent"] == expected_calls

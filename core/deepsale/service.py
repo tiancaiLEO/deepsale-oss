@@ -1933,6 +1933,10 @@ def configure_source_payload(state: _State, payload: dict) -> dict:
         raise ApiError(400, "enabled_must_be_boolean")
     provided_budget, cents = _parse_budget_payload(payload)
     gate = EgressGate(state.context)
+    try:
+        gate.outbound_count()
+    except GateError:
+        raise ApiError(409, "egress_state_abnormal", "egress_state_abnormal") from None
     before = gate.budget.snapshot()
     if before.get("abnormal"):
         raise ApiError(409, "budget_state_abnormal", "budget_state_abnormal")

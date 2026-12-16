@@ -517,7 +517,11 @@ def extract_notes_from_payload(payload) -> list[dict]:
 
 def extract_note_and_comments(payload, note_id: str) -> tuple[dict | None, list]:
     note_id = validate_note_id(note_id)
-    data = payload_data(payload)
+    if not isinstance(payload, dict) or "data" not in payload:
+        return None, []
+    data = payload.get("data")
+    if not isinstance(data, (dict, list)):
+        return None, []
     best: dict | None = None
     best_score = -1
     comments: list = []
@@ -525,13 +529,12 @@ def extract_note_and_comments(payload, note_id: str) -> tuple[dict | None, list]
         if not isinstance(candidate, dict):
             continue
         declared = declared_note_ids(candidate)
-        if declared and any(value != note_id for value in declared):
+        if not declared or any(value != note_id for value in declared):
             continue
         normalized = normalize_note_mapping(candidate)
         if (
             normalized is not None
             and normalized["note_id"] == note_id
-            and (not declared or declared_note_id(candidate) == note_id)
         ):
             score = sum(1 for key in ("title", "body", "cover_text", "published_at") if normalized.get(key))
             if score > best_score:
@@ -539,25 +542,6 @@ def extract_note_and_comments(payload, note_id: str) -> tuple[dict | None, list]
                 best_score = score
             if normalized.get("comments"):
                 comments = list(normalized["comments"])
-    if best is None:
-        for candidate in iter_dicts(data):
-            if not isinstance(candidate, dict):
-                continue
-            if declared_note_ids(candidate):
-                continue
-            keys = set(candidate.keys())
-            if keys & {"title", "display_title", "desc", "content", "body"} and keys & {
-                "user",
-                "author",
-                "nickname",
-                "author_id",
-            }:
-                normalized = normalize_note_mapping(candidate, fallback_id=note_id)
-                if normalized is not None:
-                    best = normalized
-                    if normalized.get("comments"):
-                        comments = list(normalized["comments"])
-                    break
     if best is not None:
         best = dict(best)
         best.pop("comments", None)
@@ -589,9 +573,39 @@ def minimal_comment_mapping(mapping, *, note_id: str) -> dict | None:
     }
 
 
+_COMMENT_LIST_KEYS = (
+    "comments",
+    "comment_list",
+    "commentList",
+    "comment_data",
+    "commentData",
+)
+
+
+def comment_items_from_payload(payload) -> list:
+    """Return one explicit supported comment list from the response ``data``."""
+    if not isinstance(payload, dict) or "data" not in payload:
+        raise ValueError("comment_envelope_invalid")
+    data = payload.get("data")
+    if isinstance(data, list):
+        return list(data)
+    if not isinstance(data, dict):
+        raise ValueError("comment_envelope_invalid")
+    present = [key for key in _COMMENT_LIST_KEYS if key in data]
+    if len(present) != 1:
+        raise ValueError("comment_container_invalid")
+    items = data.get(present[0])
+    if not isinstance(items, list):
+        raise ValueError("comment_container_invalid")
+    return list(items)
+
+
 def extract_comments_from_payload(payload) -> list:
-    """Collect comment-shaped objects from a response without assuming a wrapper."""
-    payload = payload_data(payload)
+    """Collect comment-shaped objects from one verified comment container."""
+    try:
+        items = comment_items_from_payload(payload)
+    except ValueError:
+        return []
     found: list = []
     seen: set[str] = set()
 
@@ -603,40 +617,20 @@ def extract_comments_from_payload(payload) -> list:
             for key in ("content", "text", "note", "comment", "body")
         )
 
-    def walk(node):
-        if isinstance(node, list):
-            for item in node:
-                if looks_like_comment(item):
-                    raw_id = None
-                    for key in ("comment_id", "commentId", "id", "cid"):
-                        candidate = item.get(key)
-                        if isinstance(candidate, (str, int)) and str(candidate).strip():
-                            raw_id = str(candidate).strip()
-                            break
-                    fingerprint = raw_id or hashlib.sha1(
-                        json.dumps(item, ensure_ascii=False, sort_keys=True).encode("utf-8")
-                    ).hexdigest()[:16]
-                    if fingerprint not in seen:
-                        seen.add(fingerprint)
-                        found.append(item)
-                else:
-                    walk(item)
-        elif isinstance(node, dict):
-            for key, value in node.items():
-                if key in (
-                    "comments",
-                    "comment_list",
-                    "commentList",
-                    "comment_data",
-                    "commentData",
-                    "items",
-                    "list",
-                    "data",
-                    "results",
-                ):
-                    walk(value)
-
-    walk(payload)
+    for item in items:
+        if looks_like_comment(item):
+            raw_id = None
+            for key in ("comment_id", "commentId", "id", "cid"):
+                candidate = item.get(key)
+                if isinstance(candidate, (str, int)) and str(candidate).strip():
+                    raw_id = str(candidate).strip()
+                    break
+            fingerprint = raw_id or hashlib.sha1(
+                json.dumps(item, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            ).hexdigest()[:16]
+            if fingerprint not in seen:
+                seen.add(fingerprint)
+                found.append(item)
     return found
 
 

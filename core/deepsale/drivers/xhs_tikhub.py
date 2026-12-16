@@ -35,9 +35,9 @@ from ..adapters.xiaohongshu import (
     XiaohongshuAdapter,
     build_comment_records,
     build_post_record,
+    comment_items_from_payload,
     declared_note_id,
     declared_note_ids,
-    extract_comments_from_payload,
     extract_note_and_comments,
     extract_notes_from_payload,
     minimal_comment_mapping,
@@ -52,7 +52,7 @@ from ..gates import (
     GateError,
     RiskGuard,
 )
-from ..state import StateError, StateStore, _lock_path_for
+from ..state import StateError, StateStore, owned_state_store, _lock_path_for
 from ..workspace import WorkspaceError
 
 DRIVER_ID = "tikhub-paid"
@@ -156,7 +156,10 @@ def _validate_trial_setting(data) -> dict:
 
 def read_trial_setting(context) -> dict | None:
     """Read the optional workspace trial cap without modifying the file."""
-    probe = StateStore(_trial_setting_path(context)).inspect()
+    try:
+        probe = owned_state_store(context, _trial_setting_path(context)).inspect()
+    except (StateError, WorkspaceError, OSError):
+        raise TikHubTrialError("trial_state_abnormal") from None
     if not probe["exists"]:
         return None
     if not probe["valid"]:
@@ -210,8 +213,8 @@ def ensure_trial_setting(
         return data
 
     try:
-        StateStore(path).update(mutate, strict=True)
-    except (StateError, ValueError):
+        owned_state_store(context, path).update(mutate, strict=True)
+    except (StateError, ValueError, WorkspaceError, OSError):
         raise TikHubTrialError("trial_state_abnormal") from None
     return dict(effective)
 
@@ -568,17 +571,38 @@ class _PaidCache:
         ).hexdigest()[:32]
         digest = hashlib.sha1(task_id.encode("utf-8")).hexdigest()[:24]
         self.task_id = task_id
-        self.state = StateStore(
-            context.base_dir / "cache" / "tikhub_paid" / ("%s.json" % digest),
-            guard=self._guard,
-        )
+        self._init_error = None
+        try:
+            self.state = StateStore(
+                context.base_dir / "cache" / "tikhub_paid" / ("%s.json" % digest),
+                guard=self._guard,
+            )
+        except (StateError, WorkspaceError, OSError) as error:
+            self.state = None
+            self._init_error = error
 
     def _guard(self, path) -> None:
         target = path
         try:
             self.context.require_owned(target)
             self.context.require_owned(_lock_path_for(target))
-        except (WorkspaceError, OSError):
+        except (StateError, WorkspaceError, OSError):
+            raise TikHubRequestError("cache_state_abnormal", fatal=True) from None
+
+    def _require_state(self):
+        if self.state is None or self._init_error is not None:
+            raise TikHubRequestError("cache_state_abnormal", fatal=True)
+        return self.state
+
+    def ensure_writable(self) -> None:
+        """Fail closed before a paid request if this workspace cannot cache."""
+        state = self._require_state()
+        try:
+            self._guard(state.path)
+            state.preflight()
+        except TikHubRequestError:
+            raise
+        except (StateError, WorkspaceError, OSError):
             raise TikHubRequestError("cache_state_abnormal", fatal=True) from None
 
     def _normalize(self, raw, *, initial: bool = False) -> dict:
@@ -704,7 +728,10 @@ class _PaidCache:
         }
 
     def _load(self) -> dict:
+        self._require_state()
         probe = self.state.inspect()
+        if not isinstance(probe, dict):
+            raise TikHubRequestError("cache_state_abnormal", fatal=True)
         if not probe["exists"]:
             return self._normalize({}, initial=True)
         if not probe["valid"]:
@@ -715,20 +742,22 @@ class _PaidCache:
             raise TikHubRequestError("cache_state_abnormal", fatal=True) from None
 
     def _update(self, mutate):
+        state = self._require_state()
+
         def apply(data: dict) -> dict:
             try:
                 normalized = self._normalize(
-                    data, initial=not self.state.path.exists()
+                    data, initial=not state.path.exists()
                 )
             except ValueError:
                 raise TikHubRequestError("cache_state_abnormal", fatal=True) from None
             return mutate(normalized)
 
         try:
-            self.state.update(apply, strict=True)
+            state.update(apply, strict=True)
         except TikHubRequestError:
             raise
-        except StateError:
+        except (StateError, WorkspaceError, OSError):
             raise TikHubRequestError("cache_state_abnormal", fatal=True) from None
 
     def load_state(self) -> dict:
@@ -1166,16 +1195,9 @@ class TikHubDriver:
                             fatal=True,
                         )
                     if status == 429:
-                        last_reason = "rate_limited"
-                        if attempt + 1 < attempts:
-                            if self.retry_backoff_s > 0:
-                                self._sleep(self.retry_backoff_s)
-                                if callable(self.should_stop) and self.should_stop():
-                                    raise TikHubBlocked("stopped")
-                            continue
-                        self.last_failure = last_reason
+                        self.last_failure = "rate_limited"
                         raise TikHubRequestError(
-                            last_reason,
+                            "rate_limited",
                             retryable=False,
                             http_status=status,
                             fatal=True,
@@ -1247,6 +1269,7 @@ class TikHubDriver:
                 if cached is not None:
                     self.reused_searches += 1
                     return cached
+            self._cache.ensure_writable()
         payload = self._request(
             SEARCH_PATH,
             {"keyword": cleaned, "page": page, "sort_type": "general"},
@@ -1292,8 +1315,16 @@ class TikHubDriver:
                 raise TikHubRequestError("cache_state_abnormal", fatal=True)
             self.reused_details += 1
         else:
+            if self._cache is not None:
+                self._cache.ensure_writable()
             detail_payload = self._request(DETAIL_PATH, {"note_id": note_id})
-            detail_data = payload_data(detail_payload)
+            if (
+                not isinstance(detail_payload, dict)
+                or "data" not in detail_payload
+                or not isinstance(detail_payload.get("data"), (dict, list))
+            ):
+                raise TikHubRequestError("detail_unparseable", fatal=True)
+            detail_data = detail_payload.get("data")
             declared_ids = _declared_note_ids(detail_data)
             if not declared_ids or note_id not in declared_ids or any(
                 value != note_id for value in declared_ids
@@ -1335,49 +1366,60 @@ class TikHubDriver:
         if entry is not None:
             self.comment_backfills += 1
         try:
+            if self._cache is not None:
+                self._cache.ensure_writable()
             comment_payload = self._request(
                 COMMENTS_PATH,
                 {"note_id": note_id, "cursor": "", "index": 0},
             )
-            comment_data = payload_data(comment_payload)
-            if isinstance(comment_data, dict):
-                list_keys = (
-                    "comments",
-                    "comment_list",
-                    "commentList",
-                    "comment_data",
-                    "commentData",
-                )
-                if not any(
-                    isinstance(comment_data.get(key), list)
-                    for key in list_keys
-                ):
-                    raise TikHubRequestError(
-                        "comment_unparseable", fatal=True
-                    )
-            elif not isinstance(comment_data, list):
+            if not isinstance(comment_payload, dict) or "data" not in comment_payload:
                 raise TikHubRequestError("comment_unparseable", fatal=True)
+            comment_data = comment_payload.get("data")
+            try:
+                selected_comments = comment_items_from_payload(comment_payload)
+            except ValueError:
+                raise TikHubRequestError("comment_unparseable", fatal=True) from None
             comment_ids = _declared_note_ids(comment_data)
             if any(value != note_id for value in comment_ids):
                 raise TikHubRequestError(
                     "comment_identity_mismatch", fatal=True
                 )
             api_comments = []
-            for comment_entry in extract_comments_from_payload(comment_payload):
-                if isinstance(comment_entry, dict):
-                    entry_ids = declared_note_ids(comment_entry)
-                    if any(value != note_id for value in entry_ids):
-                        raise TikHubRequestError(
-                            "comment_identity_mismatch", fatal=True
-                        )
-                    minimal = minimal_comment_mapping(
-                        comment_entry, note_id=note_id
+            for comment_entry in selected_comments:
+                if not isinstance(comment_entry, dict):
+                    raise TikHubRequestError("comment_unparseable", fatal=True)
+                entry_ids = declared_note_ids(comment_entry)
+                if any(value != note_id for value in entry_ids):
+                    raise TikHubRequestError(
+                        "comment_identity_mismatch", fatal=True
                     )
-                    if minimal is None:
-                        raise TikHubRequestError(
-                            "comment_unparseable", fatal=True
-                        )
-                    api_comments.append(minimal)
+                identity_values = set()
+                for key in ("comment_id", "commentId", "id", "cid"):
+                    if key not in comment_entry:
+                        continue
+                    value = comment_entry.get(key)
+                    if isinstance(value, bool) or value is None:
+                        continue
+                    if isinstance(value, (str, int)):
+                        cleaned_id = str(value).strip()
+                        if cleaned_id:
+                            if cleaned_id.casefold().startswith("comment-"):
+                                cleaned_id = cleaned_id[len("comment-") :]
+                            identity_values.add(cleaned_id)
+                    else:
+                        raise TikHubRequestError("comment_unparseable", fatal=True)
+                if len(identity_values) > 1:
+                    raise TikHubRequestError(
+                        "comment_identity_mismatch", fatal=True
+                    )
+                minimal = minimal_comment_mapping(
+                    comment_entry, note_id=note_id
+                )
+                if minimal is None:
+                    raise TikHubRequestError(
+                        "comment_unparseable", fatal=True
+                    )
+                api_comments.append(minimal)
             if self._cache is not None:
                 self._cache.store_comments(note_id, api_comments, "ok")
             return {"note": note, "comments": list(api_comments)[:limit]}
