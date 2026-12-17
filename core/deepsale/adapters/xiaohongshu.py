@@ -522,6 +522,11 @@ _INTERACTION_COUNT_KEYS = (
     "comment_count",
     "share_count",
 )
+_WEB_V3_COUNT_RE = re.compile(
+    r"^(?:[0-9]{1,12}(?:[.,][0-9]{1,2})?"
+    r"|[0-9]{1,3}(?:,[0-9]{3}){1,3})"
+    r"(?:万|亿|w|W|k|K)?\+?\Z"
+)
 
 
 def _web_v3_success_code(value) -> bool:
@@ -542,22 +547,38 @@ def _web_v3_success_status(value) -> bool:
     return _web_v3_success_code(value)
 
 
-def _web_v3_envelope_ok(envelope) -> bool:
-    if not isinstance(envelope, dict):
+def _web_v3_markers_ok(node, *, require_marker: bool) -> bool:
+    if not isinstance(node, dict):
         return False
-    if not any(key in envelope for key in ("ok", "status", "code", "success")):
-        return False
-    if "ok" in envelope and envelope.get("ok") is not True:
-        return False
-    if "success" in envelope and envelope.get("success") is not True:
-        return False
-    if "code" in envelope and not _web_v3_success_code(envelope.get("code")):
-        return False
-    if "status" in envelope and not _web_v3_success_status(
-        envelope.get("status")
+    if require_marker and not any(
+        key in node for key in ("ok", "status", "code", "success")
     ):
         return False
+    if "ok" in node and node.get("ok") is not True:
+        return False
+    if "success" in node and node.get("success") is not True:
+        return False
+    if "code" in node and not _web_v3_success_code(node.get("code")):
+        return False
+    if "status" in node and not _web_v3_success_status(node.get("status")):
+        return False
     return True
+
+
+def _web_v3_envelope_ok(envelope) -> bool:
+    return _web_v3_markers_ok(envelope, require_marker=True)
+
+
+def _web_v3_error_present(value) -> bool:
+    if value is None or value is False:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, dict, tuple, set)):
+        return bool(value)
+    if isinstance(value, (int, float)):
+        return value != 0
+    return bool(value)
 
 
 def _web_v3_layer_identities(node, *, require_id: bool = False) -> list[str]:
@@ -588,10 +609,13 @@ def _web_v3_count(value) -> str:
     if isinstance(value, bool) or value is None:
         return ""
     if isinstance(value, int):
-        return str(value)
-    if isinstance(value, str):
-        return _clean_text(value, 64)
-    return ""
+        return str(value) if 0 <= value < 10**12 else ""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if len(text) > 20 or not _WEB_V3_COUNT_RE.match(text):
+        return ""
+    return text
 
 
 def _web_v3_note_card(card, note_id: str) -> dict | None:
@@ -660,11 +684,24 @@ def extract_web_v3_note_detail(payload, note_id: str) -> dict | None:
     note_id = validate_note_id(note_id)
     if not isinstance(payload, dict) or "data" not in payload:
         return None
+    if (
+        not _web_v3_markers_ok(payload, require_marker=False)
+        or _web_v3_error_present(payload.get("error"))
+    ):
+        return None
     envelope = payload.get("data")
-    if not _web_v3_envelope_ok(envelope):
+    if (
+        not _web_v3_envelope_ok(envelope)
+        or _web_v3_error_present(envelope.get("error"))
+    ):
         return None
     inner = envelope.get("data")
     if not isinstance(inner, dict):
+        return None
+    if (
+        not _web_v3_markers_ok(inner, require_marker=False)
+        or _web_v3_error_present(inner.get("error"))
+    ):
         return None
     for layer in (payload, envelope, inner):
         if any(

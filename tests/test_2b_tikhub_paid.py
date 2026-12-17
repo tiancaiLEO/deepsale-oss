@@ -379,6 +379,109 @@ def test_tikhub_web_v3_detail_rejects_old_app_v2_payload(tmp_path) -> None:
     snapshot = EgressGate(context).budget.snapshot()
     assert snapshot["spent"] == 1 and snapshot["reserved"] == 0
 
+
+@pytest.mark.parametrize(
+    ("name", "mutate"),
+    [
+        ("outer_success_false", lambda p: p.update(success=False)),
+        (
+            "nested_envelope_error",
+            lambda p: p["data"].update(error="SYNTHETIC_ERROR"),
+        ),
+        (
+            "nested_inner_error",
+            lambda p: p["data"]["data"].update(error="SYNTHETIC_ERROR"),
+        ),
+    ],
+)
+def test_tikhub_web_v3_detail_rejects_outer_failure_and_nested_error(
+    tmp_path, name, mutate
+) -> None:
+    context = _workspace(tmp_path / name)
+    _open_with_budget(context, 10)
+    payload = {"code": 200, "data": web_v3_detail_data(NOTE_A)}
+    mutate(payload)
+    fake = FakeTikHub(
+        handler=lambda path, params, headers, timeout: {
+            "status": 200,
+            "json": payload,
+            "error": None,
+        }
+    )
+    driver = tikhub.TikHubDriver(context, transport=fake)
+    with pytest.raises(tikhub.TikHubRequestError) as caught:
+        driver.fetch_note(NOTE_A, include_comments=False)
+    assert caught.value.reason == "detail_unparseable"
+    assert caught.value.fatal is True
+    assert len(fake.calls) == 1
+    assert driver.requests_made == 1 and driver.billable_requests == 1
+    snapshot = EgressGate(context).budget.snapshot()
+    assert snapshot["spent"] == 1 and snapshot["reserved"] == 0
+
+
+@pytest.mark.parametrize("empty", [None, "", "   ", [], {}, False, 0])
+def test_tikhub_web_v3_detail_accepts_empty_error_fields(tmp_path, empty) -> None:
+    context = _workspace(tmp_path / "empty-error")
+    _open_with_budget(context, 10)
+    payload = {"code": 200, "data": web_v3_detail_data(NOTE_A)}
+    payload["error"] = empty
+    payload["data"]["error"] = empty
+    payload["data"]["data"]["error"] = empty
+    fake = FakeTikHub(
+        handler=lambda path, params, headers, timeout: {
+            "status": 200,
+            "json": payload,
+            "error": None,
+        }
+    )
+    fetched = tikhub.TikHubDriver(context, transport=fake).fetch_note(
+        NOTE_A, include_comments=False
+    )
+    assert fetched["note"]["note_id"] == NOTE_A
+    assert fetched["note"]["body"] == "想找靠谱团队做方案，预算充足，欢迎推荐。"
+    assert len(fake.calls) == 1
+
+
+def test_tikhub_web_v3_detail_interaction_counts_are_bounded_and_body_kept(
+    tmp_path,
+) -> None:
+    context = _workspace(tmp_path / "bounded-interactions")
+    _open_with_budget(context, 10)
+    detail = web_v3_detail_data(
+        NOTE_A, title="互动测试标题", body="INTERACTION_BODY_KEEP"
+    )
+    counts = detail["data"]["items"][0]["note_card"]["interact_info"]
+    counts.update(
+        liked_count="1.2万",
+        collected_count="1,234",
+        comment_count="SECRET_COUNT_TEXT",
+        share_count="999999999999999999999999999999",
+    )
+    fake = FakeTikHub(
+        handler=lambda path, params, headers, timeout: {
+            "status": 200,
+            "json": {"code": 200, "data": detail},
+            "error": None,
+        }
+    )
+    driver = tikhub.TikHubDriver(context, transport=fake)
+    driver.bind_task_scope("bounded-interactions")
+    fetched = driver.fetch_note(NOTE_A, include_comments=False)
+    assert fetched["note"]["body"] == "INTERACTION_BODY_KEEP"
+    assert fetched["note"]["interactions"] == {
+        "liked_count": "1.2万",
+        "collected_count": "1,234",
+        "comment_count": "",
+        "share_count": "",
+    }
+    cache_file = next(
+        (context.base_dir / "cache" / "tikhub_paid").glob("*.json")
+    )
+    cache_text = cache_file.read_text(encoding="utf-8")
+    assert "SECRET_COUNT_TEXT" not in cache_text
+    assert "999999999999999999999999999999" not in cache_text
+
+
 @pytest.mark.parametrize(
     ("status_code", "reason"),
     [(400, "http_400"), (403, "auth_failed")],

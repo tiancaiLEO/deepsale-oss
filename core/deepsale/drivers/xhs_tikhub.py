@@ -1177,8 +1177,16 @@ class TikHubDriver:
                     status = 0
                 payload = result.get("json")
                 error = result.get("error")
+                check_payload = payload
+                if (
+                    path == DETAIL_PATH
+                    and isinstance(payload, dict)
+                    and isinstance(payload.get("error"), str)
+                    and not payload["error"].strip()
+                ):
+                    check_payload = {**payload, "error": None}
                 business_error = (
-                    _business_error(payload)
+                    _business_error(check_payload)
                     if 200 <= status < 300 and isinstance(payload, dict) and not error
                     else None
                 )
