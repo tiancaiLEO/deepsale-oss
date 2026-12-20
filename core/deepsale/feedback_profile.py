@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import stat
 import time
 import hashlib
@@ -34,6 +35,8 @@ _EXPLICIT_ONLY_TAIL = (
     "仅标入 missing_fields 提醒人工复核；严禁以路人评论数量多、竞争激烈"
     "或路人发言为由拒单。"
 )
+_MAX_PATH_LEN = 259
+_SCRATCH_ATTEMPTS = 10
 _HUMAN_PREFIX_RE = re.compile(
     r"(?i)^\s*human\s*[:：]\s*[yn](?![A-Za-z0-9_])[\s:：,，;；|\-–—]*"
 )
@@ -1061,24 +1064,63 @@ def _write_override(
     }
     if client_preferences is not None:
         payload["client_preferences"] = dict(client_preferences)
-    temp_path = context.require_owned(
-        owned_dir
-        / (".fb.%x.%x.tmp" % (os.getpid(), time.time_ns() & 0xFFFFFFFF))
-    )
+    scratch = None
+    handle = None
     try:
-        temp_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
+        text = (
+            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         )
-        os.replace(temp_path, target)
-    except Exception:
-        try:
-            if temp_path.exists():
-                temp_path.unlink()
-        except OSError:
-            pass
-        raise FeedbackCalibrationError("feedback_override_write_failed") from None
+        for _ in range(_SCRATCH_ATTEMPTS):
+            candidate = context.require_owned(
+                owned_dir / _override_scratch_name(target)
+            )
+            try:
+                handle = os.open(
+                    str(candidate),
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                )
+            except FileExistsError:
+                continue
+            except OSError:
+                raise FeedbackCalibrationError("feedback_override_write_failed") from None
+            scratch = candidate
+            break
+        if handle is None or scratch is None:
+            raise FeedbackCalibrationError("feedback_override_write_failed")
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            handle = None
+            stream.write(text)
+        os.replace(scratch, target)
+    except BaseException as error:
+        if handle is not None:
+            try:
+                os.close(handle)
+            except OSError:
+                pass
+        if scratch is not None:
+            try:
+                scratch.unlink()
+            except OSError:
+                pass
+        if isinstance(error, FeedbackCalibrationError):
+            raise
+        if isinstance(error, Exception):
+            raise FeedbackCalibrationError("feedback_override_write_failed") from None
+        raise
     return target, confirmed_at
+
+
+def _override_scratch_name(target: Path) -> str:
+    """Short random same-directory scratch name within the Windows path budget."""
+    budget = _MAX_PATH_LEN - len(str(target.parent)) - 1
+    if budget >= 20:
+        return "%s.tmp" % secrets.token_hex(8)
+    if budget < 6:
+        raise FeedbackCalibrationError("feedback_override_write_failed")
+    hex_len = budget - 4
+    raw = secrets.token_hex((hex_len + 1) // 2)[:hex_len]
+    return "%s.tmp" % raw
 
 
 def _resolve_selected_suggestions(profile, selected) -> list[str]:
