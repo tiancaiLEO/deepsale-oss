@@ -13,6 +13,7 @@ import json
 import secrets
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime
 
 from . import drivers as drivers_module
@@ -24,7 +25,11 @@ from .ingest import ingest_batch
 from .judge import judge_batch
 from .store import Store
 from .tasks import extract_task_spec
-from .drivers.xhs_tikhub import TIKHUB_SMALL_TRIAL_DEFAULTS
+from .drivers.xhs_tikhub import (
+    TIKHUB_SMALL_TRIAL_DEFAULTS,
+    TikHubConfig,
+    TikHubConfigError,
+)
 
 DEFAULTS = {
     "max_queries": 1,
@@ -57,6 +62,7 @@ SOURCE_DEFAULTS = {
         "max_retries": 0,
         "refresh": False,
         "small_trial": False,
+        "max_cost_cents": None,
     },
 }
 _INT_BOUNDS = {
@@ -127,23 +133,59 @@ def parse_options(raw, source: str | None = None) -> dict:
                 raise OptionsError("%s_must_be_boolean" % key)
             validated[key] = value
             continue
+        if key == "max_cost_cents":
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value <= 0
+            ):
+                raise OptionsError(
+                    "small_trial_quote_invalid"
+                    if raw.get("small_trial") is True
+                    else "max_cost_cents_invalid"
+                )
+            validated[key] = value
+            continue
         low, high = bounds[key]
         if isinstance(value, bool) or not isinstance(value, int) or not (low <= value <= high):
             raise OptionsError("%s_out_of_range" % key)
         validated[key] = value
     if source == "tikhub" and validated.get("small_trial") is True:
+        if "max_cost_cents" not in validated:
+            raise OptionsError("small_trial_quote_required")
         preset = dict(TIKHUB_SMALL_TRIAL_DEFAULTS)
         preset["small_trial"] = True
         for key, value in validated.items():
             if key == "small_trial":
                 continue
-            if _small_trial_conflict(key, value):
+            if key != "max_cost_cents" and _small_trial_conflict(key, value):
                 raise OptionsError("small_trial_conflict_%s" % key)
             preset[key] = value
         return preset
+    if "max_cost_cents" in validated:
+        raise OptionsError("max_cost_cents_requires_small_trial")
     options = dict(defaults)
     options.update(validated)
     return options
+
+
+def validate_small_trial_cost(context, options) -> None:
+    """Validate the user-visible small-trial cost ceiling against current unit cost."""
+    if not (
+        isinstance(options, dict)
+        and options.get("small_trial") is True
+    ):
+        return
+    quote = options.get("max_cost_cents")
+    if isinstance(quote, bool) or not isinstance(quote, int) or quote <= 0:
+        raise OptionsError("small_trial_quote_invalid")
+    try:
+        config = TikHubConfig.from_workspace(context)
+    except TikHubConfigError as error:
+        raise OptionsError("small_trial_cost_unavailable_%s" % error.reason) from None
+    expected = int(options.get("max_requests") or 0) * int(config.cost_cents)
+    if expected <= 0 or quote != expected:
+        raise OptionsError("small_trial_quote_stale")
 
 
 def build_real_task(
@@ -353,11 +395,24 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
         from . import llm_judge
 
         try:
-            judge_client = llm_judge.build_judge_client_from_workspace(
-                context,
-                opener=getattr(state.settings, "llm_opener", None),
-                should_stop=should_stop,
-            )
+            if strict_small_trial:
+                judge_config = replace(
+                    llm_judge.LLMJudgeConfig.from_workspace(context),
+                    max_attempts=1,
+                    fallback_models=(),
+                )
+                judge_client = llm_judge.OpenAICompatibleJudgeClient(
+                    judge_config,
+                    feedback_hints=(),
+                    opener=getattr(state.settings, "llm_opener", None),
+                    should_stop=should_stop,
+                )
+            else:
+                judge_client = llm_judge.build_judge_client_from_workspace(
+                    context,
+                    opener=getattr(state.settings, "llm_opener", None),
+                    should_stop=should_stop,
+                )
         except llm_judge.LLMConfigError as error:
             _finish(
                 state,
@@ -386,6 +441,30 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                 counts=counts,
             )
             return
+
+        if strict_small_trial:
+            quote = options.get("max_cost_cents")
+            driver_config = getattr(driver, "config", None)
+            actual_cost = int(
+                getattr(driver_config, "cost_cents", 0) or 0
+            )
+            expected_cost = int(options.get("max_requests") or 0) * actual_cost
+            if (
+                isinstance(quote, bool)
+                or not isinstance(quote, int)
+                or quote <= 0
+                or actual_cost <= 0
+                or quote != expected_cost
+            ):
+                _finish(
+                    state,
+                    run_id,
+                    status="failed",
+                    stage="failed",
+                    error="invalid_options:small_trial_quote_stale",
+                    counts=counts,
+                )
+                return
 
         binder = getattr(driver, "bind_task_scope", None)
         if callable(binder):

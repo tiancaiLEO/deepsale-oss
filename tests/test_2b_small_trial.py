@@ -26,6 +26,7 @@ from p2b_harness import (
 REPO = Path(__file__).resolve().parent.parent
 SIDEBAR_SMALL_TRIAL_OPTIONS = {
     "small_trial": True,
+    "max_cost_cents": 5,
     "max_queries": 1,
     "max_notes": 2,
     "max_pages": 1,
@@ -36,7 +37,7 @@ SIDEBAR_SMALL_TRIAL_OPTIONS = {
 }
 
 
-def _service_workspace(root: Path):
+def _service_workspace(root: Path, *, llm_extra=None, cost=None):
     context = WorkspaceContext.open(
         root, mode="self-hosted", client="default", create=True
     )
@@ -44,8 +45,13 @@ def _service_workspace(root: Path):
     context.secrets_path.write_text(
         "\n".join(
             bsk_secrets_lines(home, max_total_loads=10, min_interval="0")
-            + llm_secrets_lines()
+            + llm_secrets_lines(extra=list(llm_extra or []))
             + ["DEEPSALE_TIKHUB_API_KEY=synthetic"]
+            + (
+                ["DEEPSALE_TIKHUB_CALL_COST_CENTS=%d" % cost]
+                if cost is not None
+                else []
+            )
         )
         + "\n",
         encoding="utf-8",
@@ -95,9 +101,16 @@ def _workspace_with_key(tmp_path: Path, extra: str = ""):
 def test_small_trial_options_preset_conflicts_and_normal_batch_preserved(
     tmp_path,
 ) -> None:
-    preset = source_runs.parse_options({"small_trial": True}, "tikhub")
-    assert preset == dict(tikhub.TIKHUB_SMALL_TRIAL_DEFAULTS)
+    preset = source_runs.parse_options(
+        {"small_trial": True, "max_cost_cents": 5}, "tikhub"
+    )
+    assert preset == {
+        **tikhub.TIKHUB_SMALL_TRIAL_DEFAULTS,
+        "small_trial": True,
+        "max_cost_cents": 5,
+    }
     assert preset["small_trial"] is True
+    assert preset["max_cost_cents"] == 5
     assert preset["max_queries"] == 1 and preset["max_pages"] == 1
     assert preset["max_notes"] == 2 and preset["max_requests"] == 5
     assert preset["max_retries"] == 0 and preset["include_comments"] is True
@@ -106,14 +119,56 @@ def test_small_trial_options_preset_conflicts_and_normal_batch_preserved(
     assert sidebar == preset
 
     conflicts = (
-        ({"small_trial": True, "max_queries": 2}, "small_trial_conflict_max_queries"),
-        ({"small_trial": True, "max_notes": 3}, "small_trial_conflict_max_notes"),
-        ({"small_trial": True, "max_requests": 6}, "small_trial_conflict_max_requests"),
-        ({"small_trial": True, "max_retries": 1}, "small_trial_conflict_max_retries"),
-        ({"small_trial": True, "include_comments": False}, "small_trial_conflict_include_comments"),
-        ({"small_trial": True, "max_comments": 0}, "small_trial_conflict_max_comments"),
-        ({"small_trial": True, "max_comments": 21}, "small_trial_conflict_max_comments"),
-        ({"small_trial": True, "max_pages": 2}, "max_pages_out_of_range"),
+        ({"small_trial": True}, "small_trial_quote_required"),
+        (
+            {"small_trial": True, "max_cost_cents": True},
+            "small_trial_quote_invalid",
+        ),
+        (
+            {"small_trial": True, "max_cost_cents": 0},
+            "small_trial_quote_invalid",
+        ),
+        (
+            {"small_trial": True, "max_cost_cents": "5"},
+            "small_trial_quote_invalid",
+        ),
+        (
+            {"small_trial": True, "max_cost_cents": 5.0},
+            "small_trial_quote_invalid",
+        ),
+        ({"max_cost_cents": 5}, "max_cost_cents_requires_small_trial"),
+        (
+            {"small_trial": True, "max_cost_cents": 5, "max_queries": 2},
+            "small_trial_conflict_max_queries",
+        ),
+        (
+            {"small_trial": True, "max_cost_cents": 5, "max_notes": 3},
+            "small_trial_conflict_max_notes",
+        ),
+        (
+            {"small_trial": True, "max_cost_cents": 5, "max_requests": 6},
+            "small_trial_conflict_max_requests",
+        ),
+        (
+            {"small_trial": True, "max_cost_cents": 5, "max_retries": 1},
+            "small_trial_conflict_max_retries",
+        ),
+        (
+            {"small_trial": True, "max_cost_cents": 5, "include_comments": False},
+            "small_trial_conflict_include_comments",
+        ),
+        (
+            {"small_trial": True, "max_cost_cents": 5, "max_comments": 0},
+            "small_trial_conflict_max_comments",
+        ),
+        (
+            {"small_trial": True, "max_cost_cents": 5, "max_comments": 21},
+            "small_trial_conflict_max_comments",
+        ),
+        (
+            {"small_trial": True, "max_cost_cents": 5, "max_pages": 2},
+            "max_pages_out_of_range",
+        ),
     )
     for raw_options, reason in conflicts:
         with pytest.raises(source_runs.OptionsError) as caught:
@@ -128,7 +183,13 @@ def test_small_trial_options_preset_conflicts_and_normal_batch_preserved(
     assert str(caught.value).startswith("unknown_options:")
 
     tighter = source_runs.parse_options(
-        {"small_trial": True, "max_notes": 1, "max_requests": 4, "max_comments": 4},
+        {
+            "small_trial": True,
+            "max_cost_cents": 5,
+            "max_notes": 1,
+            "max_requests": 4,
+            "max_comments": 4,
+        },
         "tikhub",
     )
     assert tighter["small_trial"] is True
@@ -151,6 +212,7 @@ def test_small_trial_options_preset_conflicts_and_normal_batch_preserved(
     assert normal["max_queries"] == 2 and normal["max_notes"] == 20
     assert normal["max_requests"] == 200 and normal["max_retries"] == 3
     assert normal["include_comments"] is False and normal["max_comments"] == 100
+    assert normal["max_cost_cents"] is None
     assert source_runs.parse_options({"max_requests": 60}, "tikhub")["max_requests"] == 60
     assert source_runs.parse_options(None, "tikhub")["small_trial"] is False
 
@@ -186,6 +248,8 @@ def test_plugin_client_small_trial_contract_and_build_sync() -> None:
         for marker in (
             "TIKHUB_SMALL_TRIAL_OPTIONS",
             "small_trial: true",
+            "max_cost_cents: maxCostCents",
+            "请刷新页面确认最新单价与本批费用上限后重试",
             "小批试跑（默认）",
             "small-trial-toggle",
             "small-trial-summary",
@@ -268,6 +332,7 @@ def test_small_trial_service_success_ledger_cache_and_approval(tmp_path) -> None
             }
         )
         assert started["run"]["options"]["small_trial"] is True
+        assert started["run"]["options"]["max_cost_cents"] == 5
         assert started["run"]["options"]["max_notes"] == 2
         assert started["run"]["options"]["max_requests"] == 5
         run = wait_run(client, started["run_id"], timeout=20)
@@ -498,32 +563,211 @@ def test_small_trial_stops_on_business_failure_and_budget_exhausted(tmp_path) ->
 
 
 def test_small_trial_first_judge_error_stops_further_model_calls(tmp_path) -> None:
-    context = _service_workspace(tmp_path / "err-judge")
-    transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
-    llm = FakeLLM(status=500)
-    handle = _start_handle(context, transport, llm)
+    override = [
+        "DEEPSALE_LLM_MAX_ATTEMPTS=3",
+        "DEEPSALE_LLM_FALLBACK_MODELS=fallback-model",
+    ]
+    for name, llm_factory in (
+        ("500", lambda: FakeLLM(status=500)),
+        # Would succeed on a second attempt; small trial must not retry.
+        ("timeout", lambda: FakeLLM(timeout_times=1)),
+    ):
+        context = _service_workspace(tmp_path / ("err-judge-" + name), llm_extra=override)
+        transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+        llm = llm_factory()
+        handle = _start_handle(context, transport, llm)
+        try:
+            client = handle.client()
+            _open_source(client)
+            started = client.v1_start_run(
+                {
+                    "pack": {"name": "design", "version": "1.0.0"},
+                    "source": "tikhub",
+                    "task_id": "small-judge-" + name,
+                    "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+                }
+            )
+            run = wait_run(client, started["run_id"], timeout=20)
+            assert run["status"] == "failed"
+            assert run["error"] == "tikhub_judge_failed: needs_rejudge"
+            assert len(transport.calls) == 5
+            assert run["counts"]["posts_fetched"] == 2
+            assert run["counts"]["comments_fetched"] == 2
+            assert run["counts"]["needs_rejudge"] >= 1
+            assert run["counts"]["judged_total"] <= 1
+            assert llm.calls == 1
+            assert len(llm.requests) == 1
+            assert llm.requests[0]["body"]["model"] == "test-model"
+            assert rows(handle, "SELECT COUNT(*) AS n FROM observations")[0]["n"] >= 4
+            assert EgressGate(context).budget.snapshot()["spent"] == 5
+        finally:
+            handle.stop()
+
+    # The same timeout settings keep normal-batch retry behavior.
+    normal_context = _service_workspace(
+        tmp_path / "normal-judge-retry", llm_extra=override
+    )
+    normal_transport = FakeTikHub(note_ids=[NOTE_A], comments_per_note=1)
+    normal_llm = FakeLLM(timeout_times=1)
+    normal_handle = _start_handle(normal_context, normal_transport, normal_llm)
     try:
-        client = handle.client()
-        _open_source(client)
+        client = normal_handle.client()
+        _open_source(client, budget_cents=42)
         started = client.v1_start_run(
             {
                 "pack": {"name": "design", "version": "1.0.0"},
                 "source": "tikhub",
-                "task_id": "small-judge",
+                "task_id": "normal-judge-retry",
+                "options": {"include_comments": False},
+            }
+        )
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "completed"
+        assert normal_llm.calls == 2
+        assert all(
+            req["body"]["model"] == "test-model"
+            for req in normal_llm.requests
+        )
+    finally:
+        normal_handle.stop()
+
+
+def test_small_trial_quote_stale_and_invalid_rejected_without_ledger_change(
+    tmp_path,
+) -> None:
+    context = _service_workspace(tmp_path / "quote-service")
+    transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+    llm = FakeLLM(quote="预算充足")
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        _open_source(client, budget_cents=20)
+        baseline = EgressGate(context).budget.snapshot()
+        base_runs = len(client.v1_runs()["runs"])
+
+        def post(options, task_id):
+            return _post(
+                handle,
+                "/api/v1/runs",
+                {
+                    "pack": {"name": "design", "version": "1.0.0"},
+                    "source": "tikhub",
+                    "task_id": task_id,
+                    "options": options,
+                },
+            )
+
+        missing = dict(SIDEBAR_SMALL_TRIAL_OPTIONS)
+        missing.pop("max_cost_cents")
+        for options, expected in (
+            (missing, "small_trial_quote_required"),
+            (
+                {**SIDEBAR_SMALL_TRIAL_OPTIONS, "max_cost_cents": True},
+                "small_trial_quote_invalid",
+            ),
+            ({**SIDEBAR_SMALL_TRIAL_OPTIONS, "max_cost_cents": 0}, "small_trial_quote_invalid"),
+            ({**SIDEBAR_SMALL_TRIAL_OPTIONS, "max_cost_cents": "5"}, "small_trial_quote_invalid"),
+            ({**SIDEBAR_SMALL_TRIAL_OPTIONS, "max_cost_cents": 4}, "small_trial_quote_stale"),
+            ({**SIDEBAR_SMALL_TRIAL_OPTIONS, "max_cost_cents": 6}, "small_trial_quote_stale"),
+        ):
+            status, answer = post(options, "quote-invalid")
+            assert status == 400 and answer["error"] == "invalid_options"
+            assert expected in answer["detail"], (options, answer)
+            assert transport.calls == []
+            assert EgressGate(context).budget.snapshot() == baseline
+            assert len(client.v1_runs()["runs"]) == base_runs
+            assert llm.calls == 0
+
+        # User saw $0.05; operator raises the configured unit price to 2 cents
+        # before the click. The old quote must be rejected for a refresh.
+        lines = [
+            line
+            for line in context.secrets_path.read_text(encoding="utf-8").splitlines()
+            if not line.startswith("DEEPSALE_TIKHUB_CALL_COST_CENTS=")
+        ]
+        lines.append("DEEPSALE_TIKHUB_CALL_COST_CENTS=2")
+        context.secrets_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        readiness = client.v1_readiness()
+        tikhub_view = next(s for s in readiness["sources"] if s["id"] == "tikhub")
+        assert tikhub_view["limits"]["small_trial"]["estimated_max_cost_cents"] == 10
+        assert tikhub_view["limits"]["small_trial"]["estimated_max_cost_usd"] == "0.10"
+        status, answer = post(SIDEBAR_SMALL_TRIAL_OPTIONS, "quote-stale")
+        assert status == 400 and answer["error"] == "invalid_options"
+        assert "small_trial_quote_stale" in answer["detail"]
+        assert transport.calls == []
+        assert EgressGate(context).budget.snapshot() == baseline
+        assert len(client.v1_runs()["runs"]) == base_runs
+        assert llm.calls == 0
+
+        refreshed = {**SIDEBAR_SMALL_TRIAL_OPTIONS, "max_cost_cents": 10}
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "quote-refreshed",
+                "options": refreshed,
+            }
+        )
+        assert started["run"]["options"]["max_cost_cents"] == 10
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "completed"
+        assert len(transport.calls) == 5
+        assert run["counts"]["requests_made"] == 5
+        assert run["counts"]["cost_cents"] == 10
+        snapshot = EgressGate(context).budget.snapshot()
+        assert snapshot["spent"] == 10 and snapshot["reserved"] == 0
+        assert snapshot["budget"] == 20 and snapshot["available"] == 10
+    finally:
+        handle.stop()
+
+
+def test_small_trial_worker_rechecks_persisted_quote_before_outbound(
+    tmp_path, monkeypatch
+) -> None:
+    context = _service_workspace(tmp_path / "quote-worker")
+    transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+    llm = FakeLLM(quote="预算充足")
+    original_build = source_runs.drivers_module.build_driver
+    built = []
+
+    def build_after_cost_change(*args, **kwargs):
+        ctx = args[1] if len(args) > 1 else kwargs["context"]
+        built.append(True)
+        lines = [
+            line
+            for line in ctx.secrets_path.read_text(encoding="utf-8").splitlines()
+            if not line.startswith("DEEPSALE_TIKHUB_CALL_COST_CENTS=")
+        ]
+        lines.append("DEEPSALE_TIKHUB_CALL_COST_CENTS=2")
+        ctx.secrets_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return original_build(*args, **kwargs)
+
+    monkeypatch.setattr(
+        source_runs.drivers_module, "build_driver", build_after_cost_change
+    )
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        _open_source(client, budget_cents=20)
+        baseline = EgressGate(context).budget.snapshot()
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "quote-worker",
                 "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
             }
         )
         run = wait_run(client, started["run_id"], timeout=20)
+        assert built == [True]
         assert run["status"] == "failed"
-        assert run["error"] == "tikhub_judge_failed: needs_rejudge"
-        assert len(transport.calls) == 5
-        assert run["counts"]["posts_fetched"] == 2
-        assert run["counts"]["comments_fetched"] == 2
-        assert run["counts"]["needs_rejudge"] >= 1
-        assert run["counts"]["judged_total"] <= 1
-        assert llm.calls <= 2
-        assert rows(handle, "SELECT COUNT(*) AS n FROM observations")[0]["n"] >= 4
-        assert EgressGate(context).budget.snapshot()["spent"] == 5
+        assert run["error"] == "invalid_options:small_trial_quote_stale"
+        assert run["options"]["max_cost_cents"] == 5
+        assert transport.calls == []
+        assert llm.calls == 0
+        assert EgressGate(context).budget.snapshot() == baseline
+        assert EgressGate(context).outbound_count() == 0
+        assert rows(handle, "SELECT COUNT(*) AS n FROM observations")[0]["n"] == 0
     finally:
         handle.stop()
 

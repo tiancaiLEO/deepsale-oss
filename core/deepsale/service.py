@@ -2542,6 +2542,11 @@ def _start_real_run(state: _State, payload: dict, source: str) -> dict:
     ready, reason = drivers_module.source_ready(source, state.context)
     if not ready:
         raise ApiError(400, "source_not_available", reason or "source_not_ready")
+    if source == "tikhub" and isinstance(options, dict) and options.get("small_trial") is True:
+        try:
+            source_runs.validate_small_trial_cost(state.context, options)
+        except source_runs.OptionsError as error:
+            raise ApiError(400, "invalid_options", str(error)) from None
     try:
         LLMJudgeConfig.from_workspace(state.context)
     except LLMConfigError as error:

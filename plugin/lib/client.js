@@ -192,7 +192,15 @@ function requestJson(path, options) {
 }
 
 function errorText(error) {
-  return String((error && error.message) || error)
+  const text = String((error && error.message) || error)
+  if (
+    text.includes('small_trial_quote_stale') ||
+    text.includes('small_trial_quote_required') ||
+    text.includes('small_trial_quote_invalid')
+  ) {
+    return text + '；请刷新页面确认最新单价与本批费用上限后重试'
+  }
+  return text
 }
 
 function formatAge(stamp) {
@@ -491,6 +499,7 @@ function TasksView(props) {
       payload.options = Object.assign(
         { small_trial: true },
         TIKHUB_SMALL_TRIAL_OPTIONS,
+        { max_cost_cents: maxCostCents },
       )
     }
     props.act(
