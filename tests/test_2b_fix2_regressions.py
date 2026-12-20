@@ -276,7 +276,54 @@ def test_paid_cache_junction_and_workspace_binding_reject_cross_client(tmp_path)
     assert alpha.transport.calls == []
 
 
-def test_stop_and_close_after_ledger_lock_wait_do_not_send_or_charge(tmp_path):
+class _StateLockWaitBarrier:
+    """Test-local proxy for ``state_module.time`` that parks the first retry."""
+
+    def __init__(self, real_time, expected_lock) -> None:
+        self._real_time = real_time
+        self.expected_lock = Path(expected_lock)
+        self.interval = float(state_module._ACQUIRE_INTERVAL_S)
+        self.armed = False
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.waits = 0
+
+    def arm(self) -> None:
+        self.armed = True
+
+    def __getattr__(self, name):
+        return getattr(self._real_time, name)
+
+    def sleep(self, seconds) -> None:
+        caller = sys._getframe(1).f_locals.get("self")
+        lock_path = getattr(caller, "_lock_path", None)
+        if (
+            self.armed
+            and not self.entered.is_set()
+            and lock_path is not None
+            and Path(lock_path) == self.expected_lock
+            and isinstance(seconds, (int, float))
+            and abs(float(seconds) - self.interval) < 1e-12
+        ):
+            self.armed = False
+            self.waits += 1
+            self.entered.set()
+            if not self.release.wait(timeout=10.0):
+                raise AssertionError("state lock wait barrier release timeout")
+            return
+        self._real_time.sleep(seconds)
+
+
+def _install_lock_wait_barrier(monkeypatch, real_time, expected_lock):
+    barrier = _StateLockWaitBarrier(real_time, expected_lock)
+    monkeypatch.setattr(state_module, "time", barrier)
+    barrier.arm()
+    return barrier
+
+
+def test_stop_and_close_after_ledger_lock_wait_do_not_send_or_charge(
+    tmp_path, monkeypatch
+):
     transport = FakeTikHub()
     handle, client = _start_service(
         tmp_path / "stopgap", fake_tikhub=transport, budget=42
@@ -285,6 +332,9 @@ def test_stop_and_close_after_ledger_lock_wait_do_not_send_or_charge(tmp_path):
         gate = EgressGate(handle.context)
         lock = handle.context.base_dir / "run" / "egress.json.lock"
         lock.touch(exist_ok=False)
+        barrier = _install_lock_wait_barrier(monkeypatch, time, lock)
+        lock_released = False
+        started = None
         try:
             started = client.v1_start_run(
                 {
@@ -293,19 +343,24 @@ def test_stop_and_close_after_ledger_lock_wait_do_not_send_or_charge(tmp_path):
                     "options": {"include_comments": False},
                 }
             )
-            deadline = time.monotonic() + 5
-            while (
-                gate.budget.snapshot()["reserved"] != 1
-                and time.monotonic() < deadline
-            ):
-                time.sleep(0.005)
+            assert barrier.entered.wait(5.0)
+            assert barrier.waits == 1
+            assert lock.exists()
             assert gate.budget.snapshot()["reserved"] == 1
-            time.sleep(0.1)
             assert transport.calls == []
             stop = client.v1_stop_run(started["run_id"])
             assert stop["stop_requested"] is True
-        finally:
+            # Stop is requested and recorded while the worker is parked after
+            # the first real O_EXCL FileExistsError, before its retry open.
+            assert lock.exists()
             lock.unlink()
+            lock_released = True
+            barrier.release.set()
+        finally:
+            if not lock_released and lock.exists():
+                lock.unlink()
+            barrier.release.set()
+        assert started is not None
         run = wait_run(client, started["run_id"], timeout=10)
         assert run["status"] == "stopped"
         assert transport.calls == []
@@ -323,7 +378,9 @@ def test_stop_and_close_after_ledger_lock_wait_do_not_send_or_charge(tmp_path):
     transport = FakeTikHub()
     lock = context.base_dir / "run" / "egress.json.lock"
     lock.touch(exist_ok=False)
+    barrier = _install_lock_wait_barrier(monkeypatch, time, lock)
     errors = []
+    close_errors = []
 
     def send():
         try:
@@ -331,22 +388,41 @@ def test_stop_and_close_after_ledger_lock_wait_do_not_send_or_charge(tmp_path):
         except Exception as error:  # noqa: BLE001
             errors.append(error)
 
-    closer = threading.Thread(target=gate.close)
+    def do_close():
+        try:
+            gate.close()
+        except Exception as error:  # noqa: BLE001
+            close_errors.append(error)
+
+    closer = threading.Thread(target=do_close)
     worker = threading.Thread(target=send)
+    lock_released = False
     try:
         worker.start()
-        deadline = time.monotonic() + 5
-        while gate.budget.snapshot()["reserved"] != 1 and time.monotonic() < deadline:
-            time.sleep(0.005)
+        assert barrier.entered.wait(5.0)
+        assert barrier.waits == 1
+        assert lock.exists()
         assert gate.budget.snapshot()["reserved"] == 1
+        assert transport.calls == []
         closer.start()
-        time.sleep(0.15)
+        deadline = time.monotonic() + 5.0
+        while not gate._is_closing() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert gate._is_closing() is True
         assert closer.is_alive()  # waiting behind the ledger lock wait
-    finally:
         lock.unlink()
-    closer.join(5)
-    worker.join(5)
+        lock_released = True
+        barrier.release.set()
+    finally:
+        if not lock_released and lock.exists():
+            lock.unlink()
+        barrier.release.set()
+        if worker.is_alive():
+            worker.join(5)
+        if closer.is_alive():
+            closer.join(5)
     assert not closer.is_alive() and not worker.is_alive()
+    assert close_errors == []
     assert len(errors) == 1
     assert isinstance(errors[0], tikhub.TikHubBlocked)
     assert errors[0].reason in ("egress_closed", "stopped")
