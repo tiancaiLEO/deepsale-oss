@@ -11,6 +11,7 @@ from deepsale import drivers as drivers_module
 from deepsale import source_runs
 from deepsale.drivers import xhs_tikhub as tikhub
 from deepsale.gates import EgressGate
+from deepsale.store import Store
 from deepsale.workspace import WorkspaceContext
 from p2a_harness import raw, rows, settings as service_settings, start_single, wait_run
 from p2b_harness import (
@@ -268,6 +269,10 @@ def test_plugin_client_small_trial_contract_and_build_sync() -> None:
             "small_trial: true",
             "max_cost_cents: maxCostCents",
             "请刷新页面确认最新单价与本批费用上限后重试",
+            "smallTrialConsistent",
+            "max_notes: smallCaps.max_notes",
+            "小批试跑限额信息缺失或与后端不一致，请刷新后重试",
+            "仅产品缓存保留已付详情供后续补回，当批不写入该帖记录",
             "小批试跑（默认）",
             "small-trial-toggle",
             "small-trial-summary",
@@ -788,6 +793,193 @@ def test_small_trial_worker_rechecks_persisted_quote_before_outbound(
         assert rows(handle, "SELECT COUNT(*) AS n FROM observations")[0]["n"] == 0
     finally:
         handle.stop()
+
+
+def test_persisted_small_trial_validation_never_falls_back_to_normal_batch(
+    tmp_path, monkeypatch
+) -> None:
+    for options, expected in (
+        ({"small_trial": 1, "max_cost_cents": 5}, "small_trial_must_be_boolean"),
+        (
+            {"small_trial": False, "max_cost_cents": 5},
+            "small_trial_required_for_quote",
+        ),
+        ({"max_cost_cents": 5}, "small_trial_required_for_quote"),
+    ):
+        with pytest.raises(source_runs.OptionsError) as caught:
+            source_runs.persisted_small_trial_mode(options, "tikhub")
+        assert str(caught.value) == expected
+    assert source_runs.persisted_small_trial_mode(
+        {"small_trial": False, "max_cost_cents": None}, "tikhub"
+    ) is False
+    assert source_runs.persisted_small_trial_mode({}, "tikhub") is False
+
+    context = _service_workspace(tmp_path / "persisted-invalid")
+    transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+    llm = FakeLLM(quote="预算充足")
+    original_worker = source_runs.run_real_worker
+
+    def tampered_worker(state, run_id, event):
+        with state.db_lock:
+            store = Store.open(state.context)
+            try:
+                row = store._connection.execute(
+                    "SELECT config_json FROM runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                config = json.loads(row["config_json"] or "{}")
+                config["options"]["small_trial"] = 1
+                store._connection.execute(
+                    "UPDATE runs SET config_json = ? WHERE run_id = ?",
+                    (json.dumps(config, ensure_ascii=False), run_id),
+                )
+                store._connection.commit()
+            finally:
+                store.close()
+        lines = [
+            line
+            for line in state.context.secrets_path.read_text(
+                encoding="utf-8"
+            ).splitlines()
+            if not line.startswith("DEEPSALE_TIKHUB_CALL_COST_CENTS=")
+        ]
+        lines.append("DEEPSALE_TIKHUB_CALL_COST_CENTS=2")
+        state.context.secrets_path.write_text(
+            "\n".join(lines) + "\n", encoding="utf-8"
+        )
+        return original_worker(state, run_id, event)
+
+    monkeypatch.setattr(source_runs, "run_real_worker", tampered_worker)
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        _open_source(client, budget_cents=20)
+        baseline = EgressGate(context).budget.snapshot()
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "persisted-int-one",
+                "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+            }
+        )
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "failed"
+        assert run["error"] == "invalid_options:small_trial_must_be_boolean"
+        assert transport.calls == []
+        assert llm.calls == 0
+        assert EgressGate(context).budget.snapshot() == baseline
+        assert EgressGate(context).outbound_count() == 0
+        assert rows(handle, "SELECT COUNT(*) AS n FROM observations")[0]["n"] == 0
+    finally:
+        handle.stop()
+
+
+def test_persisted_plan_cannot_exceed_max_queries_before_request(
+    tmp_path, monkeypatch
+) -> None:
+    context = _service_workspace(tmp_path / "plan-cap")
+    transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+    llm = FakeLLM(quote="预算充足")
+    original_worker = source_runs.run_real_worker
+
+    def tampered_worker(state, run_id, event):
+        with state.db_lock:
+            store = Store.open(state.context)
+            try:
+                row = store._connection.execute(
+                    "SELECT config_json FROM runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                config = json.loads(row["config_json"] or "{}")
+                queries = list((config.get("plan") or {}).get("queries") or [])
+                assert queries
+                config["plan"]["queries"] = [queries[0], "second-keyword-must-not-run"]
+                store._connection.execute(
+                    "UPDATE runs SET config_json = ? WHERE run_id = ?",
+                    (json.dumps(config, ensure_ascii=False), run_id),
+                )
+                store._connection.commit()
+            finally:
+                store.close()
+        return original_worker(state, run_id, event)
+
+    monkeypatch.setattr(source_runs, "run_real_worker", tampered_worker)
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        _open_source(client, budget_cents=20)
+        baseline = EgressGate(context).budget.snapshot()
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "plan-two-words",
+                "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+            }
+        )
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "failed"
+        assert run["error"] == "invalid_options:plan_queries_exceed_max_queries"
+        assert transport.calls == []
+        assert llm.calls == 0
+        assert EgressGate(context).budget.snapshot() == baseline
+        assert EgressGate(context).outbound_count() == 0
+        assert rows(handle, "SELECT COUNT(*) AS n FROM observations")[0]["n"] == 0
+    finally:
+        handle.stop()
+
+
+def test_small_trial_fatal_comment_failure_keeps_only_cached_detail(
+    tmp_path,
+) -> None:
+    for label, comment_result in (
+        ("403", {"status": 403, "json": {"code": 403}, "error": None}),
+        (
+            "structure",
+            {"status": 200, "json": {"code": 200, "data": {"comments": "bad"}}, "error": None},
+        ),
+    ):
+        context = _service_workspace(tmp_path / ("comment-fatal-" + label))
+        base_transport = FakeTikHub(note_ids=[NOTE_A], comments_per_note=1)
+
+        def handler(path, params, headers, timeout_s, _base=base_transport, _result=comment_result):
+            if path == tikhub.COMMENTS_PATH:
+                return _result
+            return _base.get(path, params, headers, timeout_s)
+
+        transport = FakeTikHub(note_ids=[NOTE_A], handler=handler)
+        llm = FakeLLM(quote="预算充足")
+        handle = _start_handle(context, transport, llm)
+        try:
+            client = handle.client()
+            _open_source(client, budget_cents=20)
+            started = client.v1_start_run(
+                {
+                    "pack": {"name": "design", "version": "1.0.0"},
+                    "source": "tikhub",
+                    "task_id": "fatal-comment-" + label,
+                    "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+                }
+            )
+            run = wait_run(client, started["run_id"], timeout=20)
+            assert run["status"] == "failed"
+            assert run["error"] in (
+                "tikhub_comments_failed: auth_failed",
+                "tikhub_comments_failed: comment_unparseable",
+            )
+            assert len(transport.calls) == 3
+            assert run["counts"]["posts_fetched"] == 0
+            assert rows(handle, "SELECT COUNT(*) AS n FROM observations")[0]["n"] == 0
+            cache_dir = context.base_dir / "cache" / "tikhub_paid"
+            cache_text = "\n".join(
+                path.read_text(encoding="utf-8")
+                for path in cache_dir.glob("*.json")
+            )
+            assert NOTE_A in cache_text
+            snapshot = EgressGate(context).budget.snapshot()
+            assert snapshot["spent"] == 3 and snapshot["reserved"] == 0
+            assert EgressGate(context).outbound_count() == 3
+        finally:
+            handle.stop()
 
 
 def test_small_trial_respects_existing_trial_cap_and_ledger(tmp_path) -> None:

@@ -183,6 +183,75 @@ def validate_small_trial_cost(context, options) -> None:
         raise OptionsError("small_trial_quote_stale")
 
 
+def persisted_small_trial_mode(options, source: str | None = None) -> bool:
+    """Validate a persisted small-trial config without silently falling back."""
+    if source != "tikhub" or not isinstance(options, dict):
+        return False
+    if "small_trial" in options and not isinstance(options.get("small_trial"), bool):
+        raise OptionsError("small_trial_must_be_boolean")
+    has_quote = (
+        "max_cost_cents" in options
+        and options.get("max_cost_cents") is not None
+    )
+    if options.get("small_trial") is True:
+        return True
+    if has_quote:
+        raise OptionsError("small_trial_required_for_quote")
+    return False
+
+
+def validate_plan_options(plan, options, source: str | None = None) -> None:
+    """Keep the persisted plan's query list within the persisted options cap."""
+    if not isinstance(plan, dict):
+        raise OptionsError("plan_invalid")
+    queries = plan.get("queries")
+    if queries is None:
+        return
+    if not isinstance(queries, list):
+        raise OptionsError("plan_queries_invalid")
+    for query in queries:
+        if not isinstance(query, str) or not query.strip():
+            raise OptionsError("plan_queries_invalid")
+    configured = options.get("max_queries") if isinstance(options, dict) else None
+    if configured is None:
+        configured = SOURCE_DEFAULTS.get(
+            source or "", DEFAULTS
+        ).get("max_queries", DEFAULTS["max_queries"])
+    if (
+        isinstance(configured, bool)
+        or not isinstance(configured, int)
+        or configured < 1
+    ):
+        raise OptionsError("plan_max_queries_invalid")
+    plan_max = plan.get("max_queries")
+    if plan_max is not None and (
+        isinstance(plan_max, bool)
+        or not isinstance(plan_max, int)
+        or plan_max != configured
+    ):
+        raise OptionsError("plan_max_queries_mismatch")
+    if len(queries) > configured:
+        raise OptionsError("plan_queries_exceed_max_queries")
+
+
+def _detail_cached(driver, source_id: str, started_at: str | None = None) -> bool:
+    cache = getattr(driver, "_cache", None)
+    if cache is None:
+        return False
+    try:
+        state = cache.load_state()
+        entry = cache.cached_note(source_id, state)
+    except Exception:
+        return False
+    if not isinstance(entry, dict) or not isinstance(entry.get("note"), dict):
+        return False
+    if isinstance(started_at, str) and started_at:
+        fetched_at = entry.get("detail_fetched_at")
+        if not isinstance(fetched_at, str) or fetched_at < started_at:
+            return False
+    return True
+
+
 def build_real_task(
     pack,
     *,
@@ -364,13 +433,12 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
             finally:
                 store.close()
 
-        if (
-            source == "tikhub"
-            and isinstance(options, dict)
-            and options.get("small_trial") is True
-        ):
+        persisted_small_trial = False
+        if source == "tikhub" and isinstance(options, dict):
             try:
-                options = parse_options(options, source)
+                persisted_small_trial = persisted_small_trial_mode(options, source)
+                if persisted_small_trial:
+                    options = parse_options(options, source)
             except OptionsError as error:
                 _finish(
                     state,
@@ -381,11 +449,19 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                     counts=counts,
                 )
                 return
-        strict_small_trial = bool(
-            source == "tikhub"
-            and isinstance(options, dict)
-            and options.get("small_trial") is True
-        )
+        try:
+            validate_plan_options(plan, options, source)
+        except OptionsError as error:
+            _finish(
+                state,
+                run_id,
+                status="failed",
+                stage="failed",
+                error="invalid_options:%s" % error,
+                counts=counts,
+            )
+            return
+        strict_small_trial = persisted_small_trial
 
         from . import llm_judge
 
@@ -467,6 +543,7 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                 task.get("task_id") if isinstance(task, dict) else None,
                 refresh=bool(options.get("refresh", False)),
             )
+        run_started_at = runs_module.now_iso()
 
         queries = [q for q in (plan.get("queries") or []) if isinstance(q, str) and q.strip()]
         early_stop = plan.get("early_stop") if isinstance(plan.get("early_stop"), dict) else {}
@@ -689,18 +766,32 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                         break
                     if kind in ("bsk_note_unavailable", "tikhub_request_error"):
                         counts["technical_failures"] += 1
-                        if kind == "tikhub_request_error":
-                            if reason == "detail_business_failed":
-                                error_text = "详情服务未返回可用笔记，已停止，未重试"
-                                break
-                            if reason == "auth_failed":
+                    if kind == "bsk_note_unavailable":
+                        continue
+                    if kind == "tikhub_request_error":
+                        if reason == "detail_business_failed":
+                            error_text = "详情服务未返回可用笔记，已停止，未重试"
+                            break
+                        if reason == "auth_failed":
+                            if strict_small_trial and _detail_cached(
+                                driver, source_id, run_started_at
+                            ):
+                                error_text = "tikhub_comments_failed: auth_failed"
+                            else:
                                 error_text = "tikhub_auth_failed"
-                                break
-                            if getattr(error, "fatal", False) or strict_small_trial:
+                            break
+                        if getattr(error, "fatal", False) or strict_small_trial:
+                            if strict_small_trial and _detail_cached(
+                                driver, source_id, run_started_at
+                            ):
+                                error_text = "tikhub_comments_failed: %s" % (
+                                    reason or "comment_error"
+                                )
+                            else:
                                 error_text = "tikhub_detail_failed: %s" % (
                                     reason or "error"
                                 )
-                                break
+                            break
                         continue
                     if kind == "bsk_config_error":
                         error_text = "bsk_config_error: %s" % (reason or "invalid")

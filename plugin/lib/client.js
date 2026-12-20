@@ -474,11 +474,30 @@ function TasksView(props) {
   const smallTrialActive = source === 'tikhub' && smallTrial
   const smallTrialInfo =
     (sourceInfo && sourceInfo.limits && sourceInfo.limits.small_trial) || null
-  const smallCaps = smallTrialInfo || TIKHUB_SMALL_TRIAL_OPTIONS
-  const maxCostCents =
-    smallTrialInfo && Number.isFinite(Number(smallTrialInfo.estimated_max_cost_cents))
-      ? Number(smallTrialInfo.estimated_max_cost_cents)
-      : Number((sourceInfo && sourceInfo.cost_cents) || 1) * 5
+  const sourceCostCents = Number(sourceInfo && sourceInfo.cost_cents)
+  const smallTrialConsistent = Boolean(
+    smallTrialInfo &&
+    typeof smallTrialInfo === 'object' &&
+    smallTrialInfo.include_comments === true &&
+    smallTrialInfo.max_retries === 0 &&
+    smallTrialInfo.max_queries === 1 &&
+    smallTrialInfo.max_pages === 1 &&
+    Number.isInteger(smallTrialInfo.max_notes) &&
+    smallTrialInfo.max_notes >= 1 && smallTrialInfo.max_notes <= 2 &&
+    Number.isInteger(smallTrialInfo.max_comments) &&
+    smallTrialInfo.max_comments >= 1 && smallTrialInfo.max_comments <= 20 &&
+    Number.isInteger(smallTrialInfo.max_requests) &&
+    smallTrialInfo.max_requests >= 1 && smallTrialInfo.max_requests <= 5 &&
+    Number.isInteger(smallTrialInfo.estimated_max_cost_cents) &&
+    smallTrialInfo.estimated_max_cost_cents > 0 &&
+    Number.isInteger(sourceCostCents) && sourceCostCents > 0 &&
+    smallTrialInfo.estimated_max_cost_cents ===
+      smallTrialInfo.max_requests * sourceCostCents
+  )
+  const smallCaps = smallTrialConsistent ? smallTrialInfo : TIKHUB_SMALL_TRIAL_OPTIONS
+  const maxCostCents = smallTrialConsistent
+    ? Number(smallTrialInfo.estimated_max_cost_cents)
+    : Number((sourceInfo && sourceInfo.cost_cents) || 1) * 5
   React.useEffect(() => {
     if (!packKey && packs.length) setPackKey(packs[0].name + '@' + packs[0].version)
   }, [packKey, packs])
@@ -490,17 +509,27 @@ function TasksView(props) {
       props.setNotice({ kind: 'error', text: '当前抓取源未就绪：' + (sourceInfo ? sourceStatusLabel(sourceInfo) : '未配置') + '；不会回退到样例或发出请求。' })
       return
     }
+    if (smallTrialActive && !smallTrialConsistent) {
+      props.setNotice({ kind: 'error', text: '小批试跑限额信息缺失或与后端不一致，请刷新后重试；已阻止开跑。' })
+      return
+    }
     const payload = { pack: { name: selected.name, version: selected.version }, source }
     if (goal.trim()) payload.goal = goal.trim()
     if (city.trim()) payload.city = city.trim()
     if (taskId.trim()) payload.task_id = taskId.trim()
     if (!realSource && marker.trim()) payload.marker = marker.trim()
     if (smallTrialActive) {
-      payload.options = Object.assign(
-        { small_trial: true },
-        TIKHUB_SMALL_TRIAL_OPTIONS,
-        { max_cost_cents: maxCostCents },
-      )
+      payload.options = {
+        small_trial: true,
+        max_queries: smallCaps.max_queries,
+        max_notes: smallCaps.max_notes,
+        max_pages: smallCaps.max_pages,
+        include_comments: smallCaps.include_comments,
+        max_comments: smallCaps.max_comments,
+        max_requests: smallCaps.max_requests,
+        max_retries: smallCaps.max_retries,
+        max_cost_cents: maxCostCents,
+      }
     }
     props.act(
       () => requestJson(API + '/runs', { method: 'POST', body: payload }),
@@ -606,26 +635,28 @@ function TasksView(props) {
                     ? h(
                         'div',
                         {
-                          className: sourceInfo && sourceInfo.available ? 'ds-notice' : 'ds-warn',
+                          className: smallTrialConsistent && sourceInfo && sourceInfo.available ? 'ds-notice' : 'ds-warn',
                           'data-testid': 'small-trial-summary',
                         },
-                        '本批上限：' +
-                          String(smallCaps.max_queries || 1) +
-                          ' 次查询（' +
-                          String(smallCaps.max_pages || 1) +
-                          ' 页）、' +
-                          String(smallCaps.max_notes || 2) +
-                          ' 篇详情、每篇 1 次首屏评论（最多 ' +
-                          String(smallCaps.max_comments || 20) +
-                          ' 条/帖）；合计最多 ' +
-                          String(smallCaps.max_requests || 5) +
-                          ' 次请求、' +
-                          String(smallCaps.max_retries || 0) +
-                          ' 重试；预计最高费用 $' +
-                          (maxCostCents / 100).toFixed(2) +
-                          '（' +
-                          String(maxCostCents) +
-                          ' 美分）；首个技术错误即停止新增外发，不丢已收数据，不重试、不翻页。',
+                        smallTrialConsistent
+                          ? '本批上限：' +
+                            String(smallCaps.max_queries) +
+                            ' 次查询（' +
+                            String(smallCaps.max_pages) +
+                            ' 页）、' +
+                            String(smallCaps.max_notes) +
+                            ' 篇详情、每篇 1 次首屏评论（最多 ' +
+                            String(smallCaps.max_comments) +
+                            ' 条/帖）；合计最多 ' +
+                            String(smallCaps.max_requests) +
+                            ' 次请求、' +
+                            String(smallCaps.max_retries) +
+                            ' 重试；预计最高费用 $' +
+                            (maxCostCents / 100).toFixed(2) +
+                            '（' +
+                            String(maxCostCents) +
+                            ' 美分）；首个技术错误即停止新增外发、不重试、不翻页；若首篇评论403或结构异常，仅产品缓存保留已付详情供后续补回，当批不写入该帖记录。'
+                          : '小批试跑限额信息缺失或与后端不一致，请刷新后重试；当前已阻止开跑。',
                       )
                     : h(
                         'div',
