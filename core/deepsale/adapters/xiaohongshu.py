@@ -474,6 +474,27 @@ def normalize_note_mapping(mapping, *, fallback_id: str | None = None) -> dict |
     }
 
 
+_NON_NOTE_TARGET_KINDS = frozenset({
+    "user", "users", "ad", "ads", "advert", "advertisement", "promotion",
+    "promoted", "banner", "topic", "hot_query", "hot_query_list", "query",
+    "related_query", "search_suggest",
+})
+
+
+def _explicit_non_note_target(mapping) -> bool:
+    if not isinstance(mapping, dict):
+        return True
+    if "model_type" in mapping:
+        value = mapping.get("model_type")
+        if not isinstance(value, str) or value.strip().casefold() != "note":
+            return True
+    for key in ("object_type", "target_type", "content_type", "item_type", "type"):
+        value = mapping.get(key)
+        if isinstance(value, str) and value.strip().casefold() in _NON_NOTE_TARGET_KINDS:
+            return True
+    return False
+
+
 def extract_notes_from_payload(payload) -> list[dict]:
     data = payload_data(payload)
     items = None
@@ -491,6 +512,8 @@ def extract_notes_from_payload(payload) -> list[dict]:
     seen: set[str] = set()
     for candidate in items:
         if not isinstance(candidate, dict):
+            continue
+        if _explicit_non_note_target(candidate):
             continue
         declared = declared_note_ids(candidate)
         if declared and len(set(declared)) > 1:

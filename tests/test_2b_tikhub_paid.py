@@ -481,21 +481,27 @@ def test_tikhub_web_v3_detail_rejects_old_app_v2_payload(tmp_path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("name", "mutate"),
+    ("name", "mutate", "reason"),
     [
-        ("outer_success_false", lambda p: p.update(success=False)),
+        (
+            "outer_success_false",
+            lambda p: p.update(success=False),
+            "detail_business_failed",
+        ),
         (
             "nested_envelope_error",
             lambda p: p["data"].update(error="SYNTHETIC_ERROR"),
+            "detail_unparseable",
         ),
         (
             "nested_inner_error",
             lambda p: p["data"]["data"].update(error="SYNTHETIC_ERROR"),
+            "detail_unparseable",
         ),
     ],
 )
 def test_tikhub_web_v3_detail_rejects_outer_failure_and_nested_error(
-    tmp_path, name, mutate
+    tmp_path, name, mutate, reason
 ) -> None:
     context = _workspace(tmp_path / name)
     _open_with_budget(context, 10)
@@ -511,7 +517,7 @@ def test_tikhub_web_v3_detail_rejects_outer_failure_and_nested_error(
     driver = tikhub.TikHubDriver(context, transport=fake)
     with pytest.raises(tikhub.TikHubRequestError) as caught:
         driver.fetch_note(NOTE_A, include_comments=False)
-    assert caught.value.reason == "detail_unparseable"
+    assert caught.value.reason == reason
     assert caught.value.fatal is True
     assert len(fake.calls) == 1
     assert driver.requests_made == 1 and driver.billable_requests == 1

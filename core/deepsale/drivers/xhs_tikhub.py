@@ -589,6 +589,45 @@ def _web_v3_inner_business_failed(payload) -> bool:
     return isinstance(inner, dict) and _failed(inner)
 
 
+def _explicit_failed_marker_node(node) -> bool:
+    if not isinstance(node, dict):
+        return False
+    if node.get("ok") is False or node.get("success") is False:
+        return True
+    for key in ("code", "status"):
+        if key not in node:
+            continue
+        raw = node.get(key)
+        if isinstance(raw, bool):
+            if raw is False:
+                return True
+            continue
+        if isinstance(raw, int):
+            if raw not in (0, 200):
+                return True
+        elif isinstance(raw, str):
+            text = raw.strip().casefold()
+            if text and text not in ("0", "200", "ok", "success", "true"):
+                return True
+    return False
+
+
+def _explicit_business_failed(payload) -> bool:
+    """Explicit provider business-failure markers on any paid route."""
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("ok") is False or payload.get("success") is False:
+        return True
+    data = payload.get("data")
+    if isinstance(data, dict):
+        if _explicit_failed_marker_node(data):
+            return True
+        inner = data.get("data")
+        if isinstance(inner, dict) and _explicit_failed_marker_node(inner):
+            return True
+    return False
+
+
 def _copy(value):
     return json.loads(json.dumps(value, ensure_ascii=False))
 
@@ -1272,13 +1311,16 @@ class TikHubDriver:
                 )
                 if (
                     business_error is None
-                    and path == DETAIL_PATH
                     and 200 <= status < 300
                     and isinstance(payload, dict)
                     and not error
-                    and _web_v3_inner_business_failed(payload)
+                    and _explicit_business_failed(payload)
                 ):
-                    business_error = "detail_business_failed"
+                    business_error = {
+                        SEARCH_PATH: "search_business_failed",
+                        DETAIL_PATH: "detail_business_failed",
+                        COMMENTS_PATH: "comment_business_failed",
+                    }.get(path, "business_failed")
                 if (
                     200 <= status < 300
                     and isinstance(payload, dict)
@@ -1534,9 +1576,10 @@ class TikHubDriver:
                         "comment_unparseable", fatal=True
                     )
                 api_comments.append(minimal)
+            authorized_comments = list(api_comments)[:limit]
             if self._cache is not None:
-                self._cache.store_comments(note_id, api_comments, "ok")
-            return {"note": note, "comments": list(api_comments)[:limit]}
+                self._cache.store_comments(note_id, authorized_comments, "ok")
+            return {"note": note, "comments": authorized_comments}
         except TikHubBlocked as blocked:
             if blocked.reason == "budget_exhausted":
                 if self._cache is not None:
@@ -1554,6 +1597,7 @@ class TikHubDriver:
                 "auth_failed",
                 "rate_limited",
                 "redirect_forbidden",
+                "comment_business_failed",
                 "comment_identity_mismatch",
                 "comment_unparseable",
                 "api_error",
