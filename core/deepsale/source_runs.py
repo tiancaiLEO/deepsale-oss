@@ -25,11 +25,6 @@ from .ingest import ingest_batch
 from .judge import judge_batch
 from .store import Store
 from .tasks import extract_task_spec
-from .drivers.xhs_tikhub import (
-    TIKHUB_SMALL_TRIAL_DEFAULTS,
-    TikHubConfig,
-    TikHubConfigError,
-)
 
 DEFAULTS = {
     "max_queries": 1,
@@ -97,8 +92,7 @@ class OptionsError(ValueError):
     code = "invalid_options"
 
 
-def _small_trial_conflict(key: str, value) -> bool:
-    caps = TIKHUB_SMALL_TRIAL_DEFAULTS
+def _small_trial_conflict(key: str, value, caps: dict) -> bool:
     if key == "max_queries":
         return value > caps["max_queries"]
     if key == "max_notes":
@@ -153,12 +147,13 @@ def parse_options(raw, source: str | None = None) -> dict:
     if source == "tikhub" and validated.get("small_trial") is True:
         if "max_cost_cents" not in validated:
             raise OptionsError("small_trial_quote_required")
-        preset = dict(TIKHUB_SMALL_TRIAL_DEFAULTS)
+        caps = drivers_module.small_trial_defaults(source)
+        preset = dict(caps)
         preset["small_trial"] = True
         for key, value in validated.items():
             if key == "small_trial":
                 continue
-            if key != "max_cost_cents" and _small_trial_conflict(key, value):
+            if key != "max_cost_cents" and _small_trial_conflict(key, value, caps):
                 raise OptionsError("small_trial_conflict_%s" % key)
             preset[key] = value
         return preset
@@ -180,10 +175,10 @@ def validate_small_trial_cost(context, options) -> None:
     if isinstance(quote, bool) or not isinstance(quote, int) or quote <= 0:
         raise OptionsError("small_trial_quote_invalid")
     try:
-        config = TikHubConfig.from_workspace(context)
-    except TikHubConfigError as error:
+        unit_cost_cents = drivers_module.source_unit_cost_cents("tikhub", context)
+    except drivers_module.DriverBuildError as error:
         raise OptionsError("small_trial_cost_unavailable_%s" % error.reason) from None
-    expected = int(options.get("max_requests") or 0) * int(config.cost_cents)
+    expected = int(options.get("max_requests") or 0) * int(unit_cost_cents)
     if expected <= 0 or quote != expected:
         raise OptionsError("small_trial_quote_stale")
 

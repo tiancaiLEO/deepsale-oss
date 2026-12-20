@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from deepsale import drivers as drivers_module
 from deepsale import source_runs
 from deepsale.drivers import xhs_tikhub as tikhub
 from deepsale.gates import EgressGate
@@ -215,6 +216,23 @@ def test_small_trial_options_preset_conflicts_and_normal_batch_preserved(
     assert normal["max_cost_cents"] is None
     assert source_runs.parse_options({"max_requests": 60}, "tikhub")["max_requests"] == 60
     assert source_runs.parse_options(None, "tikhub")["small_trial"] is False
+
+
+def test_small_trial_defaults_and_unit_cost_come_from_drivers_facade(tmp_path) -> None:
+    defaults = drivers_module.small_trial_defaults("tikhub")
+    assert defaults == tikhub.TIKHUB_SMALL_TRIAL_DEFAULTS
+    defaults["max_notes"] = 99
+    assert tikhub.TIKHUB_SMALL_TRIAL_DEFAULTS["max_notes"] == 2
+    context = _workspace_with_key(
+        tmp_path / "facade", extra="DEEPSALE_TIKHUB_CALL_COST_CENTS=2\n"
+    )
+    assert drivers_module.source_unit_cost_cents("tikhub", context) == 2
+    parsed = source_runs.parse_options(
+        {"small_trial": True, "max_cost_cents": 10}, "tikhub"
+    )
+    assert parsed["max_notes"] == 2 and parsed["max_cost_cents"] == 10
+    with pytest.raises(drivers_module.DriverBuildError):
+        drivers_module.small_trial_defaults("bsk")
 
     status = tikhub.tikhub_status(_workspace_with_key(tmp_path))
     limits = status["limits"]

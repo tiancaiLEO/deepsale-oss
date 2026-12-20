@@ -83,6 +83,11 @@ TIKHUB_SMALL_TRIAL_DEFAULTS = {
     "refresh": False,
     "small_trial": True,
 }
+SMALL_TRIAL_DEFAULTS = TIKHUB_SMALL_TRIAL_DEFAULTS
+
+
+def small_trial_defaults() -> dict:
+    return dict(TIKHUB_SMALL_TRIAL_DEFAULTS)
 
 
 class TikHubConfigError(RuntimeError):
@@ -290,6 +295,11 @@ class TikHubConfig:
         if not (0 < timeout_s <= 120):
             raise TikHubConfigError("invalid_timeout")
         return cls(api_key=credential, cost_cents=cost_cents, timeout_s=timeout_s)
+
+
+def current_unit_cost_cents(context) -> int:
+    """Effective per-request ceiling from this workspace's own configuration."""
+    return TikHubConfig.from_workspace(context).cost_cents
 
 
 def tikhub_status(context) -> dict:

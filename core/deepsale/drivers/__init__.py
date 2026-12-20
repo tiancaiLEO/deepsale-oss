@@ -85,6 +85,34 @@ def read_trial_setting(source: str, context):
         raise
 
 
+def small_trial_defaults(source: str) -> dict:
+    """Expose one source's explicit small-trial preset without naming it here."""
+    module = _module(source)
+    reader = getattr(module, "small_trial_defaults", None)
+    value = reader() if callable(reader) else getattr(module, "SMALL_TRIAL_DEFAULTS", None)
+    if not isinstance(value, dict):
+        raise DriverBuildError("small_trial_unsupported")
+    return dict(value)
+
+
+def source_unit_cost_cents(source: str, context) -> int:
+    """Read one source's current effective per-request cost for quoting."""
+    module = _module(source)
+    reader = getattr(module, "current_unit_cost_cents", None)
+    if not callable(reader):
+        raise DriverBuildError("unit_cost_unsupported")
+    try:
+        value = reader(context)
+    except Exception as error:
+        config_error = getattr(module, "CONFIG_ERROR", None)
+        if isinstance(config_error, type) and issubclass(config_error, Exception) and isinstance(error, config_error):
+            raise DriverBuildError(error.reason) from None
+        raise
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise DriverBuildError("unit_cost_invalid")
+    return value
+
+
 def build_driver(
     source: str,
     context,
@@ -203,8 +231,10 @@ __all__ = [
     "candidate_id",
     "driver_stats",
     "reconcile_source_state",
+    "small_trial_defaults",
     "source_platform",
     "source_ready",
     "source_status",
+    "source_unit_cost_cents",
     "verify_lead_live",
 ]
