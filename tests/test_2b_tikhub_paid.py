@@ -317,10 +317,12 @@ def test_tikhub_web_v3_detail_ignores_identity_decoys_outside_body_path(
                 "note_id": NOTE_B,
             },
         }), "note_identity_mismatch"),
-        ("ok_false", lambda d: d.update(ok=False), "detail_unparseable"),
-        ("success_false", lambda d: d.update(success=False), "detail_unparseable"),
-        ("code_error", lambda d: d.update(code=1), "detail_unparseable"),
-        ("status_error", lambda d: d.update(status=1), "detail_unparseable"),
+        # Explicit inner Web V3 business failures are intercepted before the
+        # success counter; pure missing structure stays detail_unparseable.
+        ("ok_false", lambda d: d.update(ok=False), "detail_business_failed"),
+        ("success_false", lambda d: d.update(success=False), "detail_business_failed"),
+        ("code_error", lambda d: d.update(code=1), "detail_business_failed"),
+        ("status_error", lambda d: d.update(status=1), "detail_business_failed"),
         ("missing_items", lambda d: d["data"].pop("items"), "detail_unparseable"),
         ("missing_desc", lambda d: d["data"]["items"][0]["note_card"].pop("desc"), "detail_unparseable"),
         ("bad_type", lambda d: d["data"]["items"][0]["note_card"].update(type="other"), "detail_unparseable"),
@@ -350,6 +352,104 @@ def test_tikhub_web_v3_detail_rejects_conflicts_and_bad_envelopes(
     assert driver.requests_made == 1 and driver.billable_requests == 1
     snapshot = EgressGate(context).budget.snapshot()
     assert snapshot["spent"] == 1 and snapshot["reserved"] == 0
+
+def test_tikhub_web_v3_inner_business_failure_stops_before_success_and_cache(
+    tmp_path,
+) -> None:
+    context = _workspace(tmp_path / "r5-business-shape")
+    _open_with_budget(context, 10)
+    inner = {
+        "ok": True,
+        "success": False,
+        "code": 40013,
+        "msg": "SYNTHETIC_R5_BUSINESS_MARKER",
+        "data": None,
+    }
+    fake = FakeTikHub(
+        handler=lambda path, params, headers, timeout: {
+            "status": 200,
+            "json": {"code": 200, "data": inner},
+            "error": None,
+        }
+    )
+    driver = tikhub.TikHubDriver(
+        context, transport=fake, max_retries=2, retry_backoff_s=0
+    )
+    driver.bind_task_scope("r5-business")
+    with pytest.raises(tikhub.TikHubRequestError) as caught:
+        driver.fetch_note(NOTE_A, include_comments=True, comment_limit=4)
+    error = caught.value
+    assert error.reason == "detail_business_failed"
+    assert error.fatal is True and error.retryable is False
+    assert error.http_status == 200
+    assert "SYNTHETIC_R5_BUSINESS_MARKER" not in str(error)
+    assert [call["path"] for call in fake.calls] == [tikhub.DETAIL_PATH]
+    assert fake.calls[0]["params"] == {"note_id": NOTE_A}
+    assert driver.requests_made == 1
+    assert driver.success_requests == 0
+    assert driver.failed_requests == 1
+    assert driver.billable_requests == 1
+    assert driver.cost_cents == 1
+    assert driver.last_failure == "detail_business_failed"
+    snapshot = EgressGate(context).budget.snapshot()
+    assert snapshot["budget"] == 10
+    assert snapshot["spent"] == 1 and snapshot["reserved"] == 0
+    assert snapshot["available"] == 9
+    cache_dir = context.base_dir / "cache" / "tikhub_paid"
+    cache_text = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted(cache_dir.glob("*.json"))
+    )
+    assert "SYNTHETIC_R5_BUSINESS_MARKER" not in cache_text
+    for path in cache_dir.glob("*.json"):
+        cached = json.loads(path.read_text(encoding="utf-8"))
+        assert cached.get("notes") == {}
+
+
+def test_tikhub_web_v3_business_failure_contrasts_success_and_missing_fields(
+    tmp_path,
+) -> None:
+    success = web_v3_detail_data(NOTE_A)
+    missing = web_v3_detail_data(NOTE_A)
+    missing["data"] = {"cursor_score": "0"}
+    cases = (
+        ("success", success, None, 1, 0),
+        ("missing", missing, "detail_unparseable", 1, 0),
+        (
+            "business",
+            {"ok": True, "success": False, "code": 50001, "data": None},
+            "detail_business_failed",
+            0,
+            1,
+        ),
+    )
+    for name, detail, expected, success_count, failed_count in cases:
+        context = _workspace(tmp_path / ("contrast-" + name))
+        _open_with_budget(context, 10)
+        fake = FakeTikHub(
+            handler=lambda path, params, headers, timeout, detail=detail: {
+                "status": 200,
+                "json": {"code": 200, "data": detail},
+                "error": None,
+            }
+        )
+        driver = tikhub.TikHubDriver(context, transport=fake)
+        if expected is None:
+            fetched = driver.fetch_note(NOTE_A, include_comments=False)
+            assert fetched["note"]["note_id"] == NOTE_A
+        else:
+            with pytest.raises(tikhub.TikHubRequestError) as caught:
+                driver.fetch_note(NOTE_A, include_comments=False)
+            assert caught.value.reason == expected
+            assert caught.value.fatal is True
+        assert len(fake.calls) == 1
+        assert driver.requests_made == 1
+        assert driver.billable_requests == 1
+        assert driver.success_requests == success_count
+        assert driver.failed_requests == failed_count
+        snapshot = EgressGate(context).budget.snapshot()
+        assert snapshot["spent"] == 1 and snapshot["reserved"] == 0
+
 
 def test_tikhub_web_v3_detail_rejects_old_app_v2_payload(tmp_path) -> None:
     context = _workspace(tmp_path / "old-payload")

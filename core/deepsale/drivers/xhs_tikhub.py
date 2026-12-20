@@ -509,6 +509,45 @@ def _business_error(payload) -> str | None:
     return "api_error"
 
 
+def _web_v3_inner_business_failed(payload) -> bool:
+    """Detect explicit business failure markers inside the Web V3 detail envelope."""
+    if not isinstance(payload, dict):
+        return False
+    envelope = payload.get("data")
+    if not isinstance(envelope, dict):
+        return False
+
+    def _failed(node) -> bool:
+        if not isinstance(node, dict):
+            return False
+        if node.get("ok") is False or node.get("success") is False:
+            return True
+        if "code" in node:
+            raw = node.get("code")
+            if isinstance(raw, int) and not isinstance(raw, bool):
+                if raw not in (0, 200):
+                    return True
+            elif isinstance(raw, str):
+                text = raw.strip().casefold()
+                if text and text not in ("0", "200", "ok", "success"):
+                    return True
+        if "status" in node:
+            raw = node.get("status")
+            if isinstance(raw, int) and not isinstance(raw, bool):
+                if raw not in (0, 200):
+                    return True
+            elif isinstance(raw, str):
+                text = raw.strip().casefold()
+                if text and text not in ("0", "200", "ok", "success", "true"):
+                    return True
+        return False
+
+    if _failed(envelope):
+        return True
+    inner = envelope.get("data")
+    return isinstance(inner, dict) and _failed(inner)
+
+
 def _copy(value):
     return json.loads(json.dumps(value, ensure_ascii=False))
 
@@ -1190,6 +1229,15 @@ class TikHubDriver:
                     if 200 <= status < 300 and isinstance(payload, dict) and not error
                     else None
                 )
+                if (
+                    business_error is None
+                    and path == DETAIL_PATH
+                    and 200 <= status < 300
+                    and isinstance(payload, dict)
+                    and not error
+                    and _web_v3_inner_business_failed(payload)
+                ):
+                    business_error = "detail_business_failed"
                 if (
                     200 <= status < 300
                     and isinstance(payload, dict)

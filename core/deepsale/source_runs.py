@@ -560,6 +560,9 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                     if kind in ("bsk_note_unavailable", "tikhub_request_error"):
                         counts["technical_failures"] += 1
                         if kind == "tikhub_request_error":
+                            if reason == "detail_business_failed":
+                                error_text = "详情服务未返回可用笔记，已停止，未重试"
+                                break
                             if reason == "auth_failed":
                                 error_text = "tikhub_auth_failed"
                                 break

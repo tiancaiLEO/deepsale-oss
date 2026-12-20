@@ -478,6 +478,101 @@ def test_paid_detail_comment_never_reaches_judge_in_short_or_no_post_case(tmp_pa
     assert llm.calls == 0
 
 
+def test_paid_detail_business_failure_stops_batch_with_chinese_error(tmp_path):
+    context = _service_workspace(tmp_path / "r5-business")
+    llm = FakeLLM(quote="预算充足")
+    marker = "SYNTHETIC_R5_BUSINESS_MARKER"
+
+    def handler(path, params, headers, timeout):
+        if path == tikhub.SEARCH_PATH:
+            return FakeTikHub(note_ids=[NOTE_A, NOTE_B]).get(
+                path, params, headers, timeout
+            )
+        if path == tikhub.DETAIL_PATH:
+            return {
+                "status": 200,
+                "json": {
+                    "code": 200,
+                    "data": {
+                        "ok": True,
+                        "success": False,
+                        "code": 40013,
+                        "msg": marker,
+                        "data": None,
+                    },
+                },
+                "error": None,
+            }
+        return {
+            "status": 200,
+            "json": {"code": 200, "data": {"comments": []}},
+            "error": None,
+        }
+
+    transport = FakeTikHub(handler=handler)
+    handle = start_single(
+        context.root,
+        settings=service_settings(
+            bsk_exec_fn=FakeBsk(),
+            tikhub_transport=transport,
+            llm_opener=llm,
+        ),
+    )
+    try:
+        client = handle.client()
+        client.v1_configure_source(
+            {
+                "actor": "human",
+                "confirm": True,
+                "source": "tikhub",
+                "enabled": True,
+                "budget_cents": 42,
+            }
+        )
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "r5-business",
+                "options": {"include_comments": True},
+            }
+        )
+        run = wait_run(client, started["run_id"], timeout=20)
+        cache_dir = handle.context.base_dir / "cache" / "tikhub_paid"
+        cache_text = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in sorted(cache_dir.glob("*.json"))
+        )
+        snapshot = EgressGate(handle.context).budget.snapshot()
+        cache_notes = [
+            json.loads(path.read_text(encoding="utf-8")).get("notes")
+            for path in cache_dir.glob("*.json")
+        ]
+    finally:
+        handle.stop()
+
+    assert run["status"] == "failed"
+    assert run["error"] == "详情服务未返回可用笔记，已停止，未重试"
+    assert [call["path"] for call in transport.calls] == [
+        tikhub.SEARCH_PATH,
+        tikhub.DETAIL_PATH,
+    ]
+    assert llm.calls == 0
+    assert marker not in (run.get("error") or "")
+    assert marker not in cache_text
+    assert all(notes == {} for notes in cache_notes)
+    counts = run.get("counts") or {}
+    assert counts["requests_made"] == 2
+    assert counts["billable_requests"] == 2
+    assert counts["cost_cents"] == 2
+    assert counts["technical_failures"] == 1
+    assert counts["posts_fetched"] == 0
+    assert counts["comments_fetched"] == 0
+    assert counts["model_calls"] == 0
+    assert counts["judged_total"] == 0
+    assert snapshot["spent"] == 2 and snapshot["reserved"] == 0
+
+
 def test_readonly_cache_target_is_rejected_before_paid_comment_backfill(tmp_path):
     context = _service_workspace(tmp_path / "readonly")
     llm = FakeLLM(quote="预算充足")
