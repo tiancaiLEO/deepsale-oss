@@ -697,8 +697,7 @@ def test_override_write_short_exclusive_temp_near_path_limit_and_cleanup(
     assert len(str(old_temp)) > 259
     override_dir = target.parent
     override_dir.mkdir(parents=True, exist_ok=True)
-    budget = 259 - len(str(override_dir)) - 1
-    hex_len = budget - 4
+    hex_len = min(16, len(target.name) - 4)
     tokens = iter(["a" * 16, "b" * 16, "c" * 16])
     monkeypatch.setattr(
         feedback_profile.secrets, "token_hex", lambda size: next(tokens)
@@ -729,6 +728,19 @@ def test_override_write_short_exclusive_temp_near_path_limit_and_cleanup(
     assert colliding.read_text(encoding="utf-8") == "foreign-temp"
     assert [p.name for p in override_dir.glob("*.tmp")] == [colliding.name]
     store.close()
+
+
+def test_override_scratch_name_not_longer_than_target_even_with_long_parent(
+    tmp_path,
+) -> None:
+    long_parent = tmp_path / ("p" * 300)
+    assert len(str(long_parent)) > 253
+    for filename in ("demo_pack_a.json", "ab.json", "x" * 40 + ".json"):
+        name = feedback_profile._override_scratch_name(long_parent / filename)
+        assert name.endswith(".tmp")
+        assert len(name) <= len(filename)
+        hex_part = name[:-4]
+        assert hex_part and all(ch in "0123456789abcdef" for ch in hex_part)
 
 
 def test_human_prefix_attachment_multiline_reason_code_and_competition_noise(

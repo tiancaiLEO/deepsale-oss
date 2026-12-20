@@ -35,7 +35,6 @@ _EXPLICIT_ONLY_TAIL = (
     "仅标入 missing_fields 提醒人工复核；严禁以路人评论数量多、竞争激烈"
     "或路人发言为由拒单。"
 )
-_MAX_PATH_LEN = 259
 _SCRATCH_ATTEMPTS = 10
 _HUMAN_PREFIX_RE = re.compile(
     r"(?i)^\s*human\s*[:：]\s*[yn](?![A-Za-z0-9_])[\s:：,，;；|\-–—]*"
@@ -1112,13 +1111,11 @@ def _write_override(
 
 
 def _override_scratch_name(target: Path) -> str:
-    """Short random same-directory scratch name within the Windows path budget."""
-    budget = _MAX_PATH_LEN - len(str(target.parent)) - 1
-    if budget >= 20:
-        return "%s.tmp" % secrets.token_hex(8)
-    if budget < 6:
+    """Random same-directory scratch name no longer than the target name."""
+    max_hex = len(target.name) - 4
+    if max_hex < 2:
         raise FeedbackCalibrationError("feedback_override_write_failed")
-    hex_len = budget - 4
+    hex_len = min(16, max_hex)
     raw = secrets.token_hex((hex_len + 1) // 2)[:hex_len]
     return "%s.tmp" % raw
 
