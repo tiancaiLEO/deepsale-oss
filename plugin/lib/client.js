@@ -81,6 +81,16 @@ const SOURCE_LABELS = {
   tikhub: 'TikHub 付费只读线',
 }
 
+const TIKHUB_SMALL_TRIAL_OPTIONS = {
+  max_queries: 1,
+  max_notes: 2,
+  max_pages: 1,
+  include_comments: true,
+  max_comments: 20,
+  max_requests: 5,
+  max_retries: 0,
+}
+
 const SOURCE_STATUS_LABELS = {
   ready: '可用',
   disabled: '默认关闭',
@@ -447,11 +457,20 @@ function TasksView(props) {
   const [marker, setMarker] = React.useState('')
   const [taskId, setTaskId] = React.useState('')
   const [source, setSource] = React.useState('sample')
+  const [smallTrial, setSmallTrial] = React.useState(true)
   const readiness = data.readiness || {}
   const readinessSources = readiness.sources || []
   const sourceInfo = readinessSources.find((entry) => entry.id === source) || null
   const realSource = source !== 'sample'
   const sourceReady = !realSource || Boolean(sourceInfo && sourceInfo.available)
+  const smallTrialActive = source === 'tikhub' && smallTrial
+  const smallTrialInfo =
+    (sourceInfo && sourceInfo.limits && sourceInfo.limits.small_trial) || null
+  const smallCaps = smallTrialInfo || TIKHUB_SMALL_TRIAL_OPTIONS
+  const maxCostCents =
+    smallTrialInfo && Number.isFinite(Number(smallTrialInfo.estimated_max_cost_cents))
+      ? Number(smallTrialInfo.estimated_max_cost_cents)
+      : Number((sourceInfo && sourceInfo.cost_cents) || 1) * 5
   React.useEffect(() => {
     if (!packKey && packs.length) setPackKey(packs[0].name + '@' + packs[0].version)
   }, [packKey, packs])
@@ -468,6 +487,12 @@ function TasksView(props) {
     if (city.trim()) payload.city = city.trim()
     if (taskId.trim()) payload.task_id = taskId.trim()
     if (!realSource && marker.trim()) payload.marker = marker.trim()
+    if (smallTrialActive) {
+      payload.options = Object.assign(
+        { small_trial: true },
+        TIKHUB_SMALL_TRIAL_OPTIONS,
+      )
+    }
     props.act(
       () => requestJson(API + '/runs', { method: 'POST', body: payload }),
       (doc) =>
@@ -552,6 +577,59 @@ function TasksView(props) {
                 }),
               ),
             ),
+            source === 'tikhub'
+              ? h(
+                  'div',
+                  { className: 'ds-col', 'data-testid': 'small-trial-box' },
+                  h(
+                    'div',
+                    { className: 'ds-check' },
+                    h('input', {
+                      type: 'checkbox',
+                      'data-testid': 'small-trial-toggle',
+                      checked: smallTrial,
+                      disabled: Boolean(activeRun),
+                      onChange: (event) => setSmallTrial(Boolean(event.target.checked)),
+                    }),
+                    h('span', null, '小批试跑（默认）'),
+                  ),
+                  smallTrial
+                    ? h(
+                        'div',
+                        {
+                          className: sourceInfo && sourceInfo.available ? 'ds-notice' : 'ds-warn',
+                          'data-testid': 'small-trial-summary',
+                        },
+                        '本批上限：' +
+                          String(smallCaps.max_queries || 1) +
+                          ' 次查询（' +
+                          String(smallCaps.max_pages || 1) +
+                          ' 页）、' +
+                          String(smallCaps.max_notes || 2) +
+                          ' 篇详情、每篇 1 次首屏评论（最多 ' +
+                          String(smallCaps.max_comments || 20) +
+                          ' 条/帖）；合计最多 ' +
+                          String(smallCaps.max_requests || 5) +
+                          ' 次请求、' +
+                          String(smallCaps.max_retries || 0) +
+                          ' 重试；预计最高费用 $' +
+                          (maxCostCents / 100).toFixed(2) +
+                          '（' +
+                          String(maxCostCents) +
+                          ' 美分）；首个技术错误即停止新增外发，不丢已收数据，不重试、不翻页。',
+                      )
+                    : h(
+                        'div',
+                        { className: 'ds-muted', 'data-testid': 'small-trial-summary' },
+                        '普通批：沿用现有 API 批选项（全局 API 单批上限 ≤' +
+                          String(
+                            (sourceInfo && sourceInfo.limits && sourceInfo.limits.batch_max_requests) ||
+                              200,
+                          ) +
+                          '，默认 21 次/0 重试）；不套用小批试跑上限。',
+                      ),
+                )
+              : null,
             h(
               'div',
               { className: 'ds-row' },
@@ -616,7 +694,7 @@ function TasksView(props) {
                       (sourceInfo && sourceInfo.reason ? '（' + sourceInfo.reason + '）' : '') +
                       (source === 'bsk'
                         ? '；每轮仅 1 次搜索、1 篇详情、最多 4 条首屏评论，不翻页不重试，批间至少 40 分钟，加载总上限持久化。'
-                        : '；逐请求原子预留并扣减预算，单次调用有明确上界；仅 App V2 搜索/评论与 Web V3 详情三个只读 GET，不翻页不重试。') +
+                        : '；逐请求原子预留并扣减预算，单次调用有明确上界；仅 App V2 搜索/评论与 Web V3 详情三个只读 GET；分页/重试由批选项控制，默认不翻页不重试。') +
                       (sourceInfo && sourceInfo.detail ? ' ' + sourceInfo.detail : ''),
                   )
                 : h(
@@ -2047,8 +2125,29 @@ function InsightsView(props) {
                     String(source.budget.available_usd || '0.00') +
                     '；单次 $' +
                     String(source.cost_usd || '0.01') +
-                    '；单批请求上限 ≤' +
+                    '；全局 API 单批上限 ≤' +
                     String((source.limits && source.limits.batch_max_requests) || '—') +
+                    '；小批试跑本批 ≤' +
+                    String(
+                      ((source.limits && source.limits.small_trial) || TIKHUB_SMALL_TRIAL_OPTIONS)
+                        .max_requests,
+                    ) +
+                    ' 次（' +
+                    String(
+                      ((source.limits && source.limits.small_trial) || TIKHUB_SMALL_TRIAL_OPTIONS)
+                        .max_queries,
+                    ) +
+                    ' 查询/' +
+                    String(
+                      ((source.limits && source.limits.small_trial) || TIKHUB_SMALL_TRIAL_OPTIONS)
+                        .max_notes,
+                    ) +
+                    ' 详情/每篇 1 次首屏评论，0 重试，最高 $' +
+                    String(
+                      ((source.limits && source.limits.small_trial) || {})
+                        .estimated_max_cost_usd || '0.05',
+                    ) +
+                    '）' +
                     (source.trial && source.trial.active
                       ? '；本次试跑累计 ' +
                         String(source.trial.requests_used || 0) +

@@ -24,6 +24,7 @@ from .ingest import ingest_batch
 from .judge import judge_batch
 from .store import Store
 from .tasks import extract_task_spec
+from .drivers.xhs_tikhub import TIKHUB_SMALL_TRIAL_DEFAULTS
 
 DEFAULTS = {
     "max_queries": 1,
@@ -55,6 +56,7 @@ SOURCE_DEFAULTS = {
         "max_requests": 21,
         "max_retries": 0,
         "refresh": False,
+        "small_trial": False,
     },
 }
 _INT_BOUNDS = {
@@ -89,27 +91,58 @@ class OptionsError(ValueError):
     code = "invalid_options"
 
 
+def _small_trial_conflict(key: str, value) -> bool:
+    caps = TIKHUB_SMALL_TRIAL_DEFAULTS
+    if key == "max_queries":
+        return value > caps["max_queries"]
+    if key == "max_notes":
+        return value > caps["max_notes"]
+    if key == "max_pages":
+        return value > caps["max_pages"]
+    if key == "max_requests":
+        return value > caps["max_requests"]
+    if key == "max_retries":
+        return value != 0
+    if key == "include_comments":
+        return value is not True
+    if key == "max_comments":
+        return value < 1 or value > caps["max_comments"]
+    return False
+
+
 def parse_options(raw, source: str | None = None) -> dict:
     defaults = dict(SOURCE_DEFAULTS.get(source or "", DEFAULTS))
     bounds = SOURCE_BOUNDS.get(source or "", _INT_BOUNDS)
-    options = dict(defaults)
     if raw is None:
-        return options
+        return dict(defaults)
     if not isinstance(raw, dict):
         raise OptionsError("options_must_be_an_object")
     unknown = sorted(set(raw) - set(defaults))
     if unknown:
         raise OptionsError("unknown_options:%s" % ",".join(unknown[:6]))
+    validated = {}
     for key, value in raw.items():
-        if key in ("include_comments", "refresh"):
+        if key in ("include_comments", "refresh", "small_trial"):
             if not isinstance(value, bool):
                 raise OptionsError("%s_must_be_boolean" % key)
-            options[key] = value
+            validated[key] = value
             continue
         low, high = bounds[key]
         if isinstance(value, bool) or not isinstance(value, int) or not (low <= value <= high):
             raise OptionsError("%s_out_of_range" % key)
-        options[key] = value
+        validated[key] = value
+    if source == "tikhub" and validated.get("small_trial") is True:
+        preset = dict(TIKHUB_SMALL_TRIAL_DEFAULTS)
+        preset["small_trial"] = True
+        for key, value in validated.items():
+            if key == "small_trial":
+                continue
+            if _small_trial_conflict(key, value):
+                raise OptionsError("small_trial_conflict_%s" % key)
+            preset[key] = value
+        return preset
+    options = dict(defaults)
+    options.update(validated)
     return options
 
 
@@ -293,6 +326,29 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                 )
             finally:
                 store.close()
+
+        if (
+            source == "tikhub"
+            and isinstance(options, dict)
+            and options.get("small_trial") is True
+        ):
+            try:
+                options = parse_options(options, source)
+            except OptionsError as error:
+                _finish(
+                    state,
+                    run_id,
+                    status="failed",
+                    stage="failed",
+                    error="invalid_options:%s" % error,
+                    counts=counts,
+                )
+                return
+        strict_small_trial = bool(
+            source == "tikhub"
+            and isinstance(options, dict)
+            and options.get("small_trial") is True
+        )
 
         from . import llm_judge
 
@@ -566,7 +622,7 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                             if reason == "auth_failed":
                                 error_text = "tikhub_auth_failed"
                                 break
-                            if getattr(error, "fatal", False):
+                            if getattr(error, "fatal", False) or strict_small_trial:
                                 error_text = "tikhub_detail_failed: %s" % (
                                     reason or "error"
                                 )
@@ -625,6 +681,9 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                         error_text = "budget_exhausted"
                     else:
                         error_text = "tikhub_comments_blocked: %s" % comments_blocked
+                    break
+                if strict_small_trial and note_payload.get("_comment_error"):
+                    error_text = error_text or "tikhub_comments_failed: comment_error"
                     break
                 if fetched_notes >= max_notes:
                     break
@@ -729,6 +788,7 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                 if checkpoint():
                     stopped_reason = "stopped"
                     break
+                dispositions = {}
                 with lock:
                     store = Store.open(context)
                     try:
@@ -768,6 +828,11 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                         store.close()
                 if should_stop():
                     stopped_reason = "stopped"
+                    break
+                if strict_small_trial and int(
+                    dispositions.get("needs_rejudge", 0) or 0
+                ) > 0:
+                    error_text = "tikhub_judge_failed: needs_rejudge"
                     break
 
         refresh_driver_stats()

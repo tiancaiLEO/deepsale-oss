@@ -1,0 +1,574 @@
+"""Phase 2B: TikHub small-trial preset from light sidebar to backend limits."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from deepsale import source_runs
+from deepsale.drivers import xhs_tikhub as tikhub
+from deepsale.gates import EgressGate
+from deepsale.workspace import WorkspaceContext
+from p2a_harness import raw, rows, settings as service_settings, start_single, wait_run
+from p2b_harness import (
+    NOTE_A,
+    NOTE_B,
+    FakeBsk,
+    FakeLLM,
+    FakeTikHub,
+    bsk_secrets_lines,
+    llm_secrets_lines,
+    make_bsk_home,
+)
+
+REPO = Path(__file__).resolve().parent.parent
+SIDEBAR_SMALL_TRIAL_OPTIONS = {
+    "small_trial": True,
+    "max_queries": 1,
+    "max_notes": 2,
+    "max_pages": 1,
+    "include_comments": True,
+    "max_comments": 20,
+    "max_requests": 5,
+    "max_retries": 0,
+}
+
+
+def _service_workspace(root: Path):
+    context = WorkspaceContext.open(
+        root, mode="self-hosted", client="default", create=True
+    )
+    home = make_bsk_home(root, name="bsk-home")
+    context.secrets_path.write_text(
+        "\n".join(
+            bsk_secrets_lines(home, max_total_loads=10, min_interval="0")
+            + llm_secrets_lines()
+            + ["DEEPSALE_TIKHUB_API_KEY=synthetic"]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return context
+
+
+def _start_handle(context, transport, llm):
+    return start_single(
+        context.root,
+        settings=service_settings(
+            bsk_exec_fn=FakeBsk(),
+            tikhub_transport=transport,
+            llm_opener=llm,
+        ),
+    )
+
+
+def _open_source(client, *, budget_cents: int = 10) -> dict:
+    return client.v1_configure_source(
+        {
+            "actor": "human",
+            "confirm": True,
+            "source": "tikhub",
+            "enabled": True,
+            "budget_cents": budget_cents,
+        }
+    )
+
+
+def _post(handle, path: str, payload: dict):
+    return raw(
+        handle.port, "POST", path, payload, credential=handle.credential()
+    )
+
+
+def _workspace_with_key(tmp_path: Path, extra: str = ""):
+    context = WorkspaceContext.open(
+        tmp_path / "inst", mode="self-hosted", client="default", create=True
+    )
+    context.secrets_path.write_text(
+        "DEEPSALE_TIKHUB_API_KEY=synthetic\n" + extra, encoding="utf-8"
+    )
+    return context
+
+
+def test_small_trial_options_preset_conflicts_and_normal_batch_preserved(
+    tmp_path,
+) -> None:
+    preset = source_runs.parse_options({"small_trial": True}, "tikhub")
+    assert preset == dict(tikhub.TIKHUB_SMALL_TRIAL_DEFAULTS)
+    assert preset["small_trial"] is True
+    assert preset["max_queries"] == 1 and preset["max_pages"] == 1
+    assert preset["max_notes"] == 2 and preset["max_requests"] == 5
+    assert preset["max_retries"] == 0 and preset["include_comments"] is True
+    assert preset["max_comments"] == 20
+    sidebar = source_runs.parse_options(SIDEBAR_SMALL_TRIAL_OPTIONS, "tikhub")
+    assert sidebar == preset
+
+    conflicts = (
+        ({"small_trial": True, "max_queries": 2}, "small_trial_conflict_max_queries"),
+        ({"small_trial": True, "max_notes": 3}, "small_trial_conflict_max_notes"),
+        ({"small_trial": True, "max_requests": 6}, "small_trial_conflict_max_requests"),
+        ({"small_trial": True, "max_retries": 1}, "small_trial_conflict_max_retries"),
+        ({"small_trial": True, "include_comments": False}, "small_trial_conflict_include_comments"),
+        ({"small_trial": True, "max_comments": 0}, "small_trial_conflict_max_comments"),
+        ({"small_trial": True, "max_comments": 21}, "small_trial_conflict_max_comments"),
+        ({"small_trial": True, "max_pages": 2}, "max_pages_out_of_range"),
+    )
+    for raw_options, reason in conflicts:
+        with pytest.raises(source_runs.OptionsError) as caught:
+            source_runs.parse_options(raw_options, "tikhub")
+        assert caught.value.code == "invalid_options"
+        assert str(caught.value) == reason, raw_options
+    with pytest.raises(source_runs.OptionsError) as caught:
+        source_runs.parse_options({"small_trial": 1}, "tikhub")
+    assert str(caught.value) == "small_trial_must_be_boolean"
+    with pytest.raises(source_runs.OptionsError) as caught:
+        source_runs.parse_options({"small_trial": True}, "bsk")
+    assert str(caught.value).startswith("unknown_options:")
+
+    tighter = source_runs.parse_options(
+        {"small_trial": True, "max_notes": 1, "max_requests": 4, "max_comments": 4},
+        "tikhub",
+    )
+    assert tighter["small_trial"] is True
+    assert tighter["max_notes"] == 1 and tighter["max_requests"] == 4
+    assert tighter["max_comments"] == 4
+
+    normal = source_runs.parse_options(
+        {
+            "max_queries": 2,
+            "max_notes": 20,
+            "max_pages": 1,
+            "include_comments": False,
+            "max_comments": 100,
+            "max_requests": 200,
+            "max_retries": 3,
+        },
+        "tikhub",
+    )
+    assert normal["small_trial"] is False
+    assert normal["max_queries"] == 2 and normal["max_notes"] == 20
+    assert normal["max_requests"] == 200 and normal["max_retries"] == 3
+    assert normal["include_comments"] is False and normal["max_comments"] == 100
+    assert source_runs.parse_options({"max_requests": 60}, "tikhub")["max_requests"] == 60
+    assert source_runs.parse_options(None, "tikhub")["small_trial"] is False
+
+    status = tikhub.tikhub_status(_workspace_with_key(tmp_path))
+    limits = status["limits"]
+    assert limits["batch_max_requests"] == 200
+    small = limits["small_trial"]
+    assert small["max_queries"] == 1 and small["max_notes"] == 2
+    assert small["max_pages"] == 1 and small["max_requests"] == 5
+    assert small["max_retries"] == 0 and small["include_comments"] is True
+    assert small["max_comments"] == 20
+    assert small["comment_requests_per_note"] == 1
+    assert small["stop_on_first_error"] is True
+    assert small["estimated_max_cost_cents"] == 5
+    assert small["estimated_max_cost_usd"] == "0.05"
+    status2 = tikhub.tikhub_status(
+        _workspace_with_key(
+            tmp_path / "cost2", "DEEPSALE_TIKHUB_CALL_COST_CENTS=2\n"
+        )
+    )
+    assert status2["limits"]["small_trial"]["estimated_max_cost_cents"] == 10
+    assert status2["limits"]["small_trial"]["estimated_max_cost_usd"] == "0.10"
+    assert status2["limits"]["batch_max_requests"] == 200
+
+
+def test_plugin_client_small_trial_contract_and_build_sync() -> None:
+    source = (REPO / "plugin" / "src" / "client" / "index.js").read_text(
+        encoding="utf-8"
+    ).replace("\r\n", "\n")
+    built = (REPO / "plugin" / "lib" / "client.js").read_text(encoding="utf-8")
+    assert source.strip() in built
+    for text in (source, built):
+        for marker in (
+            "TIKHUB_SMALL_TRIAL_OPTIONS",
+            "small_trial: true",
+            "小批试跑（默认）",
+            "small-trial-toggle",
+            "small-trial-summary",
+            "预计最高费用",
+            "首个技术错误即停止新增外发",
+            "全局 API 单批上限",
+            "小批试跑本批",
+            "max_queries: 1",
+            "max_notes: 2",
+            "max_pages: 1",
+            "include_comments: true",
+            "max_comments: 20",
+            "max_requests: 5",
+            "max_retries: 0",
+        ):
+            assert marker in text, marker
+    assert "useState(true)" in source
+    preset = source_runs.parse_options(SIDEBAR_SMALL_TRIAL_OPTIONS, "tikhub")
+    assert preset["max_requests"] == 5 and preset["small_trial"] is True
+
+
+def test_small_trial_service_success_ledger_cache_and_approval(tmp_path) -> None:
+    context = _service_workspace(tmp_path / "small-success")
+    transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+    llm = FakeLLM(quote="预算充足")
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        # Paid source still requires human gate approval; closed gate = no call.
+        status, answer = _post(
+            handle,
+            "/api/v1/runs",
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+            },
+        )
+        assert status == 400 and answer["error"] == "source_not_available"
+        assert transport.calls == []
+        status, answer = _post(
+            handle,
+            "/api/v1/settings/sources",
+            {"actor": "bot", "confirm": True, "source": "tikhub", "enabled": True, "budget_cents": 10},
+        )
+        assert status == 403 and answer["error"] == "unauthorized_actor"
+        status, answer = _post(
+            handle,
+            "/api/v1/settings/sources",
+            {"actor": "human", "source": "tikhub", "enabled": True, "budget_cents": 10},
+        )
+        assert status == 403 and answer["error"] == "confirmation_required"
+        assert transport.calls == []
+        _open_source(client)
+        gate_before = EgressGate(context).budget.snapshot()
+        # Tampering a small-trial cap upward is rejected before any request.
+        tampered = dict(SIDEBAR_SMALL_TRIAL_OPTIONS)
+        tampered["max_notes"] = 3
+        status, answer = _post(
+            handle,
+            "/api/v1/runs",
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "small-tamper",
+                "options": tampered,
+            },
+        )
+        assert status == 400 and answer["error"] == "invalid_options"
+        assert "small_trial_conflict_max_notes" in answer["detail"]
+        assert transport.calls == []
+        assert EgressGate(context).budget.snapshot() == gate_before
+
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "small-ok",
+                "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+            }
+        )
+        assert started["run"]["options"]["small_trial"] is True
+        assert started["run"]["options"]["max_notes"] == 2
+        assert started["run"]["options"]["max_requests"] == 5
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "completed", run
+        paths = [call["path"] for call in transport.calls]
+        assert len(paths) == 5
+        assert paths[0] == tikhub.SEARCH_PATH
+        assert paths.count(tikhub.DETAIL_PATH) == 2
+        assert paths.count(tikhub.COMMENTS_PATH) == 2
+        detail_ids = {
+            call["params"]["note_id"]
+            for call in transport.calls
+            if call["path"] == tikhub.DETAIL_PATH
+        }
+        assert detail_ids == {NOTE_A, NOTE_B}
+        for call in transport.calls:
+            if call["path"] == tikhub.COMMENTS_PATH:
+                assert call["params"] == {
+                    "note_id": call["params"]["note_id"],
+                    "cursor": "",
+                    "index": 0,
+                }
+        counts = run["counts"]
+        assert counts["queries_done"] == 1 and counts["queries_planned"] == 1
+        assert counts["posts_fetched"] == 2 and counts["comments_fetched"] == 2
+        assert counts["requests_made"] == 5
+        assert counts["billable_requests"] == 5 and counts["cost_cents"] == 5
+        assert counts["model_calls"] >= 2
+        snapshot = EgressGate(context).budget.snapshot()
+        assert snapshot["spent"] == 5 and snapshot["reserved"] == 0
+        assert snapshot["available"] == 5
+        assert EgressGate(context).outbound_count() == 5
+        leads = client.v1_leads()["leads"]
+        assert any(lead["state"] == "pending_review" for lead in leads)
+        assert client.v1_deliveries()["items"] == []
+        cache_dir = context.base_dir / "cache" / "tikhub_paid"
+        cache_files = sorted(cache_dir.glob("*.json"))
+        assert cache_files
+        cache_bytes = [path.read_bytes() for path in cache_files]
+        calls_after_first = len(transport.calls)
+        llm_after_first = llm.calls
+
+        rerun = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "small-ok",
+                "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+            }
+        )
+        run2 = wait_run(client, rerun["run_id"], timeout=20)
+        assert run2["status"] == "completed"
+        assert len(transport.calls) == calls_after_first
+        assert run2["counts"]["requests_made"] == 0
+        assert run2["counts"]["cost_cents"] == 0
+        assert run2["counts"]["reused_searches"] >= 1
+        assert run2["counts"]["reused_details"] == 2
+        assert run2["counts"]["reused_comments"] == 2
+        assert llm.calls == llm_after_first
+        assert EgressGate(context).budget.snapshot()["spent"] == 5
+        assert EgressGate(context).outbound_count() == 5
+        assert [path.read_bytes() for path in cache_files] == cache_bytes
+    finally:
+        handle.stop()
+
+
+def test_small_trial_stops_on_first_search_detail_and_comment_error(
+    tmp_path,
+) -> None:
+    base = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+
+    def make_handler(mode):
+        def handler(path, params, headers, timeout):
+            if mode == "search" and path == tikhub.SEARCH_PATH:
+                return {"status": 500, "json": None, "error": None}
+            if mode == "detail" and path == tikhub.DETAIL_PATH and params.get("note_id") == NOTE_A:
+                return {"status": 404, "json": {"code": 404}, "error": None}
+            if mode == "comment" and path == tikhub.COMMENTS_PATH and params.get("note_id") == NOTE_A:
+                return {"status": 500, "json": None, "error": None}
+            return base.get(path, params, headers, timeout)
+        return handler
+
+    for mode, expected_error, expected_paths, spent in (
+        ("search", "tikhub_search_failed: http_500", [tikhub.SEARCH_PATH], 1),
+        (
+            "detail",
+            "tikhub_detail_failed: not_found",
+            [tikhub.SEARCH_PATH, tikhub.DETAIL_PATH],
+            2,
+        ),
+        (
+            "comment",
+            "tikhub_comments_failed: comment_error",
+            [tikhub.SEARCH_PATH, tikhub.DETAIL_PATH, tikhub.COMMENTS_PATH],
+            3,
+        ),
+    ):
+        context = _service_workspace(tmp_path / ("err-" + mode))
+        transport = FakeTikHub(handler=make_handler(mode))
+        llm = FakeLLM(quote="预算充足")
+        handle = _start_handle(context, transport, llm)
+        try:
+            client = handle.client()
+            _open_source(client)
+            started = client.v1_start_run(
+                {
+                    "pack": {"name": "design", "version": "1.0.0"},
+                    "source": "tikhub",
+                    "task_id": "small-" + mode,
+                    "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+                }
+            )
+            run = wait_run(client, started["run_id"], timeout=20)
+            assert run["status"] == "failed", run
+            assert run["error"] == expected_error
+            assert [call["path"] for call in transport.calls] == expected_paths
+            assert llm.calls == 0
+            counts = run["counts"]
+            assert counts["requests_made"] == spent
+            assert counts["billable_requests"] == spent
+            assert counts["cost_cents"] == spent
+            snapshot = EgressGate(context).budget.snapshot()
+            assert snapshot["spent"] == spent and snapshot["reserved"] == 0
+            assert EgressGate(context).outbound_count() == spent
+            if mode == "comment":
+                # Received detail is retained (record + paid cache), no data loss.
+                assert counts["posts_fetched"] == 1
+                assert counts["comments_fetched"] == 0
+                assert rows(handle, "SELECT COUNT(*) AS n FROM observations")[0]["n"] >= 1
+                cache_dir = context.base_dir / "cache" / "tikhub_paid"
+                cache_docs = [
+                    json.loads(path.read_text(encoding="utf-8"))
+                    for path in cache_dir.glob("*.json")
+                ]
+                assert any(NOTE_A in (doc.get("notes") or {}) for doc in cache_docs)
+                assert not any(NOTE_B in (doc.get("notes") or {}) for doc in cache_docs)
+            else:
+                assert counts["posts_fetched"] == 0
+        finally:
+            handle.stop()
+
+
+def test_small_trial_stops_on_business_failure_and_budget_exhausted(tmp_path) -> None:
+    marker = "SYNTHETIC_SMALL_TRIAL_BUSINESS_MARKER"
+    base = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+
+    def business_handler(path, params, headers, timeout):
+        if path == tikhub.DETAIL_PATH:
+            return {
+                "status": 200,
+                "json": {
+                    "code": 200,
+                    "data": {
+                        "ok": True,
+                        "success": False,
+                        "code": 40013,
+                        "msg": marker,
+                        "data": None,
+                    },
+                },
+                "error": None,
+            }
+        return base.get(path, params, headers, timeout)
+
+    context = _service_workspace(tmp_path / "err-business")
+    transport = FakeTikHub(handler=business_handler)
+    llm = FakeLLM(quote="预算充足")
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        _open_source(client)
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "small-business",
+                "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+            }
+        )
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "failed"
+        assert run["error"] == "详情服务未返回可用笔记，已停止，未重试"
+        assert marker not in (run["error"] or "")
+        assert [call["path"] for call in transport.calls] == [
+            tikhub.SEARCH_PATH,
+            tikhub.DETAIL_PATH,
+        ]
+        assert llm.calls == 0
+        assert run["counts"]["requests_made"] == 2
+        assert run["counts"]["cost_cents"] == 2
+        assert EgressGate(context).budget.snapshot()["spent"] == 2
+    finally:
+        handle.stop()
+
+    # Budget stops before the comment request; fetched post is retained.
+    context2 = _service_workspace(tmp_path / "err-budget")
+    transport2 = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+    llm2 = FakeLLM(quote="预算充足")
+    handle2 = _start_handle(context2, transport2, llm2)
+    try:
+        client2 = handle2.client()
+        _open_source(client2, budget_cents=2)
+        started = client2.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "small-budget",
+                "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+            }
+        )
+        run = wait_run(client2, started["run_id"], timeout=20)
+        assert run["status"] == "stopped"
+        assert run["stage"] == "budget_exhausted"
+        assert run["error"] == "budget_exhausted"
+        assert [call["path"] for call in transport2.calls] == [
+            tikhub.SEARCH_PATH,
+            tikhub.DETAIL_PATH,
+        ]
+        assert llm2.calls == 0
+        assert run["counts"]["budget_exhausted"] is True
+        assert run["counts"]["posts_fetched"] == 1
+        assert rows(handle2, "SELECT COUNT(*) AS n FROM observations")[0]["n"] >= 1
+        snapshot = EgressGate(context2).budget.snapshot()
+        assert snapshot["spent"] == 2 and snapshot["reserved"] == 0
+        assert EgressGate(context2).outbound_count() == 2
+    finally:
+        handle2.stop()
+
+
+def test_small_trial_first_judge_error_stops_further_model_calls(tmp_path) -> None:
+    context = _service_workspace(tmp_path / "err-judge")
+    transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+    llm = FakeLLM(status=500)
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        _open_source(client)
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "small-judge",
+                "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+            }
+        )
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "failed"
+        assert run["error"] == "tikhub_judge_failed: needs_rejudge"
+        assert len(transport.calls) == 5
+        assert run["counts"]["posts_fetched"] == 2
+        assert run["counts"]["comments_fetched"] == 2
+        assert run["counts"]["needs_rejudge"] >= 1
+        assert run["counts"]["judged_total"] <= 1
+        assert llm.calls <= 2
+        assert rows(handle, "SELECT COUNT(*) AS n FROM observations")[0]["n"] >= 4
+        assert EgressGate(context).budget.snapshot()["spent"] == 5
+    finally:
+        handle.stop()
+
+
+def test_small_trial_respects_existing_trial_cap_and_ledger(tmp_path) -> None:
+    context = _service_workspace(tmp_path / "trial-cap")
+    transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+    llm = FakeLLM(quote="预算充足")
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        _open_source(client, budget_cents=42)
+        tikhub.ensure_trial_setting(
+            handle.context, max_requests=2, budget_cents=42
+        )
+        trial_path = handle.context.base_dir / "run" / "tikhub_trial.json"
+        trial_bytes = trial_path.read_bytes()
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "small-trial-cap",
+                "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+            }
+        )
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "stopped"
+        assert run["error"] == "request_limit_reached"
+        assert [call["path"] for call in transport.calls] == [
+            tikhub.SEARCH_PATH,
+            tikhub.DETAIL_PATH,
+        ]
+        assert llm.calls == 0
+        assert trial_path.read_bytes() == trial_bytes
+        # The paid detail is already cached before the comment request hits
+        # the existing trial cap, so no received data is lost.
+        assert run["counts"]["posts_fetched"] == 0
+        cache_dir = context.base_dir / "cache" / "tikhub_paid"
+        cache_docs = [
+            json.loads(path.read_text(encoding="utf-8"))
+            for path in cache_dir.glob("*.json")
+        ]
+        assert any(NOTE_A in (doc.get("notes") or {}) for doc in cache_docs)
+        snapshot = EgressGate(context).budget.snapshot()
+        assert snapshot["spent"] == 2 and snapshot["reserved"] == 0
+        assert EgressGate(context).outbound_count() == 2
+    finally:
+        handle.stop()

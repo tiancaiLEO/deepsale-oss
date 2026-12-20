@@ -69,6 +69,20 @@ TRIAL_SETTING_FILENAME = "tikhub_trial.json"
 TRIAL_SETTING_VERSION = 1
 TRIAL_MAX_REQUESTS = 42
 TRIAL_BUDGET_CENTS = 42
+TIKHUB_SMALL_TRIAL_CAPS = {
+    "max_queries": 1,
+    "max_notes": 2,
+    "max_pages": 1,
+    "include_comments": True,
+    "max_comments": 20,
+    "max_requests": 5,
+    "max_retries": 0,
+}
+TIKHUB_SMALL_TRIAL_DEFAULTS = {
+    **TIKHUB_SMALL_TRIAL_CAPS,
+    "refresh": False,
+    "small_trial": True,
+}
 
 
 class TikHubConfigError(RuntimeError):
@@ -400,6 +414,23 @@ def tikhub_status(context) -> dict:
             "max_retries_default": 0,
             "pagination": False,
             "planned_budget_usd": None,
+            "small_trial": {
+                **TIKHUB_SMALL_TRIAL_CAPS,
+                "comment_requests_per_note": 1,
+                "stop_on_first_error": True,
+                "estimated_max_cost_cents": (
+                    TIKHUB_SMALL_TRIAL_CAPS["max_requests"] * cost_cents
+                    if cost_valid
+                    else None
+                ),
+                "estimated_max_cost_usd": (
+                    cents_to_usd(
+                        TIKHUB_SMALL_TRIAL_CAPS["max_requests"] * cost_cents
+                    )
+                    if cost_valid
+                    else None
+                ),
+            },
         },
         "trial": trial_view,
         "detail": (
