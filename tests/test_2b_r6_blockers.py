@@ -816,3 +816,64 @@ def test_normal_paid_batch_without_options_uses_stored_full_options_format(
         assert llm.calls >= 1
     finally:
         handle.stop()
+
+
+@pytest.mark.parametrize(
+    ("model_type", "expected"),
+    (
+        ("note", 1),
+        ("live", 0),
+        ("shop", 0),
+        ("product", 0),
+        ("user", 0),
+        ("comment", 0),
+    ),
+)
+def test_extract_notes_requires_confirmed_note_model_type(
+    model_type, expected
+) -> None:
+    payload = {
+        "code": 200,
+        "data": {
+            "items": [
+                {
+                    "model_type": model_type,
+                    "id": "a" * 24,
+                    "title": "synthetic",
+                }
+            ]
+        },
+    }
+    notes = tikhub.extract_notes_from_payload(payload)
+    assert len(notes) == expected
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    (
+        ({}, 1),
+        ({"type": "normal"}, 1),
+        ({"type": "video"}, 1),
+        ({"type": "image"}, 1),
+        ({"model_type": "note", "type": "video"}, 1),
+        ({"type": "live"}, 0),
+        ({"type": "shop"}, 0),
+        ({"type": "product"}, 0),
+        ({"type": "unknown_target"}, 0),
+        ({"target_type": "comment"}, 0),
+        ({"comment_id": "a" * 24}, 0),
+        ({"model_type": "note", "type": "comment"}, 0),
+    ),
+)
+def test_extract_notes_generic_id_uses_confirmed_note_type_fields(
+    extra, expected
+) -> None:
+    item = {
+        "id": "a" * 24,
+        "title": "synthetic",
+        "desc": "synthetic desc",
+    }
+    item.update(extra)
+    payload = {"code": 200, "data": {"items": [item]}}
+    notes = tikhub.extract_notes_from_payload(payload)
+    assert len(notes) == expected
