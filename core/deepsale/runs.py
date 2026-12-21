@@ -286,14 +286,44 @@ def build_sample(
         topic = pack.indirect_intent[0]
     else:
         topic = "相关服务"
-    city = task.get("city") if isinstance(task.get("city"), str) else None
-    if not city and pack.city_terms:
-        city = pack.city_terms[0]
+    task_city = (
+        task.get("city").strip()
+        if isinstance(task.get("city"), str) and task.get("city").strip()
+        else ""
+    )
+    city_terms = tuple(
+        item.strip()
+        for item in (getattr(pack, "city_terms", ()) or ())
+        if isinstance(item, str) and item.strip()
+    )
+    default_city = city_terms[0] if city_terms else ""
+    city = task_city or default_city or None
 
     boundary = [dict(item) for item in pack.boundary_examples]
     positive_texts: list[str] = [
         item["text"] for item in boundary if item.get("expected") == "buyer_active"
     ]
+    if (
+        task_city
+        and default_city
+        and task_city.casefold()
+        not in {term.casefold() for term in city_terms}
+    ):
+        replacements = [
+            (default_city + district, task_city)
+            for district in city_terms[1:]
+        ]
+        replacements.append((default_city, task_city))
+        overridden: list[str] = []
+        for raw_text in positive_texts:
+            if not isinstance(raw_text, str):
+                continue
+            text = raw_text
+            for old, new in replacements:
+                if old and old in text:
+                    text = text.replace(old, new)
+            overridden.append(text)
+        positive_texts = overridden
     negative_items = [
         item for item in boundary if item.get("expected") != "buyer_active"
     ]

@@ -32,7 +32,7 @@ import socketserver
 import sys
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -1590,6 +1590,22 @@ def _file_size(path: Path) -> int:
         return 0
 
 
+def _local_timestamp_text(value) -> str:
+    """Render stored UTC/SQLite or aware timestamps with an explicit local offset."""
+    if not isinstance(value, str) or not value.strip():
+        return value if isinstance(value, str) else ""
+    text = value.strip()
+    try:
+        parsed = datetime.fromisoformat(
+            text[:-1] + "+00:00" if text.endswith("Z") else text
+        )
+    except ValueError:
+        return text
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone().isoformat(timespec="seconds")
+
+
 def _lexically_within(child: Path, parent: Path) -> bool:
     """Pure lexical containment check; touches no filesystem metadata."""
     try:
@@ -1657,7 +1673,7 @@ def workspace_payload(state: _State) -> dict:
                 "file_name": file_path.name,
                 "item_count": int(row["item_count"]),
                 "execution_card_delta": int(row["execution_card_delta"]),
-                "exported_at": row["exported_at"],
+                "exported_at": _local_timestamp_text(row["exported_at"]),
                 "exists": file_path.is_file(),
                 "size_bytes": _file_size(file_path),
             }
@@ -3094,6 +3110,12 @@ def _delivery_records(store) -> list:
 
 
 def _delivery_items(store) -> list:
+    withdrawn = {
+        (int(row["lead_id"]), int(row["content_id"]))
+        for row in store._connection.execute(
+            "SELECT lead_id, content_id FROM delivery_withdrawals"
+        ).fetchall()
+    }
     rows = store._connection.execute(
         "SELECT l.lead_id, l.content_id, d.batch_id AS decision_batch_id, "
         "d.scope AS decision_scope, d.reason_code, d.reason_text "
@@ -3105,6 +3127,8 @@ def _delivery_items(store) -> list:
     for row in rows:
         lead_id = int(row["lead_id"])
         content_id = int(row["content_id"])
+        if (lead_id, content_id) in withdrawn:
+            continue
         lead = store.lead_context(lead_id)
         if lead is None:
             continue
@@ -3197,7 +3221,12 @@ def _delivery_items(store) -> list:
             "feedback": feedback,
             "can_authorize": status == "awaiting_authorize",
             "can_execute": status in ("pending_execute", "failed") and simulated_target,
-            "can_cancel": status in ("pending_execute", "failed", "needs_reconcile"),
+            "can_cancel": status in (
+                "awaiting_authorize",
+                "pending_execute",
+                "failed",
+                "needs_reconcile",
+            ),
             "can_feedback": status == "delivered" and (
                 chosen_delivery is not None
                 and chosen_delivery["target"] in SIMULATED_TARGET_IDS
@@ -3364,6 +3393,12 @@ def authorize_delivery_payload(state: _State, payload: dict) -> dict:
             decision = store.decision_row(lead_id, content_id)
             if not decision or decision.get("decision") != "pass" or decision.get("actor") != "human":
                 raise ApiError(409, "human_approval_required", "需先人工审核通过（普通通过仅进入待推送）")
+            if store.delivery_withdrawn(lead_id, content_id):
+                raise ApiError(
+                    409,
+                    "delivery_withdrawn",
+                    "该待推送已由人工撤出；如需再次推送请重新人工审核通过",
+                )
             try:
                 effective_batch = _resolved_delivery_batch(
                     store, lead_id, content_id, decision
@@ -3654,6 +3689,105 @@ def cancel_delivery_payload(state: _State, raw_id: str, payload: dict) -> dict:
     with state.db_lock:
         store = Store.open(state.context)
         try:
+            if (
+                isinstance(raw_id, str)
+                and not raw_id.startswith(("task-", "auth-"))
+            ):
+                lead = store.lead_by_code(raw_id)
+                if lead is not None:
+                    lead_id = int(lead["lead_id"])
+                    content_id = int(lead["content_id"])
+                    decision = store.decision_row(lead_id, content_id)
+                    if (
+                        not decision
+                        or decision.get("decision") != "pass"
+                        or decision.get("actor") != "human"
+                    ):
+                        raise ApiError(
+                            409,
+                            "delivery_not_awaiting_authorize",
+                            "只有人工通过且尚未授权的待推送可撤出",
+                        )
+                    authorization_count = int(
+                        store._connection.execute(
+                            "SELECT COUNT(*) FROM authorizations "
+                            "WHERE lead_id = ? AND content_id = ?",
+                            (lead_id, content_id),
+                        ).fetchone()[0]
+                    )
+                    task_count = int(
+                        store._connection.execute(
+                            "SELECT COUNT(*) FROM delivery_tasks "
+                            "WHERE lead_id = ? AND content_id = ?",
+                            (lead_id, content_id),
+                        ).fetchone()[0]
+                    )
+                    delivery_rows = store.delivery_rows(lead_id, content_id)
+                    if authorization_count or task_count or delivery_rows:
+                        raise ApiError(
+                            409,
+                            "delivery_not_awaiting_authorize",
+                            "已授权、已建任务或已交付的条目不可按待推送撤出",
+                        )
+                    if store.delivery_withdrawn(lead_id, content_id):
+                        existing = store._connection.execute(
+                            "SELECT withdrawn_at FROM delivery_withdrawals "
+                            "WHERE lead_id = ? AND content_id = ?",
+                            (lead_id, content_id),
+                        ).fetchone()
+                        return {
+                            "ok": True,
+                            "cancelled": False,
+                            "already_withdrawn": True,
+                            "status": "withdrawn",
+                            "lead_code": lead["code"],
+                            "authorization_id": None,
+                            "task_ref": None,
+                            "withdrawn_at": (
+                                existing["withdrawn_at"] if existing else None
+                            ),
+                            "feedback_changed": False,
+                            "deliveries_kept": True,
+                            "simulated": True,
+                            "real_outbound": False,
+                            "simulated_only": True,
+                            "notice": SIMULATED_NOTICE,
+                        }
+                    withdrawn_at = datetime.now().astimezone().isoformat(
+                        timespec="seconds"
+                    )
+                    with store._transaction() as connection:
+                        connection.execute(
+                            "INSERT INTO delivery_withdrawals("
+                            "workspace_id, client_id, lead_id, content_id, "
+                            "lead_code, actor, reason, withdrawn_at) "
+                            "VALUES (?, ?, ?, ?, ?, 'human', ?, ?)",
+                            (
+                                state.context.workspace,
+                                state.context.client,
+                                lead_id,
+                                content_id,
+                                lead["code"],
+                                reason,
+                                withdrawn_at,
+                            ),
+                        )
+                    return {
+                        "ok": True,
+                        "cancelled": True,
+                        "already_withdrawn": False,
+                        "status": "withdrawn",
+                        "lead_code": lead["code"],
+                        "authorization_id": None,
+                        "task_ref": None,
+                        "withdrawn_at": withdrawn_at,
+                        "feedback_changed": False,
+                        "deliveries_kept": True,
+                        "simulated": True,
+                        "real_outbound": False,
+                        "simulated_only": True,
+                        "notice": SIMULATED_NOTICE,
+                    }
             resolved = _resolve_delivery_action(store, raw_id)
             task = resolved.get("task")
             authorization = resolved.get("authorization")

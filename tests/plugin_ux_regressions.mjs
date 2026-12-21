@@ -1,0 +1,299 @@
+/**
+ * Offline Node regression checks for sidebar UX defects D2/D3/D4/D5/D6/D7/D8/D9.
+ *
+ * Loads the committed browser bundle through a minimal host module loader and
+ * a pure React stub (no DOM, network, or external packages).
+ */
+
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
+
+const root = dirname(dirname(fileURLToPath(import.meta.url)))
+const clientPath = join(root, 'plugin', 'lib', 'client.js')
+const sourcePath = join(root, 'plugin', 'src', 'client', 'index.js')
+const code = readFileSync(clientPath, 'utf8')
+const source = readFileSync(sourcePath, 'utf8')
+let checks = 0
+
+function check(name, condition, detail) {
+  assert.ok(condition, name + (detail === undefined ? '' : ': ' + String(detail)))
+  checks += 1
+  console.log('ok - ' + name)
+}
+
+function loadClient() {
+  const registrations = []
+  const sandbox = {
+    window: { __ModuleLoader__: { load: (entry) => registrations.push(entry) } },
+    console,
+  }
+  sandbox.globalThis = sandbox
+  vm.createContext(sandbox)
+  vm.runInContext(code, sandbox)
+  assert.equal(registrations.length, 1)
+  return registrations[0].factory((name) => {
+    if (name !== 'react') throw new Error('unexpected require ' + name)
+    return reactStub()
+  })
+}
+
+let hookIndex = 0
+function reactStub() {
+  return {
+    createElement: (type, props, ...children) => ({
+      type,
+      props: props || {},
+      children: children.flat(Infinity).filter((child) => child !== null && child !== undefined && child !== false),
+    }),
+    useState: (initial) => {
+      hookIndex += 1
+      return [typeof initial === 'function' ? initial() : initial, () => {}]
+    },
+    useEffect: () => {
+      hookIndex += 1
+    },
+    useCallback: (fn) => fn,
+  }
+}
+
+function render(component, props) {
+  hookIndex = 0
+  return component(props)
+}
+
+function walk(node, visit) {
+  if (node === null || node === undefined || typeof node !== 'object') return
+  visit(node)
+  for (const child of node.children || []) walk(child, visit)
+}
+
+function findByTestId(tree, testid) {
+  const seen = []
+  walk(tree, (node) => {
+    if (node.props && node.props['data-testid'] === testid) seen.push(node)
+  })
+  return seen
+}
+
+function textOf(node) {
+  if (node === null || node === undefined) return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(textOf).join('')
+  return (node.children || []).map(textOf).join('')
+}
+
+const exports = loadClient()
+
+// Sanity: build output and required exports.
+check('bundle exports required components and helpers', typeof exports.TasksView === 'function' &&
+  typeof exports.QueryPlanPanel === 'function' &&
+  typeof exports.PreferencesPanel === 'function' &&
+  typeof exports.InsightsView === 'function' &&
+  typeof exports.LeadsView === 'function' &&
+  typeof exports.PushCard === 'function' &&
+  typeof exports.nextStopNotice === 'function' &&
+  typeof exports.formatAge === 'function')
+
+// D2: rejected_human card has label and tuning-navigation button.
+const lead = {
+  lead_id: 7,
+  lead_code: 'DS-UX-2',
+  state: 'rejected_human',
+  platform: 'xiaohongshu',
+  object_type: 'post',
+  text: 'synthetic rejected lead',
+  extended: {},
+  claims: { claims: [], unknowns: [] },
+  batches: [],
+  pack_name: 'design',
+  pack_version: '1.0.0',
+  decision: { reason_code: 'advertising', reason_text: '同行广告' },
+  source_url: 'https://example.invalid/p/1',
+}
+let navigated = null
+const rejectedTree = exports.LeadRow({
+  lead,
+  busy: false,
+  onGotoTuning: (entry) => {
+    navigated = entry
+  },
+})
+const tuningButton = findByTestId(rejectedTree, 'goto-tuning-DS-UX-2')
+check('D2 rejected_human shows histogram label and tuning button', textOf(rejectedTree).includes('已计入本包拒因直方图') &&
+  tuningButton.length === 1 &&
+  textOf(tuningButton[0]).includes('查看调词与偏好'))
+tuningButton[0].props.onClick()
+check('D2 tuning button passes the exact lead', navigated === lead)
+check('D2 query-plan histogram progress and min tuning threshold are rendered', source.includes('query-plan-reject-histogram') &&
+  source.includes('当前拒因直方图：') &&
+  source.includes('min_tuning_count') &&
+  source.includes('同类拒因满 '))
+
+// D3: awaiting_authorize push card has local withdraw button.
+const pushItem = {
+  lead_code: 'DS-UX-3',
+  status: 'awaiting_authorize',
+  content_revision: 'rev-1',
+  task_id: 'task-synthetic',
+  batch_id: 'batch-synthetic',
+  text: 'synthetic push text',
+  quote: 'synthetic push quote',
+  source_url: 'https://example.invalid/p/3',
+  can_cancel: true,
+  can_execute: false,
+  can_authorize: true,
+  target: '',
+  simulated: true,
+  real_outbound: false,
+}
+const pushTree = render(exports.PushCard, {
+  item: pushItem,
+  targets: [{ id: 'simulated_local', label: '本地模拟出口' }],
+  busy: false,
+  act: () => Promise.resolve(),
+})
+check('D3 awaiting_authorize exposes push-withdraw control and local notice', findByTestId(pushTree, 'push-withdraw-DS-UX-3').length === 1 &&
+  textOf(pushTree).includes('取消/撤出待推送') &&
+  textOf(pushTree).includes('不会发生任何外发'))
+check('D3 withdraw calls lead-code cancel with human sidebar_withdraw reason', source.includes("'/deliveries/' + encodeURIComponent(item.lead_code) + '/cancel'") &&
+  source.includes("reason: 'sidebar_withdraw'"))
+
+// D4: state filter includes unresolved.
+const leadsTree = render(exports.LeadsView, {
+  data: { packs: [], runs: [], leads: [] },
+  busy: false,
+  act: () => Promise.resolve(),
+  loading: false,
+  nonce: 0,
+  setNotice: () => {},
+})
+const stateFilter = findByTestId(leadsTree, 'leads-state-filter')[0]
+const stateOptions = (stateFilter.children || []).filter((child) => child && child.type === 'option')
+check('D4 leads state filter offers unresolved', stateOptions.some((option) => option.props.value === 'unresolved' && textOf(option) === '未判定/中止'))
+
+// D5: stop notice becomes terminal status and top refresh clears info.
+const runningNotice = { kind: 'info', runId: 'run-abc123', text: '已请求停止 run-abc123（当前状态：running）' }
+for (const status of ['stopped', 'completed', 'failed']) {
+  const updated = exports.nextStopNotice(runningNotice, [{ run_id: 'run-abc123', status }])
+  check('D5 stop notice updates to terminal status ' + status,
+    updated.text.includes('已请求停止 run-abc123') && updated.text.includes('当前状态：' + status) && updated.runStatus === status)
+}
+const stillRunning = exports.nextStopNotice(runningNotice, [{ run_id: 'run-abc123', status: 'running' }])
+check('D5 still-running notice is left pending', stillRunning === runningNotice)
+const errorNotice = { kind: 'error', runId: 'run-abc123', text: 'x' }
+check('D5 error notice is not overwritten', exports.nextStopNotice(errorNotice, [{ run_id: 'run-abc123', status: 'stopped' }]) === errorNotice)
+check('D5 stop records runId and refresh button clears temporary info', source.includes('runId: run.run_id') &&
+  source.includes('refreshAll') &&
+  source.includes("current.kind === 'info' ? null : current") &&
+  source.includes('onClick: refreshAll'))
+
+// D6: selected pack is lifted and controlled across views.
+const packs = [
+  { name: 'design', version: '1.0.0', display_name: '设计', source: 'builtin' },
+  { name: 'travel', version: '1.0.0', display_name: '旅行', source: 'builtin' },
+]
+const tasksTree = render(exports.TasksView, {
+  data: { packs, runs: [], readiness: { sources: [], risk: {} } },
+  busy: false,
+  act: () => Promise.resolve(),
+  loading: false,
+  nonce: 0,
+  setNotice: () => {},
+  selectedPackKey: 'travel@1.0.0',
+  onSelectPackKey: () => {},
+})
+const taskPack = findByTestId(tasksTree, 'pack-select')[0]
+check('D6 TasksView read controlled selected pack', taskPack.props.value === 'travel@1.0.0')
+
+const plansTree = render(exports.QueryPlanPanel, {
+  packs,
+  selectedPackKey: 'travel@1.0.0',
+  onSelectPackKey: () => {},
+  busy: false,
+  onDone: () => {},
+})
+const planPack = findByTestId(plansTree, 'query-plan-pack')[0]
+check('D6 QueryPlanPanel reads controlled selected pack', planPack.props.value === 'travel@1.0.0')
+
+const prefTree = render(exports.PreferencesPanel, {
+  packs,
+  selectedPackKey: 'travel@1.0.0',
+  onSelectPackKey: () => {},
+  busy: false,
+  nonce: 0,
+  act: () => Promise.resolve(),
+  setNotice: () => {},
+})
+const prefPack = findByTestId(prefTree, 'preferences-pack-select')[0]
+check('D6 PreferencesPanel reads controlled selected pack', prefPack.props.value === 'travel@1.0.0')
+check('D6 DeepSalePanel lifts selectedPackKey and initializes from latest run/first pack',
+  source.includes("const [selectedPackKey, setSelectedPackKey] = React.useState('')") &&
+  source.includes('nextRuns[0]') &&
+  source.includes('selectedPackKey,') &&
+  source.includes('onSelectPackKey: setSelectedPackKey') &&
+  source.includes('onGotoTuning: gotoInsights'))
+
+// D7: target split hint in both target inputs.
+const splitHint = '提示：目标中的逗号、顿号或斜杠（/）会拆分为多个独立查询词。'
+check('D7 TasksView target split hint visible', textOf(tasksTree).includes(splitHint))
+check('D7 QueryPlanPanel target split hint visible', textOf(plansTree).includes(splitHint))
+
+// D8: UI formatting keeps explicit timezone offsets.
+check('D8 formatAge preserves timezone offset', exports.formatAge('2026-01-01T00:00:00+08:00') === '2026-01-01 00:00:00+08:00')
+
+// D9: budget input is blank at zero budget and open is disabled with hint.
+const insightsEmpty = render(exports.InsightsView, {
+  data: {
+    workspace: { paths: [], exports: [] },
+    readiness: { sources: [{ id: 'tikhub', budget: { budget_cents: 0, budget_usd: '0.00' }, enabled: false }], risk: {} },
+    status: { status: { funnel: {} } },
+  },
+  busy: false,
+  act: () => Promise.resolve(),
+  nonce: 0,
+  setNotice: () => {},
+})
+const emptyInput = findByTestId(insightsEmpty, 'tikhub-budget-input')[0]
+const emptyOpen = findByTestId(insightsEmpty, 'tikhub-open')[0]
+check('D9 zero budget leaves input blank, disables open and shows hint',
+  emptyInput.props.value === '' &&
+    emptyInput.props.placeholder === '例如 0.42' &&
+    emptyOpen.props.disabled === true &&
+    textOf(insightsEmpty).includes('请先输入大于 0 的美元上限后再手动开闸'))
+
+const insightsSet = render(exports.InsightsView, {
+  data: {
+    workspace: { paths: [], exports: [] },
+    readiness: { sources: [{ id: 'tikhub', budget: { budget_cents: 42, budget_usd: '0.42' }, enabled: false }], risk: {} },
+    status: { status: { funnel: {} } },
+  },
+  busy: false,
+  act: () => Promise.resolve(),
+  nonce: 0,
+  setNotice: () => {},
+})
+const setInput = findByTestId(insightsSet, 'tikhub-budget-input')[0]
+const setOpen = findByTestId(insightsSet, 'tikhub-open')[0]
+check('D9 existing positive budget prefills budget_usd and enables open',
+  setInput.props.value === '0.42' && setOpen.props.disabled === false)
+
+// D4 insights funnel unresolved card and reconciliation text.
+const insightsFunnel = render(exports.InsightsView, {
+  data: {
+    workspace: { paths: [], exports: [] },
+    readiness: { sources: [], risk: {} },
+    status: { status: { funnel: { total_leads: 1, unresolved: 1, feedback: {} } } },
+  },
+  busy: false,
+  act: () => Promise.resolve(),
+  nonce: 0,
+  setNotice: () => {},
+})
+check('D4 insights shows unresolved card and reconciliation legend',
+  textOf(insightsFunnel).includes('未判定/中止') &&
+    textOf(insightsFunnel).includes('口径：总线索 = 待审核 + 待重判 + 未判定/中止 + 自动拒绝 + 已通过 + 人工拒绝；待推送为「已通过」中尚未交付的子集。'))
+
+console.log(JSON.stringify({ ok: true, tool: 'plugin_ux_regressions', checks }))

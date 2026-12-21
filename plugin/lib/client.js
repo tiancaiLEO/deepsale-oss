@@ -36,6 +36,7 @@ const STATES = [
   { value: '', label: '全部状态' },
   { value: 'pending_review', label: '待审核' },
   { value: 'needs_rejudge', label: '待重判' },
+  { value: 'unresolved', label: '未判定/中止' },
   { value: 'rejected_auto', label: '自动拒绝' },
   { value: 'approved', label: '已通过' },
   { value: 'rejected_human', label: '人工拒绝' },
@@ -205,7 +206,18 @@ function errorText(error) {
 
 function formatAge(stamp) {
   if (!stamp) return ''
-  return String(stamp).replace('T', ' ').replace(/\.\d+/, '').replace(/([+-]\d\d:\d\d|Z)$/, '')
+  return String(stamp).replace('T', ' ').replace(/\.\d+/, '')
+}
+
+function nextStopNotice(current, nextRuns) {
+  if (!current || current.kind !== 'info' || !current.runId) return current
+  const run = (nextRuns || []).find((entry) => entry.run_id === current.runId)
+  if (!run) return current
+  if (!['stopped', 'completed', 'failed', 'interrupted'].includes(run.status)) return current
+  return Object.assign({}, current, {
+    text: '已请求停止 ' + current.runId + '（当前状态：' + run.status + '）',
+    runStatus: run.status,
+  })
 }
 
 function formatBytes(value) {
@@ -382,6 +394,7 @@ function LeadRow(props) {
       h('span', { className: 'ds-chip' }, lead.state || ''),
       lead.pack_name ? h('span', { className: 'ds-chip' }, String(lead.pack_name) + '@' + String(lead.pack_version || '')) : null,
       lead.decision_actor ? h('span', { className: 'ds-chip' }, '人工 ' + (lead.decision_scope || '')) : null,
+      lead.state === 'rejected_human' ? h('span', { className: 'ds-chip' }, '已计入本包拒因直方图') : null,
       lead.feedback_code ? h('span', { className: 'ds-chip' }, '反馈 ' + lead.feedback_code) : null,
       lead.delivery_count ? h('span', { className: 'ds-chip' }, '已模拟交付 ' + lead.delivery_count) : null,
     ),
@@ -427,6 +440,24 @@ function LeadRow(props) {
             '；待重判，不计质量拒绝',
         )
       : null,
+    lead.state === 'rejected_human'
+      ? h(
+          'div',
+          { className: 'ds-row' },
+          h(
+            'button',
+            {
+              type: 'button',
+              'data-testid': 'goto-tuning-' + lead.lead_code,
+              disabled: props.busy,
+              onClick: () => {
+                if (typeof props.onGotoTuning === 'function') props.onGotoTuning(lead)
+              },
+            },
+            '查看调词与偏好',
+          ),
+        )
+      : null,
     showActions ? h(ReviewActions, { lead, busy: props.busy, onReview: props.onReview }) : null,
     showFeedback
       ? h(
@@ -459,7 +490,7 @@ function TasksView(props) {
   const data = props.data
   const packs = data.packs || []
   const runs = data.runs || []
-  const [packKey, setPackKey] = React.useState('')
+  const [localPackKey, setLocalPackKey] = React.useState('')
   const [goal, setGoal] = React.useState('')
   const [city, setCity] = React.useState('')
   const [marker, setMarker] = React.useState('')
@@ -498,9 +529,14 @@ function TasksView(props) {
   const maxCostCents = smallTrialConsistent
     ? Number(smallTrialInfo.estimated_max_cost_cents)
     : Number((sourceInfo && sourceInfo.cost_cents) || 1) * 5
-  React.useEffect(() => {
-    if (!packKey && packs.length) setPackKey(packs[0].name + '@' + packs[0].version)
-  }, [packKey, packs])
+  const packKey =
+    props.selectedPackKey ||
+    localPackKey ||
+    (packs.length ? packs[0].name + '@' + packs[0].version : '')
+  const choosePack = (value) => {
+    setLocalPackKey(value)
+    if (typeof props.onSelectPackKey === 'function') props.onSelectPackKey(value)
+  }
   const selected = packs.find((item) => item.name + '@' + item.version === packKey) || null
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') || null
   const start = () => {
@@ -554,7 +590,11 @@ function TasksView(props) {
   const stop = (run) => {
     props.act(
       () => requestJson(API + '/runs/' + encodeURIComponent(run.run_id) + '/stop', { method: 'POST', body: {} }),
-      (doc) => '已请求停止 ' + run.run_id + '（当前状态：' + (doc.run.status || '') + '）',
+      (doc) => ({
+        text: '已请求停止 ' + run.run_id + '（当前状态：' + ((doc.run && doc.run.status) || '') + '）',
+        runId: run.run_id,
+        runStatus: (doc.run && doc.run.status) || '',
+      }),
     )
   }
   return h(
@@ -577,7 +617,7 @@ function TasksView(props) {
                 {
                   'data-testid': 'pack-select',
                   value: packKey,
-                  onChange: (event) => setPackKey(event.target.value),
+                  onChange: (event) => choosePack(event.target.value),
                 },
                 packs.map((item) =>
                   h(
@@ -685,6 +725,11 @@ function TasksView(props) {
                 placeholder: '目标城市（选填）',
                 onChange: (event) => setCity(event.target.value),
               }),
+            ),
+            h(
+              'div',
+              { className: 'ds-muted', 'data-testid': 'goal-split-hint' },
+              '提示：目标中的逗号、顿号或斜杠（/）会拆分为多个独立查询词。',
             ),
             h(
               'div',
@@ -1035,6 +1080,19 @@ function PushCard(props) {
       (doc) => '已撤销待推送授权：' + (doc.authorization_id || item.task_ref || ''),
     )
   }
+  const withdraw = () => {
+    if (busy || item.status !== 'awaiting_authorize') return
+    props.act(
+      () => requestJson(API + '/deliveries/' + encodeURIComponent(item.lead_code) + '/cancel', {
+        method: 'POST',
+        body: { actor: 'human', reason: 'sidebar_withdraw' },
+      }),
+      (doc) =>
+        '已从待推送撤出：' +
+        (doc.lead_code || item.lead_code) +
+        '（仅本地记录，零授权/零任务/零交付，不会发生任何外发）',
+    )
+  }
   const feedback = (letter) => {
     if (busy || !item.delivery_ref) return
     setFeedbackBusy(true)
@@ -1217,8 +1275,22 @@ function PushCard(props) {
             : null,
         )
       : null,
-    item.can_cancel && item.status === 'awaiting_authorize'
-      ? h('div', { className: 'ds-muted' }, '普通通过仅进入待推送，未授权前不会产生任何交付记录。')
+    item.status === 'awaiting_authorize'
+      ? h(
+          'div',
+          { className: 'ds-row' },
+          h(
+            'button',
+            {
+              type: 'button',
+              'data-testid': 'push-withdraw-' + item.lead_code,
+              disabled: busy,
+              onClick: withdraw,
+            },
+            '取消/撤出待推送',
+          ),
+          h('span', { className: 'ds-muted' }, '普通通过仅进入待推送，未授权前不会产生任何交付记录；取消/撤出待推送仅本地记录，不会发生任何外发。'),
+        )
       : null,
     item.status === 'delivered'
       ? h(
@@ -1444,6 +1516,7 @@ function LeadsView(props) {
                   lead,
                   busy: props.busy,
                   onFeedback: feedbackLead,
+                  onGotoTuning: props.onGotoTuning,
                 }),
               ),
             )
@@ -1455,7 +1528,7 @@ function LeadsView(props) {
 function PreferencesPanel(props) {
   const packs = props.packs || []
   const emptyForm = { work_mode: 'any', contract_entity: 'any', excluded_subtypes: '', min_budget_note: '', extra_exclusions: '' }
-  const [packKey, setPackKey] = React.useState('')
+  const [localPackKey, setLocalPackKey] = React.useState('')
   const [doc, setDoc] = React.useState(null)
   const [loading, setLoading] = React.useState(false)
   const [loadError, setLoadError] = React.useState(null)
@@ -1463,9 +1536,14 @@ function PreferencesPanel(props) {
   const [reloadTick, setReloadTick] = React.useState(0)
   const [form, setForm] = React.useState(emptyForm)
   const [selected, setSelected] = React.useState({})
-  React.useEffect(() => {
-    if (!packKey && packs.length) setPackKey(packs[0].name + '@' + packs[0].version)
-  }, [packKey, packs])
+  const packKey =
+    props.selectedPackKey ||
+    localPackKey ||
+    (packs.length ? packs[0].name + '@' + packs[0].version : '')
+  const choosePack = (value) => {
+    setLocalPackKey(value)
+    if (typeof props.onSelectPackKey === 'function') props.onSelectPackKey(value)
+  }
   const selectedPack = packs.find((item) => item.name + '@' + item.version === packKey) || null
   React.useEffect(() => {
     if (!selectedPack) {
@@ -1652,7 +1730,7 @@ function PreferencesPanel(props) {
             {
               'data-testid': 'preferences-pack-select',
               value: packKey,
-              onChange: (event) => setPackKey(event.target.value),
+              onChange: (event) => choosePack(event.target.value),
               disabled: props.busy,
             },
             packs.map((item) => {
@@ -1805,15 +1883,20 @@ function PreferencesPanel(props) {
 
 function QueryPlanPanel(props) {
   const packs = props.packs || []
-  const [packKey, setPackKey] = React.useState('')
+  const [localPackKey, setLocalPackKey] = React.useState('')
   const [goal, setGoal] = React.useState('')
   const [city, setCity] = React.useState('')
   const [plan, setPlan] = React.useState(null)
   const [busyLocal, setBusyLocal] = React.useState(false)
   const [error, setError] = React.useState('')
-  React.useEffect(() => {
-    if (!packKey && packs.length) setPackKey(packs[0].name + '@' + packs[0].version)
-  }, [packKey, packs])
+  const packKey =
+    props.selectedPackKey ||
+    localPackKey ||
+    (packs.length ? packs[0].name + '@' + packs[0].version : '')
+  const choosePack = (value) => {
+    setLocalPackKey(value)
+    if (typeof props.onSelectPackKey === 'function') props.onSelectPackKey(value)
+  }
   const selected = packs.find((item) => item.name + '@' + item.version === packKey) || null
   const preview = () => {
     if (!selected || busyLocal || props.busy) return
@@ -1851,7 +1934,7 @@ function QueryPlanPanel(props) {
         {
           'data-testid': 'query-plan-pack',
           value: packKey,
-          onChange: (event) => setPackKey(event.target.value),
+          onChange: (event) => choosePack(event.target.value),
         },
         packs.map((item) =>
           h('option', { key: item.name + '@' + item.version, value: item.name + '@' + item.version }, item.display_name + '（' + item.name + '@' + item.version + '）'),
@@ -1870,6 +1953,11 @@ function QueryPlanPanel(props) {
         '预览调词计划',
       ),
     ),
+    h(
+      'div',
+      { className: 'ds-muted', 'data-testid': 'query-plan-split-hint' },
+      '提示：目标中的逗号、顿号或斜杠（/）会拆分为多个独立查询词。',
+    ),
     error ? h('div', { className: 'ds-error' }, '调词计划失败：' + error) : null,
     plan
       ? h(
@@ -1877,6 +1965,23 @@ function QueryPlanPanel(props) {
           { className: 'ds-col', 'data-testid': 'query-plan-result' },
           h('div', { className: 'ds-muted' }, '基础词：' + (plan.base_queries || []).join(' ｜ ')),
           h('div', { className: 'ds-muted' }, '本轮查询：' + (plan.queries || []).join(' ｜ ')),
+          (() => {
+            const rejectHistogram = plan.reject_histogram || {}
+            const histogramKeys = Object.keys(rejectHistogram)
+            const histogramText = histogramKeys.length
+              ? histogramKeys.map((key) => key + '×' + rejectHistogram[key]).join('，')
+              : '暂无（0 次）'
+            const minCount = Number(plan.min_tuning_count || 2)
+            return h(
+              'div',
+              { className: 'ds-muted', 'data-testid': 'query-plan-reject-histogram' },
+              '当前拒因直方图：' +
+                histogramText +
+                '（同类拒因满 ' +
+                String(minCount) +
+                ' 次后自动生成调词/偏好建议，仍需人工确认生效）',
+            )
+          })(),
           (plan.tuning || []).length
             ? h(
                 'ul',
@@ -1906,16 +2011,6 @@ function QueryPlanPanel(props) {
               String(((plan.word_audit && plan.word_audit.removed) || []).length) +
               ' 个',
           ),
-          plan.reject_histogram && Object.keys(plan.reject_histogram).length
-            ? h(
-                'div',
-                { className: 'ds-muted' },
-                '拒因直方图：' +
-                  Object.keys(plan.reject_histogram)
-                    .map((key) => key + '×' + plan.reject_histogram[key])
-                    .join('，'),
-              )
-            : null,
         )
       : null,
   )
@@ -1935,7 +2030,14 @@ function InsightsView(props) {
   const tikhubBudget = tikhubSource.budget || {}
   const [testingLlm, setTestingLlm] = React.useState(false)
   const [llmResult, setLlmResult] = React.useState(null)
-  const [budgetUsd, setBudgetUsd] = React.useState('0.42')
+  const [budgetUsd, setBudgetUsd] = React.useState(
+    Number(tikhubBudget.budget_cents || 0) > 0
+      ? tikhubBudget.budget_usd === undefined || tikhubBudget.budget_usd === null
+        ? ''
+        : String(tikhubBudget.budget_usd)
+      : '',
+  )
+  const budgetUsdReady = !(!budgetUsd.trim() || !(Number(budgetUsd.trim()) > 0))
   const copied = (value) => props.setNotice('已复制路径：' + value)
   const copyError = (reason) => props.setNotice({ kind: 'error', text: '复制失败：' + reason })
   const testLlm = () => {
@@ -1959,6 +2061,10 @@ function InsightsView(props) {
   }
   const configureTikhub = (enabled) => {
     if (props.busy) return
+    if (enabled && !budgetUsdReady) {
+      props.setNotice({ kind: 'error', text: '请先输入大于 0 的美元上限后再手动开闸' })
+      return
+    }
     const body = { actor: 'human', confirm: true, source: 'tikhub', enabled }
     if (enabled) body.budget_usd = budgetUsd.trim()
     props.act(
@@ -1985,6 +2091,7 @@ function InsightsView(props) {
     ['总线索', funnel.total_leads],
     ['待审核', funnel.pending_review],
     ['待重判', funnel.needs_rejudge],
+    ['未判定/中止', funnel.unresolved || 0],
     ['自动拒绝', funnel.rejected_auto],
     ['已通过', funnel.approved],
     ['人工拒绝', funnel.rejected_human],
@@ -2008,6 +2115,11 @@ function InsightsView(props) {
         'div',
         { className: 'ds-grid' },
         risks.map((entry) => h(Metric, { key: entry[0], label: entry[0], value: entry[1] || 0 })),
+      ),
+      h(
+        'div',
+        { className: 'ds-muted' },
+        '口径：总线索 = 待审核 + 待重判 + 未判定/中止 + 自动拒绝 + 已通过 + 人工拒绝；待推送为「已通过」中尚未交付的子集。',
       ),
       h('div', { className: 'ds-muted' }, 'A 已联系不计为成交；仅 D 自成单。回执登记经本工作区本地记录与防重校验。'),
     ),
@@ -2263,7 +2375,7 @@ function InsightsView(props) {
               {
                 type: 'button',
                 'data-testid': 'tikhub-open',
-                disabled: props.busy,
+                disabled: props.busy || !budgetUsdReady,
                 onClick: () => configureTikhub(true),
               },
               '开闸并设置预算',
@@ -2279,6 +2391,13 @@ function InsightsView(props) {
               '关闭付费源',
             ),
           ),
+          !budgetUsdReady
+            ? h(
+                'div',
+                { className: 'ds-warn', 'data-testid': 'tikhub-budget-hint' },
+                '请先输入大于 0 的美元上限后再手动开闸',
+              )
+            : null,
           h(
             'div',
             { className: 'ds-muted' },
@@ -2303,11 +2422,15 @@ function InsightsView(props) {
     ),
     h(QueryPlanPanel, {
       packs: data.packs || [],
+      selectedPackKey: props.selectedPackKey,
+      onSelectPackKey: props.onSelectPackKey,
       busy: props.busy || testingLlm,
       onDone: (text) => props.setNotice({ kind: 'info', text }),
     }),
     h(PreferencesPanel, {
       packs: data.packs || [],
+      selectedPackKey: props.selectedPackKey,
+      onSelectPackKey: props.onSelectPackKey,
       busy: props.busy,
       nonce: props.nonce,
       act: props.act,
@@ -2324,6 +2447,7 @@ function DeepSalePanel() {
   const [notice, setNotice] = React.useState(null)
   const [view, setView] = React.useState('tasks')
   const [nonce, setNonce] = React.useState(0)
+  const [selectedPackKey, setSelectedPackKey] = React.useState('')
 
   const refresh = React.useCallback(() => {
     setLoading(true)
@@ -2338,10 +2462,12 @@ function DeepSalePanel() {
       requestJson(API + '/readiness'),
     ])
       .then(([status, packs, runs, queue, deliveries, pending, workspace, readiness]) => {
+        const nextPacks = packs.packs || []
+        const nextRuns = runs.runs || []
         setData({
           status,
-          packs: packs.packs || [],
-          runs: runs.runs || [],
+          packs: nextPacks,
+          runs: nextRuns,
           queue: queue || { queue: [], count: 0 },
           deliveries: deliveries || { items: [], targets: [] },
           leadsPending: pending.leads || [],
@@ -2349,6 +2475,18 @@ function DeepSalePanel() {
           workspace,
           readiness,
         })
+        setSelectedPackKey((current) => {
+          const keyOf = (entry) => entry.name + '@' + entry.version
+          if (current && nextPacks.some((entry) => keyOf(entry) === current)) return current
+          const firstRun = nextRuns[0]
+          const runKey =
+            firstRun && firstRun.pack_name && firstRun.pack_version
+              ? firstRun.pack_name + '@' + firstRun.pack_version
+              : ''
+          if (runKey && nextPacks.some((entry) => keyOf(entry) === runKey)) return runKey
+          return nextPacks.length ? keyOf(nextPacks[0]) : ''
+        })
+        setNotice((current) => nextStopNotice(current, nextRuns))
         setError(null)
         setNonce((value) => value + 1)
       })
@@ -2370,6 +2508,7 @@ function DeepSalePanel() {
         .then((doc) => {
           const nextRuns = doc.runs || []
           setData((previous) => (previous ? Object.assign({}, previous, { runs: nextRuns }) : previous))
+          setNotice((current) => nextStopNotice(current, nextRuns))
           const stillActive = nextRuns.some((run) => run.status === 'queued' || run.status === 'running')
           if (!stillActive) {
             clearInterval(timer)
@@ -2388,8 +2527,12 @@ function DeepSalePanel() {
       return Promise.resolve()
         .then(operation)
         .then((document) => {
-          const text = typeof message === 'function' ? message(document) : message || '操作成功'
-          setNotice({ kind: 'info', text })
+          const result = typeof message === 'function' ? message(document) : message || '操作成功'
+          if (result && typeof result === 'object') {
+            setNotice(Object.assign({ kind: 'info' }, result))
+          } else {
+            setNotice({ kind: 'info', text: String(result) })
+          }
           return refresh()
         })
         .catch((failure) => {
@@ -2403,6 +2546,21 @@ function DeepSalePanel() {
 
   const switchView = (next) => {
     setView(next)
+    refresh()
+  }
+
+  const refreshAll = () => {
+    setNotice((current) => (current && current.kind === 'info' ? null : current))
+    refresh()
+  }
+
+  const gotoInsights = (lead) => {
+    const packKey =
+      lead && lead.pack_name && lead.pack_version
+        ? lead.pack_name + '@' + lead.pack_version
+        : ''
+    if (packKey) setSelectedPackKey(packKey)
+    setView('insights')
     refresh()
   }
 
@@ -2447,7 +2605,7 @@ function DeepSalePanel() {
             entry.label,
           ),
         ),
-        h('button', { type: 'button', 'data-testid': 'refresh-all', disabled: busy || loading, onClick: refresh }, '刷新'),
+        h('button', { type: 'button', 'data-testid': 'refresh-all', disabled: busy || loading, onClick: refreshAll }, '刷新'),
       ),
     ),
     error
@@ -2460,14 +2618,39 @@ function DeepSalePanel() {
           'div',
           { className: 'ds-col', 'data-testid': 'view-' + view },
           view === 'tasks'
-            ? h(TasksView, { data, busy, act, loading, nonce, setNotice })
+            ? h(TasksView, {
+                data,
+                busy,
+                act,
+                loading,
+                nonce,
+                setNotice,
+                selectedPackKey,
+                onSelectPackKey: setSelectedPackKey,
+              })
             : view === 'review'
               ? h(ReviewView, { data, busy, act, loading })
               : view === 'push'
                 ? h(PushView, { data, busy, act, loading })
                 : view === 'leads'
-                  ? h(LeadsView, { data, busy, act, loading, nonce, setNotice })
-                  : h(InsightsView, { data, busy, act, nonce, setNotice }),
+                  ? h(LeadsView, {
+                      data,
+                      busy,
+                      act,
+                      loading,
+                      nonce,
+                      setNotice,
+                      onGotoTuning: gotoInsights,
+                    })
+                  : h(InsightsView, {
+                      data,
+                      busy,
+                      act,
+                      nonce,
+                      setNotice,
+                      selectedPackKey,
+                      onSelectPackKey: setSelectedPackKey,
+                    }),
         )
       : null,
   )
@@ -2528,6 +2711,15 @@ module.exports = {
   DeepSaleIcon,
   LeadRow,
   safeSourceUrl,
+  formatAge,
+  nextStopNotice,
+  TasksView,
+  PushCard,
+  PushView,
+  LeadsView,
+  QueryPlanPanel,
+  PreferencesPanel,
+  InsightsView,
   formatBytes,
   PANEL_ID,
   VIEWS,

@@ -160,6 +160,18 @@ CREATE TABLE IF NOT EXISTS deliveries(
     target TEXT NOT NULL,
     delivered_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS delivery_withdrawals(
+    withdrawal_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    lead_id INTEGER NOT NULL,
+    content_id INTEGER NOT NULL,
+    lead_code TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    reason TEXT,
+    withdrawn_at TEXT NOT NULL,
+    UNIQUE(lead_id, content_id)
+);
 CREATE TABLE IF NOT EXISTS review_messages(
     workspace_id TEXT NOT NULL,
     client_id TEXT NOT NULL,
@@ -1500,6 +1512,13 @@ class Store:
             "SELECT * FROM deliveries" + where + " ORDER BY delivery_id", params
         ).fetchall()
         return [dict(row) for row in rows]
+
+    def delivery_withdrawn(self, lead_id: int, content_id: int) -> bool:
+        row = self._connection.execute(
+            "SELECT 1 FROM delivery_withdrawals WHERE lead_id = ? AND content_id = ?",
+            (int(lead_id), int(content_id)),
+        ).fetchone()
+        return row is not None
 
     def stats(self) -> dict:
         """Row counts for the status command; no business state is derived here."""

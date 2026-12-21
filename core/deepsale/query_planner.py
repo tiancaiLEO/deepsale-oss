@@ -133,18 +133,43 @@ def split_terms(value: str, *, limit: int = 8) -> list[str]:
     return _dedupe(terms, limit)
 
 
-def _render_seed(seed: str, city: str | None) -> str:
+def _render_seed(
+    seed: str,
+    city: str | None,
+    *,
+    default_city: str = "",
+    city_terms=(),
+) -> str:
     if not isinstance(seed, str):
         return ""
-    text = seed.replace("{city}", city or "")
+    explicit_city = _clean_text(city)
+    default_city = _clean_text(default_city)
+    text = seed.replace("{city}", explicit_city or default_city or "")
+    if (
+        explicit_city
+        and default_city
+        and explicit_city.casefold() != default_city.casefold()
+    ):
+        replacements = []
+        for district in city_terms[1:] if city_terms else ():
+            cleaned_district = _clean_text(district)
+            if cleaned_district:
+                replacements.append(
+                    (default_city + cleaned_district, explicit_city)
+                )
+        replacements.append((default_city, explicit_city))
+        for old, new in replacements:
+            if old and old in text:
+                text = text.replace(old, new)
     return _clean_text(text)
 
 
 def build_base_queries(pack, task: dict, *, max_queries: int = DEFAULT_MAX_QUERIES) -> list[str]:
     task = task if isinstance(task, dict) else {}
-    city = _clean_text(task.get("city")) or (
-        _clean_text(getattr(pack, "city_terms", ())[0]) if getattr(pack, "city_terms", ()) else ""
-    )
+    city_terms = tuple(getattr(pack, "city_terms", ()) or ())
+    explicit_city = _clean_text(task.get("city"))
+    default_city = _clean_text(city_terms[0]) if city_terms else ""
+    city = explicit_city or default_city
     candidates: list[str] = []
     raw_goal = task.get("goal") or ""
     if isinstance(raw_goal, str) and "「" in raw_goal and "」" in raw_goal:
@@ -157,7 +182,12 @@ def build_base_queries(pack, task: dict, *, max_queries: int = DEFAULT_MAX_QUERI
         if city and city.casefold() not in term.casefold():
             candidates.append("%s %s" % (city, term))
     for seed in getattr(pack, "search_seeds", ()) or ():
-        rendered = _render_seed(seed, city)
+        rendered = _render_seed(
+            seed,
+            explicit_city or city,
+            default_city=default_city,
+            city_terms=city_terms,
+        )
         if rendered:
             candidates.append(rendered)
     if len(candidates) < 2:
@@ -491,6 +521,7 @@ def build_plan(
         "queries": active,
         "tuning": tuning,
         "reject_histogram": hist,
+        "min_tuning_count": int(min_tuning_count),
         "word_audit": audit,
         "early_stop": dict(DEFAULT_EARLY_STOP),
         "max_queries": chosen_max,
