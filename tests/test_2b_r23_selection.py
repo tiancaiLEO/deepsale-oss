@@ -156,7 +156,9 @@ def test_selection_channels_recall_mixed_page_counts_and_no_url_leak() -> None:
         },
         {
             "note_id": NOTE_A,
-            "url": "https://user@www.xiaohongshu.com/explore/%s" % NOTE_A,
+            "url": "https://%s@%s/explore/%s" % (
+                "synthetic-user", "www.xiaohongshu.com", NOTE_A,
+            ),
         },
         {
             "note_id": NOTE_A,
