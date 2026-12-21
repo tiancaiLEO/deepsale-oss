@@ -6,9 +6,11 @@ import json
 
 import pytest
 
+from deepsale import source_runs
 from deepsale.drivers import xhs_tikhub as tikhub
 from deepsale.gates import EgressGate
-from p2a_harness import wait_run
+from deepsale.store import Store
+from p2a_harness import rows, wait_run
 from p2b_harness import AUTHOR_A, NOTE_A, NOTE_B, FakeLLM, FakeTikHub
 from test_2b_small_trial import (
     SIDEBAR_SMALL_TRIAL_OPTIONS,
@@ -700,5 +702,117 @@ def test_small_trial_status_and_error_dict_stop_search_one_and_comments_three(
         )
         assert entry["note"]["note_id"] == NOTE_A
         assert entry["comments_state"] != "ok"
+    finally:
+        handle.stop()
+
+
+@pytest.mark.parametrize(
+    ("name", "tamper"),
+    (
+        ("missing_options", lambda config: config.pop("options", None)),
+        ("null_options", lambda config: config.update(options=None)),
+        ("list_options", lambda config: config.update(options=[])),
+        ("empty_options", lambda config: config.update(options={})),
+        ("incomplete_options", lambda config: config["options"].pop("include_comments")),
+        ("wrong_type_options", lambda config: config["options"].update(max_requests=True)),
+    ),
+)
+def test_paid_worker_rejects_corrupted_persisted_config_before_request(
+    tmp_path, monkeypatch, name, tamper
+) -> None:
+    context = _service_workspace(tmp_path / ("persisted-" + name))
+    transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+    llm = FakeLLM(quote="预算充足")
+    original_worker = source_runs.run_real_worker
+
+    def tampered_worker(state, run_id, event):
+        with state.db_lock:
+            store = Store.open(state.context)
+            try:
+                row = store._connection.execute(
+                    "SELECT config_json FROM runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                config = json.loads(row["config_json"] or "{}")
+                tamper(config)
+                store._connection.execute(
+                    "UPDATE runs SET config_json = ? WHERE run_id = ?",
+                    (json.dumps(config, ensure_ascii=False), run_id),
+                )
+                store._connection.commit()
+            finally:
+                store.close()
+        return original_worker(state, run_id, event)
+
+    monkeypatch.setattr(source_runs, "run_real_worker", tampered_worker)
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        _open_source(client, budget_cents=20)
+        baseline = EgressGate(context).budget.snapshot()
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "persisted-" + name,
+                "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+            }
+        )
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "failed"
+        assert run["error"].startswith("invalid_options:")
+        assert transport.calls == []
+        assert llm.calls == 0
+        assert EgressGate(context).budget.snapshot() == baseline
+        assert EgressGate(context).outbound_count() == 0
+        assert rows(handle, "SELECT COUNT(*) AS n FROM observations")[0]["n"] == 0
+    finally:
+        handle.stop()
+
+
+def test_normal_paid_batch_without_options_uses_stored_full_options_format(
+    tmp_path, monkeypatch
+) -> None:
+    context = _service_workspace(tmp_path / "normal-stored-options")
+    transport = FakeTikHub(note_ids=[NOTE_A], comments_per_note=1)
+    llm = FakeLLM(quote="预算充足")
+    original_worker = source_runs.run_real_worker
+    seen = []
+
+    def capture_worker(state, run_id, event):
+        with state.db_lock:
+            store = Store.open(state.context)
+            try:
+                row = store._connection.execute(
+                    "SELECT config_json FROM runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                seen.append(json.loads(row["config_json"] or "{}"))
+            finally:
+                store.close()
+        return original_worker(state, run_id, event)
+
+    monkeypatch.setattr(source_runs, "run_real_worker", capture_worker)
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        _open_source(client, budget_cents=20)
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "normal-no-options",
+            }
+        )
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "completed"
+        assert len(seen) == 1
+        assert set(seen[0]["options"]) == set(source_runs.SOURCE_DEFAULTS["tikhub"])
+        assert seen[0]["options"]["small_trial"] is False
+        assert seen[0]["options"]["max_cost_cents"] is None
+        assert [call["path"] for call in transport.calls] == [
+            tikhub.SEARCH_PATH,
+            tikhub.DETAIL_PATH,
+            tikhub.COMMENTS_PATH,
+        ]
+        assert llm.calls >= 1
     finally:
         handle.stop()

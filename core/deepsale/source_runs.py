@@ -234,6 +234,44 @@ def validate_plan_options(plan, options, source: str | None = None) -> None:
         raise OptionsError("plan_queries_exceed_max_queries")
 
 
+def validate_persisted_paid_config(config, *, config_ok: bool, source: str):
+    """Validate the exact enqueue-time config for a paid source without defaults."""
+    if source != "tikhub":
+        return None, None
+    if not config_ok or not isinstance(config, dict):
+        raise OptionsError("persisted_config_invalid")
+    if "options" not in config or "plan" not in config:
+        raise OptionsError("persisted_config_incomplete")
+    options = config.get("options")
+    plan = config.get("plan")
+    if not isinstance(options, dict):
+        raise OptionsError("persisted_options_invalid")
+    if not isinstance(plan, dict):
+        raise OptionsError("persisted_plan_invalid")
+    required = set(SOURCE_DEFAULTS["tikhub"])
+    if not options or not required <= set(options):
+        raise OptionsError("persisted_options_incomplete")
+    if set(options) - required:
+        raise OptionsError("persisted_options_unknown")
+    for key in ("include_comments", "refresh", "small_trial"):
+        if not isinstance(options.get(key), bool):
+            raise OptionsError("%s_must_be_boolean" % key)
+    bounds = SOURCE_BOUNDS["tikhub"]
+    for key in (
+        "max_queries", "max_notes", "max_pages",
+        "max_comments", "max_requests", "max_retries",
+    ):
+        value = options.get(key)
+        low, high = bounds[key]
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not (low <= value <= high)
+        ):
+            raise OptionsError("%s_out_of_range" % key)
+    return options, plan
+
+
 def _detail_cached(driver, source_id: str, started_at: str | None = None) -> bool:
     cache = getattr(driver, "_cache", None)
     if cache is None:
@@ -398,14 +436,37 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                 pack_document = json.loads(row["pack_json"])
                 pack = runs_module.pack_from_snapshot(pack_document)
                 raw_config = row["config_json"] if "config_json" in row.keys() else "{}"
+                config_ok = True
                 try:
                     config = json.loads(raw_config or "{}")
                 except (TypeError, ValueError):
                     config = {}
-                options = config.get("options") if isinstance(config, dict) else {}
-                options = options if isinstance(options, dict) else dict(DEFAULTS)
-                plan = config.get("plan") if isinstance(config, dict) else {}
-                plan = plan if isinstance(plan, dict) else {}
+                    config_ok = False
+                if not isinstance(config, dict):
+                    config = {}
+                    config_ok = False
+                if source == "tikhub":
+                    try:
+                        options, plan = validate_persisted_paid_config(
+                            config, config_ok=config_ok, source=source
+                        )
+                    except OptionsError as error:
+                        runs_module.update_run(
+                            store,
+                            run_id,
+                            workspace,
+                            status="failed",
+                            stage="failed",
+                            error="invalid_options:%s" % error,
+                            counts=runs_module.initial_counts(),
+                            finished_at=runs_module.now_iso(),
+                        )
+                        return
+                else:
+                    options = config.get("options") if isinstance(config, dict) else {}
+                    options = options if isinstance(options, dict) else dict(DEFAULTS)
+                    plan = config.get("plan") if isinstance(config, dict) else {}
+                    plan = plan if isinstance(plan, dict) else {}
                 spec = extract_task_spec(task, pack, clock=datetime.now().astimezone())
                 counts = runs_module.initial_counts()
                 counts["queries_planned"] = len(plan.get("queries") or [])
