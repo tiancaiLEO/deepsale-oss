@@ -1295,3 +1295,275 @@ def test_bsk_structured_errors_never_masquerade_as_missing_session(
             assert error.session_idle_timeout is False
     else:
         assert error.reason == expected_reason
+
+
+def _run_search_with_sync_payload(tmp_path, returncode, sync_payload):
+    context, _ = _workspace(
+        tmp_path,
+        max_total_loads=10,
+        extra=["DEEPSALE_BSK_MAX_SETTLE_STEPS=0"],
+    )
+    calls = []
+
+    def exec_fn(argv, env, timeout, creationflags, cwd):
+        command = argv[1] if len(argv) > 1 else ""
+        calls.append(command)
+        if command == "status":
+            return _Completed(
+                0,
+                json.dumps(
+                    {
+                        "ws_port": 9222,
+                        "browsers": [
+                            {
+                                "instance_id": "b-1",
+                                "version_skew": False,
+                                "unresponsive": False,
+                            }
+                        ],
+                    }
+                ),
+            )
+        if command == "sync":
+            return _Completed(
+                returncode,
+                json.dumps(sync_payload, ensure_ascii=False),
+                "",
+            )
+        if command == "open":
+            return _Completed(
+                0,
+                json.dumps(
+                    {
+                        "session_id": "sess-opened",
+                        "tab_id": 9,
+                        "context_id": "ctx-1",
+                        "observation_id": "obs-1",
+                        "url": bsk.canonical_search_url("设计"),
+                        "title": "搜索结果",
+                        "vom": {"text": ""},
+                    }
+                ),
+            )
+        return _Completed(0, "{}")
+
+    config = bsk.BskConfig.from_workspace(context)
+    driver = bsk.BskDriver(
+        context,
+        config,
+        exec_fn=exec_fn,
+        clock=lambda: 0.0,
+        sleep_fn=lambda seconds: None,
+    )
+    error = None
+    try:
+        driver.search_notes("设计")
+    except Exception as caught:
+        error = caught
+    finally:
+        driver.close_session()
+    return error, calls
+
+
+def _sync_invoke_error(tmp_path, returncode, payload):
+    context, _ = _workspace(tmp_path, max_total_loads=10)
+    config = bsk.BskConfig.from_workspace(context)
+    runner = bsk.BskCliRunner(
+        context,
+        config,
+        exec_fn=lambda *args, **kwargs: _Completed(
+            returncode, json.dumps(payload, ensure_ascii=False), ""
+        ),
+        clock=lambda: 0.0,
+        sleep_fn=lambda seconds: None,
+    )
+    with pytest.raises(bsk.BskCliError) as caught:
+        runner.sync()
+    return caught.value
+
+
+def test_bsk_live_no_active_session_and_plain_text_missing_session_still_open(
+    tmp_path,
+) -> None:
+    error, calls = _run_search_with_sync_payload(
+        tmp_path / "live",
+        1,
+        REAL_NO_ACTIVE_SESSION_PAYLOAD,
+    )
+    assert error is None
+    assert calls.count("open") == 1
+
+    context, _ = _workspace(tmp_path / "plain", max_total_loads=10)
+    fake = FakeBsk()
+    driver = _driver(context, fake)
+    notes = driver.search_notes("设计")
+    assert [note["note_id"] for note in notes] == [NOTE_A]
+    assert fake.commands()[:3] == ["status", "sync", "open"]
+    assert driver.usage.loads() == 1
+
+
+@pytest.mark.parametrize(
+    ("returncode", "payload"),
+    [
+        (
+            2,
+            {
+                "code": "not_found",
+                "message": (
+                    "ensure daemon is running: automatic daemon startup "
+                    "is disabled; no active session"
+                ),
+                "exit_code": 2,
+                "data": {"reason": "no_active_session"},
+            },
+        ),
+        (
+            2,
+            {
+                "code": "not_found",
+                "message": "no active session in scope 'scope-1'",
+                "exit_code": 2,
+                "data": {"reason": "no_active_session"},
+            },
+        ),
+        (
+            1,
+            {
+                "code": "not_found",
+                "message": "no active session in scope 'scope-1'",
+                "exit_code": 2,
+                "data": {"reason": "no_active_session"},
+            },
+        ),
+        (
+            1,
+            {
+                "code": "not_found",
+                "message": (
+                    "ensure daemon is running: automatic daemon startup "
+                    "is disabled; no active session"
+                ),
+                "exit_code": 1,
+                "data": {"reason": "no_active_session"},
+            },
+        ),
+        (
+            1,
+            {
+                "code": 500,
+                "message": "internal error",
+                "exit_code": 1,
+                "data": {"reason": "no_active_session"},
+            },
+        ),
+        (
+            1,
+            {
+                "code": 403,
+                "message": "denied",
+                "exit_code": 1,
+                "data": {"reason": "no_active_session"},
+            },
+        ),
+        (
+            1,
+            {
+                "code": "not_found",
+                "ok": True,
+                "message": "no active session",
+                "exit_code": 1,
+                "data": {"reason": "no_active_session"},
+            },
+        ),
+        (
+            1,
+            {
+                "code": "not_found",
+                "message": "no active session in scope 'scope-1'",
+                "error": "scope_mismatch",
+                "exit_code": 1,
+                "data": {"reason": "no_active_session"},
+            },
+        ),
+        (
+            1,
+            {
+                "code": "not_found",
+                "message": "no active session in scope 'scope-1'",
+                "exit_code": 1,
+                "data": {
+                    "reason": "no_active_session",
+                    "detail": "session_idle_timeout",
+                },
+            },
+        ),
+        (
+            1,
+            {
+                "code": "not_found",
+                "message": "no active session in scope 'scope-1'",
+                "exit_code": 1,
+                "data": {
+                    "reason": "no_active_session",
+                    "nested": {"error": "session_identity_changed"},
+                },
+            },
+        ),
+        (
+            1,
+            {
+                "code": "not_found",
+                "message": "no active session (scope_mismatch)",
+            },
+        ),
+        (
+            1,
+            {
+                "code": "not_found",
+                "message": "no active session (session_idle_timeout)",
+            },
+        ),
+        (
+            1,
+            {"code": "internal_error", "message": "no active session"},
+        ),
+    ],
+)
+def test_bsk_round38_strict_sync_error_vectors_never_open(
+    tmp_path, returncode, payload
+) -> None:
+    assert bsk._payload_missing_session(payload) is False
+    invoked = _sync_invoke_error(tmp_path / "runner", returncode, payload)
+    assert invoked.reason == "bsk_cli_exit"
+    assert invoked.session_missing is False
+    assert invoked.session_idle_timeout is False
+    error, calls = _run_search_with_sync_payload(
+        tmp_path / "driver", returncode, payload
+    )
+    assert isinstance(error, bsk.BskCliError)
+    assert "open" not in calls
+
+
+def test_bsk_round38_foreign_scope_message_and_bool_exit_code_rejected(
+    tmp_path,
+) -> None:
+    foreign = {
+        "code": "not_found",
+        "message": (
+            "no active session in scope 'FOREIGN-SCOPE'; "
+            "run 'bsk open <url>' first"
+        ),
+        "exit_code": 1,
+        "data": {"reason": "no_active_session"},
+    }
+    assert bsk._payload_scope_mismatch(foreign, "scope-1") is True
+    assert bsk._payload_scope_mismatch(foreign, "FOREIGN-SCOPE") is False
+    error, calls = _run_search_with_sync_payload(tmp_path / "foreign", 1, foreign)
+    assert isinstance(error, bsk.BskCliError)
+    assert error.session_missing is False
+    assert "open" not in calls
+
+    for exit_code in (True, False, "1", None, 2):
+        payload = dict(REAL_NO_ACTIVE_SESSION_PAYLOAD)
+        payload["exit_code"] = exit_code
+        assert bsk._payload_missing_session(payload) is False

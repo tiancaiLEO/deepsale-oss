@@ -1381,19 +1381,62 @@ def _payload_error_text(payload) -> str:
     return " ".join(parts)
 
 
+_MISSING_SESSION_CONFLICT_MARKERS = (
+    "scope_mismatch",
+    "session_idle_timeout",
+    "session_identity_changed",
+)
+_SCOPE_MENTION_RE = re.compile(
+    r"\bin\s+scope\s+['\"]?([^'\"\s;)]+)", re.IGNORECASE
+)
+
+
+def _bounded_string_values(node, *, depth: int = 0) -> list[str]:
+    values: list[str] = []
+
+    def walk(item, level: int = 0) -> None:
+        if level > 6 or len(values) > 400:
+            return
+        if isinstance(item, str):
+            values.append(item)
+        elif isinstance(item, dict):
+            for value in item.values():
+                walk(value, level + 1)
+        elif isinstance(item, (list, tuple)):
+            for value in item[:50]:
+                walk(value, level + 1)
+
+    walk(node, depth)
+    return values
+
+
+def _has_conflict_markers(text) -> bool:
+    if not isinstance(text, str) or not text:
+        return False
+    folded = text.casefold()
+    if any(marker in folded for marker in _MISSING_SESSION_CONFLICT_MARKERS):
+        return True
+    return _detect_human_required(text) is not None
+
+
 def _payload_missing_session(payload) -> bool:
     if not isinstance(payload, dict):
         return False
+    if "ok" in payload and payload.get("ok") is not False:
+        return False
+    if "exit_code" in payload:
+        exit_code = payload.get("exit_code")
+        if type(exit_code) is not int or exit_code != 1:
+            return False
     code = payload.get("code")
+    if not isinstance(code, str) or code.strip().casefold() != "not_found":
+        return False
+    if _has_conflict_markers("\n".join(_bounded_string_values(payload))):
+        return False
+    if _cli_error_detail(payload) is not None:
+        return False
     message = payload.get("message")
-    code_text = code.strip().casefold() if isinstance(code, str) else ""
     message_text = message.strip() if isinstance(message, str) else ""
-    message_folded = message_text.casefold()
-    guarded_markers = (
-        "session_idle_timeout",
-        "scope_mismatch",
-        "session_identity_changed",
-    )
     data = payload.get("data")
     if isinstance(data, dict) and "reason" in data:
         reason = data.get("reason")
@@ -1401,17 +1444,20 @@ def _payload_missing_session(payload) -> bool:
             return False
         if reason.strip().casefold() != "no_active_session":
             return False
-        if code_text not in ("", "not_found"):
-            return False
-        if any(marker in message_folded for marker in guarded_markers):
-            return False
         return True
-    if any(marker in message_folded for marker in guarded_markers):
+    return _looks_like_missing_session(message_text)
+
+
+def _text_scope_mismatch(text, configured_scope) -> bool:
+    if (
+        not isinstance(text, str)
+        or not isinstance(configured_scope, str)
+        or not configured_scope
+    ):
         return False
-    if code_text == "not_found" and _looks_like_missing_session(message_text):
-        return True
-    if _looks_like_missing_session(message_text):
-        return True
+    for match in _SCOPE_MENTION_RE.finditer(text):
+        if match.group(1) != configured_scope:
+            return True
     return False
 
 
@@ -1431,6 +1477,8 @@ def _payload_scope_mismatch(payload, configured_scope) -> bool:
             value = container.get("scope")
             if not isinstance(value, str) or value != configured_scope:
                 return True
+        if _text_scope_mismatch(container.get("message"), configured_scope):
+            return True
     return False
 
 
@@ -1658,8 +1706,14 @@ class BskCliRunner:
                         exit_code=exit_code,
                         detail=detail,
                     )
-                if _payload_missing_session(error_payload) and not (
-                    _payload_scope_mismatch(error_payload, self.config.scope)
+                if (
+                    exit_code == 1
+                    and detail is None
+                    and not _has_conflict_markers(combined)
+                    and _payload_missing_session(error_payload)
+                    and not _payload_scope_mismatch(
+                        error_payload, self.config.scope
+                    )
                 ):
                     raise BskCliError(
                         "bsk_cli_exit",
@@ -1676,15 +1730,31 @@ class BskCliRunner:
                     exit_code=exit_code,
                     detail=detail,
                 )
-            if _looks_like_missing_session(combined):
-                raise BskCliError(
-                    "bsk_cli_exit",
-                    session_missing=True,
-                    error_payload=error_payload,
-                    cli_command=cli_command,
-                    exit_code=exit_code,
-                    detail=detail,
-                )
+            if (
+                exit_code == 1
+                and detail is None
+                and not _has_conflict_markers(combined)
+                and _looks_like_missing_session(combined)
+            ):
+                if isinstance(error_payload, dict):
+                    missing = _payload_missing_session(
+                        error_payload
+                    ) and not _payload_scope_mismatch(
+                        error_payload, self.config.scope
+                    )
+                else:
+                    missing = not _text_scope_mismatch(
+                        combined, self.config.scope
+                    )
+                if missing:
+                    raise BskCliError(
+                        "bsk_cli_exit",
+                        session_missing=True,
+                        error_payload=error_payload,
+                        cli_command=cli_command,
+                        exit_code=exit_code,
+                        detail=detail,
+                    )
             raise BskCliError(
                 "bsk_cli_exit",
                 error_payload=error_payload,

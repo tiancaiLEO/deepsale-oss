@@ -658,3 +658,66 @@ def test_probe_sync_still_rejects_active_foreign_scope_and_session(tmp_path):
     assert fake.commands() == ["status", "sync"]
     assert driver.usage.loads() == 1
     assert RiskGuard(context).walled() is True
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
+            "code": "not_found",
+            "message": "no active session in scope 'scope-1'",
+            "error": "scope_mismatch",
+            "exit_code": 1,
+            "data": {"reason": "no_active_session"},
+        },
+        {
+            "code": "not_found",
+            "message": "no active session in scope 'scope-1'",
+            "exit_code": 1,
+            "data": {
+                "reason": "no_active_session",
+                "detail": "session_idle_timeout",
+            },
+        },
+        {
+            "code": "not_found",
+            "message": "no active session in scope 'scope-1'",
+            "exit_code": 1,
+            "data": {
+                "reason": "no_active_session",
+                "nested": {"error": "session_identity_changed"},
+            },
+        },
+        {
+            "code": "not_found",
+            "message": (
+                "no active session in scope 'FOREIGN-SCOPE'; "
+                "run 'bsk open <url>' first"
+            ),
+            "exit_code": 1,
+            "data": {"reason": "no_active_session"},
+        },
+        {
+            "code": "not_found",
+            "message": (
+                "ensure daemon is running: automatic daemon startup "
+                "is disabled; no active session"
+            ),
+            "exit_code": 1,
+            "data": {"reason": "no_active_session"},
+        },
+    ],
+)
+def test_no_active_session_conflict_guards_never_open_with_stale_usage(
+    tmp_path, payload
+):
+    context = _workspace(tmp_path, max_total_loads=10)
+    _prepare_second_batch(context)
+    fake = IdleErrorFakeBsk(idle_payload=payload, idle_sync_calls={1})
+    driver = _driver(context, fake)
+    with pytest.raises(bsk.BskCliError):
+        driver.search_notes("设计")
+    assert fake.commands() == ["status", "sync"]
+    assert "open" not in fake.commands()
+    assert driver.usage.loads() == 1
+    assert RiskGuard(context).walled() is False
