@@ -89,6 +89,46 @@ TIKHUB_SMALL_TRIAL_DEFAULTS = {
 }
 SMALL_TRIAL_DEFAULTS = TIKHUB_SMALL_TRIAL_DEFAULTS
 
+_SAFE_ERROR_REASONS = frozenset(
+    {
+        "api_error",
+        "auth_failed",
+        "business_failed",
+        "cache_state_abnormal",
+        "comment_business_failed",
+        "comment_error",
+        "comment_identity_mismatch",
+        "comment_unparseable",
+        "detail_business_failed",
+        "detail_unparseable",
+        "invalid_json",
+        "invalid_response",
+        "not_found",
+        "note_identity_mismatch",
+        "path_forbidden",
+        "rate_limited",
+        "redirect_forbidden",
+        "response_too_large",
+        "search_business_failed",
+        "search_unparseable",
+        "timeout",
+        "transient_failed",
+        "transport_error",
+    }
+)
+
+
+def safe_error_reason(reason) -> str:
+    """Return only a whitelisted public error reason token."""
+    if not isinstance(reason, str):
+        return "error"
+    text = reason.strip()
+    if text in _SAFE_ERROR_REASONS:
+        return text
+    if len(text) == 8 and text.startswith("http_") and text[5:].isdigit():
+        return text
+    return "error"
+
 
 def small_trial_defaults() -> dict:
     return dict(TIKHUB_SMALL_TRIAL_DEFAULTS)
@@ -630,6 +670,15 @@ def _copy(value):
     return json.loads(json.dumps(value, ensure_ascii=False))
 
 
+def _prioritize_image_notes(notes: list) -> list:
+    """Stable order: non-video candidates before video candidates."""
+    return sorted(
+        notes,
+        key=lambda note: isinstance(note, dict)
+        and note.get("note_type") == "video",
+    )
+
+
 _CACHE_NOTE_KEYS = frozenset(
     {
         "note_id",
@@ -640,8 +689,10 @@ _CACHE_NOTE_KEYS = frozenset(
         "author_display",
         "published_at",
         "interactions",
+        "note_type",
     }
 )
+_LEGACY_CACHE_NOTE_KEYS = _CACHE_NOTE_KEYS - {"note_type"}
 _INTERACTION_KEYS = (
     "liked_count",
     "collected_count",
@@ -683,6 +734,12 @@ def _sanitize_note(note) -> dict:
             raise ValueError("cache_note_invalid")
         clean_interactions[key] = value
     clean["interactions"] = clean_interactions
+    note_type = note.get("note_type", "")
+    if note_type is None:
+        note_type = ""
+    if not isinstance(note_type, str) or note_type not in ("", "normal", "video"):
+        raise ValueError("cache_note_invalid")
+    clean["note_type"] = note_type
     return clean
 
 
@@ -782,7 +839,7 @@ class _PaidCache:
                 raise ValueError("cache_query_invalid")
             cleaned_notes = []
             for item in notes:
-                if set(item) != _CACHE_NOTE_KEYS:
+                if set(item) not in (_CACHE_NOTE_KEYS, _LEGACY_CACHE_NOTE_KEYS):
                     raise ValueError("cache_query_invalid")
                 try:
                     cleaned_notes.append(_sanitize_note(item))
@@ -828,7 +885,7 @@ class _PaidCache:
             fetched_at = entry.get("detail_fetched_at")
             if (
                 not isinstance(note, dict)
-                or set(note) != _CACHE_NOTE_KEYS
+                or set(note) not in (_CACHE_NOTE_KEYS, _LEGACY_CACHE_NOTE_KEYS)
                 or not isinstance(comments, list)
             ):
                 raise ValueError("cache_note_invalid")
@@ -1571,6 +1628,7 @@ class TikHubDriver:
                             "search_cache_unvalidated", fatal=True
                         )
                     self.reused_searches += 1
+                    cached = _prioritize_image_notes(cached)
                     self.last_search_stats = {
                         "raw_items": None,
                         "confirmed": len(cached),
@@ -1607,6 +1665,7 @@ class TikHubDriver:
                 notes.append(_sanitize_note(item))
             except (TypeError, ValueError):
                 raise TikHubRequestError("search_unparseable", fatal=True, stage="search") from None
+        notes = _prioritize_image_notes(notes)
         if self._cache is not None:
             self._cache.store_search(cleaned, notes)
         return notes

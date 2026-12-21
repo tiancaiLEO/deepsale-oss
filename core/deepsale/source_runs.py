@@ -327,46 +327,8 @@ def _safe_error(error) -> str:
     return type(error).__name__
 
 
-_TIKHUB_SAFE_REASONS = frozenset(
-    {
-        "api_error",
-        "auth_failed",
-        "business_failed",
-        "cache_state_abnormal",
-        "comment_business_failed",
-        "comment_error",
-        "comment_identity_mismatch",
-        "comment_unparseable",
-        "detail_business_failed",
-        "detail_unparseable",
-        "invalid_json",
-        "invalid_response",
-        "not_found",
-        "note_identity_mismatch",
-        "path_forbidden",
-        "rate_limited",
-        "redirect_forbidden",
-        "response_too_large",
-        "search_business_failed",
-        "search_unparseable",
-        "timeout",
-        "transient_failed",
-        "transport_error",
-    }
-)
 _TIKHUB_STAGES = ("search", "detail", "comments")
 _BSK_CLI_COMMANDS = frozenset({"status", "open", "sync", "navigate", "read", "click"})
-
-
-def _safe_tikhub_reason(reason) -> str:
-    if not isinstance(reason, str):
-        return "error"
-    text = reason.strip()
-    if text in _TIKHUB_SAFE_REASONS:
-        return text
-    if len(text) == 8 and text.startswith("http_") and text[5:].isdigit():
-        return text
-    return "error"
 
 
 def _tikhub_auth_kind(error) -> str:
@@ -809,7 +771,11 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                         if reason == "auth_failed":
                             error_text = _tikhub_auth_text(error, "search") or "tikhub_auth_failed"
                         else:
-                            error_text = "tikhub_search_failed: %s" % _safe_tikhub_reason(reason)
+                            error_text = "tikhub_search_failed: %s" % (
+                                drivers_module.safe_source_error_reason(
+                                    "tikhub", reason
+                                )
+                            )
                     else:
                         error_text = _safe_error(error)
                     search_failed = True
@@ -931,7 +897,9 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                             break
                         if getattr(error, "fatal", False) or strict_small_trial:
                             safe_reason = (
-                                _safe_tikhub_reason(reason)
+                                drivers_module.safe_source_error_reason(
+                                    "tikhub", reason
+                                )
                                 if isinstance(reason, str) and reason
                                 else ""
                             )

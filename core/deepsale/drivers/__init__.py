@@ -95,6 +95,16 @@ def small_trial_defaults(source: str) -> dict:
     return dict(value)
 
 
+def safe_source_error_reason(source: str, reason) -> str:
+    """Return one source's whitelisted public error reason token."""
+    module = _module(source)
+    sanitizer = getattr(module, "safe_error_reason", None)
+    if not callable(sanitizer):
+        return "error"
+    value = sanitizer(reason)
+    return value if isinstance(value, str) and value else "error"
+
+
 def source_unit_cost_cents(source: str, context) -> int:
     """Read one source's current effective per-request cost for quoting."""
     module = _module(source)
@@ -231,6 +241,7 @@ __all__ = [
     "candidate_id",
     "driver_stats",
     "reconcile_source_state",
+    "safe_source_error_reason",
     "small_trial_defaults",
     "source_platform",
     "source_ready",

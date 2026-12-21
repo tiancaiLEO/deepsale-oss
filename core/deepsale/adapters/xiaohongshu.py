@@ -760,7 +760,30 @@ def _normalize_search_note(layers: list[dict], note_id: str) -> dict | None:
                 break
         if "comments" in merged:
             break
-    return normalize_note_mapping(merged, fallback_id=note_id, allow_empty_text=True)
+    normalized = normalize_note_mapping(
+        merged, fallback_id=note_id, allow_empty_text=True
+    )
+    if normalized is not None:
+        normalized["note_type"] = _normalize_search_note_type(layers)
+    return normalized
+
+
+def _normalize_search_note_type(layers: list[dict]) -> str:
+    """Read an explicit note type: video vs image/text (normal)."""
+    for layer in layers:
+        if not isinstance(layer, dict):
+            continue
+        for key in ("type", "note_type"):
+            value = layer.get(key)
+            if not isinstance(value, str):
+                continue
+            folded = value.strip().casefold()
+            if folded == "video":
+                return "video"
+            if folded in ("normal", "image"):
+                return "normal"
+            return ""
+    return ""
 
 
 def _evaluate_search_item(candidate) -> dict:
@@ -862,6 +885,7 @@ def _merge_group_note(group: list[dict]) -> dict:
         "author_display": "",
         "published_at": None,
         "comments": [],
+        "note_type": "",
     }
     for entry in ordered:
         note = entry.get("note") or {}
@@ -874,6 +898,9 @@ def _merge_group_note(group: list[dict]) -> dict:
         if not merged["comments"] and isinstance(note.get("comments"), list):
             if note["comments"]:
                 merged["comments"] = note["comments"]
+        if not merged["note_type"] and isinstance(note.get("note_type"), str):
+            if note["note_type"]:
+                merged["note_type"] = note["note_type"]
     return merged
 
 

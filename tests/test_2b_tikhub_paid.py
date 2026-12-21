@@ -1255,3 +1255,94 @@ def test_tikhub_comment_and_detail_top_level_note_identity_conflicts(tmp_path) -
     )
     request = type("Request", (), {"full_url": "https://api.tikhub.io/x"})()
     assert tikhub._NoRedirect().redirect_request(request, None, 302, "", {}, "https://evil.example") is None
+
+
+def test_tikhub_search_prioritizes_image_notes_and_keeps_note_type(tmp_path) -> None:
+    context = _workspace(tmp_path / "note-type-order")
+    _open_with_budget(context, 10)
+    items = [
+        {
+            "note_id": NOTE_A,
+            "type": "video",
+            "title": "视频笔记",
+            "desc": "视频正文",
+        },
+        {
+            "note_id": NOTE_B,
+            "note_card": {
+                "note_id": NOTE_B,
+                "type": "image",
+                "title": "图文笔记",
+                "desc": "图文正文",
+            },
+        },
+    ]
+    payload = {"code": 200, "data": {"items": items}}
+
+    def handler(path, params, headers, timeout):
+        if path == tikhub.SEARCH_PATH:
+            return {"status": 200, "json": payload, "error": None}
+        return {"status": 0, "json": None, "error": "path_forbidden"}
+
+    driver = tikhub.TikHubDriver(
+        context, transport=FakeTikHub(handler=handler)
+    )
+    driver.bind_task_scope("note-type-order")
+    notes = driver.search_notes("设计")
+    assert len(notes) == 2
+    assert driver.last_search_stats["confirmed"] == 2
+    assert [note["note_id"] for note in notes] == [NOTE_B, NOTE_A]
+    assert [note["note_type"] for note in notes] == ["normal", "video"]
+
+    cache_file = next(
+        (context.base_dir / "cache" / "tikhub_paid").glob("*.json")
+    )
+    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    stored = cached["queries"]["设计"]
+    assert [item["note_id"] for item in stored] == [NOTE_B, NOTE_A]
+    assert [item["note_type"] for item in stored] == ["normal", "video"]
+
+    reuse_transport = FakeTikHub(handler=handler)
+    reuse = tikhub.TikHubDriver(context, transport=reuse_transport)
+    reuse.bind_task_scope("note-type-order")
+    reused = reuse.search_notes("设计")
+    assert [note["note_id"] for note in reused] == [NOTE_B, NOTE_A]
+    assert [note["note_type"] for note in reused] == ["normal", "video"]
+    assert reuse.reused_searches == 1
+    assert reuse_transport.calls == []
+
+
+def test_tikhub_legacy_cache_without_note_type_still_loads(tmp_path) -> None:
+    context = _workspace(tmp_path / "legacy-cache")
+    _open_with_budget(context, 10)
+    fake = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=0)
+    driver = tikhub.TikHubDriver(context, transport=fake)
+    driver.bind_task_scope("legacy-cache")
+    notes = driver.search_notes("设计")
+    assert [note["note_id"] for note in notes] == [NOTE_A, NOTE_B]
+    assert driver.fetch_note(NOTE_A, include_comments=False)["note"]["note_id"] == NOTE_A
+
+    cache_file = next(
+        (context.base_dir / "cache" / "tikhub_paid").glob("*.json")
+    )
+    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    for item in cached["queries"]["设计"]:
+        item.pop("note_type", None)
+    for entry in cached["notes"].values():
+        entry["note"].pop("note_type", None)
+    cache_file.write_text(
+        json.dumps(cached, ensure_ascii=False), encoding="utf-8"
+    )
+
+    reuse_transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B])
+    reuse = tikhub.TikHubDriver(context, transport=reuse_transport)
+    reuse.bind_task_scope("legacy-cache")
+    loaded = reuse.search_notes("设计")
+    assert [note["note_id"] for note in loaded] == [NOTE_A, NOTE_B]
+    assert [note["note_type"] for note in loaded] == ["", ""]
+    assert reuse.reused_searches == 1
+    detail = reuse.fetch_note(NOTE_A, include_comments=False)
+    assert detail["note"]["note_id"] == NOTE_A
+    assert detail["note"]["note_type"] == ""
+    assert reuse.reused_details == 1
+    assert reuse_transport.calls == []
