@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from deepsale import query_planner
+from deepsale import source_runs
 from deepsale import state as state_module
 from deepsale.drivers import xhs_bsk as bsk
 from deepsale.drivers import xhs_tikhub as tikhub
@@ -1264,7 +1265,8 @@ def test_detail_failures_accumulate_until_whole_batch_success_resets(tmp_path):
             client, "bsk", options={"include_comments": False}
         )
         assert first["status"] == "failed"
-        assert first["error"] == "environment_error: bsk_cli_exit"
+        assert first["error"] == "environment_error: bsk_cli_exit [command=click exit=1]"
+        assert "offline failure" not in first["error"]
         assert bsk.EnvironmentGuard(handle.context).status()["streak"] == 1
         assert RiskGuard(handle.context).walled() is False
         rewind_bsk_batch_clock(handle)
@@ -1306,6 +1308,36 @@ def test_detail_failures_accumulate_until_whole_batch_success_resets(tmp_path):
         assert RiskGuard(handle2.context).walled() is False
     finally:
         handle2.stop()
+
+
+def test_bsk_cli_diagnostic_whitelist_and_fallback(tmp_path) -> None:
+    good = bsk.BskCliError(
+        "bsk_cli_exit", cli_command="status", exit_code=7
+    )
+    assert source_runs._bsk_cli_diagnostic(good) == " [command=status exit=7]"
+    assert source_runs._bsk_cli_diagnostic(bsk.BskCliError("bsk_cli_exit")) == ""
+    for bad_command in ("status --json", "rm -rf /", "", "STATUS", None):
+        bad = bsk.BskCliError(
+            "bsk_cli_exit", cli_command=bad_command, exit_code=7
+        )
+        assert source_runs._bsk_cli_diagnostic(bad) == ""
+    for bad_exit in (True, -1, 256, "7", 999999999999, None):
+        bad = bsk.BskCliError(
+            "bsk_cli_exit", cli_command="status", exit_code=bad_exit
+        )
+        assert source_runs._bsk_cli_diagnostic(bad) == ""
+
+    fake = FakeBsk(fail_env_on={"status": "SECRET_STDERR_TOKEN --api-key=LEAK"})
+    handle, client = _start_service(tmp_path / "bsk-diag", fake_bsk=fake)
+    try:
+        run = _started_run(client, "bsk", options={"include_comments": False})
+        assert run["status"] == "failed"
+        assert run["error"] == "environment_error: bsk_cli_exit [command=status exit=1]"
+        assert "SECRET_STDERR_TOKEN" not in run["error"]
+        assert "LEAK" not in run["error"]
+        assert "DEEPSALE" not in run["error"]
+    finally:
+        handle.stop()
 
 
 # --- P1: trial 42 scope, normal budget lifetime, cross-process atomicity ----

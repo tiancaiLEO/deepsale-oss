@@ -963,7 +963,7 @@ def test_small_trial_fatal_comment_failure_keeps_only_cached_detail(
             run = wait_run(client, started["run_id"], timeout=20)
             assert run["status"] == "failed"
             assert run["error"] in (
-                "tikhub_comments_failed: auth_failed",
+                "tikhub_comments_failed: auth_failed:http_403",
                 "tikhub_comments_failed: comment_unparseable",
             )
             assert len(transport.calls) == 3
@@ -978,6 +978,143 @@ def test_small_trial_fatal_comment_failure_keeps_only_cached_detail(
             snapshot = EgressGate(context).budget.snapshot()
             assert snapshot["spent"] == 3 and snapshot["reserved"] == 0
             assert EgressGate(context).outbound_count() == 3
+        finally:
+            handle.stop()
+
+
+def test_small_trial_top_level_comment_note_id_mismatch_stops_at_third_request(
+    tmp_path,
+) -> None:
+    context = _service_workspace(tmp_path / "comment-top-note-id")
+    base_transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+    marker = "SYNTHETIC_TOPLEVEL_COMMENT_MARKER"
+
+    def handler(path, params, headers, timeout_s):
+        result = base_transport.get(path, params, headers, timeout_s)
+        if path == tikhub.COMMENTS_PATH and params.get("note_id") == NOTE_A:
+            result["json"]["note_id"] = NOTE_B
+            result["json"]["data"]["data"]["comments"][0]["content"] = marker
+        return result
+
+    transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], handler=handler)
+    llm = FakeLLM(quote="预算充足")
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        _open_source(client, budget_cents=20)
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "top-level-comment-mismatch",
+                "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+            }
+        )
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "failed"
+        assert run["error"] == "tikhub_comments_failed: comment_identity_mismatch"
+        assert len(transport.calls) == 3
+        assert run["counts"]["posts_fetched"] == 0
+        assert run["counts"].get("model_calls", 0) == 0
+        assert llm.calls == 0
+        assert rows(handle, "SELECT COUNT(*) AS n FROM observations")[0]["n"] == 0
+        cache_dir = context.base_dir / "cache" / "tikhub_paid"
+        cache_text = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in cache_dir.glob("*.json")
+        )
+        assert marker not in cache_text
+        snapshot = EgressGate(context).budget.snapshot()
+        assert snapshot["spent"] == 3 and snapshot["reserved"] == 0
+        assert EgressGate(context).outbound_count() == 3
+    finally:
+        handle.stop()
+
+
+def test_tikhub_auth_failure_observability_is_fixed_and_stage_specific(tmp_path) -> None:
+    marker = "SYNTHETIC_PROVIDER_BODY_SECRET"
+    cases = (
+        (
+            "search-http-401",
+            tikhub.SEARCH_PATH,
+            {"status": 401, "json": {"code": 401, "message": marker}, "error": None},
+            "tikhub_search_failed: auth_failed:http_401",
+            1,
+        ),
+        (
+            "search-http-403",
+            tikhub.SEARCH_PATH,
+            {"status": 403, "json": {"code": 403, "message": marker}, "error": None},
+            "tikhub_search_failed: auth_failed:http_403",
+            1,
+        ),
+        (
+            "search-business-auth",
+            tikhub.SEARCH_PATH,
+            {"status": 200, "json": {"code": 401, "message": marker}, "error": None},
+            "tikhub_search_failed: auth_failed:business_auth",
+            1,
+        ),
+        (
+            "detail-http-403",
+            tikhub.DETAIL_PATH,
+            {"status": 403, "json": {"code": 403, "message": marker}, "error": None},
+            "tikhub_detail_failed: auth_failed:http_403",
+            2,
+        ),
+        (
+            "detail-business-auth",
+            tikhub.DETAIL_PATH,
+            {"status": 200, "json": {"code": 403, "message": marker}, "error": None},
+            "tikhub_detail_failed: auth_failed:business_auth",
+            2,
+        ),
+        (
+            "comments-http-403",
+            tikhub.COMMENTS_PATH,
+            {"status": 403, "json": {"code": 403, "message": marker}, "error": None},
+            "tikhub_comments_failed: auth_failed:http_403",
+            3,
+        ),
+        (
+            "comments-business-auth",
+            tikhub.COMMENTS_PATH,
+            {"status": 200, "json": {"code": 403, "message": marker}, "error": None},
+            "tikhub_comments_failed: auth_failed:business_auth",
+            3,
+        ),
+    )
+    for label, target, response, expected, expected_calls in cases:
+        context = _service_workspace(tmp_path / label)
+        base_transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+
+        def handler(path, params, headers, timeout_s, _target=target, _response=response):
+            if path == _target:
+                return _response
+            return base_transport.get(path, params, headers, timeout_s)
+
+        transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], handler=handler)
+        llm = FakeLLM(quote="预算充足")
+        handle = _start_handle(context, transport, llm)
+        try:
+            client = handle.client()
+            _open_source(client, budget_cents=20)
+            started = client.v1_start_run(
+                {
+                    "pack": {"name": "design", "version": "1.0.0"},
+                    "source": "tikhub",
+                    "task_id": "observability-" + label,
+                    "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+                }
+            )
+            run = wait_run(client, started["run_id"], timeout=20)
+            assert run["status"] == "failed", label
+            assert run["error"] == expected, label
+            assert marker not in (run.get("error") or ""), label
+            assert len(transport.calls) == expected_calls, label
+            assert llm.calls == 0, label
+            assert run["counts"].get("model_calls", 0) == 0, label
+            assert rows(handle, "SELECT COUNT(*) AS n FROM observations")[0]["n"] == 0, label
         finally:
             handle.stop()
 

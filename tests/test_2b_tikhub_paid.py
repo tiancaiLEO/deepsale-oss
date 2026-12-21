@@ -20,6 +20,7 @@ from p2b_harness import (
     TOKEN_MARK,
     FakeTikHub,
     app_v2_detail_data,
+    app_v2_detail_payload,
 )
 
 FAKE_KEY = "fake-tikhub-key-0000"
@@ -1129,5 +1130,128 @@ def test_tikhub_transport_allowlist_rejects_unknown_path_without_network(
     assert caught.value.reason == "path_forbidden"
     assert fake.calls == []
     assert EgressGate(context).budget.snapshot()["spent"] == 0
+
+
+def test_tikhub_comment_and_detail_top_level_note_identity_conflicts(tmp_path) -> None:
+    def run_case(name, *, detail=None, comments=None, expect=None):
+        context = _workspace(tmp_path / name)
+        _open_with_budget(context, 10)
+        marker = "SYNTHETIC_MISMATCH_COMMENT_MARKER"
+
+        def handler(path, params, headers, timeout):
+            if path == tikhub.DETAIL_PATH:
+                return {
+                    "status": 200,
+                    "json": detail,
+                    "error": None,
+                }
+            if path == tikhub.COMMENTS_PATH:
+                return {
+                    "status": 200,
+                    "json": comments,
+                    "error": None,
+                }
+            return {"status": 200, "json": {"code": 200}, "error": None}
+
+        driver = tikhub.TikHubDriver(
+            context, transport=FakeTikHub(handler=handler)
+        )
+        if expect is None:
+            result = driver.fetch_note(
+                NOTE_A, include_comments=True, comment_limit=4
+            )
+            assert result["comments"] == []
+            cache_files = list(
+                (context.base_dir / "cache" / "tikhub_paid").glob("*.json")
+            )
+            cache_text = "\n".join(
+                path.read_text(encoding="utf-8") for path in cache_files
+            )
+            assert marker not in cache_text
+            return result
+        with pytest.raises(tikhub.TikHubRequestError) as caught:
+            driver.fetch_note(NOTE_A, include_comments=True, comment_limit=4)
+        assert caught.value.reason == expect
+        assert caught.value.fatal is True
+        cache_files = list(
+            (context.base_dir / "cache" / "tikhub_paid").glob("*.json")
+        )
+        cache_text = "\n".join(
+            path.read_text(encoding="utf-8") for path in cache_files
+        )
+        assert marker not in cache_text
+        return caught.value
+
+    valid_detail = app_v2_detail_payload(NOTE_A)
+    valid_detail["user_id"] = "synthetic-metadata"
+    valid_detail["cursor"] = ""
+    base_comments = {
+        "code": 200,
+        "note_id": NOTE_A,
+        "user_id": "synthetic-metadata",
+        "cursor": "",
+        "comment_count": 0,
+        "has_more": False,
+        "data": {"code": 0, "success": True, "data": {"comments": []}},
+    }
+    run_case(
+        "valid-empty-metadata",
+        detail=valid_detail,
+        comments=base_comments,
+    )
+
+    marker = "SYNTHETIC_MISMATCH_COMMENT_MARKER"
+    conflict_cases = []
+    for label, change in (
+        ("top-note-id-wrong", lambda c: c.update(note_id=NOTE_B)),
+        ("top-alias-conflict", lambda c: c.update(noteId=NOTE_B)),
+        ("top-alias-only-wrong", lambda c: (c.pop("note_id"), c.update(note_id=NOTE_B))),
+        ("inner-alias-wrong", lambda c: c["data"].update(noteId=NOTE_B)),
+        (
+            "single-item-wrong",
+            lambda c: c["data"]["data"].update(
+                comments=[
+                    {
+                        "id": "c" * 24,
+                        "note_id": NOTE_B,
+                        "noteId": NOTE_B,
+                        "content": marker,
+                        "user": {"user_id": AUTHOR_A},
+                    }
+                ]
+            ),
+        ),
+        (
+            "top-wrong-empty-list",
+            lambda c: c.update(note_id=NOTE_B, comment_count=0),
+        ),
+    ):
+        payload = json.loads(json.dumps(base_comments))
+        change(payload)
+        conflict_cases.append((label, payload))
+    for label, comments in conflict_cases:
+        run_case(
+            "comment-" + label,
+            detail=valid_detail,
+            comments=comments,
+            expect="comment_identity_mismatch",
+        )
+
+    conflict_detail = app_v2_detail_payload(NOTE_A)
+    conflict_detail["note_id"] = NOTE_B
+    run_case(
+        "detail-top-note-id-wrong",
+        detail=conflict_detail,
+        comments=base_comments,
+        expect="note_identity_mismatch",
+    )
+    conflict_alias = app_v2_detail_payload(NOTE_A)
+    conflict_alias["noteId"] = NOTE_B
+    run_case(
+        "detail-top-alias-wrong",
+        detail=conflict_alias,
+        comments=base_comments,
+        expect="note_identity_mismatch",
+    )
     request = type("Request", (), {"full_url": "https://api.tikhub.io/x"})()
     assert tikhub._NoRedirect().redirect_request(request, None, 302, "", {}, "https://evil.example") is None

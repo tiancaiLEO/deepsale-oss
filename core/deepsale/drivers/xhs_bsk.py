@@ -438,11 +438,26 @@ class BskCliError(BskEnvironmentError):
         session_idle_timeout: bool = False,
         idle_sid: str | None = None,
         error_payload: dict | None = None,
+        cli_command: str | None = None,
+        exit_code: int | None = None,
     ) -> None:
         self.session_missing = bool(session_missing)
         self.session_idle_timeout = bool(session_idle_timeout)
         self.idle_sid = idle_sid
         self.error_payload = error_payload
+        self.cli_command = (
+            cli_command
+            if isinstance(cli_command, str)
+            and cli_command in _ALLOWED_SUBCOMMANDS
+            else None
+        )
+        self.exit_code = (
+            int(exit_code)
+            if isinstance(exit_code, int)
+            and not isinstance(exit_code, bool)
+            and 0 <= exit_code <= 255
+            else None
+        )
         super().__init__(reason)
 
 
@@ -1529,6 +1544,20 @@ class BskCliRunner:
         if signal:
             raise BskHumanRequired(signal)
         if returncode != 0:
+            cli_command = (
+                argv[0]
+                if isinstance(argv, list)
+                and argv
+                and argv[0] in _ALLOWED_SUBCOMMANDS
+                else None
+            )
+            exit_code = (
+                int(returncode)
+                if isinstance(returncode, int)
+                and not isinstance(returncode, bool)
+                and 0 <= returncode <= 255
+                else None
+            )
             error_payload = None
             for text in (stdout, combined):
                 try:
@@ -1548,15 +1577,29 @@ class BskCliRunner:
                         session_idle_timeout=True,
                         idle_sid=idle_sid,
                         error_payload=error_payload,
+                        cli_command=cli_command,
+                        exit_code=exit_code,
                     )
-                raise BskCliError("bsk_cli_exit", error_payload=error_payload)
+                raise BskCliError(
+                    "bsk_cli_exit",
+                    error_payload=error_payload,
+                    cli_command=cli_command,
+                    exit_code=exit_code,
+                )
             if _looks_like_missing_session(combined):
                 raise BskCliError(
                     "bsk_cli_exit",
                     session_missing=True,
                     error_payload=error_payload,
+                    cli_command=cli_command,
+                    exit_code=exit_code,
                 )
-            raise BskCliError("bsk_cli_exit", error_payload=error_payload)
+            raise BskCliError(
+                "bsk_cli_exit",
+                error_payload=error_payload,
+                cli_command=cli_command,
+                exit_code=exit_code,
+            )
         try:
             payload = _parse_json_output(stdout)
         except BskCliError:
@@ -2722,7 +2765,11 @@ class BskDriver:
                     and self._idle_session_owned(error.idle_sid)
                 ):
                     return None
-                raise BskCliError("bsk_cli_exit") from None
+                raise BskCliError(
+                    "bsk_cli_exit",
+                    cli_command=getattr(error, "cli_command", None),
+                    exit_code=getattr(error, "exit_code", None),
+                ) from None
             raise
         except BskHumanRequired:
             raise

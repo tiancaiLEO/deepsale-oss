@@ -123,11 +123,13 @@ class TikHubRequestError(RuntimeError):
         retryable: bool = False,
         http_status: int = 0,
         fatal: bool = False,
+        stage: str = "",
     ) -> None:
         self.reason = reason
         self.retryable = bool(retryable)
         self.http_status = int(http_status or 0)
         self.fatal = bool(fatal)
+        self.stage = stage if stage in ("search", "detail", "comments") else ""
         super().__init__(reason)
 
 
@@ -1248,6 +1250,18 @@ class TikHubDriver:
         return amount
 
     def _request(self, path: str, params: dict) -> dict:
+        try:
+            return self._request_inner(path, params)
+        except TikHubRequestError as error:
+            if not error.stage:
+                error.stage = {
+                    SEARCH_PATH: "search",
+                    DETAIL_PATH: "detail",
+                    COMMENTS_PATH: "comments",
+                }.get(path, "")
+            raise
+
+    def _request_inner(self, path: str, params: dict) -> dict:
         if path not in ALLOWED_PATHS:
             raise TikHubRequestError("path_forbidden")
         headers = {
@@ -1579,6 +1593,7 @@ class TikHubDriver:
                 retryable=False,
                 http_status=200,
                 fatal=True,
+                stage="search",
             )
         raw_notes, selection_stats = extract_notes_from_items_with_stats(items)
         self.last_search_stats = {
@@ -1591,7 +1606,7 @@ class TikHubDriver:
             try:
                 notes.append(_sanitize_note(item))
             except (TypeError, ValueError):
-                raise TikHubRequestError("search_unparseable", fatal=True) from None
+                raise TikHubRequestError("search_unparseable", fatal=True, stage="search") from None
         if self._cache is not None:
             self._cache.store_search(cleaned, notes)
         return notes
@@ -1623,27 +1638,27 @@ class TikHubDriver:
                 self._cache.ensure_writable()
             detail_payload = self._request(DETAIL_PATH, {"note_id": note_id})
             if not isinstance(detail_payload, dict) or "data" not in detail_payload:
-                raise TikHubRequestError("detail_unparseable", fatal=True)
+                raise TikHubRequestError("detail_unparseable", fatal=True, stage="detail")
             try:
                 extracted = extract_app_v2_note_detail(detail_payload, note_id)
             except ValueError as error:
                 reason = str(error) or "detail_unparseable"
                 if reason != "note_identity_mismatch":
                     reason = "detail_unparseable"
-                raise TikHubRequestError(reason, fatal=True) from None
+                raise TikHubRequestError(reason, fatal=True, stage="detail") from None
             if extracted is None:
-                raise TikHubRequestError("detail_unparseable", fatal=True)
+                raise TikHubRequestError("detail_unparseable", fatal=True, stage="detail")
             if (
                 extracted.get("note_id") != note_id
                 or declared_note_id(extracted) not in (None, note_id)
             ):
-                raise TikHubRequestError("note_identity_mismatch", fatal=True)
+                raise TikHubRequestError("note_identity_mismatch", fatal=True, stage="detail")
             try:
                 note = _sanitize_note(extracted)
             except (TypeError, ValueError):
-                raise TikHubRequestError("detail_unparseable", fatal=True) from None
+                raise TikHubRequestError("detail_unparseable", fatal=True, stage="detail") from None
             if note["note_id"] != note_id:
-                raise TikHubRequestError("note_identity_mismatch", fatal=True)
+                raise TikHubRequestError("note_identity_mismatch", fatal=True, stage="detail")
             entry = {
                 "note": _copy(note),
                 "comments": [],
@@ -1671,13 +1686,14 @@ class TikHubDriver:
                 {"note_id": note_id, "cursor": "", "index": 0},
             )
             if not isinstance(comment_payload, dict) or "data" not in comment_payload:
-                raise TikHubRequestError("comment_unparseable", fatal=True)
+                raise TikHubRequestError("comment_unparseable", fatal=True, stage="comments")
             comment_data = comment_payload.get("data")
             try:
                 selected_comments = comment_items_from_payload(comment_payload)
             except ValueError:
-                raise TikHubRequestError("comment_unparseable", fatal=True) from None
-            comment_ids = _declared_note_ids(comment_data)
+                raise TikHubRequestError("comment_unparseable", fatal=True, stage="comments") from None
+            comment_ids = _declared_note_ids(comment_payload)
+            comment_ids = set(comment_ids) | _declared_note_ids(comment_data)
             inner_comment_data = (
                 comment_data.get("data")
                 if isinstance(comment_data, dict)
@@ -1689,16 +1705,16 @@ class TikHubDriver:
                 )
             if any(value != note_id for value in comment_ids):
                 raise TikHubRequestError(
-                    "comment_identity_mismatch", fatal=True
+                    "comment_identity_mismatch", fatal=True, stage="comments"
                 )
             api_comments = []
             for comment_entry in selected_comments:
                 if not isinstance(comment_entry, dict):
-                    raise TikHubRequestError("comment_unparseable", fatal=True)
+                    raise TikHubRequestError("comment_unparseable", fatal=True, stage="comments")
                 entry_ids = declared_note_ids(comment_entry)
                 if any(value != note_id for value in entry_ids):
                     raise TikHubRequestError(
-                        "comment_identity_mismatch", fatal=True
+                        "comment_identity_mismatch", fatal=True, stage="comments"
                     )
                 identity_values = set()
                 for key in ("comment_id", "commentId", "id", "cid"):
@@ -1714,17 +1730,19 @@ class TikHubDriver:
                                 cleaned_id = cleaned_id[len("comment-") :]
                             identity_values.add(cleaned_id)
                     else:
-                        raise TikHubRequestError("comment_unparseable", fatal=True)
+                        raise TikHubRequestError(
+                            "comment_unparseable", fatal=True, stage="comments"
+                        )
                 if len(identity_values) > 1:
                     raise TikHubRequestError(
-                        "comment_identity_mismatch", fatal=True
+                        "comment_identity_mismatch", fatal=True, stage="comments"
                     )
                 minimal = minimal_comment_mapping(
                     comment_entry, note_id=note_id
                 )
                 if minimal is None:
                     raise TikHubRequestError(
-                        "comment_unparseable", fatal=True
+                        "comment_unparseable", fatal=True, stage="comments"
                     )
                 api_comments.append(minimal)
             authorized_comments = list(api_comments)[:limit]

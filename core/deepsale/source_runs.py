@@ -327,6 +327,82 @@ def _safe_error(error) -> str:
     return type(error).__name__
 
 
+_TIKHUB_SAFE_REASONS = frozenset(
+    {
+        "api_error",
+        "auth_failed",
+        "business_failed",
+        "cache_state_abnormal",
+        "comment_business_failed",
+        "comment_error",
+        "comment_identity_mismatch",
+        "comment_unparseable",
+        "detail_business_failed",
+        "detail_unparseable",
+        "invalid_json",
+        "invalid_response",
+        "not_found",
+        "note_identity_mismatch",
+        "path_forbidden",
+        "rate_limited",
+        "redirect_forbidden",
+        "response_too_large",
+        "search_business_failed",
+        "search_unparseable",
+        "timeout",
+        "transient_failed",
+        "transport_error",
+    }
+)
+_TIKHUB_STAGES = ("search", "detail", "comments")
+_BSK_CLI_COMMANDS = frozenset({"status", "open", "sync", "navigate", "read", "click"})
+
+
+def _safe_tikhub_reason(reason) -> str:
+    if not isinstance(reason, str):
+        return "error"
+    text = reason.strip()
+    if text in _TIKHUB_SAFE_REASONS:
+        return text
+    if len(text) == 8 and text.startswith("http_") and text[5:].isdigit():
+        return text
+    return "error"
+
+
+def _tikhub_auth_kind(error) -> str:
+    status = getattr(error, "http_status", 0)
+    if isinstance(status, bool) or not isinstance(status, int):
+        return ""
+    if status == 401:
+        return "http_401"
+    if status == 403:
+        return "http_403"
+    if 200 <= status < 300:
+        return "business_auth"
+    return ""
+
+
+def _tikhub_auth_text(error, stage: str) -> str:
+    kind = _tikhub_auth_kind(error)
+    if stage not in _TIKHUB_STAGES or not kind:
+        return ""
+    return "tikhub_%s_failed: auth_failed:%s" % (stage, kind)
+
+
+def _bsk_cli_diagnostic(error) -> str:
+    if getattr(error, "reason", None) != "bsk_cli_exit":
+        return ""
+    command = getattr(error, "cli_command", None)
+    exit_code = getattr(error, "exit_code", None)
+    if not isinstance(command, str) or command not in _BSK_CLI_COMMANDS:
+        return ""
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+        return ""
+    if not (0 <= exit_code <= 255):
+        return ""
+    return " [command=%s exit=%d]" % (command, exit_code)
+
+
 class _ReleasingJudgeClient:
     """Release the workspace DB lock only around the slow model HTTP call."""
 
@@ -639,15 +715,16 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
             nonlocal circuit_reason, error_text
             guard = getattr(driver, "env_guard", None)
             tripped = False
+            diagnostic = _bsk_cli_diagnostic(error)
             if guard is not None:
                 outcome = guard.record_environment_error(error.reason)
                 tripped = bool(outcome.get("tripped"))
             if tripped or RiskGuard(context).walled():
                 counts["circuit_open"] = True
                 circuit_reason = error.reason
-                error_text = "circuit_open: %s" % error.reason
+                error_text = "circuit_open: %s%s" % (error.reason, diagnostic)
             else:
-                error_text = "environment_error: %s" % error.reason
+                error_text = "environment_error: %s%s" % (error.reason, diagnostic)
 
         def handle_human_required(error) -> None:
             nonlocal circuit_reason, error_text
@@ -730,9 +807,9 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                     elif kind == "tikhub_request_error":
                         counts["technical_failures"] += 1
                         if reason == "auth_failed":
-                            error_text = "tikhub_auth_failed"
+                            error_text = _tikhub_auth_text(error, "search") or "tikhub_auth_failed"
                         else:
-                            error_text = "tikhub_search_failed: %s" % (reason or "error")
+                            error_text = "tikhub_search_failed: %s" % _safe_tikhub_reason(reason)
                     else:
                         error_text = _safe_error(error)
                     search_failed = True
@@ -830,11 +907,22 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                     if kind == "bsk_note_unavailable":
                         continue
                     if kind == "tikhub_request_error":
+                        stage = getattr(error, "stage", "")
+                        if stage not in _TIKHUB_STAGES:
+                            stage = (
+                                "comments"
+                                if strict_small_trial
+                                and _detail_cached(driver, source_id, run_started_at)
+                                else "detail"
+                            )
                         if reason == "detail_business_failed":
                             error_text = "详情服务未返回可用笔记，已停止，未重试"
                             break
                         if reason == "auth_failed":
-                            if strict_small_trial and _detail_cached(
+                            auth_text = _tikhub_auth_text(error, stage)
+                            if auth_text:
+                                error_text = auth_text
+                            elif strict_small_trial and _detail_cached(
                                 driver, source_id, run_started_at
                             ):
                                 error_text = "tikhub_comments_failed: auth_failed"
@@ -842,15 +930,18 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                                 error_text = "tikhub_auth_failed"
                             break
                         if getattr(error, "fatal", False) or strict_small_trial:
-                            if strict_small_trial and _detail_cached(
-                                driver, source_id, run_started_at
-                            ):
+                            safe_reason = (
+                                _safe_tikhub_reason(reason)
+                                if isinstance(reason, str) and reason
+                                else ""
+                            )
+                            if stage == "comments":
                                 error_text = "tikhub_comments_failed: %s" % (
-                                    reason or "comment_error"
+                                    safe_reason or "comment_error"
                                 )
                             else:
                                 error_text = "tikhub_detail_failed: %s" % (
-                                    reason or "error"
+                                    safe_reason or "error"
                                 )
                             break
                         continue

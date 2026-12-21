@@ -367,4 +367,67 @@ check('D4 insights shows unresolved card and reconciliation legend',
   textOf(insightsFunnel).includes('未判定/中止') &&
     textOf(insightsFunnel).includes('口径：总线索 = 待审核 + 待重判 + 未判定/中止 + 自动拒绝 + 已通过 + 人工拒绝；待推送为「已通过」中尚未交付的子集。'))
 
+// R31: task records surface only fixed safe failure diagnostics, with legacy fallback.
+const diagTree = render(exports.TasksView, {
+  data: {
+    packs,
+    runs: [
+      {
+        run_id: 'run-diag-bsk',
+        task_id: 'task-bsk',
+        pack: { name: 'design', version: '1.0.0' },
+        source: 'bsk',
+        status: 'failed',
+        stage: 'failed',
+        error: 'environment_error: bsk_cli_exit [command=status exit=1]',
+        counts: {},
+      },
+      {
+        run_id: 'run-diag-tikhub',
+        task_id: 'task-tikhub',
+        pack: { name: 'design', version: '1.0.0' },
+        source: 'tikhub',
+        status: 'failed',
+        stage: 'failed',
+        error: 'tikhub_comments_failed: auth_failed:http_403',
+        counts: {},
+      },
+      {
+        run_id: 'run-diag-tikhub-business',
+        task_id: 'task-tikhub-biz',
+        pack: { name: 'design', version: '1.0.0' },
+        source: 'tikhub',
+        status: 'failed',
+        stage: 'failed',
+        error: 'tikhub_detail_failed: auth_failed:business_auth',
+        counts: {},
+      },
+      {
+        run_id: 'run-diag-legacy',
+        task_id: 'task-legacy',
+        pack: { name: 'design', version: '1.0.0' },
+        source: 'bsk',
+        status: 'failed',
+        stage: 'failed',
+        error: 'environment_error: bsk_cli_exit',
+        counts: {},
+      },
+    ],
+    readiness: { sources: [], risk: {} },
+  },
+  busy: false,
+  act: () => Promise.resolve(),
+  loading: false,
+  nonce: 0,
+  setNotice: () => {},
+  selectedPackKey: 'design@1.0.0',
+  onSelectPackKey: () => {},
+})
+const diagText = textOf(diagTree)
+check('R31 sidebar task records distinguish safe BSK/TikHub failures and keep legacy hint',
+  diagText.includes('异常：environment_error: bsk_cli_exit [command=status exit=1]') &&
+    diagText.includes('异常：tikhub_comments_failed: auth_failed:http_403') &&
+    diagText.includes('异常：tikhub_detail_failed: auth_failed:business_auth') &&
+    diagText.includes('异常：environment_error: bsk_cli_exit'))
+
 console.log(JSON.stringify({ ok: true, tool: 'plugin_ux_regressions', checks }))
