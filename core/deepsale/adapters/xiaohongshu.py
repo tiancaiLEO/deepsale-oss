@@ -877,17 +877,54 @@ def _merge_group_note(group: list[dict]) -> dict:
     return merged
 
 
-def extract_notes_from_payload_with_stats(payload) -> tuple[list[dict], dict]:
-    data = payload_data(payload)
-    items = None
+_SEARCH_RESULT_LIST_KEYS = ("items", "notes", "list", "results", "note_list")
+
+
+def search_items_from_payload(payload):
+    """Validate known bounded search envelopes and return (items, error)."""
+    if not isinstance(payload, dict) or "data" not in payload:
+        return None, "search_unparseable"
+    data = payload.get("data")
     if isinstance(data, list):
-        items = data
-    elif isinstance(data, dict):
-        for key in ("items", "notes", "list", "results", "note_list"):
-            value = data.get(key)
-            if isinstance(value, list):
-                items = value
-                break
+        return data, None
+    if not isinstance(data, dict):
+        return None, "search_unparseable"
+    direct_keys = [key for key in _SEARCH_RESULT_LIST_KEYS if key in data]
+    if len(direct_keys) > 1:
+        return None, "search_unparseable"
+    nested_items = None
+    if "data" in data:
+        inner = data.get("data")
+        if isinstance(inner, list):
+            nested_items = inner
+        elif isinstance(inner, dict):
+            inner_keys = [
+                key for key in _SEARCH_RESULT_LIST_KEYS if key in inner
+            ]
+            if len(inner_keys) != 1:
+                return None, "search_unparseable"
+            value = inner[inner_keys[0]]
+            if not isinstance(value, list):
+                return None, "search_unparseable"
+            nested_items = value
+        else:
+            return None, "search_unparseable"
+    direct_items = None
+    if direct_keys:
+        value = data[direct_keys[0]]
+        if not isinstance(value, list):
+            return None, "search_unparseable"
+        direct_items = value
+    if direct_items is not None and nested_items is not None:
+        return None, "search_unparseable"
+    if direct_items is not None:
+        return direct_items, None
+    if nested_items is not None:
+        return nested_items, None
+    return None, "search_unparseable"
+
+
+def extract_notes_from_items_with_stats(items) -> tuple[list[dict], dict]:
     if not isinstance(items, list):
         return [], {
             "raw_items": 0,
@@ -939,6 +976,13 @@ def extract_notes_from_payload_with_stats(payload) -> tuple[list[dict], dict]:
         "pending": pending_count,
         "duplicates": duplicate_count,
     }
+
+
+def extract_notes_from_payload_with_stats(payload) -> tuple[list[dict], dict]:
+    items, error = search_items_from_payload(payload)
+    if error is not None or not isinstance(items, list):
+        return extract_notes_from_items_with_stats(None)
+    return extract_notes_from_items_with_stats(items)
 
 
 def extract_notes_from_payload(payload) -> list[dict]:

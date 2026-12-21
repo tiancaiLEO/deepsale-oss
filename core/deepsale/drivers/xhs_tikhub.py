@@ -41,9 +41,10 @@ from ..adapters.xiaohongshu import (
     declared_note_id,
     declared_note_ids,
     extract_web_v3_note_detail,
+    extract_notes_from_items_with_stats,
     extract_notes_from_payload,
-    extract_notes_from_payload_with_stats,
     minimal_comment_mapping,
+    search_items_from_payload,
     validate_note_id,
 )
 from ..gates import (
@@ -1385,10 +1386,25 @@ class TikHubDriver:
                     }.get(path, "business_failed")
                 if (
                     200 <= status < 300
-                    and isinstance(payload, dict)
                     and not error
                     and business_error is None
+                    and (path == SEARCH_PATH or isinstance(payload, dict))
                 ):
+                    if path == SEARCH_PATH:
+                        _items, structure_error = search_items_from_payload(
+                            payload
+                        )
+                        if structure_error is not None:
+                            if reservation is not None:
+                                self._settle(reservation)
+                            self.failed_requests += 1
+                            self.last_failure = "search_unparseable"
+                            raise TikHubRequestError(
+                                "search_unparseable",
+                                retryable=False,
+                                http_status=status,
+                                fatal=True,
+                            )
                     if reservation is not None:
                         self._settle(reservation)
                     self.success_requests += 1
@@ -1525,16 +1541,15 @@ class TikHubDriver:
             SEARCH_PATH,
             {"keyword": cleaned, "page": page, "sort_type": "general"},
         )
-        if not isinstance(payload, dict) or "data" not in payload:
-            raise TikHubRequestError("search_unparseable", fatal=True)
-        data = payload.get("data")
-        valid_items = isinstance(data, list) or (
-            isinstance(data, dict)
-            and any(isinstance(data.get(key), list) for key in ("items", "notes", "list", "results", "note_list"))
-        )
-        if not valid_items:
-            raise TikHubRequestError("search_unparseable", fatal=True)
-        raw_notes, selection_stats = extract_notes_from_payload_with_stats(payload)
+        items, structure_error = search_items_from_payload(payload)
+        if structure_error is not None or not isinstance(items, list):
+            raise TikHubRequestError(
+                "search_unparseable",
+                retryable=False,
+                http_status=200,
+                fatal=True,
+            )
+        raw_notes, selection_stats = extract_notes_from_items_with_stats(items)
         self.last_search_stats = {
             **selection_stats,
             "cache_hit": False,
