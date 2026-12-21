@@ -476,8 +476,6 @@ def normalize_note_mapping(
     }
 
 
-SEARCH_SELECTION_VERSION = 2
-
 _NOTE_TARGET_KINDS = frozenset({
     "note", "notes", "normal", "video", "image", "img", "picture", "post",
     "article", "图文", "视频", "笔记",
@@ -506,6 +504,7 @@ _NESTED_IDENTITY_KEYS = (
     "user", "author", "user_info", "author_info", "userInfo", "authorInfo",
     "product", "goods", "shop", "related_product", "related_goods",
 )
+_LINK_NOTE_ID = re.compile(r"^[A-Za-z0-9_-]{24}$")
 
 
 def _layer_has_non_note_marker(mapping) -> bool:
@@ -536,10 +535,6 @@ def _layer_has_non_note_marker(mapping) -> bool:
     return False
 
 
-def _explicit_non_note_target(mapping) -> bool:
-    return _layer_has_non_note_marker(mapping)
-
-
 def _note_layers(item: dict) -> list[dict]:
     layers: list[dict] = [item]
     for key in ("note", "note_card"):
@@ -551,36 +546,30 @@ def _note_layers(item: dict) -> list[dict]:
     return layers
 
 
-def _note_path_id(path: str) -> str | None:
+def _note_path_segment(path: str):
     if (
         not isinstance(path, str)
-        or not path
+        or not path.startswith("/")
+        or path.startswith("//")
         or "\\" in path
         or any(ord(ch) < 32 for ch in path)
     ):
-        return None
-    if path.startswith("/"):
-        if path.startswith("//"):
-            return None
-        parts = path.split("/")
-        if len(parts) != 3 or parts[0] != "":
-            return None
-        prefix, raw_id = parts[1], parts[2]
-    else:
-        parts = path.split("/")
-        if len(parts) != 2:
-            return None
-        prefix, raw_id = parts[0], parts[1]
-    if prefix not in ("explore", "search_result") or not raw_id:
-        return None
-    try:
-        return validate_note_id(raw_id)
-    except ValueError:
-        return None
+        return None, False
+    parts = path.split("/")
+    if (
+        len(parts) != 3
+        or parts[0] != ""
+        or parts[1] not in ("explore", "search_result")
+    ):
+        return None, False
+    raw_id = parts[2]
+    if not _LINK_NOTE_ID.fullmatch(raw_id):
+        return None, True
+    return raw_id, True
 
 
 def _parse_note_link(value):
-    """Return (safe note id or None, unsafe note-shaped path flag)."""
+    """Return (safe 24-char note id or None, unsafe note-shaped link flag)."""
     if not isinstance(value, str):
         return None, False
     text = value.strip()
@@ -590,28 +579,42 @@ def _parse_note_link(value):
         or "\\" in text
     ):
         return None, False
-    parts = urlsplit(text)
-    path_id = _note_path_id(parts.path)
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return None, True
     if text.startswith("//"):
-        return None, bool(path_id)
+        _path_id, shaped = _note_path_segment(parts.path)
+        return None, shaped
     if not parts.scheme and not parts.netloc:
-        return path_id, False
-    if parts.scheme.casefold() == "https":
-        try:
-            port = parts.port
-        except ValueError:
-            return None, bool(path_id)
-        if (
-            parts.username is not None
-            or parts.password is not None
-            or port is not None
-        ):
-            return None, bool(path_id)
-        host = (parts.hostname or "").casefold()
-        if host not in ("www.xiaohongshu.com", "xiaohongshu.com"):
-            return None, bool(path_id)
-        return (path_id if path_id is not None else None), False
-    return None, bool(path_id)
+        if not parts.path.startswith("/"):
+            segments = parts.path.split("/")
+            return (
+                None,
+                len(segments) == 2
+                and segments[0] in ("explore", "search_result"),
+            )
+        path_id, shaped = _note_path_segment(parts.path)
+        return path_id, shaped and path_id is None
+    path_id, shaped = _note_path_segment(parts.path)
+    if parts.scheme.casefold() != "https":
+        return None, shaped
+    try:
+        port = parts.port
+    except ValueError:
+        return None, shaped
+    if (
+        parts.username is not None
+        or parts.password is not None
+        or port is not None
+    ):
+        return None, shaped
+    host = (parts.hostname or "").casefold()
+    if host not in ("www.xiaohongshu.com", "xiaohongshu.com"):
+        return None, shaped
+    if path_id is None:
+        return None, shaped
+    return path_id, False
 
 
 def _link_note_ids(layers: list[dict]):
@@ -667,6 +670,14 @@ def _first_layer_text(layers: list[dict], keys) -> str:
     return ""
 
 
+def _first_layer_value(layers: list[dict], keys):
+    for key in keys:
+        for layer in layers:
+            if key in layer and layer.get(key) is not None:
+                return key, layer.get(key)
+    return None, None
+
+
 def _layer_explicit_note_type(layer) -> bool:
     if not isinstance(layer, dict):
         return False
@@ -701,25 +712,22 @@ def _normalize_search_note(layers: list[dict], note_id: str) -> dict | None:
         merged["body"] = body
     if cover:
         merged["cover_text"] = cover
-    for key in ("user", "author", "user_info", "author_info", "userInfo", "authorInfo"):
-        for layer in layers:
-            if key in layer and layer.get(key) is not None:
-                merged["user"] = layer.get(key)
-                break
-        if "user" in merged:
-            break
-    for key in (
-        "published_at", "publish_time", "publishTime", "time", "create_time",
-        "createTime", "last_update_time", "lastUpdateTime", "timestamp", "date",
-    ):
-        found = False
-        for layer in layers:
-            if key in layer and layer.get(key) is not None:
-                merged[key] = layer.get(key)
-                found = True
-                break
-        if found:
-            break
+    _key, author_value = _first_layer_value(
+        layers,
+        ("user", "author", "user_info", "author_info", "userInfo", "authorInfo"),
+    )
+    if _key is not None:
+        merged["user"] = author_value
+    time_key, time_value = _first_layer_value(
+        layers,
+        (
+            "published_at", "publish_time", "publishTime", "time",
+            "create_time", "createTime", "last_update_time",
+            "lastUpdateTime", "timestamp", "date",
+        ),
+    )
+    if time_key is not None:
+        merged[time_key] = time_value
     for key in ("comments", "comment_list", "commentList", "comment_data", "commentData"):
         for layer in layers:
             value = layer.get(key)
@@ -816,8 +824,11 @@ def _evaluate_search_item(candidate) -> dict:
 
 
 def _merge_group_note(group: list[dict]) -> dict:
-    ordered = sorted(group, key=lambda entry: entry["index"])
-    note_id = ordered[0]["note_id"]
+    ordered = sorted(
+        (entry for entry in group if entry["status"] == "positive"),
+        key=lambda entry: entry["index"],
+    )
+    note_id = group[0]["note_id"]
     merged = {
         "note_id": note_id,
         "title": "",

@@ -1123,6 +1123,8 @@ class TikHubDriver:
             "conflict_or_non_note": 0,
             "pending": 0,
             "duplicates": 0,
+            "cache_hit": False,
+            "raw_distribution_known": False,
         }
         self._request_lock = threading.Lock()
 
@@ -1456,6 +1458,8 @@ class TikHubDriver:
             "conflict_or_non_note": 0,
             "pending": 0,
             "duplicates": 0,
+            "cache_hit": False,
+            "raw_distribution_known": False,
         }
         if not isinstance(keyword, str):
             raise TikHubRequestError("keyword_invalid")
@@ -1483,11 +1487,13 @@ class TikHubDriver:
                         )
                     self.reused_searches += 1
                     self.last_search_stats = {
-                        "raw_items": len(cached),
+                        "raw_items": None,
                         "confirmed": len(cached),
-                        "conflict_or_non_note": 0,
-                        "pending": 0,
-                        "duplicates": 0,
+                        "conflict_or_non_note": None,
+                        "pending": None,
+                        "duplicates": None,
+                        "cache_hit": True,
+                        "raw_distribution_known": False,
                     }
                     return cached
             self._cache.ensure_writable()
@@ -1505,7 +1511,11 @@ class TikHubDriver:
         if not valid_items:
             raise TikHubRequestError("search_unparseable", fatal=True)
         raw_notes, selection_stats = extract_notes_from_payload_with_stats(payload)
-        self.last_search_stats = dict(selection_stats)
+        self.last_search_stats = {
+            **selection_stats,
+            "cache_hit": False,
+            "raw_distribution_known": True,
+        }
         notes = []
         for item in raw_notes:
             try:

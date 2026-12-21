@@ -7,7 +7,6 @@ import json
 import pytest
 
 from deepsale.adapters.xiaohongshu import (
-    SEARCH_SELECTION_VERSION,
     build_post_record,
     canonical_note_url,
     extract_notes_from_payload,
@@ -37,6 +36,7 @@ PRODUCT_ID = "4" * 24
 SHOP_ID = "5" * 24
 COMMENT_ID = "6" * 24
 SECRET_QUERY = "SYNTHETIC_QUERY_SENTINEL_23"
+PENDING_AUTHOR = "7" * 24
 
 
 def _payload(items):
@@ -166,6 +166,15 @@ def test_selection_channels_recall_mixed_page_counts_and_no_url_leak() -> None:
             "note_id": NOTE_A,
             "url": "//evil.example/explore/%s" % NOTE_A,
         },
+        {"url": "explore/%s" % NOTE_A},
+        {"note_id": NOTE_A, "url": "explore/%s" % NOTE_A},
+        {"url": "/explore/abcdef"},
+        {"url": "/explore/%s" % NOTE_A[:-1]},
+        {"url": "/search_result/%s0" % NOTE_A},
+        {
+            "note_id": NOTE_A,
+            "url": "https://www.xiaohongshu.com:bad/explore/%s" % NOTE_A,
+        },
         {"id": NOTE_A, "type": "shop", "title": "shop type"},
         {"id": NOTE_A, "model_type": "product", "title": "product type"},
     ),
@@ -221,6 +230,22 @@ def test_selection_does_not_extract_links_from_arbitrary_text_or_fields() -> Non
     assert stats["pending"] == 1 and stats["conflict_or_non_note"] == 0
 
 
+def test_selection_bad_ipv6_link_does_not_crash_page_and_keeps_good_item() -> None:
+    items = [
+        {"url": "https://[::1/explore/%s" % NOTE_A},
+        {"note_id": NOTE_B, "title": "good"},
+    ]
+    notes, stats = extract_notes_from_payload_with_stats(_payload(items))
+    assert [note["note_id"] for note in notes] == [NOTE_B]
+    assert stats == {
+        "raw_items": 2,
+        "confirmed": 1,
+        "conflict_or_non_note": 1,
+        "pending": 0,
+        "duplicates": 0,
+    }
+
+
 def test_missing_title_search_note_backfills_from_detail_without_fabrication(
     tmp_path,
 ) -> None:
@@ -266,17 +291,32 @@ def test_missing_title_search_note_backfills_from_detail_without_fabrication(
 def test_pending_promotion_page_scan_order_dedupe_and_invalid_does_not_block() -> None:
     items = [
         {"id": PRODUCT_ID, "product_id": PRODUCT_ID, "title": "product"},
-        {"id": NOTE_A, "title": "Pending A"},
+        {
+            "id": NOTE_A,
+            "title": "Pending A",
+            "desc": "Pending body",
+            "user": {"user_id": PENDING_AUTHOR, "nickname": "Pending author"},
+        },
         {"id": NOTE_B, "title": "Pending B"},
-        {"note_id": NOTE_A, "desc": "Explicit A"},
+        {
+            "note_id": NOTE_A,
+            "desc": "Explicit A",
+            "user": {"user_id": AUTHOR_A, "nickname": "确认作者"},
+        },
         {"note_id": NOTE_C, "title": "C"},
         {"id": NOTE_B, "title": "Again B"},
         {"id": NOTE_C, "model_type": "note"},
     ]
     notes, stats = extract_notes_from_payload_with_stats(_payload(items))
     assert [note["note_id"] for note in notes] == [NOTE_A, NOTE_C]
-    assert notes[0]["title"] == "Pending A"
+    assert notes[0]["title"] == ""
     assert notes[0]["body"] == "Explicit A"
+    assert notes[0]["author_id"] == AUTHOR_A
+    assert notes[0]["author_display"] == "确认作者"
+    dumped = json.dumps(notes, ensure_ascii=False)
+    assert "Pending A" not in dumped
+    assert "Pending body" not in dumped
+    assert "Pending author" not in dumped
     assert stats == {
         "raw_items": 7,
         "confirmed": 2,
@@ -293,7 +333,18 @@ def test_driver_search_cache_stores_confirmed_only_with_stats_and_leak_free(
     context = _workspace(tmp_path / "w")
     _open_with_budget(context, 10)
     items = [
-        {"note_id": NOTE_A, "title": "A"},
+        {
+            "id": NOTE_A,
+            "title": "Pending A",
+            "desc": "Pending body",
+            "user": {"user_id": PENDING_AUTHOR, "nickname": "Pending author"},
+        },
+        {
+            "note_id": NOTE_A,
+            "title": "Confirmed A",
+            "desc": "Confirmed body",
+            "user": {"user_id": AUTHOR_A, "nickname": "Confirmed author"},
+        },
         {"note_id": NOTE_B, "title": "B"},
         {
             "url": "https://www.xiaohongshu.com/explore/%s?xsec_token=%s"
@@ -319,11 +370,13 @@ def test_driver_search_cache_stores_confirmed_only_with_stats_and_leak_free(
     assert [note["note_id"] for note in notes] == [NOTE_A, NOTE_B, NOTE_C]
     assert [call["path"] for call in transport.calls] == [tikhub.SEARCH_PATH]
     expected_stats = {
-        "raw_items": 8,
+        "raw_items": 9,
         "confirmed": 3,
         "conflict_or_non_note": 4,
         "pending": 1,
-        "duplicates": 0,
+        "duplicates": 1,
+        "cache_hit": False,
+        "raw_distribution_known": True,
     }
     assert driver.stats()["search_selection"] == expected_stats
     assert driver.last_search_stats == expected_stats
@@ -336,6 +389,12 @@ def test_driver_search_cache_stores_confirmed_only_with_stats_and_leak_free(
     assert [note["note_id"] for note in cached["queries"]["设计"]] == [
         NOTE_A, NOTE_B, NOTE_C,
     ]
+    assert cached["queries"]["设计"][0]["title"] == "Confirmed A"
+    assert cached["queries"]["设计"][0]["body"] == "Confirmed body"
+    assert cached["queries"]["设计"][0]["author_id"] == AUTHOR_A
+    assert "Pending A" not in cache_text
+    assert "Pending body" not in cache_text
+    assert "Pending author" not in cache_text
     assert SECRET_QUERY not in cache_text
     assert all(
         note_id not in cache_text
@@ -348,7 +407,15 @@ def test_driver_search_cache_stores_confirmed_only_with_stats_and_leak_free(
     assert [note["note_id"] for note in reused] == [NOTE_A, NOTE_B, NOTE_C]
     assert second_transport.calls == []
     assert second.reused_searches == 1
-    assert second.stats()["search_selection"]["confirmed"] == 3
+    assert second.stats()["search_selection"] == {
+        "raw_items": None,
+        "confirmed": 3,
+        "conflict_or_non_note": None,
+        "pending": None,
+        "duplicates": None,
+        "cache_hit": True,
+        "raw_distribution_known": False,
+    }
 
 
 def test_legacy_unvalidated_search_cache_refused_without_request_or_spend(
