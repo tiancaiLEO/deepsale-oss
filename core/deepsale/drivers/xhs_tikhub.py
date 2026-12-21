@@ -77,6 +77,7 @@ TRIAL_SETTING_VERSION = 1
 TRIAL_MAX_REQUESTS = 42
 TRIAL_BUDGET_CENTS = 42
 UNPARSEABLE_DIAG_FILENAME = "tikhub_last_unparseable.json"
+HTTP400_DIAG_FILENAME = "tikhub_last_http400.json"
 TIKHUB_SMALL_TRIAL_CAPS = {
     "max_queries": 1,
     "max_notes": 2,
@@ -523,31 +524,119 @@ def _parse_json_bytes(raw: bytes):
     return parsed if isinstance(parsed, dict) else None
 
 
+_RETRYABLE_400_MESSAGE_KEYS = (
+    "message",
+    "message_en",
+    "message_zh",
+    "msg",
+    "detail",
+    "error",
+)
+_RETRYABLE_400_NESTED_KEYS = ("data", "detail", "error")
+_RETRYABLE_400_REJECT_MARKERS = (
+    "invalid token",
+    "insufficient",
+    "balance",
+    "permission",
+    "unauthorized",
+    "forbidden",
+    "quota",
+    "api key",
+    "expired",
+)
 _RETRYABLE_400_MESSAGE_MARKERS = (
     "please retry",
     "won't be charged",
     "wont be charged",
+    "请重试",
+    "不会扣费",
+    "不扣费",
     "request failed",
 )
+_HTTP400_DIAG_WHITELIST_KEYS = (
+    "code",
+    "data",
+    "msg",
+    "message",
+    "message_en",
+    "message_zh",
+    "detail",
+    "error",
+    "success",
+    "ok",
+)
+
+
+def _iter_retryable_400_strings(payload):
+    """Yield normalized strings from safe dict nodes only (depth <= 2)."""
+    seen: set[int] = set()
+    stack = [(payload, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if not isinstance(node, dict) or depth > 2:
+            continue
+        identity = id(node)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        for key in _RETRYABLE_400_MESSAGE_KEYS:
+            value = node.get(key)
+            if isinstance(value, str):
+                yield value.strip().casefold()
+        if depth < 2:
+            for key in _RETRYABLE_400_NESTED_KEYS:
+                child = node.get(key)
+                if isinstance(child, dict):
+                    stack.append((child, depth + 1))
 
 
 def _is_retryable_upstream_400(payload) -> bool:
     """Detect transient upstream 400 hints without retaining provider text."""
     if not isinstance(payload, dict):
         return False
-    nodes = [payload]
-    data = payload.get("data")
-    if isinstance(data, dict):
-        nodes.append(data)
-    for node in nodes:
-        for key in ("message", "msg", "detail"):
-            value = node.get(key)
-            if not isinstance(value, str):
-                continue
-            folded = value.strip().casefold()
-            if any(marker in folded for marker in _RETRYABLE_400_MESSAGE_MARKERS):
-                return True
-    return False
+    texts = list(_iter_retryable_400_strings(payload))
+    if any(
+        marker in text
+        for text in texts
+        for marker in _RETRYABLE_400_REJECT_MARKERS
+    ):
+        return False
+    return any(
+        marker in text
+        for text in texts
+        for marker in _RETRYABLE_400_MESSAGE_MARKERS
+    )
+
+
+def _safe_diag_type_name(value) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, dict):
+        return "dict"
+    if isinstance(value, list):
+        return "list"
+    if isinstance(value, str):
+        return "str"
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, float):
+        return "float"
+    return "other"
+
+
+def _http400_root_keys(payload) -> dict:
+    if not isinstance(payload, dict):
+        return {"count": 0, "types": {}}
+    return {
+        "count": len(payload),
+        "types": {
+            key: _safe_diag_type_name(payload[key])
+            for key in _HTTP400_DIAG_WHITELIST_KEYS
+            if key in payload
+        },
+    }
 
 
 def _contains_note_identity(payload, note_id: str, depth: int = 0) -> bool:
@@ -1618,8 +1707,14 @@ class TikHubDriver:
                         http_status=status,
                         fatal=True,
                     )
+                matched_retryable_400 = False
+                if status == 400:
+                    matched_retryable_400 = _is_retryable_upstream_400(payload)
+                    self._record_http400_diag(
+                        path, payload, matched_retryable_400
+                    )
                 if 400 <= status < 500 and not error:
-                    if status == 400 and _is_retryable_upstream_400(payload):
+                    if status == 400 and matched_retryable_400:
                         self.last_failure = "http_400_upstream_retryable"
                         raise TikHubRequestError(
                             "http_400_upstream_retryable",
@@ -1975,6 +2070,43 @@ class TikHubDriver:
         try:
             _atomic_write_json(
                 Path(base_dir) / "run" / UNPARSEABLE_DIAG_FILENAME,
+                diag,
+            )
+        except OSError:
+            pass
+
+    def _record_http400_diag(
+        self, path: str, payload, matched_retryable: bool
+    ) -> None:
+        context = getattr(self, "context", None)
+        if context is None:
+            return
+        base_dir = getattr(context, "base_dir", None)
+        if base_dir is None:
+            return
+        stage = {
+            SEARCH_PATH: "search",
+            DETAIL_PATH: "detail",
+            COMMENTS_PATH: "comments",
+        }.get(path, "unknown")
+        is_dict = isinstance(payload, dict)
+        diag = {
+            "stage": stage,
+            "http_status": 400,
+            "is_json": is_dict,
+            "root_keys": _http400_root_keys(payload),
+            "detail_is_dict": is_dict
+            and isinstance(payload.get("detail"), dict),
+            "data_is_dict": is_dict
+            and isinstance(payload.get("data"), dict),
+            "matched_retryable_400": bool(matched_retryable),
+            "recorded_at": datetime.now().astimezone().isoformat(
+                timespec="seconds"
+            ),
+        }
+        try:
+            _atomic_write_json(
+                Path(base_dir) / "run" / HTTP400_DIAG_FILENAME,
                 diag,
             )
         except OSError:

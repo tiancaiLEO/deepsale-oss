@@ -479,7 +479,7 @@ def test_tikhub_app_v2_detail_unparseable_is_fatal_and_writes_zero_leak_diag(
     url_canary = "https://synthetic.invalid/" + marker
     cases = (
         (
-            "empty-text",
+            "du-et",
             {
                 "code": 200,
                 "msg": "Bearer " + marker,
@@ -505,7 +505,7 @@ def test_tikhub_app_v2_detail_unparseable_is_fatal_and_writes_zero_leak_diag(
             "empty_text",
         ),
         (
-            "unknown-shape",
+            "du-us",
             {
                 "code": 200,
                 "msg": "Bearer " + marker,
@@ -528,7 +528,7 @@ def test_tikhub_app_v2_detail_unparseable_is_fatal_and_writes_zero_leak_diag(
     assert tikhub.safe_error_reason("detail_empty") == "detail_empty"
     assert len(tikhub.ALLOWED_PATHS) == 3
     for name, payload, expected_step in cases:
-        context = _workspace(tmp_path / ("detail-unparseable-" + name))
+        context = _workspace(tmp_path / name)
         _open_with_budget(context, 10)
         fake = FakeTikHub(
             handler=lambda path, params, headers, timeout, payload=payload: {
@@ -1555,7 +1555,7 @@ def test_tikhub_retryable_upstream_400_is_classified_without_retry_or_echo(
     for payload in payloads:
         assert tikhub._is_retryable_upstream_400(payload) is True
     assert tikhub._is_retryable_upstream_400({"message": "bad request"}) is False
-    assert tikhub._is_retryable_upstream_400({"error": "please retry"}) is False
+    assert tikhub._is_retryable_upstream_400({"error": "please retry"}) is True
     assert tikhub._is_retryable_upstream_400({"data": "please retry"}) is False
     assert tikhub._is_retryable_upstream_400({"message": ["please retry"]}) is False
     assert tikhub.safe_error_reason("http_400_upstream_retryable") == (
@@ -1642,6 +1642,207 @@ def test_tikhub_urllib_transport_parses_http_error_json_without_raw_body(
     assert caught.value.fatal is False
     assert driver.requests_made == 1
     assert marker not in str(caught.value)
+
+
+def test_tikhub_400_nested_fastapi_and_chinese_retryable(tmp_path) -> None:
+    cases = (
+        (
+            "fa400",
+            {
+                "code": 400,
+                "detail": {
+                    "message": (
+                        "Request failed. Please retry in a moment. "
+                        "You won't be charged"
+                    )
+                },
+            },
+        ),
+        (
+            "zh400",
+            {"message_zh": "请求失败，请重试，不会扣费"},
+        ),
+    )
+    for name, payload in cases:
+        assert 4 <= len(name) <= 6
+        context = _workspace(tmp_path / name)
+        _open_with_budget(context, 10)
+        fake = FakeTikHub(
+            handler=lambda path, params, headers, timeout, payload=payload: {
+                "status": 400,
+                "json": payload,
+                "error": None,
+            }
+        )
+        driver = tikhub.TikHubDriver(
+            context, transport=fake, max_retries=2, retry_backoff_s=0
+        )
+        with pytest.raises(tikhub.TikHubRequestError) as caught:
+            driver.fetch_note(NOTE_A, include_comments=True)
+        error = caught.value
+        assert error.reason == "http_400_upstream_retryable"
+        assert error.retryable is False
+        assert error.fatal is False
+        assert error.http_status == 400
+        assert error.stage == "detail"
+        assert len(fake.calls) == 1
+        diag_path = context.base_dir / "run" / "tikhub_last_http400.json"
+        assert diag_path.exists()
+        diag = json.loads(diag_path.read_text(encoding="utf-8"))
+        assert diag["stage"] == "detail"
+        assert diag["http_status"] == 400
+        assert diag["is_json"] is True
+        assert diag["detail_is_dict"] is (name == "fa400")
+        assert diag["data_is_dict"] is False
+        assert diag["matched_retryable_400"] is True
+        assert isinstance(diag["root_keys"], dict)
+        assert isinstance(diag["recorded_at"], str) and diag["recorded_at"]
+
+
+def test_tikhub_400_composite_auth_error_is_plain_400(tmp_path) -> None:
+    name = "au400"
+    assert 4 <= len(name) <= 6
+    assert len((tmp_path / name).name) <= 6
+    context = _workspace(tmp_path / name)
+    _open_with_budget(context, 10)
+    payload = {"detail": {"message": "Request failed: invalid token"}}
+    fake = FakeTikHub(
+        handler=lambda path, params, headers, timeout: {
+            "status": 400,
+            "json": payload,
+            "error": None,
+        }
+    )
+    driver = tikhub.TikHubDriver(
+        context, transport=fake, max_retries=2, retry_backoff_s=0
+    )
+    with pytest.raises(tikhub.TikHubRequestError) as caught:
+        driver.fetch_note(NOTE_A, include_comments=True)
+    error = caught.value
+    assert error.reason == "http_400"
+    assert error.retryable is False
+    assert error.fatal is False
+    assert error.http_status == 400
+    assert error.stage == "detail"
+    assert driver.last_failure == "http_400"
+    assert len(fake.calls) == 1
+    diag_path = context.base_dir / "run" / "tikhub_last_http400.json"
+    assert diag_path.exists()
+    diag = json.loads(diag_path.read_text(encoding="utf-8"))
+    assert diag["stage"] == "detail"
+    assert diag["http_status"] == 400
+    assert diag["is_json"] is True
+    assert diag["detail_is_dict"] is True
+    assert diag["data_is_dict"] is False
+    assert diag["matched_retryable_400"] is False
+
+
+def test_tikhub_400_diag_zero_leak_canary_and_short_dir(tmp_path) -> None:
+    name = "c400"
+    assert 4 <= len(name) <= 6
+    context = _workspace(tmp_path / name)
+    assert len((tmp_path / name).name) <= 6
+    _open_with_budget(context, 10)
+    marker = "SYNTHETIC_HTTP400_DIAG_CANARY"
+    body_canary = "CANARY_BODY_SHOULD_NOT_LEAK"
+    url_canary = "https://synthetic.invalid/" + NOTE_A
+    payload = {
+        "code": 400,
+        "message": (
+            "Request failed. Please retry. You won't be charged. Bearer "
+            + marker
+        ),
+        "detail": {
+            "message": "Bearer " + marker,
+            "note_id": NOTE_A,
+            "body": body_canary,
+            "url": url_canary,
+        },
+        "data": {
+            "note_id": NOTE_A,
+            "body": body_canary,
+            "url": url_canary,
+        },
+        "error": {"detail": url_canary},
+        "note_id": NOTE_A,
+        "share_url": url_canary,
+        "body": body_canary,
+    }
+    fake = FakeTikHub(
+        handler=lambda path, params, headers, timeout: {
+            "status": 400,
+            "json": payload,
+            "error": None,
+        }
+    )
+    driver = tikhub.TikHubDriver(
+        context, transport=fake, max_retries=2, retry_backoff_s=0
+    )
+    with pytest.raises(tikhub.TikHubRequestError) as caught:
+        driver.fetch_note(NOTE_A, include_comments=True)
+    assert caught.value.reason == "http_400_upstream_retryable"
+    diag_path = context.base_dir / "run" / "tikhub_last_http400.json"
+    assert diag_path.exists()
+    diag = json.loads(diag_path.read_text(encoding="utf-8"))
+    assert diag["stage"] == "detail"
+    assert diag["http_status"] == 400
+    assert diag["is_json"] is True
+    assert diag["detail_is_dict"] is True
+    assert diag["data_is_dict"] is True
+    assert diag["matched_retryable_400"] is True
+    assert diag["root_keys"] == {
+        "count": 8,
+        "types": {
+            "code": "int",
+            "data": "dict",
+            "message": "str",
+            "detail": "dict",
+            "error": "dict",
+        },
+    }
+    text = diag_path.read_text(encoding="utf-8")
+    for canary in (
+        NOTE_A,
+        FAKE_KEY,
+        marker,
+        body_canary,
+        url_canary,
+        "Bearer",
+        "https://",
+        "synthetic.invalid",
+        "Authorization",
+        "note_id",
+        "share_url",
+    ):
+        assert canary not in text, canary
+
+
+def test_tikhub_retryable_upstream_400_rejects_auth_quota_markers() -> None:
+    assert tikhub._is_retryable_upstream_400(
+        {
+            "code": 400,
+            "detail": {
+                "message": (
+                    "Request failed. Please retry... You won't be charged"
+                )
+            },
+        }
+    ) is True
+    assert tikhub._is_retryable_upstream_400(
+        {"message_zh": "请求失败，请重试，不会扣费"}
+    ) is True
+    assert tikhub._is_retryable_upstream_400(
+        {"detail": {"message": "Request failed: invalid token"}}
+    ) is False
+    assert tikhub._is_retryable_upstream_400(
+        {"message": "please retry, insufficient balance"}
+    ) is False
+    assert tikhub._is_retryable_upstream_400(
+        {"error": {"message": "please retry, quota exceeded"}}
+    ) is False
+    assert tikhub._is_retryable_upstream_400(
+        {"error": {"detail": "please retry"}}
+    ) is True
 
 
 def test_normalize_search_note_type_falls_through_unknown_outer_type() -> None:
