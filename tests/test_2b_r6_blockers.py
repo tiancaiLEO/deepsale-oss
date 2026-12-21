@@ -851,7 +851,10 @@ def test_extract_notes_requires_confirmed_note_model_type(
 @pytest.mark.parametrize(
     ("extra", "expected"),
     (
-        ({}, 1),
+        # Generic id + title with no note identity evidence is deferred, not
+        # fetched; explicit note_id or confirmed note-like type makes id valid.
+        ({}, 0),
+        ({"note_id": "a" * 24}, 1),
         ({"type": "normal"}, 1),
         ({"type": "video"}, 1),
         ({"type": "image"}, 1),

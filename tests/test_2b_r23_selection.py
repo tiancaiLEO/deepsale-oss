@@ -1,0 +1,465 @@
+"""Phase 2B #23 synthetic selection identity, pending promotion and cache provenance."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from deepsale.adapters.xiaohongshu import (
+    SEARCH_SELECTION_VERSION,
+    build_post_record,
+    canonical_note_url,
+    extract_notes_from_payload,
+    extract_notes_from_payload_with_stats,
+    normalize_note_mapping,
+)
+from deepsale.drivers import xhs_tikhub as tikhub
+from deepsale.gates import EgressGate
+from p2a_harness import wait_run
+from p2b_harness import AUTHOR_A, NOTE_A, NOTE_B, FakeLLM, FakeTikHub
+from test_2b_small_trial import (
+    SIDEBAR_SMALL_TRIAL_OPTIONS,
+    _open_source,
+    _service_workspace,
+    _start_handle,
+)
+from test_2b_tikhub_paid import _open_with_budget, _workspace
+
+NOTE_C = "c" * 24
+NOTE_D = "d" * 24
+NOTE_E = "e" * 24
+NOTE_F = "f" * 24
+NOTE_G = "1" * 24
+NOTE_H = "2" * 24
+PENDING_ID = "3" * 24
+PRODUCT_ID = "4" * 24
+SHOP_ID = "5" * 24
+COMMENT_ID = "6" * 24
+SECRET_QUERY = "SYNTHETIC_QUERY_SENTINEL_23"
+
+
+def _payload(items):
+    return {"code": 200, "data": {"items": items}}
+
+
+def _extract(item):
+    notes, stats = extract_notes_from_payload_with_stats(_payload([item]))
+    assert stats["raw_items"] == (
+        stats["confirmed"]
+        + stats["conflict_or_non_note"]
+        + stats["pending"]
+        + stats["duplicates"]
+    )
+    return notes, stats
+
+
+def test_selection_channels_recall_mixed_page_counts_and_no_url_leak() -> None:
+    items = [
+        {"note_id": NOTE_A, "title": "A"},
+        {"noteId": NOTE_B},
+        {
+            "note_card": {
+                "note_id": NOTE_C,
+                "title": "C-card",
+                "desc": "C-body",
+                "user": {"user_id": AUTHOR_A, "nickname": "作者"},
+            }
+        },
+        {"note": {"id": NOTE_D, "title": "D-note"}},
+        {
+            "url": "https://www.xiaohongshu.com/explore/%s?xsec_token=%s"
+            % (NOTE_E, SECRET_QUERY)
+        },
+        {"share_url": "/search_result/%s?keyword=%s" % (NOTE_F, SECRET_QUERY)},
+        {"id": NOTE_G, "model_type": "note", "title": "G"},
+        {"id": NOTE_H, "type": "video", "title": "H"},
+        {"id": NOTE_A, "title": "A duplicate"},
+        {"id": PENDING_ID, "title": "pending"},
+        {"id": PRODUCT_ID, "product_id": PRODUCT_ID, "title": "product"},
+        {"id": SHOP_ID, "shop_id": SHOP_ID, "title": "shop"},
+        {"id": COMMENT_ID, "cid": COMMENT_ID, "content": "comment"},
+        {"id": NOTE_C, "type": "comment", "content": "comment"},
+    ]
+    notes, stats = extract_notes_from_payload_with_stats(_payload(items))
+    assert [note["note_id"] for note in notes] == [
+        NOTE_A, NOTE_B, NOTE_C, NOTE_D, NOTE_E, NOTE_F, NOTE_G, NOTE_H,
+    ]
+    assert stats == {
+        "raw_items": 14,
+        "confirmed": 8,
+        "conflict_or_non_note": 4,
+        "pending": 1,
+        "duplicates": 1,
+    }
+    by_id = {note["note_id"]: note for note in notes}
+    assert by_id[NOTE_B]["title"] == "" and by_id[NOTE_B]["body"] == ""
+    assert by_id[NOTE_C]["title"] == "C-card"
+    assert by_id[NOTE_C]["body"] == "C-body"
+    assert by_id[NOTE_C]["author_id"] == AUTHOR_A
+    assert by_id[NOTE_D]["title"] == "D-note"
+    assert by_id[NOTE_E]["title"] == "" and by_id[NOTE_F]["body"] == ""
+    dumped = json.dumps({"notes": notes, "stats": stats}, ensure_ascii=False)
+    assert SECRET_QUERY not in dumped and "xsec_token" not in dumped
+    assert all(
+        note_id not in dumped
+        for note_id in (PENDING_ID, PRODUCT_ID, SHOP_ID, COMMENT_ID)
+    )
+    payload = _payload(items)
+    assert extract_notes_from_payload(payload) == notes
+    # Old generic id+title normalization would have accepted this pending
+    # candidate, while top-level-only normalization missed nested note_card
+    # recall; the new selector defers the former and preserves the latter.
+    assert normalize_note_mapping({"id": PENDING_ID, "title": "pending"}) is not None
+    assert normalize_note_mapping(
+        {"note_card": {"note_id": NOTE_C, "title": "C-card"}}
+    ) is None
+
+
+@pytest.mark.parametrize(
+    "item",
+    (
+        {"id": PRODUCT_ID, "product_id": PRODUCT_ID, "title": "product"},
+        {"id": SHOP_ID, "shop_id": SHOP_ID, "title": "shop"},
+        {"id": COMMENT_ID, "cid": COMMENT_ID, "content": "comment"},
+        {"id": PRODUCT_ID, "user": {"user_id": PRODUCT_ID}, "title": "author"},
+        {"note_id": NOTE_A, "product_id": NOTE_A, "title": "same product"},
+        {"note_id": NOTE_A, "id": NOTE_B, "title": "id conflict"},
+        {
+            "note_id": NOTE_A,
+            "note_card": {"note_id": NOTE_B, "title": "card conflict"},
+        },
+        {
+            "note_id": NOTE_A,
+            "note_card": {"id": NOTE_B, "title": "card id conflict"},
+        },
+        {
+            "note_id": NOTE_A,
+            "url": "https://www.xiaohongshu.com/explore/%s" % NOTE_B,
+        },
+        {
+            "note_id": NOTE_A,
+            "url": "/explore/%s" % NOTE_A,
+            "share_url": "/search_result/%s" % NOTE_B,
+        },
+        {
+            "note_id": NOTE_A,
+            "url": "https://evil.example/explore/%s" % NOTE_A,
+        },
+        {
+            "note_id": NOTE_A,
+            "url": "http://www.xiaohongshu.com/explore/%s" % NOTE_A,
+        },
+        {
+            "note_id": NOTE_A,
+            "url": "https://www.xiaohongshu.com.evil.example/explore/%s" % NOTE_A,
+        },
+        {
+            "note_id": NOTE_A,
+            "url": "https://user@www.xiaohongshu.com/explore/%s" % NOTE_A,
+        },
+        {
+            "note_id": NOTE_A,
+            "url": "https://www.xiaohongshu.com:443/explore/%s" % NOTE_A,
+        },
+        {
+            "note_id": NOTE_A,
+            "url": "//evil.example/explore/%s" % NOTE_A,
+        },
+        {"id": NOTE_A, "type": "shop", "title": "shop type"},
+        {"id": NOTE_A, "model_type": "product", "title": "product type"},
+    ),
+)
+def test_selection_conflicts_and_unsafe_links_never_confirm(item) -> None:
+    notes, stats = _extract(item)
+    assert notes == []
+    assert stats["conflict_or_non_note"] == 1
+    assert stats["pending"] == 0 and stats["duplicates"] == 0
+
+
+@pytest.mark.parametrize(
+    "item",
+    (
+        {
+            "note_id": NOTE_A,
+            "title": "note with related product",
+            "product_id": NOTE_B,
+            "user": {"user_id": AUTHOR_A, "nickname": "作者"},
+        },
+        {
+            "note_id": NOTE_A,
+            "title": "note with nested card",
+            "note_card": {"note_id": NOTE_A, "desc": "nested body"},
+            "shop_id": NOTE_B,
+            "product": {"id": NOTE_C},
+        },
+        {
+            "id": NOTE_A,
+            "note_card": {"title": "nested card text identity via root id"},
+        },
+        {
+            "note_id": NOTE_A,
+            "url": "https://www.xiaohongshu.com/explore/%s?xsec_token=%s#fragment"
+            % (NOTE_A, SECRET_QUERY),
+        },
+    ),
+)
+def test_selection_keeps_explicit_notes_with_related_author_product_and_safe_links(
+    item,
+) -> None:
+    notes, stats = _extract(item)
+    assert [note["note_id"] for note in notes] == [NOTE_A]
+    assert stats["confirmed"] == 1 and stats["conflict_or_non_note"] == 0
+    assert SECRET_QUERY not in json.dumps(notes, ensure_ascii=False)
+
+
+def test_selection_does_not_extract_links_from_arbitrary_text_or_fields() -> None:
+    notes, stats = _extract(
+        {"id": NOTE_A, "title": "text /explore/%s" % NOTE_B}
+    )
+    assert notes == []
+    assert stats["pending"] == 1 and stats["conflict_or_non_note"] == 0
+
+
+def test_missing_title_search_note_backfills_from_detail_without_fabrication(
+    tmp_path,
+) -> None:
+    context = _workspace(tmp_path / "w")
+    _open_with_budget(context, 10)
+    base = FakeTikHub(
+        note_ids=[NOTE_A], title="合成真实标题", body="合成真实正文"
+    )
+
+    def handler(path, params, headers, timeout_s):
+        if path == tikhub.SEARCH_PATH:
+            return {
+                "status": 200,
+                "json": _payload(
+                    [{"note_id": NOTE_A, "model_type": "note"}]
+                ),
+                "error": None,
+            }
+        return base.get(path, params, headers, timeout_s)
+
+    transport = FakeTikHub(note_ids=[NOTE_A], handler=handler)
+    driver = tikhub.TikHubDriver(context, transport=transport)
+    driver.bind_task_scope("missing-title")
+    notes = driver.search_notes("设计")
+    assert len(notes) == 1
+    assert notes[0]["note_id"] == NOTE_A
+    assert notes[0]["title"] == "" and notes[0]["body"] == ""
+    assert [call["path"] for call in transport.calls] == [tikhub.SEARCH_PATH]
+    cache_file = next(
+        (context.base_dir / "cache" / "tikhub_paid").glob("*.json")
+    )
+    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert cached["queries"]["设计"][0]["title"] == ""
+    assert cached["queries"]["设计"][0]["body"] == ""
+    fetched = driver.fetch_note(NOTE_A, include_comments=False)
+    assert fetched["note"]["title"] == "合成真实标题"
+    assert fetched["note"]["body"] == "合成真实正文"
+    assert [call["path"] for call in transport.calls] == [
+        tikhub.SEARCH_PATH, tikhub.DETAIL_PATH,
+    ]
+
+
+def test_pending_promotion_page_scan_order_dedupe_and_invalid_does_not_block() -> None:
+    items = [
+        {"id": PRODUCT_ID, "product_id": PRODUCT_ID, "title": "product"},
+        {"id": NOTE_A, "title": "Pending A"},
+        {"id": NOTE_B, "title": "Pending B"},
+        {"note_id": NOTE_A, "desc": "Explicit A"},
+        {"note_id": NOTE_C, "title": "C"},
+        {"id": NOTE_B, "title": "Again B"},
+        {"id": NOTE_C, "model_type": "note"},
+    ]
+    notes, stats = extract_notes_from_payload_with_stats(_payload(items))
+    assert [note["note_id"] for note in notes] == [NOTE_A, NOTE_C]
+    assert notes[0]["title"] == "Pending A"
+    assert notes[0]["body"] == "Explicit A"
+    assert stats == {
+        "raw_items": 7,
+        "confirmed": 2,
+        "conflict_or_non_note": 1,
+        "pending": 1,
+        "duplicates": 3,
+    }
+    assert NOTE_B not in [note["note_id"] for note in notes]
+
+
+def test_driver_search_cache_stores_confirmed_only_with_stats_and_leak_free(
+    tmp_path,
+) -> None:
+    context = _workspace(tmp_path / "w")
+    _open_with_budget(context, 10)
+    items = [
+        {"note_id": NOTE_A, "title": "A"},
+        {"note_id": NOTE_B, "title": "B"},
+        {
+            "url": "https://www.xiaohongshu.com/explore/%s?xsec_token=%s"
+            % (NOTE_C, SECRET_QUERY)
+        },
+        {"id": PENDING_ID, "title": "pending"},
+        {"id": PRODUCT_ID, "product_id": PRODUCT_ID, "title": "product"},
+        {"id": SHOP_ID, "shop_id": SHOP_ID, "title": "shop"},
+        {"id": COMMENT_ID, "cid": COMMENT_ID, "content": "comment"},
+        {"id": NOTE_D, "type": "comment", "content": "comment"},
+    ]
+    transport = FakeTikHub(
+        note_ids=[NOTE_A],
+        handler=lambda path, params, headers, timeout_s: {
+            "status": 200,
+            "json": _payload(items),
+            "error": None,
+        },
+    )
+    driver = tikhub.TikHubDriver(context, transport=transport)
+    driver.bind_task_scope("mixed")
+    notes = driver.search_notes("设计")
+    assert [note["note_id"] for note in notes] == [NOTE_A, NOTE_B, NOTE_C]
+    assert [call["path"] for call in transport.calls] == [tikhub.SEARCH_PATH]
+    expected_stats = {
+        "raw_items": 8,
+        "confirmed": 3,
+        "conflict_or_non_note": 4,
+        "pending": 1,
+        "duplicates": 0,
+    }
+    assert driver.stats()["search_selection"] == expected_stats
+    assert driver.last_search_stats == expected_stats
+    cache_file = next(
+        (context.base_dir / "cache" / "tikhub_paid").glob("*.json")
+    )
+    cache_text = cache_file.read_text(encoding="utf-8")
+    cached = json.loads(cache_text)
+    assert cached["validated_queries"] == ["设计"]
+    assert [note["note_id"] for note in cached["queries"]["设计"]] == [
+        NOTE_A, NOTE_B, NOTE_C,
+    ]
+    assert SECRET_QUERY not in cache_text
+    assert all(
+        note_id not in cache_text
+        for note_id in (PENDING_ID, PRODUCT_ID, SHOP_ID, COMMENT_ID, NOTE_D)
+    )
+    second_transport = FakeTikHub(note_ids=[NOTE_A])
+    second = tikhub.TikHubDriver(context, transport=second_transport)
+    second.bind_task_scope("mixed")
+    reused = second.search_notes("设计")
+    assert [note["note_id"] for note in reused] == [NOTE_A, NOTE_B, NOTE_C]
+    assert second_transport.calls == []
+    assert second.reused_searches == 1
+    assert second.stats()["search_selection"]["confirmed"] == 3
+
+
+def test_legacy_unvalidated_search_cache_refused_without_request_or_spend(
+    tmp_path,
+) -> None:
+    context = _workspace(tmp_path / "w")
+    _open_with_budget(context, 10)
+    first = FakeTikHub(note_ids=[NOTE_A])
+    driver = tikhub.TikHubDriver(context, transport=first)
+    driver.bind_task_scope("legacy")
+    assert [note["note_id"] for note in driver.search_notes("新词")] == [NOTE_A]
+    assert len(first.calls) == 1
+    snapshot = EgressGate(context).budget.snapshot()
+    assert snapshot["spent"] == 1 and snapshot["reserved"] == 0
+    cache_file = next(
+        (context.base_dir / "cache" / "tikhub_paid").glob("*.json")
+    )
+    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    legacy_note = dict(cached["queries"]["新词"][0])
+    legacy_note["note_id"] = PRODUCT_ID
+    legacy_note["title"] = "旧缓存未校验候选"
+    cached["queries"]["旧词"] = [legacy_note]
+    cached["validated_queries"] = ["新词"]
+    cache_file.write_text(
+        json.dumps(cached, ensure_ascii=False), encoding="utf-8"
+    )
+    second_transport = FakeTikHub(note_ids=[NOTE_A])
+    second = tikhub.TikHubDriver(context, transport=second_transport)
+    second.bind_task_scope("legacy")
+    with pytest.raises(tikhub.TikHubRequestError) as caught:
+        second.search_notes("旧词")
+    assert caught.value.reason == "search_cache_unvalidated"
+    assert caught.value.fatal is True
+    assert second_transport.calls == []
+    assert second.reused_searches == 0
+    assert second.last_failure == "search_cache_unvalidated"
+    after = EgressGate(context).budget.snapshot()
+    assert after == snapshot
+    assert "旧词" not in json.loads(
+        cache_file.read_text(encoding="utf-8")
+    ).get("validated_queries", [])
+
+
+def test_same_post_aligns_across_bsk_and_tikhub_records() -> None:
+    # Synthetic alignment check only; no real post or service call is implied.
+    note = {
+        "note_id": NOTE_A,
+        "title": "合成标题",
+        "body": "合成正文",
+        "cover_text": "",
+        "author_id": AUTHOR_A,
+        "author_display": "作者",
+        "published_at": "2026-12-10T10:00:00+08:00",
+        "comments": [],
+    }
+    bsk = build_post_record("bsk-readonly", note)["fetch"]
+    tikhub_record = build_post_record("tikhub-paid", note)["fetch"]
+    assert bsk["platform"] == tikhub_record["platform"] == "xiaohongshu"
+    assert bsk["object_type"] == tikhub_record["object_type"] == "post"
+    assert bsk["stable_source_id"] == tikhub_record["stable_source_id"] == NOTE_A
+    assert bsk["canonical_url"] == tikhub_record["canonical_url"] == canonical_note_url(NOTE_A)
+    assert "?" not in bsk["canonical_url"]
+
+
+def test_small_trial_mixed_page_skips_pending_and_invalid_without_detail_quota(
+    tmp_path,
+) -> None:
+    context = _service_workspace(tmp_path / "w")
+    base = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+    items = [
+        {"id": PRODUCT_ID, "product_id": PRODUCT_ID, "title": "product"},
+        {"id": PENDING_ID, "title": "pending"},
+        {"note_id": NOTE_A, "title": "A"},
+        {"note_id": NOTE_B, "title": "B"},
+    ]
+
+    def handler(path, params, headers, timeout_s):
+        if path == tikhub.SEARCH_PATH:
+            return {"status": 200, "json": _payload(items), "error": None}
+        return base.get(path, params, headers, timeout_s)
+
+    transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], handler=handler)
+    llm = FakeLLM(quote="预算充足")
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        _open_source(client, budget_cents=20)
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "mixed-page",
+                "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+            }
+        )
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "completed"
+        assert run["counts"]["posts_fetched"] == 2
+        assert [call["path"] for call in transport.calls] == [
+            tikhub.SEARCH_PATH,
+            tikhub.DETAIL_PATH,
+            tikhub.COMMENTS_PATH,
+            tikhub.DETAIL_PATH,
+            tikhub.COMMENTS_PATH,
+        ]
+        detail_ids = [
+            call["params"].get("note_id")
+            for call in transport.calls
+            if call["path"] == tikhub.DETAIL_PATH
+        ]
+        assert detail_ids == [NOTE_A, NOTE_B]
+        assert EgressGate(context).budget.snapshot()["spent"] == 5
+    finally:
+        handle.stop()

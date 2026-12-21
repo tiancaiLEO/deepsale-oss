@@ -41,6 +41,7 @@ from ..adapters.xiaohongshu import (
     declared_note_ids,
     extract_web_v3_note_detail,
     extract_notes_from_payload,
+    extract_notes_from_payload_with_stats,
     minimal_comment_mapping,
     validate_note_id,
 )
@@ -769,9 +770,11 @@ class _PaidCache:
                 "owner": self.owner,
                 "queries": {},
                 "notes": {},
+                "validated_queries": [],
             }
         required = {"version", "task_id", "owner", "queries", "notes"}
-        if not required <= set(raw) or set(raw) - required:
+        allowed = required | {"validated_queries"}
+        if not required <= set(raw) or set(raw) - allowed:
             raise ValueError("cache_shape_invalid")
         if (
             raw.get("version") != 1
@@ -800,6 +803,14 @@ class _PaidCache:
                 except ValueError:
                     raise ValueError("cache_query_invalid") from None
             queries[keyword] = cleaned_notes
+        raw_validated = raw.get("validated_queries", [])
+        if not isinstance(raw_validated, list) or not all(
+            isinstance(keyword, str) and keyword for keyword in raw_validated
+        ):
+            raise ValueError("cache_shape_invalid")
+        if any(keyword not in queries for keyword in raw_validated):
+            raise ValueError("cache_shape_invalid")
+        validated_queries = list(dict.fromkeys(raw_validated))
         notes_out: dict[str, dict] = {}
         for note_id, entry in raw_notes.items():
             if not isinstance(note_id, str) or not note_id or not isinstance(entry, dict):
@@ -873,13 +884,16 @@ class _PaidCache:
                 "comments_error": failure,
                 "detail_fetched_at": fetched_at,
             }
-        return {
+        normalized = {
             "version": 1,
             "task_id": self.task_id,
             "owner": self.owner,
             "queries": queries,
             "notes": notes_out,
         }
+        if "validated_queries" in raw:
+            normalized["validated_queries"] = validated_queries
+        return normalized
 
     def _load(self) -> dict:
         self._require_state()
@@ -931,6 +945,10 @@ class _PaidCache:
 
         def mutate(data: dict) -> dict:
             data["queries"][keyword] = _copy(cleaned)
+            validated = list(data.get("validated_queries") or [])
+            if keyword not in validated:
+                validated.append(keyword)
+            data["validated_queries"] = validated
             return data
 
         self._update(mutate)
@@ -1099,6 +1117,13 @@ class TikHubDriver:
         self.comment_backfills = 0
         self.cost_cents = 0
         self.last_failure = None
+        self.last_search_stats = {
+            "raw_items": 0,
+            "confirmed": 0,
+            "conflict_or_non_note": 0,
+            "pending": 0,
+            "duplicates": 0,
+        }
         self._request_lock = threading.Lock()
 
     def __repr__(self) -> str:
@@ -1142,6 +1167,7 @@ class TikHubDriver:
             "reused_details": self.reused_details,
             "reused_comments": self.reused_comments,
             "comment_backfills": self.comment_backfills,
+            "search_selection": dict(self.last_search_stats),
         }
 
     def candidate_id(self, note) -> str | None:
@@ -1424,6 +1450,13 @@ class TikHubDriver:
     def search_notes(
         self, keyword: str, *, page: int = 1, sort_type: str = "general"
     ) -> list[dict]:
+        self.last_search_stats = {
+            "raw_items": 0,
+            "confirmed": 0,
+            "conflict_or_non_note": 0,
+            "pending": 0,
+            "duplicates": 0,
+        }
         if not isinstance(keyword, str):
             raise TikHubRequestError("keyword_invalid")
         cleaned = "".join(ch for ch in keyword if ord(ch) >= 32 and ch not in "|").strip()
@@ -1441,7 +1474,21 @@ class TikHubDriver:
             if not self.refresh:
                 cached = self._cache.cached_search(cleaned, cache_state)
                 if cached is not None:
+                    if cleaned not in set(
+                        cache_state.get("validated_queries") or []
+                    ):
+                        self.last_failure = "search_cache_unvalidated"
+                        raise TikHubRequestError(
+                            "search_cache_unvalidated", fatal=True
+                        )
                     self.reused_searches += 1
+                    self.last_search_stats = {
+                        "raw_items": len(cached),
+                        "confirmed": len(cached),
+                        "conflict_or_non_note": 0,
+                        "pending": 0,
+                        "duplicates": 0,
+                    }
                     return cached
             self._cache.ensure_writable()
         payload = self._request(
@@ -1457,7 +1504,8 @@ class TikHubDriver:
         )
         if not valid_items:
             raise TikHubRequestError("search_unparseable", fatal=True)
-        raw_notes = extract_notes_from_payload(payload)
+        raw_notes, selection_stats = extract_notes_from_payload_with_stats(payload)
+        self.last_search_stats = dict(selection_stats)
         notes = []
         for item in raw_notes:
             try:

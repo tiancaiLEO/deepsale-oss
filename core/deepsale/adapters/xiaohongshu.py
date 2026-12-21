@@ -387,7 +387,9 @@ def declared_note_ids(mapping) -> list[str]:
     return found
 
 
-def normalize_note_mapping(mapping, *, fallback_id: str | None = None) -> dict | None:
+def normalize_note_mapping(
+    mapping, *, fallback_id: str | None = None, allow_empty_text: bool = False
+) -> dict | None:
     if not isinstance(mapping, dict):
         return None
     note_id = None
@@ -418,7 +420,7 @@ def normalize_note_mapping(mapping, *, fallback_id: str | None = None) -> dict |
         if isinstance(candidate, str) and candidate.strip():
             body = candidate.strip()
             break
-    if not title and not body:
+    if not allow_empty_text and not title and not body:
         return None
     cover_text = ""
     for key in ("cover_text", "coverText", "ocr_text", "ocrText"):
@@ -474,6 +476,8 @@ def normalize_note_mapping(mapping, *, fallback_id: str | None = None) -> dict |
     }
 
 
+SEARCH_SELECTION_VERSION = 2
+
 _NOTE_TARGET_KINDS = frozenset({
     "note", "notes", "normal", "video", "image", "img", "picture", "post",
     "article", "图文", "视频", "笔记",
@@ -487,9 +491,24 @@ _COMMENT_ID_KEYS = (
     "comment_id", "commentId", "commentID", "reply_id", "replyId",
     "parent_comment_id", "parentCommentId",
 )
+_NON_NOTE_ID_KEYS = (
+    "cid", "comment_id", "commentId", "commentID", "reply_id", "replyId",
+    "parent_comment_id", "parentCommentId", "product_id", "productId",
+    "shop_id", "shopId", "user_id", "userId", "author_id", "authorId",
+    "seller_id", "sellerId", "goods_id", "goodsId", "ad_id", "adId",
+    "live_id", "liveId",
+)
+_NOTE_LINK_KEYS = (
+    "url", "share_url", "shareUrl", "share_link", "shareLink", "link",
+    "href", "canonical_url", "note_url", "noteUrl",
+)
+_NESTED_IDENTITY_KEYS = (
+    "user", "author", "user_info", "author_info", "userInfo", "authorInfo",
+    "product", "goods", "shop", "related_product", "related_goods",
+)
 
 
-def _explicit_non_note_target(mapping) -> bool:
+def _layer_has_non_note_marker(mapping) -> bool:
     if not isinstance(mapping, dict):
         return True
     if "model_type" in mapping:
@@ -508,12 +527,322 @@ def _explicit_non_note_target(mapping) -> bool:
         ):
             return True
     for key in _COMMENT_ID_KEYS:
-        if key in mapping and mapping.get(key) is not None:
+        if key in mapping:
+            value = mapping.get(key)
+            if value is not None and not (
+                isinstance(value, str) and not value.strip()
+            ):
+                return True
+    return False
+
+
+def _explicit_non_note_target(mapping) -> bool:
+    return _layer_has_non_note_marker(mapping)
+
+
+def _note_layers(item: dict) -> list[dict]:
+    layers: list[dict] = [item]
+    for key in ("note", "note_card"):
+        value = item.get(key)
+        if isinstance(value, dict):
+            layers.append(value)
+            if key == "note" and isinstance(value.get("note_card"), dict):
+                layers.append(value["note_card"])
+    return layers
+
+
+def _note_path_id(path: str) -> str | None:
+    if (
+        not isinstance(path, str)
+        or not path
+        or "\\" in path
+        or any(ord(ch) < 32 for ch in path)
+    ):
+        return None
+    if path.startswith("/"):
+        if path.startswith("//"):
+            return None
+        parts = path.split("/")
+        if len(parts) != 3 or parts[0] != "":
+            return None
+        prefix, raw_id = parts[1], parts[2]
+    else:
+        parts = path.split("/")
+        if len(parts) != 2:
+            return None
+        prefix, raw_id = parts[0], parts[1]
+    if prefix not in ("explore", "search_result") or not raw_id:
+        return None
+    try:
+        return validate_note_id(raw_id)
+    except ValueError:
+        return None
+
+
+def _parse_note_link(value):
+    """Return (safe note id or None, unsafe note-shaped path flag)."""
+    if not isinstance(value, str):
+        return None, False
+    text = value.strip()
+    if (
+        not text
+        or any(ord(ch) < 32 for ch in text)
+        or "\\" in text
+    ):
+        return None, False
+    parts = urlsplit(text)
+    path_id = _note_path_id(parts.path)
+    if text.startswith("//"):
+        return None, bool(path_id)
+    if not parts.scheme and not parts.netloc:
+        return path_id, False
+    if parts.scheme.casefold() == "https":
+        try:
+            port = parts.port
+        except ValueError:
+            return None, bool(path_id)
+        if (
+            parts.username is not None
+            or parts.password is not None
+            or port is not None
+        ):
+            return None, bool(path_id)
+        host = (parts.hostname or "").casefold()
+        if host not in ("www.xiaohongshu.com", "xiaohongshu.com"):
+            return None, bool(path_id)
+        return (path_id if path_id is not None else None), False
+    return None, bool(path_id)
+
+
+def _link_note_ids(layers: list[dict]):
+    found: list[str] = []
+    unsafe = False
+    for layer in layers:
+        for key in _NOTE_LINK_KEYS:
+            if key not in layer or layer.get(key) is None:
+                continue
+            note_id, bad = _parse_note_link(layer.get(key))
+            if note_id is not None:
+                found.append(note_id)
+            elif bad:
+                unsafe = True
+    return found, unsafe
+
+
+def _non_note_identity_ids(layers: list[dict]) -> set[str]:
+    values: set[str] = set()
+
+    def add(value):
+        if isinstance(value, bool) or value is None:
+            return
+        if isinstance(value, (str, int)):
+            text = str(value).strip()
+            if text:
+                values.add(text)
+
+    for layer in layers:
+        for key in _NON_NOTE_ID_KEYS:
+            if key in layer:
+                add(layer.get(key))
+    for layer in layers:
+        for key in _NESTED_IDENTITY_KEYS:
+            nested = layer.get(key)
+            if not isinstance(nested, dict):
+                continue
+            for id_key in (
+                "id", "user_id", "userId", "product_id", "shop_id",
+                "seller_id", "goods_id", "item_id",
+            ):
+                if id_key in nested:
+                    add(nested.get(id_key))
+    return values
+
+
+def _first_layer_text(layers: list[dict], keys) -> str:
+    for key in keys:
+        for layer in layers:
+            value = layer.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ""
+
+
+def _layer_explicit_note_type(layer) -> bool:
+    if not isinstance(layer, dict):
+        return False
+    if "model_type" in layer:
+        return True
+    for key in _TARGET_TYPE_KEYS:
+        if key == "model_type" or key not in layer:
+            continue
+        value = layer.get(key)
+        if (
+            isinstance(value, str)
+            and value.strip().casefold() in _NOTE_TARGET_KINDS
+        ):
             return True
     return False
 
 
-def extract_notes_from_payload(payload) -> list[dict]:
+def _normalize_search_note(layers: list[dict], note_id: str) -> dict | None:
+    merged: dict = {"note_id": note_id}
+    title = _first_layer_text(
+        layers, ("title", "display_title", "displayTitle", "note_title", "name")
+    )
+    body = _first_layer_text(
+        layers, ("desc", "content", "body", "text", "description", "note_content")
+    )
+    cover = _first_layer_text(
+        layers, ("cover_text", "coverText", "ocr_text", "ocrText")
+    )
+    if title:
+        merged["title"] = title
+    if body:
+        merged["body"] = body
+    if cover:
+        merged["cover_text"] = cover
+    for key in ("user", "author", "user_info", "author_info", "userInfo", "authorInfo"):
+        for layer in layers:
+            if key in layer and layer.get(key) is not None:
+                merged["user"] = layer.get(key)
+                break
+        if "user" in merged:
+            break
+    for key in (
+        "published_at", "publish_time", "publishTime", "time", "create_time",
+        "createTime", "last_update_time", "lastUpdateTime", "timestamp", "date",
+    ):
+        found = False
+        for layer in layers:
+            if key in layer and layer.get(key) is not None:
+                merged[key] = layer.get(key)
+                found = True
+                break
+        if found:
+            break
+    for key in ("comments", "comment_list", "commentList", "comment_data", "commentData"):
+        for layer in layers:
+            value = layer.get(key)
+            if isinstance(value, list):
+                merged["comments"] = value
+                break
+        if "comments" in merged:
+            break
+    return normalize_note_mapping(merged, fallback_id=note_id, allow_empty_text=True)
+
+
+def _evaluate_search_item(candidate) -> dict:
+    if not isinstance(candidate, dict):
+        return {"status": "conflict"}
+    layers = _note_layers(candidate)
+    if any(_layer_has_non_note_marker(layer) for layer in layers):
+        return {"status": "conflict"}
+    explicit_ids: list[str] = []
+    nested_ids: list[str] = []
+    for layer in layers:
+        for key in _NOTE_ID_KEYS:
+            if key not in layer:
+                continue
+            value = layer.get(key)
+            if value is None:
+                continue
+            if isinstance(value, str) and value.strip():
+                try:
+                    explicit_ids.append(validate_note_id(value))
+                except ValueError:
+                    return {"status": "conflict"}
+            else:
+                return {"status": "conflict"}
+    for layer in layers[1:]:
+        if "id" not in layer:
+            continue
+        value = layer.get("id")
+        if value is None:
+            continue
+        if isinstance(value, str) and value.strip():
+            try:
+                nested_ids.append(validate_note_id(value))
+            except ValueError:
+                return {"status": "conflict"}
+        else:
+            return {"status": "conflict"}
+    root_id = None
+    if "id" in candidate and candidate.get("id") is not None:
+        value = candidate.get("id")
+        if isinstance(value, str) and value.strip():
+            try:
+                root_id = validate_note_id(value)
+            except ValueError:
+                return {"status": "conflict"}
+        else:
+            return {"status": "conflict"}
+    root_explicit_type = _layer_explicit_note_type(candidate)
+    nested_note_text = any(
+        isinstance(layer.get(key), str) and layer.get(key).strip()
+        for layer in layers[1:]
+        for key in (
+            "title", "display_title", "displayTitle", "note_title", "desc",
+            "content", "body", "text", "description", "note_content",
+        )
+    )
+    link_ids, bad_link = _link_note_ids(layers)
+    if bad_link:
+        return {"status": "conflict"}
+    positive_ids = [*explicit_ids, *nested_ids, *link_ids]
+    if (root_explicit_type or nested_note_text) and root_id is not None:
+        positive_ids.append(root_id)
+    unique_ids = set(positive_ids)
+    if len(unique_ids) > 1:
+        return {"status": "conflict"}
+    non_note_ids = _non_note_identity_ids(layers)
+    if unique_ids:
+        note_id = next(iter(unique_ids))
+        if root_id is not None and root_id != note_id:
+            return {"status": "conflict"}
+        if note_id in non_note_ids:
+            return {"status": "conflict"}
+        note = _normalize_search_note(layers, note_id)
+        if note is None:
+            return {"status": "conflict"}
+        return {"status": "positive", "note_id": note_id, "note": note}
+    if root_id is None:
+        return {"status": "conflict"}
+    if root_id in non_note_ids:
+        return {"status": "conflict"}
+    note = _normalize_search_note(layers, root_id)
+    if note is None:
+        return {"status": "conflict"}
+    return {"status": "pending", "note_id": root_id, "note": note}
+
+
+def _merge_group_note(group: list[dict]) -> dict:
+    ordered = sorted(group, key=lambda entry: entry["index"])
+    note_id = ordered[0]["note_id"]
+    merged = {
+        "note_id": note_id,
+        "title": "",
+        "body": "",
+        "cover_text": "",
+        "author_id": "",
+        "author_display": "",
+        "published_at": None,
+        "comments": [],
+    }
+    for entry in ordered:
+        note = entry.get("note") or {}
+        for field in ("title", "body", "cover_text", "author_id", "author_display"):
+            value = note.get(field)
+            if not merged[field] and isinstance(value, str) and value:
+                merged[field] = value
+        if merged["published_at"] is None and note.get("published_at"):
+            merged["published_at"] = note["published_at"]
+        if not merged["comments"] and isinstance(note.get("comments"), list):
+            if note["comments"]:
+                merged["comments"] = note["comments"]
+    return merged
+
+
+def extract_notes_from_payload_with_stats(payload) -> tuple[list[dict], dict]:
     data = payload_data(payload)
     items = None
     if isinstance(data, list):
@@ -525,34 +854,60 @@ def extract_notes_from_payload(payload) -> list[dict]:
                 items = value
                 break
     if not isinstance(items, list):
-        return []
+        return [], {
+            "raw_items": 0,
+            "confirmed": 0,
+            "conflict_or_non_note": 0,
+            "pending": 0,
+            "duplicates": 0,
+        }
+    decisions = []
+    for index, candidate in enumerate(items):
+        decision = _evaluate_search_item(candidate)
+        decision["index"] = index
+        decisions.append(decision)
+    groups: dict[str, list[dict]] = {}
+    for decision in decisions:
+        if decision["status"] in ("positive", "pending") and decision.get("note_id"):
+            groups.setdefault(decision["note_id"], []).append(decision)
+    confirmed_ids = {
+        note_id
+        for note_id, group in groups.items()
+        if any(entry["status"] == "positive" for entry in group)
+    }
     notes: list[dict] = []
-    seen: set[str] = set()
-    for candidate in items:
-        if not isinstance(candidate, dict):
+    conflict_count = 0
+    pending_count = 0
+    duplicate_count = 0
+    for decision in decisions:
+        status = decision["status"]
+        if status == "conflict":
+            conflict_count += 1
             continue
-        if _explicit_non_note_target(candidate):
-            continue
-        declared = declared_note_ids(candidate)
-        if declared and len(set(declared)) > 1:
-            continue
-        # A search item must carry its own note identity at the item level;
-        # nested author/user objects are never treated as notes.
-        if declared_note_id(candidate) is None and not (
-            isinstance(candidate.get("id"), str)
-            and any(
-                isinstance(candidate.get(key), str) and candidate.get(key).strip()
-                for key in ("title", "display_title", "desc", "content", "body")
-            )
-        ):
-            continue
-        normalized = normalize_note_mapping(candidate)
-        if normalized is None:
-            continue
-        if normalized["note_id"] in seen:
-            continue
-        seen.add(normalized["note_id"])
-        notes.append(normalized)
+        note_id = decision["note_id"]
+        group = groups[note_id]
+        first_index = group[0]["index"]
+        if note_id in confirmed_ids:
+            if decision["index"] == first_index:
+                notes.append(_merge_group_note(group))
+            else:
+                duplicate_count += 1
+        else:
+            if decision["index"] == first_index:
+                pending_count += 1
+            else:
+                duplicate_count += 1
+    return notes, {
+        "raw_items": len(items),
+        "confirmed": len(notes),
+        "conflict_or_non_note": conflict_count,
+        "pending": pending_count,
+        "duplicates": duplicate_count,
+    }
+
+
+def extract_notes_from_payload(payload) -> list[dict]:
+    notes, _stats = extract_notes_from_payload_with_stats(payload)
     return notes
 
 
