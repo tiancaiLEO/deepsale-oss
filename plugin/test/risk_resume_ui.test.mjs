@@ -621,3 +621,333 @@ test('DeepSalePanel clear failure notices for non-human and abnormal resume resp
     assert.match(textOf(byTestId(harness.tree, 'source-status-tikhub')), /风控熔断（需人工恢复）/)
   }
 })
+
+function noopFetch() {
+  return Promise.resolve({
+    ok: true,
+    status: 200,
+    json: () => Promise.resolve({ ok: true }),
+  })
+}
+
+function insightsProps(readiness, overrides) {
+  return Object.assign(
+    {
+      data: {
+        workspace: { paths: [], exports: [] },
+        readiness,
+        status: { status: { funnel: {} } },
+      },
+      busy: false,
+      switchingClient: false,
+      act: () => Promise.resolve(),
+      nonce: 0,
+      setNotice: () => {},
+    },
+    overrides || {},
+  )
+}
+
+test('InsightsView hides risk-resume-btn for abnormal and non-resumable risk states', () => {
+  const harness = createHookHarness()
+  const client = loadClient(noopFetch, harness.react)
+  const abnormalRisk = {
+    wall: true,
+    walled: true,
+    tripped: true,
+    wall_reason: 'state_abnormal',
+    blocked_reason: 'state_abnormal',
+    can_resume: false,
+    can_start_round: false,
+    abnormal: true,
+    risk_hits: 0,
+    rounds_today: 0,
+    daily_limit: 10,
+    cooldown_s: 0,
+  }
+  harness.mount(
+    client.InsightsView,
+    insightsProps(Object.assign({}, readinessDocs(true), { risk: abnormalRisk })),
+  )
+  let tree = harness.tree
+  assert.equal(findByTestId(tree, 'risk-resume-btn').length, 0)
+  assert.equal(findByTestId(tree, 'risk-wall-banner').length, 0)
+  const abnormalText = textOf(tree)
+  assert.ok(abnormalText.includes('风险状态异常：按不放行处理，不会自动清理。'))
+  assert.ok(!abnormalText.includes('请确认后点击「人工解除熔断」'))
+
+  const dailyLimitRisk = {
+    wall: false,
+    walled: false,
+    tripped: false,
+    wall_reason: null,
+    blocked_reason: 'daily_limit',
+    can_resume: false,
+    can_start_round: false,
+    abnormal: false,
+    risk_hits: 0,
+    rounds_today: 10,
+    daily_limit: 10,
+    cooldown_s: 0,
+  }
+  harness.props = insightsProps(Object.assign({}, readinessDocs(false), { risk: dailyLimitRisk }))
+  tree = harness.rerender()
+  assert.equal(findByTestId(tree, 'risk-resume-btn').length, 0)
+  assert.match(textOf(tree), /daily_limit/)
+})
+
+test('InsightsView disables risk-resume-btn and sends zero requests while switchingClient', async () => {
+  const fetchCalls = []
+  const harness = createHookHarness()
+  const client = loadClient((path, init) => {
+    fetchCalls.push({ path, init })
+    return noopFetch()
+  }, harness.react)
+  const actCalls = []
+  harness.mount(
+    client.InsightsView,
+    insightsProps(readinessDocs(true), {
+      switchingClient: true,
+      act: (operation, message) => {
+        actCalls.push({ operation, message })
+        return Promise.resolve(operation()).then((doc) => {
+          if (typeof message === 'function') message(doc)
+          return doc
+        })
+      },
+    }),
+  )
+  const button = byTestId(harness.tree, 'risk-resume-btn')
+  assert.ok(button)
+  assert.equal(button.props.disabled, true)
+  fetchCalls.length = 0
+  button.props.onClick()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(actCalls.length, 0)
+  assert.equal(fetchCalls.length, 0)
+})
+
+test('synchronous double click on risk-resume-btn sends one POST before rerender', async () => {
+  const router = makePanelRouter({ walled: true })
+  const harness = createHookHarness()
+  const client = loadClient(router.fetch, harness.react)
+  harness.mount(client.DeepSalePanel, {})
+  await harness.settle()
+  findByTestId(harness.tree, 'tab-insights')[0].props.onClick()
+  await harness.settle()
+  const button = byTestId(harness.tree, 'risk-resume-btn')
+  assert.ok(button)
+  router.state.calls.length = 0
+  button.props.onClick()
+  button.props.onClick()
+  await harness.settle(12)
+  const posts = router.state.calls.filter(
+    (call) => call.path.split('?')[0].endsWith('/risk/resume') && call.method === 'POST',
+  )
+  assert.equal(posts.length, 1)
+  assert.deepEqual(posts[0].body, { actor: 'human' })
+
+  // The InsightsView resumeRisk guard also blocks a synchronous duplicate before
+  // its own act prop is invoked.
+  const directFetchCalls = []
+  const directHarness = createHookHarness()
+  const directClient = loadClient((path, init) => {
+    directFetchCalls.push({ path, init })
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ ok: true, changed: true, risk: CLEARED_RISK, notice: 'ok' }),
+    })
+  }, directHarness.react)
+  let directActCalls = 0
+  directHarness.mount(
+    directClient.InsightsView,
+    insightsProps(readinessDocs(true), {
+      act: (operation, message) =>
+        Promise.resolve(operation()).then((doc) => {
+          directActCalls += 1
+          if (typeof message === 'function') message(doc)
+          return doc
+        }),
+    }),
+  )
+  const directButton = byTestId(directHarness.tree, 'risk-resume-btn')
+  assert.ok(directButton)
+  directFetchCalls.length = 0
+  directButton.props.onClick()
+  directButton.props.onClick()
+  await new Promise((resolve) => setImmediate(resolve))
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(directActCalls, 1)
+  assert.equal(
+    directFetchCalls.filter((call) => call.path.split('?')[0].endsWith('/risk/resume')).length,
+    1,
+  )
+})
+
+function makeSwitchableRouter() {
+  const state = {
+    client: 'client_alpha',
+    calls: [],
+    pendingResume: [],
+  }
+  const identity = () => ({
+    instance_id: 'inst-ui',
+    workspace: 'self-hosted/default',
+    client: state.client,
+  })
+  const response = (status, document) =>
+    Promise.resolve({
+      ok: status >= 200 && status < 300,
+      status,
+      json: () => Promise.resolve(document),
+    })
+  const route = (path, init) => {
+    const method = (init && init.method) || 'GET'
+    const body = init && typeof init.body === 'string' ? JSON.parse(init.body) : null
+    state.calls.push({ path, method, body })
+    const clean = String(path).split('?')[0]
+    const endpoint = clean.startsWith('/deepsale/api/v1')
+      ? clean.slice('/deepsale/api/v1'.length)
+      : clean
+    if (endpoint === '/risk/resume' && method === 'POST') {
+      return new Promise((resolve) => {
+        state.pendingResume.push({ resolve, client: state.client })
+      })
+    }
+    if (endpoint === '/status') {
+      return response(200, Object.assign({}, identity(), { status: { funnel: { feedback: {} } } }))
+    }
+    if (endpoint === '/packs') {
+      return response(
+        200,
+        Object.assign({}, identity(), {
+          packs: [{ name: 'design', version: '1.0.0', display_name: '设计', source: 'builtin' }],
+        }),
+      )
+    }
+    if (endpoint === '/runs') {
+      return response(200, Object.assign({}, identity(), { runs: [] }))
+    }
+    if (endpoint === '/rejudge/queue') {
+      return response(200, Object.assign({}, identity(), { queue: [], count: 0 }))
+    }
+    if (endpoint === '/deliveries') {
+      return response(
+        200,
+        Object.assign({}, identity(), {
+          items: [],
+          targets: [{ id: 'simulated_local', label: '本地模拟出口' }],
+        }),
+      )
+    }
+    if (endpoint === '/leads') {
+      return response(200, Object.assign({}, identity(), { leads: [] }))
+    }
+    if (endpoint === '/workspace') {
+      return response(
+        200,
+        Object.assign({}, identity(), {
+          storage: {
+            mode: 'self-hosted',
+            workspace: identity().workspace,
+            client: identity().client,
+          },
+          paths: [],
+          exports: [],
+        }),
+      )
+    }
+    if (endpoint === '/readiness') {
+      return response(200, Object.assign({}, identity(), readinessDocs(true)))
+    }
+    return response(200, { ok: false, error: 'unexpected_path', detail: endpoint })
+  }
+  return { state, fetch: route }
+}
+
+test('in-flight resume from client_alpha never writes client_beta notice on delayed success or failure', async () => {
+  for (const outcome of ['success', 'risk_state_abnormal']) {
+    const router = makeSwitchableRouter()
+    const harness = createHookHarness()
+    const client = loadClient(router.fetch, harness.react)
+    harness.mount(client.DeepSalePanel, {})
+    await harness.settle()
+    findByTestId(harness.tree, 'tab-insights')[0].props.onClick()
+    await harness.settle()
+    assert.ok(textOf(harness.tree).includes('client_alpha'))
+    const button = byTestId(harness.tree, 'risk-resume-btn')
+    assert.ok(button)
+    button.props.onClick()
+    await harness.settle(1)
+    assert.equal(router.state.pendingResume.length, 1)
+    assert.equal(router.state.pendingResume[0].client, 'client_alpha')
+
+    router.state.client = 'client_beta'
+    findByTestId(harness.tree, 'tab-insights')[0].props.onClick()
+    await harness.settle(12)
+    assert.ok(textOf(harness.tree).includes('client_beta'))
+    assert.equal(byTestId(harness.tree, 'notice'), undefined)
+
+    const pending = router.state.pendingResume.shift()
+    if (outcome === 'success') {
+      pending.resolve({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve({
+            ok: true,
+            changed: true,
+            risk: CLEARED_RISK,
+            notice:
+              '人工解除熔断清除熔断墙并重置环境失败计数/冷却；已用额度、当日计数、累计命中与加载计数保持不变。',
+          }),
+      })
+    } else {
+      pending.resolve({
+        ok: false,
+        status: 409,
+        json: () => Promise.resolve({ ok: false, error: 'risk_state_abnormal' }),
+      })
+    }
+    await harness.settle(12)
+    assert.equal(byTestId(harness.tree, 'notice'), undefined)
+    const betaText = textOf(harness.tree)
+    assert.ok(!betaText.includes('人工解除熔断清除熔断墙并重置'))
+    assert.ok(!betaText.includes('操作失败：risk_state_abnormal'))
+    const betaButton = byTestId(harness.tree, 'risk-resume-btn')
+    assert.ok(betaButton)
+    assert.equal(betaButton.props.disabled, false)
+  }
+})
+
+test('configureTikhub does not report available status while risk wall is active', () => {
+  const harness = createHookHarness()
+  const client = loadClient(noopFetch, harness.react)
+  const actCalls = []
+  harness.mount(
+    client.InsightsView,
+    insightsProps(readinessDocs(true), {
+      act: (operation, message) => {
+        actCalls.push({ operation, message })
+        return Promise.resolve()
+      },
+    }),
+  )
+  const openButton = byTestId(harness.tree, 'tikhub-open')
+  assert.ok(openButton)
+  assert.equal(openButton.props.disabled, false)
+  openButton.props.onClick()
+  assert.equal(actCalls.length, 1)
+  const doc = {
+    ok: true,
+    source: 'tikhub',
+    enabled: true,
+    available: true,
+    status: 'ready',
+    budget: { budget_usd: '0.42' },
+  }
+  const message = actCalls[0].message(doc)
+  assert.match(message, /当前状态 风控熔断（需人工恢复）/)
+  assert.doesNotMatch(message, /当前状态 可用/)
+})

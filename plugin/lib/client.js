@@ -127,12 +127,18 @@ function sourceStatusLabel(source, riskWalled) {
 function riskWallActive(risk) {
   if (!risk || typeof risk !== 'object') return false
   return Boolean(
-    risk.wall === true ||
+    risk.abnormal === true ||
+      risk.wall === true ||
       risk.walled === true ||
       risk.tripped === true ||
       risk.can_resume === true ||
       risk.blocked_reason === 'wall',
   )
+}
+
+function riskResumable(risk) {
+  if (!risk || typeof risk !== 'object') return false
+  return Boolean(!risk.abnormal && risk.can_resume === true)
 }
 
 const STYLE = `
@@ -737,6 +743,7 @@ function TasksView(props) {
   const readinessSources = readiness.sources || []
   const sourceInfo = readinessSources.find((entry) => entry.id === source) || null
   const riskWalled = riskWallActive(readiness.risk)
+  const riskResumeAllowed = riskResumable(readiness.risk)
   const realSource = source !== 'sample'
   const sourceReady = riskWalled ? false : !realSource || Boolean(sourceInfo && sourceInfo.available)
   const smallTrialActive = source === 'tikhub' && smallTrial
@@ -758,7 +765,9 @@ function TasksView(props) {
     if (!selected || props.busy || props.switchingClient) return
     if (!sourceReady) {
       const statusText = riskWalled
-        ? SOURCE_STATUS_LABELS.risk_wall
+        ? riskResumeAllowed
+          ? SOURCE_STATUS_LABELS.risk_wall
+          : SOURCE_STATUS_LABELS.state_abnormal
         : sourceInfo
           ? sourceStatusLabel(sourceInfo)
           : '未配置'
@@ -768,7 +777,11 @@ function TasksView(props) {
           '当前抓取源未就绪：' +
           statusText +
           '；不会回退到样例或发出请求。' +
-          (riskWalled ? '请到「看板与设置」→「就绪体检与熔断状态」由人工解除熔断。' : ''),
+          (riskWalled
+            ? riskResumeAllowed
+              ? '请到「看板与设置」→「就绪体检与熔断状态」由人工解除熔断。'
+              : '风险状态异常，按不放行处理，不会自动清理；请人工检查本机风险状态。'
+            : ''),
       })
       return
     }
@@ -874,7 +887,9 @@ function TasksView(props) {
                 ['sample', 'bsk', 'tikhub'].map((value) => {
                   const entry = readinessSources.find((item) => item.id === value)
                   const statusText = riskWalled
-                    ? SOURCE_STATUS_LABELS.risk_wall
+                    ? riskResumeAllowed
+                      ? SOURCE_STATUS_LABELS.risk_wall
+                      : SOURCE_STATUS_LABELS.state_abnormal
                     : value === 'sample'
                       ? '可用'
                       : entry
@@ -994,7 +1009,9 @@ function TasksView(props) {
                 activeRun
                   ? '跑批进行中…'
                   : riskWalled
-                    ? '已阻断：风控熔断（需人工恢复）'
+                    ? riskResumeAllowed
+                      ? '已阻断：风控熔断（需人工恢复）'
+                      : '已阻断：' + SOURCE_STATUS_LABELS.state_abnormal
                     : realSource
                       ? '开始真实只读跑批（' + (SOURCE_LABELS[source] || source) + '）'
                       : '开始跑批（离线样例）',
@@ -1013,10 +1030,14 @@ function TasksView(props) {
                     (SOURCE_LABELS[source] || source) +
                       '：' +
                       (riskWalled
-                        ? SOURCE_STATUS_LABELS.risk_wall
+                        ? riskResumeAllowed
+                          ? SOURCE_STATUS_LABELS.risk_wall
+                          : SOURCE_STATUS_LABELS.state_abnormal
                         : sourceStatusLabel(sourceInfo)) +
                       (riskWalled
-                        ? '（所有抓取源暂时被后端 409 阻断，请到「看板与设置」→「就绪体检与熔断状态」由人工解除熔断）'
+                        ? riskResumeAllowed
+                          ? '（所有抓取源暂时被后端 409 阻断，请到「看板与设置」→「就绪体检与熔断状态」由人工解除熔断）'
+                          : '（风险状态异常，按不放行处理，不会自动清理；请人工检查本机风险状态）'
                         : sourceInfo && sourceInfo.reason
                           ? '（' + sourceInfo.reason + '）'
                           : '') +
@@ -1029,7 +1050,9 @@ function TasksView(props) {
                   ? h(
                       'div',
                       { className: 'ds-warn', 'data-testid': 'source-wall-hint' },
-                      '抓取源：风控熔断（需人工恢复）生效中，离线样例与真实只读线均被后端 409 统一阻断；请到「看板与设置」→「就绪体检与熔断状态」由人工解除熔断。',
+                      riskResumeAllowed
+                        ? '抓取源：风控熔断（需人工恢复）生效中，离线样例与真实只读线均被后端 409 统一阻断；请到「看板与设置」→「就绪体检与熔断状态」由人工解除熔断。'
+                        : '抓取源：风险状态异常（不放行）生效中，离线样例与真实只读线均被后端 409 统一阻断；不会自动清理，请人工检查本机风险状态。',
                     )
                   : h(
                       'div',
@@ -2351,6 +2374,7 @@ function InsightsView(props) {
   const feedback = funnel.feedback || {}
   const risk = readiness.risk || {}
   const riskWalled = riskWallActive(risk)
+  const riskResumeAllowed = riskResumable(risk)
   const readinessSources = readiness.sources || []
   const bskSource = readinessSources.find((entry) => entry.id === 'bsk') || {}
   const tikhubSource = readinessSources.find((entry) => entry.id === 'tikhub') || {}
@@ -2364,6 +2388,10 @@ function InsightsView(props) {
         : String(tikhubBudget.budget_usd)
       : '',
   )
+  const resumeInFlightRef = React.useRef ? React.useRef(false) : { current: false }
+  React.useEffect(() => {
+    resumeInFlightRef.current = false
+  }, [scopeKey])
   const budgetUsdReady = !(!budgetUsd.trim() || !(Number(budgetUsd.trim()) > 0))
   const copied = (value) => props.setNotice('已复制路径：' + value)
   const copyError = (reason) => props.setNotice({ kind: 'error', text: '复制失败：' + reason })
@@ -2401,29 +2429,45 @@ function InsightsView(props) {
           ? '付费源已开闸（仅本工作区设置，不发起任何请求）：预算上限 $' +
             String((doc.budget && doc.budget.budget_usd) || '0.00') +
             '，当前状态 ' +
-            sourceStatusLabel(doc)
+            sourceStatusLabel(doc, riskWalled)
           : '付费源已关闭；本次操作不发起任何请求，样例源不受影响。',
     )
   }
   const resumeRisk = () => {
-    if (props.busy) return
-    props.act(
-      () => requestJson(API + '/risk/resume', { method: 'POST', body: { actor: 'human' } }),
-      (doc) => {
-        const notice =
-          doc && doc.notice
-            ? String(doc.notice)
-            : '人工解除熔断清除熔断墙并重置环境失败计数/冷却；已用额度、当日计数、累计命中与加载计数保持不变。'
-        const changed = Boolean(doc && doc.changed)
-        return {
-          text:
-            notice +
-            (changed
-              ? ''
-              : '（当前没有可解除的熔断墙；已用额度/当日计数/累计命中/加载计数与冷却不会重置）'),
-          riskResume: true,
-          riskChanged: changed,
-        }
+    if (props.busy || props.switchingClient) return
+    if (resumeInFlightRef.current) return
+    resumeInFlightRef.current = true
+    let pending
+    try {
+      pending = props.act(
+        () => requestJson(API + '/risk/resume', { method: 'POST', body: { actor: 'human' } }),
+        (doc) => {
+          const notice =
+            doc && doc.notice
+              ? String(doc.notice)
+              : '人工解除熔断清除熔断墙并重置环境失败计数/冷却；已用额度、当日计数、累计命中与加载计数保持不变。'
+          const changed = Boolean(doc && doc.changed)
+          return {
+            text:
+              notice +
+              (changed
+                ? ''
+                : '（当前没有可解除的熔断墙；已用额度/当日计数/累计命中/加载计数与冷却不会重置）'),
+            riskResume: true,
+            riskChanged: changed,
+          }
+        },
+      )
+    } catch (error) {
+      resumeInFlightRef.current = false
+      throw error
+    }
+    Promise.resolve(pending).then(
+      () => {
+        resumeInFlightRef.current = false
+      },
+      () => {
+        resumeInFlightRef.current = false
       },
     )
   }
@@ -2521,26 +2565,58 @@ function InsightsView(props) {
       h(
         'div',
         { className: 'ds-row' },
-        h('span', { className: 'ds-chip ' + (riskWalled || risk.walled || risk.tripped || risk.blocked_reason ? 'ds-chip-bad' : 'ds-chip-ok') }, riskWalled ? '风控熔断（需人工恢复）' : risk.walled || risk.tripped ? '已熔断（人工恢复）' : risk.blocked_reason ? '已阻断：' + risk.blocked_reason : '正常'),
+        h(
+          'span',
+          {
+            className:
+              'ds-chip ' +
+              (risk.abnormal || riskWalled || risk.walled || risk.tripped || risk.blocked_reason
+                ? 'ds-chip-bad'
+                : 'ds-chip-ok'),
+          },
+          risk.abnormal
+            ? SOURCE_STATUS_LABELS.state_abnormal
+            : riskWalled && riskResumeAllowed
+              ? '风控熔断（需人工恢复）'
+              : riskWalled
+                ? '已熔断（不可人工解除）'
+                : risk.walled || risk.tripped
+                  ? '已熔断（人工恢复）'
+                  : risk.blocked_reason
+                    ? '已阻断：' + risk.blocked_reason
+                    : '正常',
+        ),
         h('span', { className: 'ds-chip' }, '累计命中 ' + (risk.risk_hits === undefined ? '—' : risk.risk_hits)),
         h('span', { className: 'ds-chip' }, '今日 ' + (risk.rounds_today === undefined ? '—' : risk.rounds_today) + '/' + (risk.daily_limit === undefined ? '—' : risk.daily_limit)),
         h('span', { className: 'ds-chip' }, '冷却 ' + (risk.cooldown_s === undefined ? '—' : risk.cooldown_s) + 's'),
       ),
-      riskWalled
+      riskWalled && riskResumeAllowed
         ? h(
             'div',
             { className: 'ds-error', 'data-testid': 'risk-wall-banner' },
             '风控熔断（需人工恢复）：所有抓取源（含 BSK 免费只读线、TikHub 付费只读线与离线样例）启动都会被后端 409 阻断；请确认后点击「人工解除熔断」。',
           )
         : null,
-      risk.wall_reason
-        ? h('div', { className: 'ds-error' }, '熔断原因：' + risk.wall_reason)
-        : risk.blocked_reason
-          ? h('div', { className: 'ds-warn' }, '阻断原因：' + risk.blocked_reason + '；人工恢复清除熔断墙并重置环境失败计数/冷却，不重置额度或当日计数。')
-          : risk.abnormal
-            ? h('div', { className: 'ds-error' }, '风险状态异常：按不放行处理，不会自动清理。')
+      risk.abnormal
+        ? h(
+            'div',
+            { className: 'ds-error', 'data-testid': 'risk-abnormal-banner' },
+            '风险状态异常：按不放行处理，不会自动清理。',
+          )
+        : risk.wall_reason
+          ? h('div', { className: 'ds-error' }, '熔断原因：' + risk.wall_reason)
+          : risk.blocked_reason
+            ? h(
+                'div',
+                { className: 'ds-warn' },
+                '阻断原因：' +
+                  risk.blocked_reason +
+                  (riskResumeAllowed
+                    ? '；人工恢复清除熔断墙并重置环境失败计数/冷却，不重置额度或当日计数。'
+                    : '；当前不可人工解除，按不放行处理。'),
+              )
             : h('div', { className: 'ds-muted' }, '当前无熔断；真实判官、BSK 免费只读线与 TikHub 付费线按本工作区配置与限额就绪，未就绪时不会回退样例。'),
-      riskWalled || risk.can_resume
+      riskResumeAllowed
         ? h(
             'div',
             { className: 'ds-row' },
@@ -2549,7 +2625,7 @@ function InsightsView(props) {
               {
                 type: 'button',
                 'data-testid': 'risk-resume-btn',
-                disabled: props.busy,
+                disabled: props.busy || props.switchingClient,
                 onClick: resumeRisk,
               },
               '人工解除熔断',
@@ -2571,7 +2647,19 @@ function InsightsView(props) {
             h(
               'div',
               { className: 'ds-row' },
-              h('span', { className: 'ds-chip ' + (riskWalled ? 'ds-chip-bad' : source.available ? 'ds-chip-ok' : 'ds-chip-warn') }, riskWalled ? SOURCE_STATUS_LABELS.risk_wall : sourceStatusLabel(source)),
+              h(
+                'span',
+                {
+                  className:
+                    'ds-chip ' +
+                    (riskWalled ? 'ds-chip-bad' : source.available ? 'ds-chip-ok' : 'ds-chip-warn'),
+                },
+                riskWalled
+                  ? risk.abnormal
+                    ? SOURCE_STATUS_LABELS.state_abnormal
+                    : SOURCE_STATUS_LABELS.risk_wall
+                  : sourceStatusLabel(source),
+              ),
               h('span', null, source.label),
               h(
                 'span',
@@ -2753,7 +2841,11 @@ function InsightsView(props) {
             'div',
             { className: 'ds-muted' },
             '默认锁闭零请求。仅本工作区、人工确认（actor=human, confirm=true）、凭据与正数预算共同满足后才会请求；开闸/关闸本身不发起任何网络请求，样例源不受影响。当前状态：' +
-              (riskWalled ? SOURCE_STATUS_LABELS.risk_wall : sourceStatusLabel(tikhubSource)) +
+              (riskWalled
+                ? risk.abnormal
+                  ? SOURCE_STATUS_LABELS.state_abnormal
+                  : SOURCE_STATUS_LABELS.risk_wall
+                : sourceStatusLabel(tikhubSource)) +
               '，已用 $' +
               String(tikhubBudget.spent_usd || '0.00') +
               ' / 上限 $' +
@@ -2810,6 +2902,8 @@ function DeepSalePanel() {
   const runsPollSeqRef = React.useRef ? React.useRef(0) : { current: 0 }
   const previewSeqRef = React.useRef ? React.useRef(0) : { current: 0 }
   const activeScopeRef = React.useRef ? React.useRef('') : { current: '' }
+  const actSeqRef = React.useRef ? React.useRef(0) : { current: 0 }
+  const actInFlightRef = React.useRef ? React.useRef(false) : { current: false }
   const selectedPackKey = packSelection.key
   const setSelectedPackKey = (value) => {
     const available = ((data && data.packs) || []).some((entry) => packKeyOf(entry) === value)
@@ -2849,6 +2943,8 @@ function DeepSalePanel() {
         if (scopeChanged) {
           runsPollSeqRef.current += 1
           previewSeqRef.current += 1
+          actSeqRef.current += 1
+          actInFlightRef.current = false
         }
         if (nextScope) activeScopeRef.current = nextScope
         setPackSelection((current) => resolvePackSelection(current, nextPacks, nextRuns, nextScope))
@@ -2866,6 +2962,7 @@ function DeepSalePanel() {
         if (scopeChanged) {
           setNotice(null)
           setError(null)
+          setBusy(false)
         } else {
           setNotice((current) => nextStopNotice(current, nextRuns))
           setError(null)
@@ -2925,13 +3022,22 @@ function DeepSalePanel() {
 
   const act = React.useCallback(
     (operation, message) => {
+      if (actInFlightRef.current) return Promise.resolve(null)
+      const seq = actSeqRef.current + 1
+      actSeqRef.current = seq
+      actInFlightRef.current = true
+      const requestScope = activeScopeRef.current
       setBusy(true)
       setNotice(null)
       return Promise.resolve()
         .then(operation)
         .then((document) => {
+          if (actSeqRef.current !== seq) return null
+          if (requestScope !== activeScopeRef.current) return null
+          if (!responseScopeMatches(activeScopeRef.current, document)) return null
           const result = typeof message === 'function' ? message(document) : message || '操作成功'
           if (result && typeof result === 'object') {
+            if (!responseScopeMatches(activeScopeRef.current, result)) return null
             setNotice(Object.assign({ kind: 'info' }, result))
           } else {
             setNotice({ kind: 'info', text: String(result) })
@@ -2939,10 +3045,17 @@ function DeepSalePanel() {
           return refresh()
         })
         .catch((failure) => {
+          if (actSeqRef.current !== seq) return null
+          if (requestScope !== activeScopeRef.current) return null
           setNotice({ kind: 'error', text: '操作失败：' + errorText(failure) })
           return refresh().catch(() => {})
         })
-        .then(() => setBusy(false))
+        .then(() => {
+          if (actSeqRef.current !== seq) return null
+          actInFlightRef.current = false
+          setBusy(false)
+          return null
+        })
     },
     [refresh],
   )
