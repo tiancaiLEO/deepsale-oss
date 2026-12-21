@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from deepsale import source_runs
 from deepsale.drivers import xhs_bsk as bsk
 from deepsale.env_guard import EnvironmentGuard
 from deepsale.gates import RiskGuard
@@ -236,6 +237,131 @@ def test_bsk_search_detail_real_cli_contract_and_token_isolation(tmp_path, monke
     assert TOKEN_MARK not in json.dumps(records, ensure_ascii=False)
     assert driver.usage.seen(NOTE_A) is True
     assert driver.stats()["loads_used"] == 2
+
+
+def test_bsk_build_child_env_keeps_isolation_and_ignores_host_systemroot_path(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("SYSTEMROOT", "")
+    monkeypatch.setenv("WINDIR", "synthetic-root")
+    monkeypatch.setenv("PATH", "host-untrusted-bin;another-host-path")
+    monkeypatch.setenv("DSH_HOME", "must-not-leak")
+    monkeypatch.setenv("DEEPSALE_BSK_HOME", "must-not-leak")
+    monkeypatch.setenv("BSK_HOME", "must-not-leak")
+    context, home = _workspace(tmp_path)
+    config = bsk.BskConfig.from_workspace(context)
+    env = bsk.build_child_env(context, config)
+
+    assert env["BSK_HOME"] == str(home)
+    assert env["BSK_AUTO_START"] == "0"
+    assert "SYSTEMROOT" not in env
+    assert env["WINDIR"] == "synthetic-root"
+    assert env["PATH"] == os.path.join("synthetic-root", "System32")
+    assert env["HOME"] == str(context.base_dir / "tmp" / "bsk-profile")
+    assert env["USERPROFILE"] == str(context.base_dir / "tmp" / "bsk-profile")
+    assert env["TEMP"] == str(context.base_dir / "tmp" / "bsk-tmp")
+    assert "host-untrusted-bin" not in env["PATH"]
+    assert "DSH_HOME" not in env
+    assert "DEEPSALE_BSK_HOME" not in env
+    assert env["BSK_HOME"] != "must-not-leak"
+    assert "must-not-leak" not in json.dumps(env, ensure_ascii=False)
+
+
+class _Completed:
+    def __init__(self, returncode: int, stdout: str, stderr: str = "") -> None:
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def test_bsk_cli_exit_detail_reason_is_whitelisted_and_redacted(tmp_path) -> None:
+    cases = (
+        (
+            {
+                "message": (
+                    "ensure daemon is running: automatic daemon startup is "
+                    "disabled (BSK_AUTO_START=0); synthetic-private-path "
+                    "synthetic-marker SECRET_TOKEN"
+                )
+            },
+            "daemon_not_running",
+        ),
+        (
+            {"message": "no browser available for SECRET_BROWSER https://example.invalid"},
+            "browser_offline",
+        ),
+        (
+            {"message": "browser not connected: synthetic-private-profile"},
+            "browser_offline",
+        ),
+        (
+            {"message": "error: unexpected argument '--flag SECRET_TOKEN' found"},
+            "cli_argument_error",
+        ),
+        ({"message": "unrecognized SECRET_VALUE"}, "cli_argument_error"),
+        ({"message": "unknown failure synthetic-private-path SECRET_TOKEN"}, None),
+        ({"hint": "SECRET_HINT"}, None),
+    )
+    for index, (payload, expected) in enumerate(cases):
+        context, home = _workspace(tmp_path / ("case%d" % index))
+        config = bsk.BskConfig.from_workspace(context)
+        stdout = json.dumps(payload)
+        runner = bsk.BskCliRunner(
+            context,
+            config,
+            exec_fn=lambda *args, **_kwargs: _Completed(2, stdout),
+            clock=lambda: 0.0,
+            sleep_fn=lambda seconds: None,
+        )
+        with pytest.raises(bsk.BskCliError) as caught:
+            runner.status()
+        error = caught.value
+        assert error.reason == "bsk_cli_exit"
+        assert error.cli_command == "status" and error.exit_code == 2
+        assert error.detail == expected
+        diagnostic = source_runs._bsk_cli_diagnostic(error)
+        if expected:
+            assert diagnostic == " [command=status exit=2 detail=%s]" % expected
+        else:
+            assert diagnostic == " [command=status exit=2]"
+        assert "SECRET" not in diagnostic
+        assert "synthetic-private" not in diagnostic
+        assert "https://" not in diagnostic
+
+        if expected == "daemon_not_running":
+            text = "environment_error: bsk_cli_exit" + diagnostic
+            assert "SECRET_TOKEN" not in text
+            assert "synthetic-private" not in text
+
+    bad = bsk.BskCliError(
+        "bsk_cli_exit",
+        cli_command="status",
+        exit_code=2,
+        detail="raw SECRET_TOKEN snippet",
+    )
+    assert bad.detail is None
+    assert source_runs._bsk_cli_diagnostic(bad) == " [command=status exit=2]"
+
+
+def test_bsk_status_real_cli_exit_two_detail_does_not_leak_stderr(tmp_path) -> None:
+    context, home = _workspace(tmp_path)
+    config = bsk.BskConfig.from_workspace(context)
+    runner = bsk.BskCliRunner(
+        context,
+        config,
+        exec_fn=lambda *args, **_kwargs: _Completed(
+            2, "", "SECRET_STDERR_TOKEN --api-key=LEAK"
+        ),
+        clock=lambda: 0.0,
+        sleep_fn=lambda seconds: None,
+    )
+    with pytest.raises(bsk.BskCliError) as caught:
+        runner.status()
+    error = caught.value
+    assert error.detail is None
+    diagnostic = source_runs._bsk_cli_diagnostic(error)
+    assert diagnostic == " [command=status exit=2]"
+    assert "SECRET_STDERR_TOKEN" not in diagnostic and "LEAK" not in diagnostic
 
 
 def test_bsk_existing_scope_sync_navigate_and_no_repeated_open(tmp_path) -> None:

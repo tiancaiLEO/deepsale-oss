@@ -329,6 +329,9 @@ def _safe_error(error) -> str:
 
 _TIKHUB_STAGES = ("search", "detail", "comments")
 _BSK_CLI_COMMANDS = frozenset({"status", "open", "sync", "navigate", "read", "click"})
+_BSK_CLI_DETAIL_CODES = frozenset(
+    {"daemon_not_running", "browser_offline", "cli_argument_error"}
+)
 
 
 def _tikhub_auth_kind(error) -> str:
@@ -362,7 +365,13 @@ def _bsk_cli_diagnostic(error) -> str:
         return ""
     if not (0 <= exit_code <= 255):
         return ""
-    return " [command=%s exit=%d]" % (command, exit_code)
+    detail = getattr(error, "detail", None)
+    suffix = (
+        " detail=%s" % detail
+        if isinstance(detail, str) and detail in _BSK_CLI_DETAIL_CODES
+        else ""
+    )
+    return " [command=%s exit=%d%s]" % (command, exit_code, suffix)
 
 
 class _ReleasingJudgeClient:

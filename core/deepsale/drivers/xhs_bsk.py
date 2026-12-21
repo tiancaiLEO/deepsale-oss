@@ -282,6 +282,23 @@ _ENV_ALLOWLIST = (
     "PROCESSOR_ARCHITECTURE",
     "NUMBER_OF_PROCESSORS",
 )
+_CLI_DETAIL_CODES = frozenset(
+    {"daemon_not_running", "browser_offline", "cli_argument_error"}
+)
+_CLI_DETAIL_MARKERS = (
+    (
+        "daemon_not_running",
+        ("automatic daemon startup is disabled", "ensure daemon is running"),
+    ),
+    (
+        "browser_offline",
+        ("browser not connected", "no browser"),
+    ),
+    (
+        "cli_argument_error",
+        ("unrecognized", "unexpected argument"),
+    ),
+)
 _MAX_LINK_READS_DEFAULT = 12
 _MAX_LINK_READS_BOUNDS = (1, 40)
 _MIN_BATCH_INTERVAL_S = 2400
@@ -440,6 +457,7 @@ class BskCliError(BskEnvironmentError):
         error_payload: dict | None = None,
         cli_command: str | None = None,
         exit_code: int | None = None,
+        detail: str | None = None,
     ) -> None:
         self.session_missing = bool(session_missing)
         self.session_idle_timeout = bool(session_idle_timeout)
@@ -456,6 +474,11 @@ class BskCliError(BskEnvironmentError):
             if isinstance(exit_code, int)
             and not isinstance(exit_code, bool)
             and 0 <= exit_code <= 255
+            else None
+        )
+        self.detail = (
+            detail
+            if isinstance(detail, str) and detail in _CLI_DETAIL_CODES
             else None
         )
         super().__init__(reason)
@@ -1241,6 +1264,20 @@ def _payload_structured_reason(payload) -> bool:
     )
 
 
+def _cli_error_detail(error_payload) -> str | None:
+    """Map a CLI JSON message to a fixed, non-echoing reason code."""
+    if not isinstance(error_payload, dict):
+        return None
+    message = error_payload.get("message")
+    if not isinstance(message, str) or not message:
+        return None
+    folded = message.casefold()
+    for code, markers in _CLI_DETAIL_MARKERS:
+        if any(marker in folded for marker in markers):
+            return code
+    return None
+
+
 def _idle_timeout_session(payload, configured_scope) -> str | None:
     if (
         not isinstance(payload, dict)
@@ -1567,6 +1604,7 @@ class BskCliRunner:
                 if isinstance(parsed, dict):
                     error_payload = parsed
                     break
+            detail = _cli_error_detail(error_payload)
             if _payload_structured_reason(error_payload):
                 idle_sid = _idle_timeout_session(
                     error_payload, self.config.scope
@@ -1579,12 +1617,14 @@ class BskCliRunner:
                         error_payload=error_payload,
                         cli_command=cli_command,
                         exit_code=exit_code,
+                        detail=detail,
                     )
                 raise BskCliError(
                     "bsk_cli_exit",
                     error_payload=error_payload,
                     cli_command=cli_command,
                     exit_code=exit_code,
+                    detail=detail,
                 )
             if _looks_like_missing_session(combined):
                 raise BskCliError(
@@ -1593,12 +1633,14 @@ class BskCliRunner:
                     error_payload=error_payload,
                     cli_command=cli_command,
                     exit_code=exit_code,
+                    detail=detail,
                 )
             raise BskCliError(
                 "bsk_cli_exit",
                 error_payload=error_payload,
                 cli_command=cli_command,
                 exit_code=exit_code,
+                detail=detail,
             )
         try:
             payload = _parse_json_output(stdout)
@@ -2769,6 +2811,7 @@ class BskDriver:
                     "bsk_cli_exit",
                     cli_command=getattr(error, "cli_command", None),
                     exit_code=getattr(error, "exit_code", None),
+                    detail=getattr(error, "detail", None),
                 ) from None
             raise
         except BskHumanRequired:

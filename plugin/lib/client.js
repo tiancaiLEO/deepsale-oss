@@ -117,10 +117,22 @@ const SOURCE_STATUS_LABELS = {
   state_abnormal: '状态异常（不放行）',
 }
 
-function sourceStatusLabel(source) {
+function sourceStatusLabel(source, riskWalled) {
+  if (riskWalled) return SOURCE_STATUS_LABELS.risk_wall
   if (!source) return '未知'
   if (source.available) return '可用'
   return SOURCE_STATUS_LABELS[source.status] || String(source.status || '不可用')
+}
+
+function riskWallActive(risk) {
+  if (!risk || typeof risk !== 'object') return false
+  return Boolean(
+    risk.wall === true ||
+      risk.walled === true ||
+      risk.tripped === true ||
+      risk.can_resume === true ||
+      risk.blocked_reason === 'wall',
+  )
 }
 
 const STYLE = `
@@ -210,6 +222,12 @@ function errorText(error) {
     text.includes('small_trial_quote_invalid')
   ) {
     return text + '；请刷新页面确认最新单价与本批费用上限后重试'
+  }
+  if (text.includes('unauthorized_actor')) {
+    return text + '；仅人工显式操作（actor=human）可解除熔断'
+  }
+  if (text.includes('risk_state_abnormal')) {
+    return text + '；风险状态异常，按不放行处理，不会自动清理或重置'
   }
   return text
 }
@@ -718,8 +736,9 @@ function TasksView(props) {
   const readiness = data.readiness || {}
   const readinessSources = readiness.sources || []
   const sourceInfo = readinessSources.find((entry) => entry.id === source) || null
+  const riskWalled = riskWallActive(readiness.risk)
   const realSource = source !== 'sample'
-  const sourceReady = !realSource || Boolean(sourceInfo && sourceInfo.available)
+  const sourceReady = riskWalled ? false : !realSource || Boolean(sourceInfo && sourceInfo.available)
   const smallTrialActive = source === 'tikhub' && smallTrial
   const smallTrialInfo =
     (sourceInfo && sourceInfo.limits && sourceInfo.limits.small_trial) || null
@@ -738,7 +757,19 @@ function TasksView(props) {
   const start = () => {
     if (!selected || props.busy || props.switchingClient) return
     if (!sourceReady) {
-      props.setNotice({ kind: 'error', text: '当前抓取源未就绪：' + (sourceInfo ? sourceStatusLabel(sourceInfo) : '未配置') + '；不会回退到样例或发出请求。' })
+      const statusText = riskWalled
+        ? SOURCE_STATUS_LABELS.risk_wall
+        : sourceInfo
+          ? sourceStatusLabel(sourceInfo)
+          : '未配置'
+      props.setNotice({
+        kind: 'error',
+        text:
+          '当前抓取源未就绪：' +
+          statusText +
+          '；不会回退到样例或发出请求。' +
+          (riskWalled ? '请到「看板与设置」→「就绪体检与熔断状态」由人工解除熔断。' : ''),
+      })
       return
     }
     if (smallTrialActive && !smallTrialConsistent) {
@@ -837,19 +868,21 @@ function TasksView(props) {
                 {
                   'data-testid': 'source-select',
                   value: source,
+                  disabled: riskWalled,
                   onChange: (event) => setSource(event.target.value),
                 },
                 ['sample', 'bsk', 'tikhub'].map((value) => {
                   const entry = readinessSources.find((item) => item.id === value)
-                  const statusText =
-                    value === 'sample'
+                  const statusText = riskWalled
+                    ? SOURCE_STATUS_LABELS.risk_wall
+                    : value === 'sample'
                       ? '可用'
                       : entry
                         ? sourceStatusLabel(entry)
                         : '未接入'
                   return h(
                     'option',
-                    { key: value, value },
+                    { key: value, value, disabled: riskWalled },
                     (SOURCE_LABELS[value] || value) + '（' + statusText + '）',
                   )
                 }),
@@ -889,7 +922,10 @@ function TasksView(props) {
                     ? h(
                         'div',
                         {
-                          className: smallTrialConsistent && sourceInfo && sourceInfo.available ? 'ds-notice' : 'ds-warn',
+                          className:
+                            smallTrialConsistent && sourceInfo && sourceInfo.available && !riskWalled
+                              ? 'ds-notice'
+                              : 'ds-warn',
                           'data-testid': 'small-trial-summary',
                         },
                         smallTrialSummaryText(smallTrialQuote, smallTrialSingle),
@@ -957,9 +993,11 @@ function TasksView(props) {
                 },
                 activeRun
                   ? '跑批进行中…'
-                  : realSource
-                    ? '开始真实只读跑批（' + (SOURCE_LABELS[source] || source) + '）'
-                    : '开始跑批（离线样例）',
+                  : riskWalled
+                    ? '已阻断：风控熔断（需人工恢复）'
+                    : realSource
+                      ? '开始真实只读跑批（' + (SOURCE_LABELS[source] || source) + '）'
+                      : '开始跑批（离线样例）',
               ),
             ),
             h(
@@ -968,21 +1006,36 @@ function TasksView(props) {
               realSource
                 ? h(
                     'div',
-                    { className: sourceInfo && sourceInfo.available ? 'ds-notice' : 'ds-warn' },
+                    {
+                      className:
+                        sourceInfo && sourceInfo.available && !riskWalled ? 'ds-notice' : 'ds-warn',
+                    },
                     (SOURCE_LABELS[source] || source) +
                       '：' +
-                      sourceStatusLabel(sourceInfo) +
-                      (sourceInfo && sourceInfo.reason ? '（' + sourceInfo.reason + '）' : '') +
+                      (riskWalled
+                        ? SOURCE_STATUS_LABELS.risk_wall
+                        : sourceStatusLabel(sourceInfo)) +
+                      (riskWalled
+                        ? '（所有抓取源暂时被后端 409 阻断，请到「看板与设置」→「就绪体检与熔断状态」由人工解除熔断）'
+                        : sourceInfo && sourceInfo.reason
+                          ? '（' + sourceInfo.reason + '）'
+                          : '') +
                       (source === 'bsk'
                         ? '；每轮仅 1 次搜索、1 篇详情、最多 4 条首屏评论，不翻页不重试，批间至少 40 分钟，加载总上限持久化。'
                         : '；逐请求原子预留并扣减预算，单次调用有明确上界；仅 App V2 只读搜索/图文详情/评论三个只读 GET；分页/重试由批选项控制，默认不翻页不重试。') +
                       (sourceInfo && sourceInfo.detail ? ' ' + sourceInfo.detail : ''),
                   )
-                : h(
-                    'div',
-                    { className: 'ds-muted' },
-                    '抓取源：离线样例（合成素材，未访问任何真实平台）。真实 BSK 免费线与 TikHub 付费线需在「看板与设置」按就绪状态与限额选用，未就绪时不会回退样例或伪装成功。',
-                  ),
+                : riskWalled
+                  ? h(
+                      'div',
+                      { className: 'ds-warn', 'data-testid': 'source-wall-hint' },
+                      '抓取源：风控熔断（需人工恢复）生效中，离线样例与真实只读线均被后端 409 统一阻断；请到「看板与设置」→「就绪体检与熔断状态」由人工解除熔断。',
+                    )
+                  : h(
+                      'div',
+                      { className: 'ds-muted' },
+                      '抓取源：离线样例（合成素材，未访问任何真实平台）。真实 BSK 免费线与 TikHub 付费线需在「看板与设置」按就绪状态与限额选用，未就绪时不会回退样例或伪装成功。',
+                    ),
             ),
           )
         : h(
@@ -2297,6 +2350,7 @@ function InsightsView(props) {
   const funnel = (status.status && status.status.funnel) || status.funnel || {}
   const feedback = funnel.feedback || {}
   const risk = readiness.risk || {}
+  const riskWalled = riskWallActive(risk)
   const readinessSources = readiness.sources || []
   const bskSource = readinessSources.find((entry) => entry.id === 'bsk') || {}
   const tikhubSource = readinessSources.find((entry) => entry.id === 'tikhub') || {}
@@ -2352,12 +2406,25 @@ function InsightsView(props) {
     )
   }
   const resumeRisk = () => {
+    if (props.busy) return
     props.act(
       () => requestJson(API + '/risk/resume', { method: 'POST', body: { actor: 'human' } }),
-      (doc) =>
-        doc.changed
-          ? '已人工解除熔断；额度/冷却/累计计数保持不变' + (doc.risk && doc.risk.blocked_reason ? '；当前仍受 ' + doc.risk.blocked_reason + ' 限制' : '')
-          : '当前没有可解除的熔断墙（额度/冷却限制不会通过解除熔断重置）',
+      (doc) => {
+        const notice =
+          doc && doc.notice
+            ? String(doc.notice)
+            : '人工解除熔断清除熔断墙并重置环境失败计数/冷却；已用额度、当日计数、累计命中与加载计数保持不变。'
+        const changed = Boolean(doc && doc.changed)
+        return {
+          text:
+            notice +
+            (changed
+              ? ''
+              : '（当前没有可解除的熔断墙；已用额度/当日计数/累计命中/加载计数与冷却不会重置）'),
+          riskResume: true,
+          riskChanged: changed,
+        }
+      },
     )
   }
   const risks = [
@@ -2454,11 +2521,18 @@ function InsightsView(props) {
       h(
         'div',
         { className: 'ds-row' },
-        h('span', { className: 'ds-chip ' + (risk.walled || risk.tripped || risk.blocked_reason ? 'ds-chip-bad' : 'ds-chip-ok') }, risk.walled || risk.tripped ? '已熔断（人工恢复）' : risk.blocked_reason ? '已阻断：' + risk.blocked_reason : '正常'),
+        h('span', { className: 'ds-chip ' + (riskWalled || risk.walled || risk.tripped || risk.blocked_reason ? 'ds-chip-bad' : 'ds-chip-ok') }, riskWalled ? '风控熔断（需人工恢复）' : risk.walled || risk.tripped ? '已熔断（人工恢复）' : risk.blocked_reason ? '已阻断：' + risk.blocked_reason : '正常'),
         h('span', { className: 'ds-chip' }, '累计命中 ' + (risk.risk_hits === undefined ? '—' : risk.risk_hits)),
         h('span', { className: 'ds-chip' }, '今日 ' + (risk.rounds_today === undefined ? '—' : risk.rounds_today) + '/' + (risk.daily_limit === undefined ? '—' : risk.daily_limit)),
         h('span', { className: 'ds-chip' }, '冷却 ' + (risk.cooldown_s === undefined ? '—' : risk.cooldown_s) + 's'),
       ),
+      riskWalled
+        ? h(
+            'div',
+            { className: 'ds-error', 'data-testid': 'risk-wall-banner' },
+            '风控熔断（需人工恢复）：所有抓取源（含 BSK 免费只读线、TikHub 付费只读线与离线样例）启动都会被后端 409 阻断；请确认后点击「人工解除熔断」。',
+          )
+        : null,
       risk.wall_reason
         ? h('div', { className: 'ds-error' }, '熔断原因：' + risk.wall_reason)
         : risk.blocked_reason
@@ -2466,7 +2540,7 @@ function InsightsView(props) {
           : risk.abnormal
             ? h('div', { className: 'ds-error' }, '风险状态异常：按不放行处理，不会自动清理。')
             : h('div', { className: 'ds-muted' }, '当前无熔断；真实判官、BSK 免费只读线与 TikHub 付费线按本工作区配置与限额就绪，未就绪时不会回退样例。'),
-      risk.can_resume
+      riskWalled || risk.can_resume
         ? h(
             'div',
             { className: 'ds-row' },
@@ -2474,13 +2548,17 @@ function InsightsView(props) {
               'button',
               {
                 type: 'button',
-                'data-testid': 'risk-resume',
+                'data-testid': 'risk-resume-btn',
                 disabled: props.busy,
                 onClick: resumeRisk,
               },
               '人工解除熔断',
             ),
-            h('span', { className: 'ds-muted' }, '不会重置已用额度、冷却、当日计数与累计命中。'),
+            h(
+              'span',
+              { className: 'ds-muted' },
+              '不会重置已用额度、当日计数、累计命中与 BSK 加载计数；仅清除熔断墙并重置环境失败计数/冷却。',
+            ),
           )
         : null,
       h(
@@ -2493,7 +2571,7 @@ function InsightsView(props) {
             h(
               'div',
               { className: 'ds-row' },
-              h('span', { className: 'ds-chip ' + (source.available ? 'ds-chip-ok' : 'ds-chip-warn') }, sourceStatusLabel(source)),
+              h('span', { className: 'ds-chip ' + (riskWalled ? 'ds-chip-bad' : source.available ? 'ds-chip-ok' : 'ds-chip-warn') }, riskWalled ? SOURCE_STATUS_LABELS.risk_wall : sourceStatusLabel(source)),
               h('span', null, source.label),
               h(
                 'span',
@@ -2675,7 +2753,7 @@ function InsightsView(props) {
             'div',
             { className: 'ds-muted' },
             '默认锁闭零请求。仅本工作区、人工确认（actor=human, confirm=true）、凭据与正数预算共同满足后才会请求；开闸/关闸本身不发起任何网络请求，样例源不受影响。当前状态：' +
-              sourceStatusLabel(tikhubSource) +
+              (riskWalled ? SOURCE_STATUS_LABELS.risk_wall : sourceStatusLabel(tikhubSource)) +
               '，已用 $' +
               String(tikhubBudget.spent_usd || '0.00') +
               ' / 上限 $' +
@@ -3084,5 +3162,6 @@ module.exports = {
   SOURCE_LABELS,
   SOURCE_STATUS_LABELS,
   sourceStatusLabel,
+  riskWallActive,
 }
 return module.exports}})

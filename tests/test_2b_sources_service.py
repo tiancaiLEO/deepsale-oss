@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from deepsale.gates import EgressGate, RiskGuard
+from deepsale.env_guard import EnvironmentGuard
 from deepsale.service import HOST
 from p2a_harness import (
     raw,
@@ -27,6 +28,7 @@ from p2b_harness import (
     NOTE_B,
     TOKEN_MARK,
     FakeBsk,
+    FakeCompleted,
     FakeLLM,
     FakeTikHub,
     bsk_secrets_lines,
@@ -247,6 +249,193 @@ def test_bsk_human_signal_walls_immediately_and_ordinary_env_two_strikes(tmp_pat
         assert third_run["status"] == "completed"
     finally:
         handle2.stop()
+
+
+def test_risk_wall_blocks_all_sources_and_human_resume_preserves_quotas_and_counts(
+    tmp_path,
+) -> None:
+    fake_bsk = FakeBsk()
+    fake_llm = FakeLLM(quote="想找靠谱团队做方案")
+    fake_transport = FakeTikHub(comments_per_note=1)
+    handle = start_single(
+        tmp_path / "inst",
+        settings=settings(
+            bsk_exec_fn=fake_bsk,
+            llm_opener=fake_llm,
+            tikhub_transport=fake_transport,
+        ),
+    )
+    try:
+        home = make_bsk_home(tmp_path)
+        _write_secrets(
+            handle,
+            bsk_secrets_lines(home, max_total_loads=10)
+            + llm_secrets_lines(base_url=LLM_BASE)
+            + ["DEEPSALE_TIKHUB_API_KEY=" + FAKE_KEY],
+        )
+        status_code, configured = _post(
+            handle,
+            "/api/v1/settings/sources",
+            {
+                "actor": "human",
+                "confirm": True,
+                "source": "tikhub",
+                "enabled": True,
+                "budget_usd": 0.42,
+            },
+        )
+        assert status_code == 200 and configured["available"] is True
+
+        client = handle.client()
+        started = client.v1_start_run(
+            {"pack": {"name": "design", "version": "1.0.0"}, "source": "bsk"}
+        )
+        run = wait_run(client, started["run_id"], timeout=15)
+        assert run["status"] == "completed", run
+        assert run["counts"]["loads_used"] == 2
+
+        gate = EgressGate(handle.context)
+        reservation = gate.budget.reserve(5)
+        gate.budget.settle(reservation)
+        assert gate.budget.snapshot()["spent"] == 5
+
+        # Two consecutive BSK environment errors trip the shared risk wall.
+        env_guard = EnvironmentGuard(handle.context)
+        env_guard.record_environment_error("bsk_cli_exit")
+        tripped = env_guard.record_environment_error("bsk_cli_exit")
+        assert tripped["tripped"] is True
+        risk = RiskGuard(handle.context).status()
+        assert risk["wall"] is True and risk["walled"] is True
+        assert risk["blocked_reason"] == "wall"
+        assert risk["can_resume"] is True
+        assert "environment_error:bsk_cli_exit" in (risk["wall_reason"] or "")
+        rounds_today = risk["rounds_today"]
+        risk_hits = risk["risk_hits"]
+
+        readiness = client.v1_readiness()
+        assert readiness["risk"]["wall"] is True
+        assert "environment_error:bsk_cli_exit" in (
+            readiness["risk"]["wall_reason"] or ""
+        )
+        bsk_view = next(s for s in readiness["sources"] if s["id"] == "bsk")
+        assert bsk_view["available"] is False and bsk_view["status"] == "risk_wall"
+        assert bsk_view["limits"]["loads_used"] == 2
+        tikhub_view = next(
+            s for s in readiness["sources"] if s["id"] == "tikhub"
+        )
+        # Backend keeps per-source readiness; the shared wall is enforced on
+        # /runs and rendered uniformly by the client from readiness.risk.wall.
+        assert tikhub_view["available"] is True and tikhub_view["status"] == "ready"
+        assert tikhub_view["budget"]["spent_cents"] == 5
+
+        # Every capture source is blocked conservatively by the shared wall.
+        for source in ("sample", "bsk", "tikhub"):
+            calls_before = len(fake_bsk.calls) + len(fake_transport.calls)
+            status_code, answer = _post(
+                handle,
+                "/api/v1/runs",
+                {"pack": {"name": "design", "version": "1.0.0"}, "source": source},
+            )
+            assert status_code == 409, (source, answer)
+            assert answer["error"] == "risk_blocked"
+            assert "wall: environment_error:bsk_cli_exit" == answer["detail"]
+            assert len(fake_bsk.calls) + len(fake_transport.calls) == calls_before
+
+        # Non-human actors cannot resume and leave the wall intact.
+        for payload in ({}, {"actor": "agent"}, {"actor": "model"}):
+            status_code, answer = _post(handle, "/api/v1/risk/resume", payload)
+            assert status_code == 403 and answer["error"] == "unauthorized_actor"
+            assert RiskGuard(handle.context).walled() is True
+
+        status_code, answer = _post(
+            handle, "/api/v1/risk/resume", {"actor": "human"}
+        )
+        assert status_code == 200 and answer["ok"] is True
+        assert answer["changed"] is True
+        assert answer["risk"]["wall"] is False
+        assert answer["risk"]["walled"] is False
+        assert answer["risk"]["blocked_reason"] != "wall"
+        for term in ("已用额度", "当日计数", "累计命中", "加载计数"):
+            assert term in answer["notice"], answer["notice"]
+        assert RiskGuard(handle.context).walled() is False
+        env_status = EnvironmentGuard(handle.context).status()
+        assert env_status["streak"] == 0
+        assert env_status["cooldown_remaining_s"] == 0
+
+        after = client.v1_readiness()
+        assert after["risk"]["rounds_today"] == rounds_today
+        assert after["risk"]["risk_hits"] == risk_hits
+        bsk_after = next(s for s in after["sources"] if s["id"] == "bsk")
+        assert bsk_after["limits"]["loads_used"] == 2
+        assert bsk_after["status"] != "risk_wall"
+        tikhub_after = next(
+            s for s in after["sources"] if s["id"] == "tikhub"
+        )
+        assert tikhub_after["available"] is True
+        assert tikhub_after["budget"]["spent_cents"] == 5
+        assert tikhub_after["budget"]["available_cents"] == 37
+
+        status_code, again = _post(
+            handle, "/api/v1/risk/resume", {"actor": "human"}
+        )
+        assert status_code == 200 and again["changed"] is False
+        assert "已用额度" in again["notice"]
+        final = client.v1_readiness()
+        assert final["risk"]["rounds_today"] == rounds_today
+        assert final["risk"]["risk_hits"] == risk_hits
+    finally:
+        handle.stop()
+
+
+def test_bsk_status_exit_two_surfaces_safe_daemon_detail_without_raw_payload(
+    tmp_path,
+) -> None:
+    class StatusDaemonDownBsk(FakeBsk):
+        def __call__(self, argv, env, timeout, creationflags, cwd):
+            if len(argv) > 1 and argv[1] == "status":
+                return FakeCompleted(
+                    2,
+                    json.dumps(
+                        {
+                            "code": None,
+                            "message": (
+                                "ensure daemon is running: automatic daemon "
+                                "startup is disabled (BSK_AUTO_START=0); "
+                                "synthetic-marker SECRET_PATH SECRET_TOKEN"
+                            ),
+                            "hint": "SECRET_HINT https://example.invalid/x",
+                            "exit_code": 2,
+                        }
+                    ),
+                    "",
+                )
+            return super().__call__(argv, env, timeout, creationflags, cwd)
+
+    fake = StatusDaemonDownBsk()
+    handle, home = _bsk_service(tmp_path, fake, FakeLLM())
+    try:
+        client = handle.client()
+        started = client.v1_start_run(
+            {"pack": {"name": "design", "version": "1.0.0"}, "source": "bsk"}
+        )
+        run = wait_run(client, started["run_id"], timeout=10)
+        assert run["status"] == "failed" and run["stage"] == "failed"
+        assert run["error"] == (
+            "environment_error: bsk_cli_exit "
+            "[command=status exit=2 detail=daemon_not_running]"
+        )
+        text = json.dumps(run, ensure_ascii=False)
+        for forbidden in (
+            "SECRET_TOKEN",
+            "SECRET_HINT",
+            "SECRET_PATH",
+            "example.invalid",
+            "automatic daemon startup is disabled",
+            str(home),
+        ):
+            assert forbidden not in text
+    finally:
+        handle.stop()
 
 
 def test_real_run_manual_stop_prevents_new_requests_and_http_stays_responsive(tmp_path) -> None:

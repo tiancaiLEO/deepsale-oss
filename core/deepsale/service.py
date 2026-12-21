@@ -1856,7 +1856,7 @@ def risk_resume_payload(state: _State, payload: dict) -> dict:
         "ok": True,
         "changed": bool(result.get("changed")),
         "risk": result["risk"],
-        "notice": "人工解除熔断清除熔断墙并重置环境失败计数/冷却；已有额度、当日计数与累计命中次数保持不变。",
+        "notice": "人工解除熔断清除熔断墙并重置环境失败计数/冷却；已用额度、当日计数、累计命中与加载计数保持不变。",
     }
 
 
