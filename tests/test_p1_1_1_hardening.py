@@ -593,10 +593,17 @@ def test_apply_calibration_uses_short_atomic_temp_filename(
     assert applied["applied"] is True
     assert len(replaced) == 1
     source, target = replaced[0]
-    assert re.fullmatch(r"\.fb\.[0-9a-f]+\.[0-9a-f]+\.tmp", source.name)
-    assert len(source.name) <= 32
+    assert source.parent == target.parent
+    assert len(source.name) <= len(target.name)
+    assert re.fullmatch(r"[0-9a-f]{2,16}\.tmp", source.name)
+    hex_part = source.name[:-4]
+    assert len(hex_part) == min(16, len(target.name) - 4)
     assert target.name == pack.name + ".json"
     assert target.is_file()
+    assert not source.exists()
+    assert [p.name for p in target.parent.iterdir() if p.name.endswith(".tmp")] == []
+    stored = json.loads(target.read_text(encoding="utf-8"))
+    assert stored["feedback_exclude"] == ["测试词"]
     store.close()
 
 
