@@ -536,6 +536,78 @@ class FakeLLM:
         )
 
 
+def app_v2_detail_data(
+    note_id: str,
+    *,
+    title: str = "设计需求",
+    body: str = "想找靠谱团队做方案，预算充足，欢迎推荐。",
+    author_id: str = AUTHOR_A,
+    date_ms: int | None = None,
+    card_type: str = "normal",
+) -> dict:
+    """Synthetic App V2 get_image_note_detail inner data envelope.
+
+    Mirrors the observed real shape: ``data.code == 0``, ``data.success ==
+    True`` and ``data.data == [note]``; sensitive decoy fields are ignored.
+    """
+    stamp = date_ms if date_ms is not None else recent_epoch_ms()
+    return {
+        "code": 0,
+        "success": True,
+        "msg": "success",
+        "data": [
+            {
+                "id": note_id,
+                "model_type": "note",
+                "type": card_type,
+                "title": title,
+                "desc": body,
+                "time": str(stamp),
+                "last_update_time": stamp,
+                "user": {
+                    "nickname": "作者",
+                    "user_id": author_id,
+                    "xsec_token": TOKEN_MARK,
+                },
+                "interact_info": {
+                    "liked_count": "12",
+                    "collected_count": "3",
+                    "comment_count": "4",
+                    "share_count": "5",
+                },
+                "image_list": [
+                    {
+                        "url_default": "https://synthetic.invalid/%s"
+                        % TOKEN_MARK
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def app_v2_detail_payload(
+    note_id: str,
+    *,
+    title: str = "设计需求",
+    body: str = "想找靠谱团队做方案，预算充足，欢迎推荐。",
+    author_id: str = AUTHOR_A,
+    date_ms: int | None = None,
+    card_type: str = "normal",
+) -> dict:
+    return {
+        "code": 200,
+        "data": app_v2_detail_data(
+            note_id,
+            title=title,
+            body=body,
+            author_id=author_id,
+            date_ms=date_ms,
+            card_type=card_type,
+        ),
+    }
+
+
 def web_v3_detail_data(
     note_id: str,
     *,
@@ -545,49 +617,15 @@ def web_v3_detail_data(
     date_ms: int | None = None,
     card_type: str = "normal",
 ) -> dict:
-    """Synthetic Web V3 detail inner envelope with ignored sensitive fields."""
-    stamp = date_ms if date_ms is not None else recent_epoch_ms()
-    return {
-        "ok": True,
-        "status": 0,
-        "code": 0,
-        "success": True,
-        "msg": "success",
-        "data": {
-            "cursor_score": "0",
-            "items": [
-                {
-                    "id": note_id,
-                    "model_type": "note",
-                    "note_card": {
-                        "note_id": note_id,
-                        "type": card_type,
-                        "title": title,
-                        "desc": body,
-                        "time": str(stamp),
-                        "last_update_time": stamp,
-                        "user": {
-                            "nickname": "作者",
-                            "user_id": author_id,
-                            "xsec_token": TOKEN_MARK,
-                        },
-                        "interact_info": {
-                            "liked_count": "12",
-                            "collected_count": "3",
-                            "comment_count": "4",
-                            "share_count": "5",
-                        },
-                        "image_list": [
-                            {
-                                "url_default": "https://synthetic.invalid/%s"
-                                % TOKEN_MARK
-                            }
-                        ],
-                    },
-                }
-            ],
-        },
-    }
+    """Backward-compatible alias now returning the App V2 detail envelope."""
+    return app_v2_detail_data(
+        note_id,
+        title=title,
+        body=body,
+        author_id=author_id,
+        date_ms=date_ms,
+        card_type=card_type,
+    )
 
 
 class FakeTikHub:
@@ -635,8 +673,12 @@ class FakeTikHub:
                         "time": self.date_ms,
                     }
                 )
-            return {"status": 200, "json": {"code": 200, "data": {"items": items}}, "error": None}
-        if path.endswith("/fetch_note_detail"):
+            return {
+                "status": 200,
+                "json": {"code": 200, "data": {"data": {"items": items}}},
+                "error": None,
+            }
+        if path.endswith("/get_image_note_detail"):
             note_id = params.get("note_id")
             if note_id not in self.note_ids:
                 return {"status": 404, "json": {"code": 404}, "error": None}
@@ -644,7 +686,7 @@ class FakeTikHub:
                 "status": 200,
                 "json": {
                     "code": 200,
-                    "data": web_v3_detail_data(
+                    "data": app_v2_detail_data(
                         note_id,
                         title=self.title,
                         body=self.body,
@@ -662,6 +704,7 @@ class FakeTikHub:
                 comments.append(
                     {
                         "id": cid,
+                        "note_id": note_id,
                         "content": "同求推荐，预算充足",
                         "user": {"user_id": AUTHOR_B, "nickname": "评论者"},
                         "time": self.date_ms,
@@ -669,7 +712,18 @@ class FakeTikHub:
                 )
             return {
                 "status": 200,
-                "json": {"code": 200, "data": {"comments": comments}},
+                "json": {
+                    "code": 200,
+                    "data": {
+                        "code": 0,
+                        "success": True,
+                        "user_id": self.author_id,
+                        "cursor": "",
+                        "comment_count": len(comments),
+                        "has_more": False,
+                        "data": {"comments": comments},
+                    },
+                },
                 "error": None,
             }
         return {"status": 0, "json": None, "error": "path_forbidden"}

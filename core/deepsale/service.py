@@ -2076,7 +2076,12 @@ def query_plan_payload(state: _State, fields: dict) -> dict:
         elif frozen_packs:
             _check_task_pack_match((pack.name, pack.version), frozen_packs)
     else:
-        task = {"goal": goal, "city": city, "task_id": task_id or "query-plan-preview"}
+        task = {
+            "goal": goal,
+            "city": city,
+            "task_id": None,
+            "state_task_id": "query-plan-preview",
+        }
     with state.db_lock:
         store = Store.open(state.context)
         try:
@@ -3695,6 +3700,8 @@ def cancel_delivery_payload(state: _State, raw_id: str, payload: dict) -> dict:
             ):
                 lead = store.lead_by_code(raw_id)
                 if lead is not None:
+                    if lead.get("client_id") != state.context.client:
+                        raise ApiError(403, "client_mismatch")
                     lead_id = int(lead["lead_id"])
                     content_id = int(lead["content_id"])
                     decision = store.decision_row(lead_id, content_id)

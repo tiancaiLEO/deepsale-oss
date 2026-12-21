@@ -1206,6 +1206,183 @@ def extract_web_v3_note_detail(payload, note_id: str) -> dict | None:
     return selected
 
 
+def _app_v2_code_is(value, expected: int) -> bool:
+    if isinstance(value, bool) or value is None:
+        return False
+    if isinstance(value, int):
+        return value == expected
+    if isinstance(value, str):
+        text = value.strip()
+        return bool(text) and text.isdigit() and int(text) == expected
+    return False
+
+
+def _app_v2_note_type(layer) -> bool:
+    if not isinstance(layer, dict):
+        return False
+    if "model_type" in layer:
+        value = layer.get("model_type")
+        return bool(
+            isinstance(value, str)
+            and value.strip().casefold() in _NOTE_TARGET_KINDS
+        )
+    for key in _TARGET_TYPE_KEYS:
+        if key == "model_type" or key not in layer:
+            continue
+        value = layer.get(key)
+        if (
+            isinstance(value, str)
+            and value.strip().casefold() in _NOTE_TARGET_KINDS
+        ):
+            return True
+    return False
+
+
+def extract_app_v2_note_detail(payload, note_id: str) -> dict | None:
+    """Parse the verified App V2 image-note-detail envelope.
+
+    The real response has ``root.code == 200`` and
+    ``data: {code: 0, success: true, data: [note]}``. A single dict in
+    ``data.data`` and a direct note dict in ``data`` (without nested ``data``)
+    are also accepted. Identity must be explicitly declared and match exactly;
+    an ID-less dict is never accepted.
+    """
+    target_id = validate_note_id(note_id)
+    if not isinstance(payload, dict):
+        return None
+    if _web_v3_error_present(payload.get("error")):
+        return None
+    if payload.get("success") is False or payload.get("ok") is False:
+        return None
+    if not _app_v2_code_is(payload.get("code"), 200):
+        return None
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return None
+    if _web_v3_error_present(data.get("error")):
+        return None
+    if "success" in data and data.get("success") is not True:
+        return None
+    if "ok" in data and data.get("ok") is not True:
+        return None
+    if not _app_v2_code_is(data.get("code"), 0):
+        return None
+    if "data" in data:
+        inner = data.get("data")
+        if isinstance(inner, list):
+            if len(inner) != 1 or not isinstance(inner[0], dict):
+                return None
+            candidate = inner[0]
+        elif isinstance(inner, dict):
+            candidate = inner
+        else:
+            return None
+    else:
+        candidate = data
+    if not isinstance(candidate, dict):
+        return None
+    if _web_v3_error_present(candidate.get("error")):
+        return None
+    layers = _note_layers(candidate)
+    identity_nodes = [payload, data]
+    for layer in layers:
+        if layer not in identity_nodes:
+            identity_nodes.append(layer)
+    declared: list[str] = []
+    invalid = False
+
+    def add_declared(value) -> None:
+        nonlocal invalid
+        if isinstance(value, str) and value.strip():
+            try:
+                declared.append(validate_note_id(value))
+            except ValueError:
+                invalid = True
+        else:
+            invalid = True
+
+    for node in identity_nodes:
+        if not isinstance(node, dict):
+            continue
+        for key in _NOTE_ID_KEYS:
+            if key in node:
+                add_declared(node.get(key))
+        if node in layers:
+            layer_index = layers.index(node)
+            if (
+                (layer_index == 0 and _app_v2_note_type(node))
+                or layer_index > 0
+            ) and "id" in node:
+                add_declared(node.get("id"))
+    if invalid or any(value != target_id for value in declared):
+        raise ValueError("note_identity_mismatch")
+    if not declared:
+        return None
+    title = _first_layer_text(
+        layers, ("title", "display_title", "displayTitle", "note_title", "name")
+    )
+    body = _first_layer_text(
+        layers, ("desc", "content", "body", "text", "description", "note_content")
+    )
+    if not title and not body:
+        return None
+    title = _clean_text(title, 300)
+    body = _clean_text(body)
+    cover_text = _first_layer_text(
+        layers, ("cover_text", "coverText", "ocr_text", "ocrText")
+    )
+    _author_key, author_value = _first_layer_value(
+        layers,
+        ("user", "author", "user_info", "author_info", "userInfo", "authorInfo"),
+    )
+    if author_value is not None and not isinstance(author_value, dict):
+        return None
+    author_id, author_display = normalize_author(author_value)
+    published_at = None
+    for key in (
+        "published_at",
+        "publish_time",
+        "publishTime",
+        "time",
+        "create_time",
+        "createTime",
+        "last_update_time",
+        "lastUpdateTime",
+        "timestamp",
+        "date",
+    ):
+        _time_key, time_value = _first_layer_value(layers, (key,))
+        if time_value is not None:
+            published_at = normalize_timestamp(time_value)
+            if published_at:
+                break
+    raw_interactions = None
+    for layer in layers:
+        for key in ("interact_info", "interactions"):
+            if key in layer and layer.get(key) is not None:
+                raw_interactions = layer.get(key)
+                break
+        if raw_interactions is not None:
+            break
+    if raw_interactions is not None and not isinstance(raw_interactions, dict):
+        return None
+    raw_interactions = raw_interactions if isinstance(raw_interactions, dict) else {}
+    interactions = {
+        key: _web_v3_count(raw_interactions.get(key))
+        for key in _INTERACTION_COUNT_KEYS
+    }
+    return {
+        "note_id": target_id,
+        "title": title,
+        "body": body,
+        "cover_text": cover_text,
+        "author_id": author_id,
+        "author_display": author_display,
+        "published_at": published_at,
+        "interactions": interactions,
+    }
+
+
 def minimal_comment_mapping(mapping, *, note_id: str) -> dict | None:
     """Keep only the whitelisted comment fields needed for records/caching."""
     normalized = normalize_comment_mapping(
@@ -1232,7 +1409,7 @@ _COMMENT_LIST_KEYS = (
 
 
 def comment_items_from_payload(payload) -> list:
-    """Return one explicit supported comment list from the response ``data``."""
+    """Return one explicit supported comment list from single or nested data."""
     if not isinstance(payload, dict) or "data" not in payload:
         raise ValueError("comment_envelope_invalid")
     data = payload.get("data")
@@ -1241,12 +1418,31 @@ def comment_items_from_payload(payload) -> list:
     if not isinstance(data, dict):
         raise ValueError("comment_envelope_invalid")
     present = [key for key in _COMMENT_LIST_KEYS if key in data]
-    if len(present) != 1:
-        raise ValueError("comment_container_invalid")
-    items = data.get(present[0])
-    if not isinstance(items, list):
-        raise ValueError("comment_container_invalid")
-    return list(items)
+    nested = data.get("data")
+    if present:
+        if len(present) != 1:
+            raise ValueError("comment_container_invalid")
+        if isinstance(nested, dict) and any(
+            key in nested for key in _COMMENT_LIST_KEYS
+        ):
+            raise ValueError("comment_container_invalid")
+        items = data.get(present[0])
+        if not isinstance(items, list):
+            raise ValueError("comment_container_invalid")
+        return list(items)
+    if isinstance(nested, list):
+        return list(nested)
+    if isinstance(nested, dict):
+        nested_present = [
+            key for key in _COMMENT_LIST_KEYS if key in nested
+        ]
+        if len(nested_present) != 1:
+            raise ValueError("comment_container_invalid")
+        items = nested.get(nested_present[0])
+        if not isinstance(items, list):
+            raise ValueError("comment_container_invalid")
+        return list(items)
+    raise ValueError("comment_container_invalid")
 
 
 def extract_comments_from_payload(payload) -> list:

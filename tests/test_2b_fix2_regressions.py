@@ -33,7 +33,7 @@ from p2b_harness import (
     llm_secrets_lines,
     make_bsk_home,
     rewind_bsk_batch_clock,
-    web_v3_detail_data,
+    app_v2_detail_data,
 )
 
 REPO = Path(__file__).resolve().parent.parent
@@ -671,32 +671,28 @@ def test_bsk_login_risk_and_identity_signals_beat_ordinary_errors(tmp_path):
 
 def test_paid_detail_and_comment_identity_reject_conflicts_and_bad_shapes(tmp_path):
     def mutated(change):
-        detail = web_v3_detail_data(NOTE_A)
+        detail = app_v2_detail_data(NOTE_A)
         change(detail)
         return detail
 
     cases = {
         "nested_other": (
             mutated(
-                lambda d: d["data"]["items"][0]["note_card"].update(
-                    note_id=NOTE_B
-                )
+                lambda d: d["data"][0].update(id=NOTE_B)
             ),
             "note_identity_mismatch",
             1,
         ),
         "parent_other": (
             mutated(
-                lambda d: d["data"]["items"][0].update(id=NOTE_B)
+                lambda d: d["data"][0].update(note_id=NOTE_B)
             ),
             "note_identity_mismatch",
             1,
         ),
         "mixed": (
             mutated(
-                lambda d: d["data"]["items"][0]["note_card"].update(
-                    noteId=NOTE_B
-                )
+                lambda d: d["data"][0].update(noteId=NOTE_B)
             ),
             "note_identity_mismatch",
             1,
@@ -759,7 +755,7 @@ def test_paid_detail_and_comment_identity_reject_conflicts_and_bad_shapes(tmp_pa
             "comment_unparseable",
         ),
     }
-    valid_detail = web_v3_detail_data(NOTE_A)
+    valid_detail = app_v2_detail_data(NOTE_A)
     for name, (comment_data, reason) in comment_cases.items():
         context, gate = _paid_workspace(tmp_path / ("cshape-" + name), budget=20)
         calls = []
@@ -799,7 +795,7 @@ def test_paid_detail_and_comment_identity_reject_conflicts_and_bad_shapes(tmp_pa
                 "status": 200,
                 "json": {
                     "code": 200,
-                    "data": web_v3_detail_data(NOTE_A),
+                    "data": app_v2_detail_data(NOTE_A),
                 },
                 "error": None,
             }
@@ -819,14 +815,14 @@ def test_paid_cache_minimizes_fields_and_refuses_bad_refresh_before_spend(tmp_pa
     def handler(path, params, headers, timeout):
         result = FakeTikHub().get(path, params, headers, timeout)
         if path == tikhub.DETAIL_PATH:
-            card = result["json"]["data"]["data"]["items"][0]["note_card"]
+            card = result["json"]["data"]["data"][0]
             card["comments"] = [
                 {"content": "SYNTHETIC_EMBEDDED", tag_key: "SYNTHETIC_TAG"}
             ]
             card["content"] = "SYNTHETIC_EMBEDDED"
             card["user"][tag_key] = "SYNTHETIC_TAG"
         if path == tikhub.COMMENTS_PATH:
-            result["json"]["data"]["comments"][0][tag_key] = (
+            result["json"]["data"]["data"]["comments"][0][tag_key] = (
                 "SYNTHETIC_COMMENT_TAG"
             )
         return result

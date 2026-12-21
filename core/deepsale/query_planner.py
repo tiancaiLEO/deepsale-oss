@@ -498,6 +498,11 @@ def build_plan(
     task_id = (
         (task or {}).get("task_id") if isinstance(task, dict) else None
     )
+    state_task_id = (
+        (task or {}).get("state_task_id")
+        if isinstance(task, dict)
+        else None
+    )
     hist = (
         histogram
         if isinstance(histogram, dict)
@@ -511,7 +516,9 @@ def build_plan(
         max_queries=chosen_max,
         min_tuning_count=min_tuning_count,
     )
-    state = _load_plan_state(context, pack, task_id)
+    state = _load_plan_state(
+        context, pack, state_task_id if state_task_id is not None else task_id
+    )
     active, audit = _reconcile_queries(tuned, state, chosen_max)
     return {
         "pack": {"name": pack.name, "version": pack.version},

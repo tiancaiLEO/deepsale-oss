@@ -19,7 +19,7 @@ from p2b_harness import (
     NOTE_B,
     TOKEN_MARK,
     FakeTikHub,
-    web_v3_detail_data,
+    app_v2_detail_data,
 )
 
 FAKE_KEY = "fake-tikhub-key-0000"
@@ -182,25 +182,21 @@ def test_tikhub_payload_identity_fields_and_comment_request_shape(tmp_path) -> N
     assert all(call["headers"]["Authorization"] == "Bearer " + FAKE_KEY for call in fake.calls)
     assert all(call["headers"]["Accept"] == "application/json" for call in fake.calls)
 
-@pytest.mark.parametrize("card_type", ["normal", "video"])
-def test_tikhub_web_v3_detail_contract_and_sensitive_fields(
-    tmp_path, card_type
-) -> None:
-    context = _workspace(tmp_path / ("web-v3-" + card_type))
+def test_tikhub_app_v2_detail_contract_and_sensitive_fields(tmp_path) -> None:
+    context = _workspace(tmp_path / "app-v2")
     _open_with_budget(context, 10)
-    detail = web_v3_detail_data(
+    detail = app_v2_detail_data(
         NOTE_A,
-        title="Web V3 标题",
+        title="App V2 标题",
         body="DESC_ONLY_BODY，预算充足。",
         date_ms=1700000000000,
-        card_type=card_type,
     )
-    card = detail["data"]["items"][0]["note_card"]
-    card["content"] = "IGNORED_CONTENT_BODY"
-    card["body"] = "IGNORED_BODY_FIELD"
-    card["user"]["xsec_token"] = TOKEN_MARK
-    card["interact_info"]["unexpected"] = "IGNORED_INTERACTION"
-    card["image_list"] = [{"url_default": "https://synthetic.invalid/" + TOKEN_MARK}]
+    note = detail["data"][0]
+    note["content"] = "IGNORED_CONTENT_BODY"
+    note["body"] = "IGNORED_BODY_FIELD"
+    note["user"]["xsec_token"] = TOKEN_MARK
+    note["interact_info"]["unexpected"] = "IGNORED_INTERACTION"
+    note["image_list"] = [{"url_default": "https://synthetic.invalid/" + TOKEN_MARK}]
     fake = FakeTikHub(
         handler=lambda path, params, headers, timeout: {
             "status": 200,
@@ -210,65 +206,46 @@ def test_tikhub_web_v3_detail_contract_and_sensitive_fields(
     )
     driver = tikhub.TikHubDriver(context, transport=fake)
     fetched = driver.fetch_note(NOTE_A, include_comments=False)
-    note = fetched["note"]
-    assert note["note_id"] == NOTE_A
-    assert note["title"] == "Web V3 标题"
-    assert note["body"] == "DESC_ONLY_BODY，预算充足。"
-    assert note["author_id"] == AUTHOR_A
-    assert note["author_display"] == "作者"
-    assert note["published_at"] == "2023-11-15T06:13:20+08:00"
-    assert note["interactions"] == {
+    parsed = fetched["note"]
+    assert parsed["note_id"] == NOTE_A
+    assert parsed["title"] == "App V2 标题"
+    assert parsed["body"] == "DESC_ONLY_BODY，预算充足。"
+    assert parsed["author_id"] == AUTHOR_A
+    assert parsed["author_display"] == "作者"
+    assert parsed["published_at"] == "2023-11-15T06:13:20+08:00"
+    assert parsed["interactions"] == {
         "liked_count": "12",
         "collected_count": "3",
         "comment_count": "4",
         "share_count": "5",
     }
-    assert "IGNORED" not in json.dumps(note, ensure_ascii=False)
-    assert TOKEN_MARK not in json.dumps(note, ensure_ascii=False)
+    assert "IGNORED" not in json.dumps(parsed, ensure_ascii=False)
+    assert TOKEN_MARK not in json.dumps(parsed, ensure_ascii=False)
     assert fetched["comments"] == []
     assert [call["path"] for call in fake.calls] == [tikhub.DETAIL_PATH]
     assert fake.calls[0]["params"] == {"note_id": NOTE_A}
     assert "xsec_token" not in fake.calls[0]["params"]
     assert set(fake.calls[0]["headers"]) == {"Authorization", "Accept"}
     endpoints = tikhub.tikhub_status(context)["endpoints"]
-    assert endpoints["detail"] == "fetch_note_detail"
-    assert endpoints["mode"] == "app_v2_search_comments_web_v3_detail"
-
-    code_zero = web_v3_detail_data(NOTE_A)
-    for key in ("ok", "status", "success"):
-        code_zero.pop(key)
-    assert code_zero["code"] == 0
-    context2 = _workspace(tmp_path / ("code-zero-" + card_type))
-    _open_with_budget(context2, 10)
-    fetched2 = tikhub.TikHubDriver(
-        context2,
-        transport=FakeTikHub(
-            handler=lambda path, params, headers, timeout: {
-                "status": 200,
-                "json": {"code": 200, "data": code_zero},
-                "error": None,
-            }
-        ),
-    ).fetch_note(NOTE_A, include_comments=False)
-    assert fetched2["note"]["note_id"] == NOTE_A
+    assert endpoints["detail"] == "get_image_note_detail"
+    assert endpoints["mode"] == "app_v2_search_image_detail_comments"
+    assert "App V2 只读搜索/图文详情/评论" in tikhub.tikhub_status(context)["detail"]
 
 
-def test_tikhub_web_v3_detail_ignores_identity_decoys_outside_body_path(
+def test_tikhub_app_v2_detail_ignores_identity_decoys_outside_body_path(
     tmp_path,
 ) -> None:
-    context = _workspace(tmp_path / "v3-decoys")
+    context = _workspace(tmp_path / "v2-decoys")
     _open_with_budget(context, 10)
-    detail = web_v3_detail_data(NOTE_A)
+    detail = app_v2_detail_data(NOTE_A)
     detail["params"] = {"note_id": NOTE_B}
     detail["user"] = {"note_id": NOTE_B, "id": NOTE_B, "user_id": NOTE_B}
-    detail["data"]["params"] = {"note_id": NOTE_B}
-    detail["data"]["user"] = {"note_id": NOTE_B, "user_id": NOTE_B}
-    card = detail["data"]["items"][0]["note_card"]
-    card["user"].update(note_id=NOTE_B, id=NOTE_B, noteId=NOTE_B)
-    card["comments"] = [
+    note = detail["data"][0]
+    note["user"].update(note_id=NOTE_B, id=NOTE_B, noteId=NOTE_B)
+    note["comments"] = [
         {"note_id": NOTE_B, "id": NOTE_B, "noteId": NOTE_B, "content": "DECOY"}
     ]
-    card["params"] = {"note_id": NOTE_B}
+    note["params"] = {"note_id": NOTE_B}
     fake = FakeTikHub(
         handler=lambda path, params, headers, timeout: {
             "status": 200,
@@ -292,48 +269,90 @@ def test_tikhub_web_v3_detail_ignores_identity_decoys_outside_body_path(
 @pytest.mark.parametrize(
     ("name", "mutate", "reason"),
     [
-        ("parent_child_conflict", lambda d: d.update(
-            **{"data": {"items": [{**d["data"]["items"][0], "id": NOTE_B}]}}
-        ), "note_identity_mismatch"),
-        ("item_id_missing", lambda d: d["data"]["items"][0].pop("id"), "note_identity_mismatch"),
-        ("item_id_null", lambda d: d["data"]["items"][0].update(id=None), "note_identity_mismatch"),
-        ("item_id_alias_only", lambda d: (
-            d["data"]["items"][0].pop("id", None),
-            d["data"]["items"][0].update(note_id=NOTE_A),
-        ), "note_identity_mismatch"),
-        ("ancestor_data_note_id_conflict", lambda d: d.update(note_id=NOTE_B), "note_identity_mismatch"),
-        ("ancestor_inner_note_id_conflict", lambda d: d["data"].update(note_id=NOTE_B), "note_identity_mismatch"),
-        ("card_wrong_id", lambda d: d["data"]["items"][0]["note_card"].update(
-            note_id=NOTE_B
-        ), "note_identity_mismatch"),
-        ("card_id_conflict", lambda d: d["data"]["items"][0]["note_card"].update(
-            noteId=NOTE_B
-        ), "note_identity_mismatch"),
-        ("second_note_other", lambda d: d["data"]["items"].append({
-            **d["data"]["items"][0],
-            "id": NOTE_B,
-            "note_card": {
-                **d["data"]["items"][0]["note_card"],
-                "note_id": NOTE_B,
-            },
-        }), "note_identity_mismatch"),
-        # Explicit inner Web V3 business failures are intercepted before the
+        (
+            "empty_array",
+            lambda d: d.update(data=[]),
+            "detail_unparseable",
+        ),
+        (
+            "multiple_notes",
+            lambda d: d["data"].append(
+                {**d["data"][0], "id": NOTE_B}
+            ),
+            "detail_unparseable",
+        ),
+        (
+            "non_dict_item",
+            lambda d: d.update(data=[NOTE_A]),
+            "detail_unparseable",
+        ),
+        (
+            "no_id",
+            lambda d: d["data"][0].pop("id"),
+            "detail_unparseable",
+        ),
+        (
+            "wrong_id",
+            lambda d: d["data"][0].update(id=NOTE_B),
+            "note_identity_mismatch",
+        ),
+        (
+            "id_null",
+            lambda d: d["data"][0].update(id=None),
+            "note_identity_mismatch",
+        ),
+        (
+            "alias_conflict",
+            lambda d: d["data"][0].update(note_id=NOTE_B),
+            "note_identity_mismatch",
+        ),
+        (
+            "ancestor_data_note_id_conflict",
+            lambda d: d.update(note_id=NOTE_B),
+            "note_identity_mismatch",
+        ),
+        (
+            "nested_card_wrong_id",
+            lambda d: d["data"][0].update(
+                note_card={"note_id": NOTE_B, "title": "x", "desc": "y"}
+            ),
+            "note_identity_mismatch",
+        ),
+        (
+            "missing_title_desc",
+            lambda d: d["data"][0].update(title="", desc=""),
+            "detail_unparseable",
+        ),
+        # Explicit inner App V2 business failures are intercepted before the
         # success counter; pure missing structure stays detail_unparseable.
-        ("ok_false", lambda d: d.update(ok=False), "detail_business_failed"),
-        ("success_false", lambda d: d.update(success=False), "detail_business_failed"),
-        ("code_error", lambda d: d.update(code=1), "detail_business_failed"),
-        ("status_error", lambda d: d.update(status=1), "detail_business_failed"),
-        ("missing_items", lambda d: d["data"].pop("items"), "detail_unparseable"),
-        ("missing_desc", lambda d: d["data"]["items"][0]["note_card"].pop("desc"), "detail_unparseable"),
-        ("bad_type", lambda d: d["data"]["items"][0]["note_card"].update(type="other"), "detail_unparseable"),
+        (
+            "ok_false",
+            lambda d: d.update(ok=False),
+            "detail_business_failed",
+        ),
+        (
+            "success_false",
+            lambda d: d.update(success=False),
+            "detail_business_failed",
+        ),
+        (
+            "data_code_error",
+            lambda d: d.update(code=1),
+            "detail_business_failed",
+        ),
+        (
+            "data_null",
+            lambda d: d.update(data=None),
+            "detail_business_failed",
+        ),
     ],
 )
-def test_tikhub_web_v3_detail_rejects_conflicts_and_bad_envelopes(
+def test_tikhub_app_v2_detail_rejects_conflicts_and_bad_envelopes(
     tmp_path, name, mutate, reason
 ) -> None:
     context = _workspace(tmp_path / name)
     _open_with_budget(context, 10)
-    detail = web_v3_detail_data(NOTE_A)
+    detail = app_v2_detail_data(NOTE_A)
     mutate(detail)
     fake = FakeTikHub(
         handler=lambda path, params, headers, timeout: {
@@ -352,6 +371,28 @@ def test_tikhub_web_v3_detail_rejects_conflicts_and_bad_envelopes(
     assert driver.requests_made == 1 and driver.billable_requests == 1
     snapshot = EgressGate(context).budget.snapshot()
     assert snapshot["spent"] == 1 and snapshot["reserved"] == 0
+
+
+def test_tikhub_app_v2_detail_rejects_root_code_error(tmp_path) -> None:
+    context = _workspace(tmp_path / "root-code-error")
+    _open_with_budget(context, 10)
+    payload = {"code": 1, "data": app_v2_detail_data(NOTE_A)}
+    fake = FakeTikHub(
+        handler=lambda path, params, headers, timeout: {
+            "status": 200,
+            "json": payload,
+            "error": None,
+        }
+    )
+    with pytest.raises(tikhub.TikHubRequestError) as caught:
+        tikhub.TikHubDriver(context, transport=fake).fetch_note(
+            NOTE_A, include_comments=False
+        )
+    assert caught.value.reason == "api_error"
+    assert caught.value.fatal is True
+    assert len(fake.calls) == 1
+    assert EgressGate(context).budget.snapshot()["spent"] == 1
+
 
 def test_tikhub_web_v3_inner_business_failure_stops_before_success_and_cache(
     tmp_path,
@@ -406,11 +447,11 @@ def test_tikhub_web_v3_inner_business_failure_stops_before_success_and_cache(
         assert cached.get("notes") == {}
 
 
-def test_tikhub_web_v3_business_failure_contrasts_success_and_missing_fields(
+def test_tikhub_app_v2_business_failure_contrasts_success_and_missing_fields(
     tmp_path,
 ) -> None:
-    success = web_v3_detail_data(NOTE_A)
-    missing = web_v3_detail_data(NOTE_A)
+    success = app_v2_detail_data(NOTE_A)
+    missing = app_v2_detail_data(NOTE_A)
     missing["data"] = {"cursor_score": "0"}
     cases = (
         ("success", success, None, 1, 0),
@@ -451,16 +492,32 @@ def test_tikhub_web_v3_business_failure_contrasts_success_and_missing_fields(
         assert snapshot["spent"] == 1 and snapshot["reserved"] == 0
 
 
-def test_tikhub_web_v3_detail_rejects_old_app_v2_payload(tmp_path) -> None:
+def test_tikhub_app_v2_detail_rejects_old_web_v3_payload(tmp_path) -> None:
     context = _workspace(tmp_path / "old-payload")
     _open_with_budget(context, 10)
     old_payload = {
         "code": 200,
         "data": {
-            "note_id": NOTE_A,
-            "title": "旧载荷",
-            "desc": "旧正文",
-            "user": {"user_id": AUTHOR_A},
+            "ok": True,
+            "status": 0,
+            "code": 0,
+            "success": True,
+            "msg": "success",
+            "data": {
+                "items": [
+                    {
+                        "id": NOTE_A,
+                        "model_type": "note",
+                        "note_card": {
+                            "note_id": NOTE_A,
+                            "type": "normal",
+                            "title": "旧载荷",
+                            "desc": "旧正文",
+                            "user": {"user_id": AUTHOR_A},
+                        },
+                    }
+                ]
+            },
         },
     }
     fake = FakeTikHub(
@@ -495,17 +552,17 @@ def test_tikhub_web_v3_detail_rejects_old_app_v2_payload(tmp_path) -> None:
         ),
         (
             "nested_inner_error",
-            lambda p: p["data"]["data"].update(error="SYNTHETIC_ERROR"),
+            lambda p: p["data"]["data"][0].update(error="SYNTHETIC_ERROR"),
             "detail_business_failed",
         ),
     ],
 )
-def test_tikhub_web_v3_detail_rejects_outer_failure_and_nested_error(
+def test_tikhub_app_v2_detail_rejects_outer_failure_and_nested_error(
     tmp_path, name, mutate, reason
 ) -> None:
     context = _workspace(tmp_path / name)
     _open_with_budget(context, 10)
-    payload = {"code": 200, "data": web_v3_detail_data(NOTE_A)}
+    payload = {"code": 200, "data": app_v2_detail_data(NOTE_A)}
     mutate(payload)
     fake = FakeTikHub(
         handler=lambda path, params, headers, timeout: {
@@ -526,13 +583,13 @@ def test_tikhub_web_v3_detail_rejects_outer_failure_and_nested_error(
 
 
 @pytest.mark.parametrize("empty", [None, "", "   ", [], {}, False, 0])
-def test_tikhub_web_v3_detail_accepts_empty_error_fields(tmp_path, empty) -> None:
+def test_tikhub_app_v2_detail_accepts_empty_error_fields(tmp_path, empty) -> None:
     context = _workspace(tmp_path / "empty-error")
     _open_with_budget(context, 10)
-    payload = {"code": 200, "data": web_v3_detail_data(NOTE_A)}
+    payload = {"code": 200, "data": app_v2_detail_data(NOTE_A)}
     payload["error"] = empty
     payload["data"]["error"] = empty
-    payload["data"]["data"]["error"] = empty
+    payload["data"]["data"][0]["error"] = empty
     fake = FakeTikHub(
         handler=lambda path, params, headers, timeout: {
             "status": 200,
@@ -548,15 +605,15 @@ def test_tikhub_web_v3_detail_accepts_empty_error_fields(tmp_path, empty) -> Non
     assert len(fake.calls) == 1
 
 
-def test_tikhub_web_v3_detail_interaction_counts_are_bounded_and_body_kept(
+def test_tikhub_app_v2_detail_interaction_counts_are_bounded_and_body_kept(
     tmp_path,
 ) -> None:
     context = _workspace(tmp_path / "bounded-interactions")
     _open_with_budget(context, 10)
-    detail = web_v3_detail_data(
+    detail = app_v2_detail_data(
         NOTE_A, title="互动测试标题", body="INTERACTION_BODY_KEEP"
     )
-    counts = detail["data"]["items"][0]["note_card"]["interact_info"]
+    counts = detail["data"][0]["interact_info"]
     counts.update(
         liked_count="1.2万",
         collected_count="1,234",
@@ -592,7 +649,7 @@ def test_tikhub_web_v3_detail_interaction_counts_are_bounded_and_body_kept(
     ("status_code", "reason"),
     [(400, "http_400"), (403, "auth_failed")],
 )
-def test_tikhub_web_v3_detail_400_403_stop_once_without_fallback(
+def test_tikhub_app_v2_detail_400_403_stop_once_without_fallback(
     tmp_path, status_code, reason
 ) -> None:
     context = _workspace(tmp_path / ("detail-%d" % status_code))
@@ -612,11 +669,12 @@ def test_tikhub_web_v3_detail_400_403_stop_once_without_fallback(
     assert len(fake.calls) == 1
     assert fake.calls[0]["path"] == tikhub.DETAIL_PATH
     assert fake.calls[0]["params"] == {"note_id": NOTE_A}
+    assert [call["path"] for call in fake.calls] == [tikhub.DETAIL_PATH]
     assert all(
         call["path"]
         not in (
             "/api/v1/xiaohongshu/app_v2/get_note_detail",
-            "/api/v1/xiaohongshu/app_v2/get_image_note_detail",
+            "/api/v1/xiaohongshu/web_v3/fetch_note_detail",
         )
         for call in fake.calls
     )
@@ -1015,11 +1073,11 @@ def test_tikhub_transport_allowlist_rejects_unknown_path_without_network(
 ) -> None:
     transport = tikhub.UrllibTikHubTransport()
     old_detail = "/api/v1/xiaohongshu/app_v2/get_note_detail"
-    old_image_detail = "/api/v1/xiaohongshu/app_v2/get_image_note_detail"
+    old_web_v3_detail = "/api/v1/xiaohongshu/web_v3/fetch_note_detail"
     for path in (
         "/api/v1/other",
         old_detail,
-        old_image_detail,
+        old_web_v3_detail,
         "https://evil.example/x",
         "//evil.example/x",
         "",
@@ -1035,16 +1093,16 @@ def test_tikhub_transport_allowlist_rejects_unknown_path_without_network(
     assert tikhub.API_HOST == "api.tikhub.io"
     assert (
         tikhub.DETAIL_PATH
-        == "/api/v1/xiaohongshu/web_v3/fetch_note_detail"
+        == "/api/v1/xiaohongshu/app_v2/get_image_note_detail"
     )
     assert tikhub.ALLOWED_PATHS == {
         "/api/v1/xiaohongshu/app_v2/search_notes",
-        "/api/v1/xiaohongshu/web_v3/fetch_note_detail",
+        "/api/v1/xiaohongshu/app_v2/get_image_note_detail",
         "/api/v1/xiaohongshu/app_v2/get_note_comments",
     }
     assert len(tikhub.ALLOWED_PATHS) == 3
     assert old_detail not in tikhub.ALLOWED_PATHS
-    assert old_image_detail not in tikhub.ALLOWED_PATHS
+    assert old_web_v3_detail not in tikhub.ALLOWED_PATHS
     assert not any(
         "video" in path or "play" in path for path in tikhub.ALLOWED_PATHS
     )
@@ -1055,7 +1113,7 @@ def test_tikhub_transport_allowlist_rejects_unknown_path_without_network(
         driver._request(old_detail, {"note_id": NOTE_A})
     assert caught.value.reason == "path_forbidden"
     with pytest.raises(tikhub.TikHubRequestError) as caught:
-        driver._request(old_image_detail, {"note_id": NOTE_A})
+        driver._request(old_web_v3_detail, {"note_id": NOTE_A})
     assert caught.value.reason == "path_forbidden"
     assert fake.calls == []
     assert EgressGate(context).budget.snapshot()["spent"] == 0

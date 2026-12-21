@@ -39,7 +39,7 @@ from p2b_harness import (
     bsk_secrets_lines,
     llm_secrets_lines,
     make_bsk_home,
-    web_v3_detail_data,
+    app_v2_detail_data,
 )
 
 REPO = Path(__file__).resolve().parent.parent
@@ -470,28 +470,7 @@ def test_paid_detail_and_comments_require_explicit_exact_identity(tmp_path):
 
     valid_detail = {
         "code": 200,
-        "data": {
-            "ok": True,
-            "status": 0,
-            "code": 0,
-            "success": True,
-            "msg": "success",
-            "data": {
-                "items": [
-                    {
-                        "id": NOTE_A,
-                        "model_type": "note",
-                        "note_card": {
-                            "note_id": NOTE_A,
-                            "type": "normal",
-                            "title": "A",
-                            "desc": "A_BODY",
-                            "user": {"user_id": "u"},
-                        },
-                    }
-                ]
-            },
-        },
+        "data": app_v2_detail_data(NOTE_A, title="A", body="A_BODY"),
     }
     status, result, transport = run_case(
         "own_id_only",
@@ -505,11 +484,8 @@ def test_paid_detail_and_comments_require_explicit_exact_identity(tmp_path):
         {
             "code": 200,
             "data": {
-                "ok": True,
-                "status": 0,
                 "code": 0,
                 "success": True,
-                "msg": "success",
                 "data": {
                     "params": {"note_id": NOTE_A},
                     "items": [
@@ -554,9 +530,9 @@ def test_paid_detail_and_comments_require_explicit_exact_identity(tmp_path):
 
     def handler(path, params, headers, timeout):
         if path == tikhub.DETAIL_PATH:
-            detail = web_v3_detail_data(NOTE_A)
-            detail["data"]["items"][0]["note_card"].pop("note_id")
-            detail["data"]["items"][0]["note_card"]["desc"] = anonymous
+            detail = app_v2_detail_data(NOTE_A)
+            detail["data"][0].pop("id")
+            detail["data"][0]["desc"] = anonymous
             return {
                 "status": 200,
                 "json": {

@@ -95,7 +95,8 @@ check('bundle exports required components and helpers', typeof exports.TasksView
   typeof exports.LeadsView === 'function' &&
   typeof exports.PushCard === 'function' &&
   typeof exports.nextStopNotice === 'function' &&
-  typeof exports.formatAge === 'function')
+  typeof exports.formatAge === 'function' &&
+  typeof exports.runPackKey === 'function')
 
 // D2: rejected_human card has label and tuning-navigation button.
 const lead = {
@@ -235,6 +236,12 @@ check('D6 DeepSalePanel lifts selectedPackKey and initializes from latest run/fi
   source.includes('selectedPackKey,') &&
   source.includes('onSelectPackKey: setSelectedPackKey') &&
   source.includes('onGotoTuning: gotoInsights'))
+check('D6 runPackKey accepts pack_name/version, pack string and pack object',
+  exports.runPackKey({ pack_name: 'design', pack_version: '1.0.0' }) === 'design@1.0.0' &&
+    exports.runPackKey({ pack: 'travel@1.0.0' }) === 'travel@1.0.0' &&
+    exports.runPackKey({ pack: { name: 'aivideo', version: '1.0.0' } }) === 'aivideo@1.0.0' &&
+    source.includes('firstRun.pack') &&
+    source.includes("typeof packRef === 'string'"))
 
 // D7: target split hint in both target inputs.
 const splitHint = '提示：目标中的逗号、顿号或斜杠（/）会拆分为多个独立查询词。'

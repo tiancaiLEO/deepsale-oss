@@ -220,6 +220,21 @@ function nextStopNotice(current, nextRuns) {
   })
 }
 
+function runPackKey(firstRun) {
+  if (!firstRun || typeof firstRun !== 'object') return ''
+  const packRef = firstRun.pack
+  if (firstRun.pack_name && firstRun.pack_version) {
+    return String(firstRun.pack_name) + '@' + String(firstRun.pack_version)
+  }
+  if (packRef && typeof packRef === 'object' && packRef.name && packRef.version) {
+    return String(packRef.name) + '@' + String(packRef.version)
+  }
+  if (typeof packRef === 'string' && packRef.trim()) {
+    return packRef.trim()
+  }
+  return ''
+}
+
 function formatBytes(value) {
   const size = Number(value || 0)
   if (!Number.isFinite(size) || size < 0) return '0 B'
@@ -779,7 +794,7 @@ function TasksView(props) {
                       (sourceInfo && sourceInfo.reason ? '（' + sourceInfo.reason + '）' : '') +
                       (source === 'bsk'
                         ? '；每轮仅 1 次搜索、1 篇详情、最多 4 条首屏评论，不翻页不重试，批间至少 40 分钟，加载总上限持久化。'
-                        : '；逐请求原子预留并扣减预算，单次调用有明确上界；仅 App V2 搜索/评论与 Web V3 详情三个只读 GET；分页/重试由批选项控制，默认不翻页不重试。') +
+                        : '；逐请求原子预留并扣减预算，单次调用有明确上界；仅 App V2 只读搜索/图文详情/评论三个只读 GET；分页/重试由批选项控制，默认不翻页不重试。') +
                       (sourceInfo && sourceInfo.detail ? ' ' + sourceInfo.detail : ''),
                   )
                 : h(
@@ -2479,10 +2494,7 @@ function DeepSalePanel() {
           const keyOf = (entry) => entry.name + '@' + entry.version
           if (current && nextPacks.some((entry) => keyOf(entry) === current)) return current
           const firstRun = nextRuns[0]
-          const runKey =
-            firstRun && firstRun.pack_name && firstRun.pack_version
-              ? firstRun.pack_name + '@' + firstRun.pack_version
-              : ''
+          const runKey = runPackKey(firstRun)
           if (runKey && nextPacks.some((entry) => keyOf(entry) === runKey)) return runKey
           return nextPacks.length ? keyOf(nextPacks[0]) : ''
         })
@@ -2713,6 +2725,7 @@ module.exports = {
   safeSourceUrl,
   formatAge,
   nextStopNotice,
+  runPackKey,
   TasksView,
   PushCard,
   PushView,

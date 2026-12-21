@@ -1,5 +1,5 @@
-"""Optional paid read-only line: TikHub App V2 search/comments + Web V3
-note-detail GET endpoints, fail-closed.
+"""Optional paid read-only line: TikHub App V2 只读搜索/图文详情/评论 three
+GET endpoints, fail-closed.
 
 Every request must pass the workspace's ``EgressGate`` and reserve its exact
 per-call cost in the workspace's ``BudgetLedger`` *before* the transport is
@@ -40,7 +40,7 @@ from ..adapters.xiaohongshu import (
     comment_items_from_payload,
     declared_note_id,
     declared_note_ids,
-    extract_web_v3_note_detail,
+    extract_app_v2_note_detail,
     extract_notes_from_items_with_stats,
     extract_notes_from_payload,
     minimal_comment_mapping,
@@ -63,7 +63,7 @@ SOURCE_ID = "tikhub"
 API_HOST = "api.tikhub.io"
 API_BASE = "https://%s" % API_HOST
 SEARCH_PATH = "/api/v1/xiaohongshu/app_v2/search_notes"
-DETAIL_PATH = "/api/v1/xiaohongshu/web_v3/fetch_note_detail"
+DETAIL_PATH = "/api/v1/xiaohongshu/app_v2/get_image_note_detail"
 COMMENTS_PATH = "/api/v1/xiaohongshu/app_v2/get_note_comments"
 ALLOWED_PATHS = frozenset({SEARCH_PATH, DETAIL_PATH, COMMENTS_PATH})
 DEFAULT_COST_CENTS = 1
@@ -393,7 +393,7 @@ def tikhub_status(context) -> dict:
         reason = "budget_below_unit_cost"
     return {
         "id": "tikhub",
-        "label": "TikHub 付费线（App V2 搜索/评论 + Web V3 详情）",
+        "label": "TikHub 付费线（App V2 只读搜索/图文详情/评论）",
         "available": status == "ready",
         "configured": configured,
         "enabled": enabled,
@@ -414,9 +414,9 @@ def tikhub_status(context) -> dict:
             "available_usd": cents_to_usd(effective_available),
         },
         "endpoints": {
-            "mode": "app_v2_search_comments_web_v3_detail",
+            "mode": "app_v2_search_image_detail_comments",
             "search": "search_notes",
-            "detail": "fetch_note_detail",
+            "detail": "get_image_note_detail",
             "comments": "get_note_comments",
             "sort_type": "general",
             "pagination_default_pages": 1,
@@ -449,7 +449,7 @@ def tikhub_status(context) -> dict:
         "detail": (
             "默认锁闭：需人工显式开闸、选择付费来源、配置本工作区凭据并设置正数预算上限后才会发起请求。"
             if not (status == "ready")
-            else "已就绪：仅 App V2 搜索/评论与 Web V3 详情三个只读 GET，逐请求原子预留并扣减预算，按显式预算累计消耗与单批请求上限执行。"
+            else "已就绪：仅 App V2 只读搜索/图文详情/评论三个只读 GET，逐请求原子预留并扣减预算，按显式预算累计消耗与单批请求上限执行。"
         ),
     }
 
@@ -565,45 +565,6 @@ def _business_error(payload) -> str | None:
     return "api_error"
 
 
-def _web_v3_inner_business_failed(payload) -> bool:
-    """Detect explicit business failure markers inside the Web V3 detail envelope."""
-    if not isinstance(payload, dict):
-        return False
-    envelope = payload.get("data")
-    if not isinstance(envelope, dict):
-        return False
-
-    def _failed(node) -> bool:
-        if not isinstance(node, dict):
-            return False
-        if node.get("ok") is False or node.get("success") is False:
-            return True
-        if "code" in node:
-            raw = node.get("code")
-            if isinstance(raw, int) and not isinstance(raw, bool):
-                if raw not in (0, 200):
-                    return True
-            elif isinstance(raw, str):
-                text = raw.strip().casefold()
-                if text and text not in ("0", "200", "ok", "success"):
-                    return True
-        if "status" in node:
-            raw = node.get("status")
-            if isinstance(raw, int) and not isinstance(raw, bool):
-                if raw not in (0, 200):
-                    return True
-            elif isinstance(raw, str):
-                text = raw.strip().casefold()
-                if text and text not in ("0", "200", "ok", "success", "true"):
-                    return True
-        return False
-
-    if _failed(envelope):
-        return True
-    inner = envelope.get("data")
-    return isinstance(inner, dict) and _failed(inner)
-
-
 def _explicit_failed_marker_node(node) -> bool:
     if not isinstance(node, dict):
         return False
@@ -633,15 +594,32 @@ def _explicit_business_failed(payload) -> bool:
     """Explicit provider business-failure markers on any paid route."""
     if not isinstance(payload, dict):
         return False
+    if "data" in payload and payload.get("data") is None:
+        return True
     if _explicit_failed_marker_node(payload):
         return True
     data = payload.get("data")
     if isinstance(data, dict):
         if _explicit_failed_marker_node(data):
             return True
+        if "data" in data and data.get("data") is None:
+            return True
         inner = data.get("data")
         if isinstance(inner, dict) and _explicit_failed_marker_node(inner):
             return True
+        if isinstance(inner, list):
+            for item in inner[:20]:
+                if not isinstance(item, dict):
+                    continue
+                if (
+                    item.get("success") is False
+                    or item.get("ok") is False
+                    or (
+                        "error" in item
+                        and not _empty_error_value(item.get("error"))
+                    )
+                ):
+                    return True
     return False
 
 
@@ -1377,8 +1355,58 @@ class TikHubDriver:
                     and 200 <= status < 300
                     and isinstance(payload, dict)
                     and not error
-                    and _explicit_business_failed(payload)
+                    and path in (DETAIL_PATH, COMMENTS_PATH)
                 ):
+                    route_failure = (
+                        "detail_business_failed"
+                        if path == DETAIL_PATH
+                        else "comment_business_failed"
+                    )
+                    root_code = payload.get("code")
+                    root_ok = (
+                        isinstance(root_code, int)
+                        and not isinstance(root_code, bool)
+                        and root_code == 200
+                    ) or (
+                        isinstance(root_code, str)
+                        and root_code.strip() == "200"
+                    )
+                    if not root_ok:
+                        business_error = route_failure
+                    else:
+                        data_envelope = payload.get("data")
+                        if (
+                            isinstance(data_envelope, dict)
+                            and "code" in data_envelope
+                        ):
+                            data_code = data_envelope.get("code")
+                            data_ok = (
+                                isinstance(data_code, int)
+                                and not isinstance(data_code, bool)
+                                and data_code == 0
+                            ) or (
+                                isinstance(data_code, str)
+                                and data_code.strip() == "0"
+                            )
+                            if not data_ok:
+                                business_error = route_failure
+                explicit_failed = bool(
+                    200 <= status < 300
+                    and isinstance(payload, dict)
+                    and not error
+                    and _explicit_business_failed(payload)
+                )
+                if (
+                    explicit_failed
+                    and path == SEARCH_PATH
+                    and "data" in payload
+                    and payload.get("data") is None
+                    and not _explicit_failed_marker_node(payload)
+                ):
+                    # Search classifies the pure missing-data shape as a
+                    # structural search failure before success accounting.
+                    explicit_failed = False
+                if business_error is None and explicit_failed:
                     business_error = {
                         SEARCH_PATH: "search_business_failed",
                         DETAIL_PATH: "detail_business_failed",
@@ -1594,7 +1622,7 @@ class TikHubDriver:
             if not isinstance(detail_payload, dict) or "data" not in detail_payload:
                 raise TikHubRequestError("detail_unparseable", fatal=True)
             try:
-                extracted = extract_web_v3_note_detail(detail_payload, note_id)
+                extracted = extract_app_v2_note_detail(detail_payload, note_id)
             except ValueError as error:
                 reason = str(error) or "detail_unparseable"
                 if reason != "note_identity_mismatch":
@@ -1647,6 +1675,15 @@ class TikHubDriver:
             except ValueError:
                 raise TikHubRequestError("comment_unparseable", fatal=True) from None
             comment_ids = _declared_note_ids(comment_data)
+            inner_comment_data = (
+                comment_data.get("data")
+                if isinstance(comment_data, dict)
+                else None
+            )
+            if isinstance(inner_comment_data, dict):
+                comment_ids = set(comment_ids) | _declared_note_ids(
+                    inner_comment_data
+                )
             if any(value != note_id for value in comment_ids):
                 raise TikHubRequestError(
                     "comment_identity_mismatch", fatal=True
