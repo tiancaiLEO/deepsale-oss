@@ -665,6 +665,8 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
         stopped_reason = None
         circuit_reason = None
         error_text = None
+        retryable_400_skips = 0
+        skipped_retryable_400 = False
 
         _update_run(
             state,
@@ -895,6 +897,20 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                             else:
                                 error_text = "tikhub_auth_failed"
                             break
+                        if (
+                            stage == "detail"
+                            and reason == "http_400_upstream_retryable"
+                            and not getattr(error, "fatal", False)
+                        ):
+                            if retryable_400_skips < 2:
+                                retryable_400_skips += 1
+                                skipped_retryable_400 = True
+                                continue
+                            error_text = (
+                                "tikhub_detail_failed: "
+                                "http_400_upstream_retryable"
+                            )
+                            break
                         if getattr(error, "fatal", False) or strict_small_trial:
                             safe_reason = (
                                 drivers_module.safe_source_error_reason(
@@ -974,6 +990,16 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                     break
             if notes_skipped and fetched_notes == 0:
                 counts["early_stopped"] = True
+            if (
+                fetched_notes == 0
+                and skipped_retryable_400
+                and not error_text
+                and not stopped_reason
+                and not circuit_reason
+            ):
+                error_text = (
+                    "tikhub_detail_failed: http_400_upstream_retryable"
+                )
             if stopped_reason or circuit_reason or error_text:
                 break
             if fetched_notes >= max_notes:

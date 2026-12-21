@@ -17,6 +17,7 @@ from p2a_harness import raw, rows, settings as service_settings, start_single, w
 from p2b_harness import (
     NOTE_A,
     NOTE_B,
+    NOTE_C,
     FakeBsk,
     FakeLLM,
     FakeTikHub,
@@ -1327,5 +1328,372 @@ def test_small_trial_respects_existing_trial_cap_and_ledger(tmp_path) -> None:
         snapshot = EgressGate(context).budget.snapshot()
         assert snapshot["spent"] == 2 and snapshot["reserved"] == 0
         assert EgressGate(context).outbound_count() == 2
+    finally:
+        handle.stop()
+
+
+def test_small_trial_skips_transient_upstream_400_within_hard_cap(tmp_path) -> None:
+    marker = "SYNTHETIC_PROVIDER_400_SECRET_TEXT"
+    retry_message = (
+        "Request failed. Please retry in a moment. You won't be charged. "
+        + marker
+    )
+    base = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+
+    def handler(path, params, headers, timeout_s):
+        if path == tikhub.DETAIL_PATH and params.get("note_id") == NOTE_A:
+            return {
+                "status": 400,
+                "json": {"message": retry_message},
+                "error": None,
+            }
+        return base.get(path, params, headers, timeout_s)
+
+    context = _service_workspace(tmp_path / "retryable-400-skip")
+    transport = FakeTikHub(handler=handler)
+    llm = FakeLLM(quote="预算充足")
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        _open_source(client)
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "retryable-400-skip",
+                "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+            }
+        )
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "completed", run
+        calls = transport.calls
+        assert len(calls) <= 5
+        assert [call["path"] for call in calls] == [
+            tikhub.SEARCH_PATH,
+            tikhub.DETAIL_PATH,
+            tikhub.DETAIL_PATH,
+            tikhub.COMMENTS_PATH,
+        ]
+        detail_ids = [
+            call["params"]["note_id"]
+            for call in calls
+            if call["path"] == tikhub.DETAIL_PATH
+        ]
+        assert detail_ids == [NOTE_A, NOTE_B]
+        counts = run["counts"]
+        assert counts["technical_failures"] == 1
+        assert counts["posts_fetched"] == 1
+        assert counts["comments_fetched"] == 1
+        assert counts["requests_made"] == 4
+        assert counts["billable_requests"] == 4
+        assert counts["cost_cents"] == 4
+        assert not run.get("error")
+        serialized = json.dumps(run, ensure_ascii=False)
+        assert marker not in serialized
+        assert "You won't be charged" not in serialized
+        snapshot = EgressGate(context).budget.snapshot()
+        assert snapshot["spent"] == 4 and snapshot["reserved"] == 0
+        assert EgressGate(context).outbound_count() == 4
+        for path in context.base_dir.rglob("*"):
+            if path.is_file():
+                assert marker.encode("utf-8") not in path.read_bytes(), path
+        assert any(
+            lead["state"] == "pending_review"
+            for lead in client.v1_leads()["leads"]
+        )
+    finally:
+        handle.stop()
+
+
+def test_small_trial_all_candidates_transient_400_exhausts_with_clear_error(
+    tmp_path,
+) -> None:
+    marker = "SYNTHETIC_PROVIDER_400_SECRET_TEXT"
+    retry_message = "wont be charged " + marker
+    base = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+
+    def handler(path, params, headers, timeout_s):
+        if path == tikhub.DETAIL_PATH:
+            return {
+                "status": 400,
+                "json": {"detail": retry_message},
+                "error": None,
+            }
+        return base.get(path, params, headers, timeout_s)
+
+    context = _service_workspace(tmp_path / "retryable-400-two-candidates")
+    transport = FakeTikHub(handler=handler)
+    llm = FakeLLM(quote="预算充足")
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        _open_source(client)
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "retryable-400-two-candidates",
+                "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+            }
+        )
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "failed"
+        assert (
+            run["error"]
+            == "tikhub_detail_failed: http_400_upstream_retryable"
+        )
+        assert [call["path"] for call in transport.calls] == [
+            tikhub.SEARCH_PATH,
+            tikhub.DETAIL_PATH,
+            tikhub.DETAIL_PATH,
+        ]
+        assert len(transport.calls) <= 5
+        counts = run["counts"]
+        assert counts["technical_failures"] == 2
+        assert counts["posts_fetched"] == 0
+        assert counts["fetched_total"] == 0
+        assert counts["requests_made"] == 3
+        assert counts["cost_cents"] == 3
+        assert llm.calls == 0
+        assert marker not in json.dumps(run, ensure_ascii=False)
+        snapshot = EgressGate(context).budget.snapshot()
+        assert snapshot["spent"] == 3 and snapshot["reserved"] == 0
+        assert EgressGate(context).outbound_count() == 3
+    finally:
+        handle.stop()
+
+
+def test_retryable_upstream_400_stops_after_two_skips_without_exceeding_cap(
+    tmp_path,
+) -> None:
+    marker = "SYNTHETIC_PROVIDER_400_SECRET_TEXT"
+    retry_message = "Request failed. Please retry later. " + marker
+    base = FakeTikHub(note_ids=[NOTE_A, NOTE_B, NOTE_C], comments_per_note=0)
+
+    def handler(path, params, headers, timeout_s):
+        if path == tikhub.DETAIL_PATH:
+            return {
+                "status": 400,
+                "json": {"msg": retry_message},
+                "error": None,
+            }
+        return base.get(path, params, headers, timeout_s)
+
+    context = _service_workspace(tmp_path / "retryable-400-three")
+    transport = FakeTikHub(handler=handler)
+    llm = FakeLLM(quote="预算充足")
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        _open_source(client, budget_cents=20)
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "retryable-400-three",
+                "options": {
+                    "max_notes": 3,
+                    "max_requests": 6,
+                    "include_comments": False,
+                },
+            }
+        )
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "failed"
+        assert (
+            run["error"]
+            == "tikhub_detail_failed: http_400_upstream_retryable"
+        )
+        assert [call["path"] for call in transport.calls] == [
+            tikhub.SEARCH_PATH,
+            tikhub.DETAIL_PATH,
+            tikhub.DETAIL_PATH,
+            tikhub.DETAIL_PATH,
+        ]
+        assert [
+            call["params"]["note_id"] for call in transport.calls[1:]
+        ] == [NOTE_A, NOTE_B, NOTE_C]
+        counts = run["counts"]
+        assert counts["technical_failures"] == 3
+        assert counts["posts_fetched"] == 0
+        assert counts["fetched_total"] == 0
+        assert counts["requests_made"] == 4
+        assert counts["cost_cents"] == 4
+        assert llm.calls == 0
+        assert marker not in json.dumps(run, ensure_ascii=False)
+        snapshot = EgressGate(context).budget.snapshot()
+        assert snapshot["spent"] == 4 and snapshot["reserved"] == 0
+        assert EgressGate(context).outbound_count() == 4
+    finally:
+        handle.stop()
+
+
+def test_retryable_upstream_400_skip_respects_compact_request_cap(tmp_path) -> None:
+    marker = "SYNTHETIC_PROVIDER_400_SECRET_TEXT"
+    retry_message = "Please retry; you won't be charged. " + marker
+    base = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+
+    def handler(path, params, headers, timeout_s):
+        if path == tikhub.DETAIL_PATH and params.get("note_id") == NOTE_A:
+            return {
+                "status": 400,
+                "json": {"message": retry_message},
+                "error": None,
+            }
+        return base.get(path, params, headers, timeout_s)
+
+    options = {
+        **SIDEBAR_SMALL_TRIAL_OPTIONS,
+        "max_notes": 2,
+        "max_requests": 3,
+        "max_cost_cents": 3,
+    }
+    context = _service_workspace(tmp_path / "retryable-400-compact")
+    transport = FakeTikHub(handler=handler)
+    llm = FakeLLM(quote="预算充足")
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        _open_source(client, budget_cents=10)
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "retryable-400-compact",
+                "options": options,
+            }
+        )
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "stopped"
+        assert run["error"] == "request_limit_reached"
+        assert [call["path"] for call in transport.calls] == [
+            tikhub.SEARCH_PATH,
+            tikhub.DETAIL_PATH,
+            tikhub.DETAIL_PATH,
+        ]
+        assert len(transport.calls) == 3
+        counts = run["counts"]
+        assert counts["technical_failures"] == 1
+        assert counts["requests_made"] == 3
+        assert counts["billable_requests"] == 3
+        assert counts["cost_cents"] == 3
+        snapshot = EgressGate(context).budget.snapshot()
+        assert snapshot["spent"] == 3 and snapshot["reserved"] == 0
+        assert EgressGate(context).outbound_count() == 3
+        assert marker not in json.dumps(run, ensure_ascii=False)
+    finally:
+        handle.stop()
+
+
+@pytest.mark.parametrize(
+    ("label", "target", "response", "expected", "expected_paths"),
+    [
+        (
+            "plain-400",
+            tikhub.DETAIL_PATH,
+            {
+                "status": 400,
+                "json": {"message": "bad request"},
+                "error": None,
+            },
+            "tikhub_detail_failed: http_400",
+            [tikhub.SEARCH_PATH, tikhub.DETAIL_PATH],
+        ),
+        (
+            "detail-401",
+            tikhub.DETAIL_PATH,
+            {
+                "status": 401,
+                "json": {"message": "SYNTHETIC_AUTH_MARKER"},
+                "error": None,
+            },
+            "tikhub_detail_failed: auth_failed:http_401",
+            [tikhub.SEARCH_PATH, tikhub.DETAIL_PATH],
+        ),
+        (
+            "detail-403",
+            tikhub.DETAIL_PATH,
+            {
+                "status": 403,
+                "json": {"message": "SYNTHETIC_AUTH_MARKER"},
+                "error": None,
+            },
+            "tikhub_detail_failed: auth_failed:http_403",
+            [tikhub.SEARCH_PATH, tikhub.DETAIL_PATH],
+        ),
+        (
+            "detail-404",
+            tikhub.DETAIL_PATH,
+            {"status": 404, "json": {"code": 404}, "error": None},
+            "tikhub_detail_failed: not_found",
+            [tikhub.SEARCH_PATH, tikhub.DETAIL_PATH],
+        ),
+        (
+            "comment-retry-400",
+            tikhub.COMMENTS_PATH,
+            {
+                "status": 400,
+                "json": {
+                    "message": (
+                        "Request failed. Please retry later. "
+                        "You won't be charged. SYNTHETIC_COMMENT_MARKER"
+                    )
+                },
+                "error": None,
+            },
+            "tikhub_comments_failed: comment_error",
+            [
+                tikhub.SEARCH_PATH,
+                tikhub.DETAIL_PATH,
+                tikhub.COMMENTS_PATH,
+            ],
+        ),
+    ],
+)
+def test_small_trial_other_upstream_errors_still_stop_on_first_error(
+    tmp_path, label, target, response, expected, expected_paths
+) -> None:
+    base = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+
+    def handler(path, params, headers, timeout_s):
+        if path == target and params.get("note_id") == NOTE_A:
+            return response
+        return base.get(path, params, headers, timeout_s)
+
+    context = _service_workspace(tmp_path / ("stop-" + label))
+    transport = FakeTikHub(handler=handler)
+    llm = FakeLLM(quote="预算充足")
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        _open_source(client, budget_cents=10)
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "stop-" + label,
+                "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+            }
+        )
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "failed", label
+        assert run["error"] == expected, label
+        assert [call["path"] for call in transport.calls] == expected_paths, label
+        assert not any(
+            call["params"].get("note_id") == NOTE_B
+            for call in transport.calls
+        ), label
+        counts = run["counts"]
+        assert counts["technical_failures"] == 1, label
+        assert counts["requests_made"] == len(expected_paths), label
+        assert counts["cost_cents"] == len(expected_paths), label
+        assert llm.calls == 0, label
+        serialized = json.dumps(run, ensure_ascii=False)
+        assert "SYNTHETIC_AUTH_MARKER" not in serialized, label
+        assert "SYNTHETIC_COMMENT_MARKER" not in serialized, label
+        snapshot = EgressGate(context).budget.snapshot()
+        assert snapshot["spent"] == len(expected_paths), label
+        assert snapshot["reserved"] == 0, label
+        assert EgressGate(context).outbound_count() == len(expected_paths), label
     finally:
         handle.stop()

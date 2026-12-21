@@ -101,6 +101,7 @@ _SAFE_ERROR_REASONS = frozenset(
         "comment_unparseable",
         "detail_business_failed",
         "detail_unparseable",
+        "http_400_upstream_retryable",
         "invalid_json",
         "invalid_response",
         "not_found",
@@ -515,6 +516,33 @@ def _parse_json_bytes(raw: bytes):
     except (UnicodeDecodeError, ValueError, TypeError):
         return None
     return parsed if isinstance(parsed, dict) else None
+
+
+_RETRYABLE_400_MESSAGE_MARKERS = (
+    "please retry",
+    "won't be charged",
+    "wont be charged",
+    "request failed",
+)
+
+
+def _is_retryable_upstream_400(payload) -> bool:
+    """Detect transient upstream 400 hints without retaining provider text."""
+    if not isinstance(payload, dict):
+        return False
+    nodes = [payload]
+    data = payload.get("data")
+    if isinstance(data, dict):
+        nodes.append(data)
+    for node in nodes:
+        for key in ("message", "msg", "detail"):
+            value = node.get(key)
+            if not isinstance(value, str):
+                continue
+            folded = value.strip().casefold()
+            if any(marker in folded for marker in _RETRYABLE_400_MESSAGE_MARKERS):
+                return True
+    return False
 
 
 def _contains_note_identity(payload, note_id: str, depth: int = 0) -> bool:
@@ -1526,6 +1554,14 @@ class TikHubDriver:
                         fatal=True,
                     )
                 if 400 <= status < 500 and not error:
+                    if status == 400 and _is_retryable_upstream_400(payload):
+                        self.last_failure = "http_400_upstream_retryable"
+                        raise TikHubRequestError(
+                            "http_400_upstream_retryable",
+                            retryable=False,
+                            http_status=400,
+                            fatal=False,
+                        )
                     if status in (401, 403):
                         self.last_failure = "auth_failed"
                         raise TikHubRequestError(

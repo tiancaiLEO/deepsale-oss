@@ -1346,3 +1346,128 @@ def test_tikhub_legacy_cache_without_note_type_still_loads(tmp_path) -> None:
     assert detail["note"]["note_type"] == ""
     assert reuse.reused_details == 1
     assert reuse_transport.calls == []
+
+
+def test_tikhub_retryable_upstream_400_is_classified_without_retry_or_echo(
+    tmp_path,
+) -> None:
+    marker = "SYNTHETIC_UPSTREAM_400_MARKER"
+    message = (
+        "Request failed. Please retry in a moment. You won't be charged. "
+        + marker
+    )
+    payloads = (
+        {"message": message},
+        {"msg": message},
+        {"detail": message},
+        {"data": {"message": message}},
+        {"data": {"msg": message}},
+        {"data": {"detail": message}},
+    )
+    for payload in payloads:
+        assert tikhub._is_retryable_upstream_400(payload) is True
+    assert tikhub._is_retryable_upstream_400({"message": "bad request"}) is False
+    assert tikhub._is_retryable_upstream_400({"error": "please retry"}) is False
+    assert tikhub._is_retryable_upstream_400({"data": "please retry"}) is False
+    assert tikhub._is_retryable_upstream_400({"message": ["please retry"]}) is False
+    assert tikhub.safe_error_reason("http_400_upstream_retryable") == (
+        "http_400_upstream_retryable"
+    )
+    assert tikhub.ALLOWED_PATHS == {
+        tikhub.SEARCH_PATH,
+        tikhub.DETAIL_PATH,
+        tikhub.COMMENTS_PATH,
+    }
+
+    context = _workspace(tmp_path / "retryable-400")
+    _open_with_budget(context, 10)
+    fake = FakeTikHub(
+        handler=lambda path, params, headers, timeout: {
+            "status": 400,
+            "json": {"message": message},
+            "error": None,
+        }
+    )
+    driver = tikhub.TikHubDriver(
+        context, transport=fake, max_retries=2, retry_backoff_s=0
+    )
+    with pytest.raises(tikhub.TikHubRequestError) as caught:
+        driver.fetch_note(NOTE_A, include_comments=True)
+    error = caught.value
+    assert error.reason == "http_400_upstream_retryable"
+    assert error.retryable is False
+    assert error.fatal is False
+    assert error.http_status == 400
+    assert error.stage == "detail"
+    assert driver.last_failure == "http_400_upstream_retryable"
+    assert len(fake.calls) == 1
+    assert fake.calls[0]["path"] == tikhub.DETAIL_PATH
+    assert driver.requests_made == 1 and driver.failed_requests == 1
+    assert marker not in str(error)
+    assert marker not in repr(error)
+    snapshot = EgressGate(context).budget.snapshot()
+    assert snapshot["spent"] == 1 and snapshot["reserved"] == 0
+
+
+def test_tikhub_urllib_transport_parses_http_error_json_without_raw_body(
+    tmp_path, monkeypatch
+) -> None:
+    import io
+    import urllib.error
+    import urllib.request
+
+    marker = "SYNTHETIC_UPSTREAM_400_MARKER"
+    message = (
+        "Request failed. Please retry in a moment. You won't be charged. "
+        + marker
+    )
+    raw_body = json.dumps({"message": message}).encode("utf-8")
+
+    def fake_build_opener(*handlers):
+        class _Opener:
+            def open(self, request, timeout=None):
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    400,
+                    "Bad Request",
+                    {},
+                    io.BytesIO(raw_body),
+                )
+
+        return _Opener()
+
+    monkeypatch.setattr(urllib.request, "build_opener", fake_build_opener)
+    transport = tikhub.UrllibTikHubTransport()
+    result = transport.get(tikhub.DETAIL_PATH, {"note_id": NOTE_A}, {}, 3.5)
+    assert set(result) == {"status", "json", "error"}
+    assert result["status"] == 400
+    assert result["error"] is None
+    assert result["json"] == {"message": message}
+
+    context = _workspace(tmp_path / "retryable-400-transport")
+    _open_with_budget(context, 10)
+    driver = tikhub.TikHubDriver(context, transport=transport, max_retries=2)
+    with pytest.raises(tikhub.TikHubRequestError) as caught:
+        driver.fetch_note(NOTE_A, include_comments=True)
+    assert caught.value.reason == "http_400_upstream_retryable"
+    assert caught.value.retryable is False
+    assert caught.value.fatal is False
+    assert driver.requests_made == 1
+    assert marker not in str(caught.value)
+
+
+def test_normalize_search_note_type_falls_through_unknown_outer_type() -> None:
+    from deepsale.adapters.xiaohongshu import (
+        _normalize_search_note_type,
+        _note_layers,
+    )
+
+    for outer_type in ("note", ""):
+        video_layers = _note_layers(
+            {"type": outer_type, "note_card": {"type": "video"}}
+        )
+        assert _normalize_search_note_type(video_layers) == "video"
+        normal_layers = _note_layers(
+            {"type": outer_type, "note_card": {"type": "normal"}}
+        )
+        assert _normalize_search_note_type(normal_layers) == "normal"

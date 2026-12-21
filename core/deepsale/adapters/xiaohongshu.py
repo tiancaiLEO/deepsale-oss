@@ -782,7 +782,7 @@ def _normalize_search_note_type(layers: list[dict]) -> str:
                 return "video"
             if folded in ("normal", "image"):
                 return "normal"
-            return ""
+            continue
     return ""
 
 
