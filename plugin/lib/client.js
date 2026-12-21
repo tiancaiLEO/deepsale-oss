@@ -414,6 +414,47 @@ function withQuery(path, query) {
   return pairs.length ? path + '?' + pairs.join('&') : path
 }
 
+function scopeKeyOf(workspace, client) {
+  const workspaceText = workspace === undefined || workspace === null ? '' : String(workspace)
+  const clientText = client === undefined || client === null ? '' : String(client)
+  if (!workspaceText && !clientText) return ''
+  return workspaceText + '::' + clientText
+}
+
+function scopeKeyFromDocuments(workspaceDocument, statusDocument) {
+  const storage = (workspaceDocument && workspaceDocument.storage) || {}
+  const workspace =
+    storage.workspace !== undefined && storage.workspace !== null && storage.workspace !== ''
+      ? storage.workspace
+      : statusDocument && typeof statusDocument.workspace === 'string'
+        ? statusDocument.workspace
+        : ''
+  const client =
+    storage.client !== undefined && storage.client !== null && storage.client !== ''
+      ? storage.client
+      : statusDocument && typeof statusDocument.client === 'string'
+        ? statusDocument.client
+        : ''
+  return scopeKeyOf(workspace, client)
+}
+
+function responseScopeMatches(scopeKey, document) {
+  const current = String(scopeKey || '')
+  if (!current || !document || typeof document !== 'object') return true
+  const parts = current.split('::')
+  const workspace = parts.shift() || ''
+  const client = parts.join('::')
+  const declaredWorkspace = document.workspace
+  if (typeof declaredWorkspace === 'string' && declaredWorkspace && declaredWorkspace !== workspace) {
+    return false
+  }
+  const declaredClient = document.client
+  if (typeof declaredClient === 'string' && declaredClient && declaredClient !== client) {
+    return false
+  }
+  return true
+}
+
 function copyText(text) {
   const value = String(text === undefined || text === null ? '' : text)
   if (!value) return Promise.reject(new Error('空内容'))
@@ -667,6 +708,13 @@ function TasksView(props) {
   const [source, setSource] = React.useState('sample')
   const [smallTrial, setSmallTrial] = React.useState(true)
   const [smallTrialSingle, setSmallTrialSingle] = React.useState(false)
+  React.useEffect(() => {
+    setGoal('')
+    setCity('')
+    setTaskId('')
+    setMarker('')
+    setSmallTrialSingle(false)
+  }, [props.scopeKey])
   const readiness = data.readiness || {}
   const readinessSources = readiness.sources || []
   const sourceInfo = readinessSources.find((entry) => entry.id === source) || null
@@ -688,7 +736,7 @@ function TasksView(props) {
   const selected = packs.find((item) => packKeyOf(item) === packKey) || null
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') || null
   const start = () => {
-    if (!selected || props.busy) return
+    if (!selected || props.busy || props.switchingClient) return
     if (!sourceReady) {
       props.setNotice({ kind: 'error', text: '当前抓取源未就绪：' + (sourceInfo ? sourceStatusLabel(sourceInfo) : '未配置') + '；不会回退到样例或发出请求。' })
       return
@@ -739,6 +787,7 @@ function TasksView(props) {
     })
   }
   const stop = (run) => {
+    if (props.busy || props.switchingClient) return
     props.act(
       () => requestJson(API + '/runs/' + encodeURIComponent(run.run_id) + '/stop', { method: 'POST', body: {} }),
       (doc) => ({
@@ -903,7 +952,7 @@ function TasksView(props) {
                   type: 'button',
                   'data-primary': 'true',
                   'data-testid': 'start-run',
-                  disabled: props.busy || Boolean(activeRun) || !sourceReady || (smallTrialActive && !smallTrialConsistent),
+                  disabled: props.busy || props.switchingClient || Boolean(activeRun) || !sourceReady || (smallTrialActive && !smallTrialConsistent),
                   onClick: start,
                 },
                 activeRun
@@ -958,7 +1007,7 @@ function TasksView(props) {
               {
                 type: 'button',
                 'data-testid': 'stop-run',
-                disabled: props.busy,
+                disabled: props.busy || props.switchingClient,
                 onClick: () => stop(activeRun),
               },
               '立即停止',
@@ -1026,7 +1075,7 @@ function TasksView(props) {
                         {
                           type: 'button',
                           'data-testid': 'stop-run-' + run.run_id,
-                          disabled: props.busy,
+                          disabled: props.busy || props.switchingClient,
                           onClick: () => stop(run),
                         },
                         '立即停止',
@@ -2040,7 +2089,12 @@ function QueryPlanPanel(props) {
   const [busyLocal, setBusyLocal] = React.useState(false)
   const [error, setError] = React.useState('')
   const selectedKeyRef = React.useRef ? React.useRef('') : { current: '' }
-  const requestSeqRef = React.useRef ? React.useRef(0) : { current: 0 }
+  const localPreviewSeqRef = React.useRef ? React.useRef(0) : { current: 0 }
+  const previewSeqRef = props.previewSeqRef || localPreviewSeqRef
+  const requestSeqRef = previewSeqRef
+  const scopeKeyRef = React.useRef ? React.useRef(String(props.scopeKey || '')) : { current: String(props.scopeKey || '') }
+  const goalRef = React.useRef ? React.useRef('') : { current: '' }
+  const cityRef = React.useRef ? React.useRef('') : { current: '' }
   const packKey = panelPackKey(packs, props.selectedPackKey, localPackKey)
   const choosePack = (value) => {
     setLocalPackKey(value)
@@ -2049,17 +2103,49 @@ function QueryPlanPanel(props) {
   const selected = packs.find((item) => packKeyOf(item) === packKey) || null
   const selectedKey = selected ? packKeyOf(selected) : ''
   selectedKeyRef.current = selectedKey
+  scopeKeyRef.current = String(props.scopeKey || '')
+  goalRef.current = goal
+  cityRef.current = city
   React.useEffect(() => {
-    requestSeqRef.current += 1
+    previewSeqRef.current += 1
     setPlan(null)
     setError('')
     setBusyLocal(false)
   }, [selectedKey, props.scopeKey])
-  const preview = () => {
-    if (!selected || busyLocal || props.busy) return
+  React.useEffect(() => {
+    previewSeqRef.current += 1
+    goalRef.current = ''
+    cityRef.current = ''
+    setGoal('')
+    setCity('')
+    setPlan(null)
+    setError('')
+    setBusyLocal(false)
+  }, [props.scopeKey])
+  const changeGoal = (value) => {
+    goalRef.current = value
+    previewSeqRef.current += 1
+    setGoal(value)
+    setPlan(null)
+    setError('')
+    setBusyLocal(false)
+  }
+  const changeCity = (value) => {
+    cityRef.current = value
+    previewSeqRef.current += 1
+    setCity(value)
+    setPlan(null)
+    setError('')
+    setBusyLocal(false)
+  }
+  const previewQueryPlan = () => {
+    if (!selected || busyLocal || props.busy || props.switchingClient) return
     const requestKey = selectedKey
-    const seq = requestSeqRef.current + 1
-    requestSeqRef.current = seq
+    const requestGoal = goal.trim()
+    const requestCity = city.trim()
+    const requestScope = String(props.scopeKey || scopeKeyRef.current || '')
+    const seq = previewSeqRef.current + 1
+    previewSeqRef.current = seq
     setBusyLocal(true)
     setError('')
     requestJson(
@@ -2068,12 +2154,15 @@ function QueryPlanPanel(props) {
         withQuery('', {
           pack: selected.name,
           version: selected.version,
-          goal: goal.trim(),
-          city: city.trim(),
+          goal: requestGoal,
+          city: requestCity,
         }),
     )
       .then((doc) => {
-        if (seq !== requestSeqRef.current || selectedKeyRef.current !== requestKey) return
+        const currentScope = scopeKeyRef.current
+        if (seq !== previewSeqRef.current || selectedKeyRef.current !== requestKey) return
+        if (requestScope !== currentScope || !responseScopeMatches(currentScope, doc)) return
+        if (goalRef.current.trim() !== requestGoal || cityRef.current.trim() !== requestCity) return
         const nextPlan = doc.plan || null
         if (!nextPlan || !nextPlan.pack || packKeyOf(nextPlan.pack) !== requestKey) {
           setPlan(null)
@@ -2085,12 +2174,22 @@ function QueryPlanPanel(props) {
         props.onDone && props.onDone('已生成本任务/行业包的拒因调词预览（仅预览，不调用模型、不发起抓取、不自动重判或应用偏好）')
       })
       .catch((failure) => {
-        if (seq !== requestSeqRef.current || selectedKeyRef.current !== requestKey) return
+        const currentScope = scopeKeyRef.current
+        if (seq !== previewSeqRef.current || selectedKeyRef.current !== requestKey) return
+        if (requestScope !== currentScope) return
+        if (goalRef.current.trim() !== requestGoal || cityRef.current.trim() !== requestCity) return
         setPlan(null)
         setError(errorText(failure))
       })
       .then(() => {
-        if (seq === requestSeqRef.current && selectedKeyRef.current === requestKey) setBusyLocal(false)
+        if (
+          seq === previewSeqRef.current &&
+          selectedKeyRef.current === requestKey &&
+          goalRef.current.trim() === requestGoal &&
+          cityRef.current.trim() === requestCity
+        ) {
+          setBusyLocal(false)
+        }
       })
   }
   const visiblePlan = plan && plan.pack && packKeyOf(plan.pack) === selectedKey ? plan : null
@@ -2112,15 +2211,15 @@ function QueryPlanPanel(props) {
           h('option', { key: item.name + '@' + item.version, value: item.name + '@' + item.version }, item.display_name + '（' + item.name + '@' + item.version + '）'),
         ),
       ),
-      h('input', { value: goal, 'data-testid': 'query-plan-goal', placeholder: '目标（选填）', onChange: (event) => setGoal(event.target.value) }),
-      h('input', { value: city, 'data-testid': 'query-plan-city', placeholder: '目标城市（选填）', onChange: (event) => setCity(event.target.value) }),
+      h('input', { value: goal, 'data-testid': 'query-plan-goal', placeholder: '目标（选填）', onChange: (event) => changeGoal(event.target.value) }),
+      h('input', { value: city, 'data-testid': 'query-plan-city', placeholder: '目标城市（选填）', onChange: (event) => changeCity(event.target.value) }),
       h(
         'button',
         {
           type: 'button',
           'data-testid': 'query-plan-preview',
-          disabled: busyLocal || props.busy || !selected,
-          onClick: preview,
+          disabled: busyLocal || props.busy || props.switchingClient || !selected,
+          onClick: previewQueryPlan,
         },
         '预览调词计划',
       ),
@@ -2598,7 +2697,9 @@ function InsightsView(props) {
       packs: data.packs || [],
       selectedPackKey: props.selectedPackKey,
       onSelectPackKey: props.onSelectPackKey,
-      scopeKey,
+      scopeKey: props.scopeKey !== undefined ? String(props.scopeKey || '') : scopeKey,
+      switchingClient: Boolean(props.switchingClient),
+      previewSeqRef: props.previewSeqRef,
       busy: props.busy || testingLlm,
       onDone: (text) => props.setNotice({ kind: 'info', text }),
     }),
@@ -2606,7 +2707,7 @@ function InsightsView(props) {
       packs: data.packs || [],
       selectedPackKey: props.selectedPackKey,
       onSelectPackKey: props.onSelectPackKey,
-      scopeKey,
+      scopeKey: props.scopeKey !== undefined ? String(props.scopeKey || '') : scopeKey,
       expectedWorkspace: workspaceStorage.workspace || '',
       expectedClient: workspaceStorage.client || '',
       busy: props.busy,
@@ -2626,6 +2727,11 @@ function DeepSalePanel() {
   const [view, setView] = React.useState('tasks')
   const [nonce, setNonce] = React.useState(0)
   const [packSelection, setPackSelection] = React.useState({ key: '', source: '' })
+  const [switchingClient, setSwitchingClient] = React.useState(false)
+  const refreshSeqRef = React.useRef ? React.useRef(0) : { current: 0 }
+  const runsPollSeqRef = React.useRef ? React.useRef(0) : { current: 0 }
+  const previewSeqRef = React.useRef ? React.useRef(0) : { current: 0 }
+  const activeScopeRef = React.useRef ? React.useRef('') : { current: '' }
   const selectedPackKey = packSelection.key
   const setSelectedPackKey = (value) => {
     const available = ((data && data.packs) || []).some((entry) => packKeyOf(entry) === value)
@@ -2634,6 +2740,11 @@ function DeepSalePanel() {
   }
 
   const refresh = React.useCallback(() => {
+    const seq = refreshSeqRef.current + 1
+    refreshSeqRef.current = seq
+    runsPollSeqRef.current += 1
+    const requestScope = activeScopeRef.current
+    setSwitchingClient(true)
     setLoading(true)
     return Promise.all([
       requestJson(API + '/status'),
@@ -2646,10 +2757,22 @@ function DeepSalePanel() {
       requestJson(API + '/readiness'),
     ])
       .then(([status, packs, runs, queue, deliveries, pending, workspace, readiness]) => {
+        if (seq !== refreshSeqRef.current) return
+        if (requestScope !== activeScopeRef.current) return
         const nextPacks = packs.packs || []
         const nextRuns = runs.runs || []
-        const storage = (workspace && workspace.storage) || {}
-        const nextScope = String(storage.mode || '') + '/' + String(storage.workspace || '') + '/' + String(storage.client || '')
+        const nextScope = scopeKeyFromDocuments(workspace, status)
+        const responses = [status, packs, runs, queue, deliveries, pending, workspace, readiness]
+        if (nextScope && !responses.every((document) => responseScopeMatches(nextScope, document))) {
+          return
+        }
+        const previousScope = activeScopeRef.current
+        const scopeChanged = Boolean(previousScope) && Boolean(nextScope) && nextScope !== previousScope
+        if (scopeChanged) {
+          runsPollSeqRef.current += 1
+          previewSeqRef.current += 1
+        }
+        if (nextScope) activeScopeRef.current = nextScope
         setPackSelection((current) => resolvePackSelection(current, nextPacks, nextRuns, nextScope))
         setData({
           status,
@@ -2662,12 +2785,25 @@ function DeepSalePanel() {
           workspace,
           readiness,
         })
-        setNotice((current) => nextStopNotice(current, nextRuns))
-        setError(null)
+        if (scopeChanged) {
+          setNotice(null)
+          setError(null)
+        } else {
+          setNotice((current) => nextStopNotice(current, nextRuns))
+          setError(null)
+        }
         setNonce((value) => value + 1)
       })
-      .catch((failure) => setError(errorText(failure)))
-      .then(() => setLoading(false))
+      .catch((failure) => {
+        if (seq !== refreshSeqRef.current) return
+        if (requestScope !== activeScopeRef.current) return
+        setError(errorText(failure))
+      })
+      .then(() => {
+        if (seq !== refreshSeqRef.current) return
+        setLoading(false)
+        setSwitchingClient(false)
+      })
   }, [])
 
   React.useEffect(() => {
@@ -2677,24 +2813,37 @@ function DeepSalePanel() {
   const activeRunId = data
     ? (data.runs || []).filter((run) => run.status === 'queued' || run.status === 'running').map((run) => run.run_id)[0] || ''
     : ''
+  const refreshRuns = React.useCallback(() => {
+    const seq = runsPollSeqRef.current + 1
+    runsPollSeqRef.current = seq
+    const requestScope = activeScopeRef.current
+    return requestJson(API + '/runs')
+      .then((doc) => {
+        if (seq !== runsPollSeqRef.current) return null
+        if (requestScope !== activeScopeRef.current) return null
+        if (!responseScopeMatches(activeScopeRef.current, doc)) return null
+        const nextRuns = doc.runs || []
+        setData((previous) => (previous ? Object.assign({}, previous, { runs: nextRuns }) : previous))
+        setNotice((current) => nextStopNotice(current, nextRuns))
+        return nextRuns.some((run) => run.status === 'queued' || run.status === 'running')
+      })
+      .catch(() => null)
+  }, [])
   React.useEffect(() => {
     if (!activeRunId) return undefined
+    const pollRuns = () => {
+      refreshRuns().then((stillActive) => {
+        if (stillActive === false) {
+          clearInterval(timer)
+          refresh()
+        }
+      })
+    }
     const timer = setInterval(() => {
-      requestJson(API + '/runs')
-        .then((doc) => {
-          const nextRuns = doc.runs || []
-          setData((previous) => (previous ? Object.assign({}, previous, { runs: nextRuns }) : previous))
-          setNotice((current) => nextStopNotice(current, nextRuns))
-          const stillActive = nextRuns.some((run) => run.status === 'queued' || run.status === 'running')
-          if (!stillActive) {
-            clearInterval(timer)
-            refresh()
-          }
-        })
-        .catch(() => {})
+      pollRuns()
     }, 500)
     return () => clearInterval(timer)
-  }, [activeRunId, refresh])
+  }, [activeRunId, refresh, refreshRuns])
 
   const act = React.useCallback(
     (operation, message) => {
@@ -2744,6 +2893,7 @@ function DeepSalePanel() {
   }
 
   const identity = data && data.status ? data.status : null
+  const activeScopeKey = data ? scopeKeyFromDocuments(data.workspace, data.status) : ''
   const connected = Boolean(data) && !error
   const packSelectionHint =
     data && selectedPackKey
@@ -2817,6 +2967,8 @@ function DeepSalePanel() {
                 setNotice,
                 selectedPackKey,
                 onSelectPackKey: setSelectedPackKey,
+                scopeKey: activeScopeKey,
+                switchingClient,
               })
             : view === 'review'
               ? h(ReviewView, { data, busy, act, loading })
@@ -2840,6 +2992,9 @@ function DeepSalePanel() {
                       setNotice,
                       selectedPackKey,
                       onSelectPackKey: setSelectedPackKey,
+                      scopeKey: activeScopeKey,
+                      switchingClient,
+                      previewSeqRef,
                     }),
         )
       : null,

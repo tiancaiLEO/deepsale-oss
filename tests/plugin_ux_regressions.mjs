@@ -26,12 +26,13 @@ function check(name, condition, detail) {
 
 const fetchCalls = []
 
-function loadClient(reactImpl) {
+function loadClient(reactImpl, options) {
+  const extra = options || {}
   const registrations = []
   const sandbox = {
     window: { __ModuleLoader__: { load: (entry) => registrations.push(entry) } },
     console,
-    fetch: (path, init) => {
+    fetch: extra.fetch || ((path, init) => {
       fetchCalls.push({ path, init, body: init && typeof init.body === 'string' ? JSON.parse(init.body) : null })
       return Promise.resolve({
         ok: true,
@@ -42,7 +43,9 @@ function loadClient(reactImpl) {
           run: { task_id: 'task-ui-check', status: 'queued' },
         }),
       })
-    },
+    }),
+    setInterval: extra.setInterval || ((fn, ms) => setInterval(fn, ms)),
+    clearInterval: extra.clearInterval || ((id) => clearInterval(id)),
   }
   sandbox.globalThis = sandbox
   vm.createContext(sandbox)
@@ -717,5 +720,729 @@ check('small-trial UI stale quote blocks start without fallback downgrade',
   staleStart.props.disabled === true &&
     fetchCalls.length === 0 &&
     textOf(findByTestId(blockedTree, 'small-trial-summary')[0]).includes('当前已阻止开跑'))
+
+// Cross-client isolation: late responses and form state from the previous
+// workspace/client must never write into or submit for the active client.
+function endpointOf(path) {
+  const clean = String(path || '').split('?')[0]
+  const prefix = '/deepsale/api/v1'
+  return clean.startsWith(prefix) ? clean.slice(prefix.length) : clean
+}
+
+function makeIdentity(scope) {
+  const client = scope === 'beta' ? 'client_beta' : 'client_alpha'
+  const workspace = 'agency/' + client
+  return { ok: true, instance_id: 'inst-' + client, workspace, client, mode: 'agency' }
+}
+
+function buildScopeEndpoints(scope, runs) {
+  const identity = makeIdentity(scope)
+  const storage = { mode: 'agency', workspace: identity.workspace, client: identity.client }
+  return {
+    '/status': Object.assign({}, identity, { status: { funnel: { feedback: {} } } }),
+    '/packs': Object.assign({}, identity, {
+      packs: [{ name: 'design', version: '1.0.0', display_name: '设计', source: 'builtin' }],
+    }),
+    '/runs': Object.assign({}, identity, { runs: runs || [] }),
+    '/rejudge/queue': Object.assign({}, identity, { queue: [], count: 0 }),
+    '/deliveries': Object.assign({}, identity, {
+      items: [],
+      targets: [{ id: 'simulated_local', label: '本地模拟出口' }],
+    }),
+    '/leads': Object.assign({}, identity, { leads: [] }),
+    '/workspace': Object.assign({}, identity, { storage, paths: [], exports: [] }),
+    '/readiness': Object.assign({}, identity, {
+      sources: [],
+      risk: {},
+      judge: { available: false, real_model_ready: false },
+      sinks: [],
+      real_integrations_ready: false,
+    }),
+  }
+}
+
+function responseOf(document) {
+  return Promise.resolve({
+    ok: true,
+    status: 200,
+    json: () => Promise.resolve(document),
+  })
+}
+
+function deferredResponse() {
+  let resolve
+  const promise = new Promise((done) => {
+    resolve = done
+  })
+  return {
+    promise,
+    resolve: (document) => resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve(document),
+    }),
+  }
+}
+
+function createFakeTimers() {
+  const entries = new Map()
+  let nextId = 1
+  return {
+    entries,
+    setInterval: (fn, ms) => {
+      const id = nextId
+      nextId += 1
+      entries.set(id, { fn, ms })
+      return id
+    },
+    clearInterval: (id) => {
+      entries.delete(id)
+    },
+    tickAll: () => {
+      for (const entry of Array.from(entries.values())) entry.fn()
+    },
+  }
+}
+
+function createHookHarness() {
+  const instances = new Map()
+  let activeInstance = null
+  let dirty = false
+  let scheduledEffects = []
+  function depsChanged(previous, next) {
+    if (!previous || !next) return true
+    if (previous.length !== next.length) return true
+    for (let index = 0; index < previous.length; index += 1) {
+      if (!Object.is(previous[index], next[index])) return true
+    }
+    return false
+  }
+  function instanceFor(path) {
+    if (!instances.has(path)) instances.set(path, { path, hooks: [], cursor: 0 })
+    return instances.get(path)
+  }
+  function renderNode(node, parentPath, usedPaths, mountedPaths) {
+    if (node === null || node === undefined || typeof node !== 'object') return node
+    if (Array.isArray(node)) {
+      return node.map((child) => renderNode(child, parentPath, usedPaths, mountedPaths))
+    }
+    if (typeof node.type === 'function') {
+      const name = node.type.name || 'Component'
+      const key = node.props && node.props.key !== undefined && node.props.key !== null ? ':' + String(node.props.key) : ''
+      const base = (parentPath ? parentPath + '/' : '') + name + key
+      let path = base
+      let suffix = 1
+      while (usedPaths.has(path)) {
+        path = base + '#' + suffix
+        suffix += 1
+      }
+      usedPaths.add(path)
+      mountedPaths.add(path)
+      const instance = instanceFor(path)
+      const previousInstance = activeInstance
+      activeInstance = instance
+      instance.cursor = 0
+      const output = node.type(node.props || {})
+      activeInstance = previousInstance
+      return renderNode(output, path, usedPaths, mountedPaths)
+    }
+    if (Array.isArray(node.children)) {
+      node.children = node.children
+        .map((child) => renderNode(child, parentPath, usedPaths, mountedPaths))
+        .filter((child) => child !== null && child !== undefined && child !== false)
+    }
+    return node
+  }
+  const harness = {
+    component: null,
+    props: null,
+    tree: null,
+    mount(component, props) {
+      this.component = component
+      this.props = props
+      return this.rerender()
+    },
+    rerender() {
+      let guard = 0
+      do {
+        dirty = false
+        scheduledEffects = []
+        const usedPaths = new Set()
+        const mountedPaths = new Set()
+        this.tree = renderNode(
+          { type: this.component, props: this.props || {}, children: [] },
+          '',
+          usedPaths,
+          mountedPaths,
+        )
+        for (const [path, instance] of Array.from(instances.entries())) {
+          if (mountedPaths.has(path)) continue
+          for (const slot of instance.hooks) {
+            if (slot && typeof slot.cleanup === 'function') {
+              try {
+                slot.cleanup()
+              } catch (error) {
+                // ignore cleanup errors in the deterministic stub
+              }
+            }
+          }
+          instances.delete(path)
+        }
+        const effects = scheduledEffects
+        scheduledEffects = []
+        for (const entry of effects) {
+          const slot = entry.slot
+          if (typeof slot.cleanup === 'function') {
+            try {
+              slot.cleanup()
+            } catch (error) {
+              // ignore cleanup errors in the deterministic stub
+            }
+          }
+          const value = slot.fn()
+          slot.cleanup = typeof value === 'function' ? value : null
+        }
+        guard += 1
+      } while (dirty && guard < 80)
+      return this.tree
+    },
+    async settle(rounds) {
+      const count = rounds || 6
+      for (let index = 0; index < count; index += 1) {
+        await new Promise((resolve) => setImmediate(resolve))
+      }
+      return this.rerender()
+    },
+  }
+  harness.react = {
+    createElement: (type, props, ...children) => ({
+      type,
+      props: props || {},
+      children: children.flat(Infinity).filter((child) => child !== null && child !== undefined && child !== false),
+    }),
+    useState: (initial) => {
+      const instance = activeInstance
+      const index = instance.cursor
+      instance.cursor += 1
+      if (!(index in instance.hooks)) {
+        instance.hooks[index] = { kind: 'state', value: typeof initial === 'function' ? initial() : initial }
+      }
+      const slot = instance.hooks[index]
+      return [
+        slot.value,
+        (next) => {
+          const value = typeof next === 'function' ? next(slot.value) : next
+          if (!Object.is(slot.value, value)) {
+            slot.value = value
+            dirty = true
+          }
+        },
+      ]
+    },
+    useRef: (initial) => {
+      const instance = activeInstance
+      const index = instance.cursor
+      instance.cursor += 1
+      if (!(index in instance.hooks)) instance.hooks[index] = { kind: 'ref', ref: { current: initial } }
+      return instance.hooks[index].ref
+    },
+    useEffect: (fn, deps) => {
+      const instance = activeInstance
+      const index = instance.cursor
+      instance.cursor += 1
+      const nextDeps = Array.isArray(deps) ? deps.slice() : null
+      const existing = instance.hooks[index]
+      if (!existing) {
+        const slot = { kind: 'effect', fn, deps: nextDeps, cleanup: null }
+        instance.hooks[index] = slot
+        scheduledEffects.push({ slot })
+        return
+      }
+      if (depsChanged(existing.deps, nextDeps)) {
+        existing.fn = fn
+        existing.deps = nextDeps
+        scheduledEffects.push({ slot: existing })
+      }
+    },
+    useCallback: (fn, deps) => {
+      const instance = activeInstance
+      const index = instance.cursor
+      instance.cursor += 1
+      const nextDeps = Array.isArray(deps) ? deps.slice() : null
+      const existing = instance.hooks[index]
+      if (!existing) {
+        instance.hooks[index] = { kind: 'callback', fn, deps: nextDeps }
+        return fn
+      }
+      if (depsChanged(existing.deps, nextDeps)) {
+        existing.fn = fn
+        existing.deps = nextDeps
+      }
+      return existing.fn
+    },
+  }
+  return harness
+}
+
+function makeRouter(alphaEndpoints, betaEndpoints) {
+  let scope = 'alpha'
+  let override = null
+  const calls = []
+  return {
+    calls,
+    setScope(value) {
+      scope = value
+    },
+    setOverride(fn) {
+      override = fn
+    },
+    fetch: (path, init) => {
+      const body =
+        init && typeof init.body === 'string'
+          ? (() => {
+              try {
+                return JSON.parse(init.body)
+              } catch (error) {
+                return init.body
+              }
+            })()
+          : null
+      calls.push({ path, init, method: (init && init.method) || 'GET', body })
+      if (override) {
+        const result = override(path, init)
+        if (result) return result
+      }
+      const endpoint = endpointOf(path)
+      if (endpoint === '/runs' && init && init.method === 'POST') {
+        return responseOf(Object.assign({}, makeIdentity(scope), {
+          run_id: 'run-new',
+          run: { task_id: 'task-new', status: 'queued' },
+        }))
+      }
+      const table = scope === 'beta' ? betaEndpoints : alphaEndpoints
+      if (table[endpoint]) return responseOf(table[endpoint])
+      return responseOf({ ok: false, error: 'unexpected_path', detail: endpoint })
+    },
+  }
+}
+
+// (1) Late client-A run poll and out-of-order full refresh must not overwrite
+// client-B header, task list or stop button.
+const alphaRun = {
+  run_id: 'run-alpha',
+  task_id: 'task-alpha',
+  pack: { name: 'design', version: '1.0.0' },
+  source: 'sample',
+  status: 'running',
+  stage: 'fetching',
+  marker: 'marker-alpha',
+  created_at: '2026-01-01T00:00:00+08:00',
+  counts: {},
+}
+const betaRun = {
+  run_id: 'run-beta',
+  task_id: 'task-beta',
+  pack: { name: 'design', version: '1.0.0' },
+  source: 'sample',
+  status: 'running',
+  stage: 'fetching',
+  marker: 'marker-beta',
+  created_at: '2026-01-01T00:00:00+08:00',
+  counts: {},
+}
+const alphaOne = buildScopeEndpoints('alpha', [alphaRun])
+const betaOne = buildScopeEndpoints('beta', [betaRun])
+const routerOne = makeRouter(alphaOne, betaOne)
+const timersOne = createFakeTimers()
+const harnessOne = createHookHarness()
+const exportsOne = loadClient(harnessOne.react, {
+  fetch: routerOne.fetch,
+  setInterval: timersOne.setInterval,
+  clearInterval: timersOne.clearInterval,
+})
+harnessOne.mount(exportsOne.DeepSalePanel, {})
+await harnessOne.settle()
+check('cross-client setup shows client-A header, run and stop button',
+  textOf(harnessOne.tree).includes('agency/client_alpha') &&
+    findByTestId(harnessOne.tree, 'run-run-alpha').length === 1 &&
+    findByTestId(harnessOne.tree, 'stop-run').length === 1)
+
+let stalePollA = null
+routerOne.setOverride((path) => {
+  if (endpointOf(path) === '/runs') {
+    stalePollA = deferredResponse()
+    return stalePollA.promise
+  }
+  return null
+})
+timersOne.tickAll()
+routerOne.setOverride(null)
+check('cross-client setup started a client-A poll request', stalePollA !== null)
+
+const staleRefreshA = []
+routerOne.setOverride(() => {
+  const pending = deferredResponse()
+  staleRefreshA.push(pending)
+  return pending.promise
+})
+findByTestId(harnessOne.tree, 'refresh-all')[0].props.onClick()
+routerOne.setOverride(null)
+harnessOne.rerender()
+check('cross-client setup started an in-flight client-A full refresh', staleRefreshA.length === 8)
+
+routerOne.setScope('beta')
+findByTestId(harnessOne.tree, 'tab-tasks')[0].props.onClick()
+await harnessOne.settle()
+check('client-B switch renders client-B header, run list and stop button',
+  textOf(harnessOne.tree).includes('agency/client_beta') &&
+    !textOf(harnessOne.tree).includes('client_alpha') &&
+    findByTestId(harnessOne.tree, 'run-run-beta').length === 1 &&
+    findByTestId(harnessOne.tree, 'run-run-alpha').length === 0)
+
+stalePollA.resolve(alphaOne['/runs'])
+await harnessOne.settle()
+check('late client-A run poll is discarded and keeps client-B task list and stop control',
+  textOf(harnessOne.tree).includes('agency/client_beta') &&
+    !textOf(harnessOne.tree).includes('client_alpha') &&
+    findByTestId(harnessOne.tree, 'run-run-beta').length === 1 &&
+    findByTestId(harnessOne.tree, 'run-run-alpha').length === 0 &&
+    findByTestId(harnessOne.tree, 'stop-run').length === 1 &&
+    textOf(findByTestId(harnessOne.tree, 'stop-run')[0]).includes('立即停止'))
+
+const refreshOrder = ['/status', '/packs', '/runs', '/rejudge/queue', '/deliveries', '/leads', '/workspace', '/readiness']
+staleRefreshA.forEach((pending, index) => pending.resolve(alphaOne[refreshOrder[index]]))
+await harnessOne.settle()
+check('out-of-order late client-A full refresh cannot overwrite client-B page',
+  textOf(harnessOne.tree).includes('agency/client_beta') &&
+    !textOf(harnessOne.tree).includes('client_alpha') &&
+    findByTestId(harnessOne.tree, 'run-run-beta').length === 1 &&
+    findByTestId(harnessOne.tree, 'run-run-alpha').length === 0 &&
+    findByTestId(harnessOne.tree, 'stop-run').length === 1)
+
+// (2) A client-A query preview for the same pack/version returning after the
+// switch to client B must be rejected and not rendered on the client-B page.
+const alphaTwo = buildScopeEndpoints('alpha', [])
+const betaTwo = buildScopeEndpoints('beta', [])
+const routerTwo = makeRouter(alphaTwo, betaTwo)
+const timersTwo = createFakeTimers()
+const harnessTwo = createHookHarness()
+const exportsTwo = loadClient(harnessTwo.react, {
+  fetch: routerTwo.fetch,
+  setInterval: timersTwo.setInterval,
+  clearInterval: timersTwo.clearInterval,
+})
+harnessTwo.mount(exportsTwo.DeepSalePanel, {})
+await harnessTwo.settle()
+findByTestId(harnessTwo.tree, 'tab-insights')[0].props.onClick()
+await harnessTwo.settle()
+findByTestId(harnessTwo.tree, 'query-plan-goal')[0].props.onChange({ target: { value: 'alpha-preview-goal' } })
+findByTestId(harnessTwo.tree, 'query-plan-city')[0].props.onChange({ target: { value: 'alpha-preview-city' } })
+harnessTwo.rerender()
+
+let stalePreviewA = null
+routerTwo.setOverride((path) => {
+  if (endpointOf(path) === '/query-plan') {
+    stalePreviewA = deferredResponse()
+    return stalePreviewA.promise
+  }
+  return null
+})
+findByTestId(harnessTwo.tree, 'query-plan-preview')[0].props.onClick()
+routerTwo.setOverride(null)
+harnessTwo.rerender()
+check('same-pack client-A preview request is in flight before client switch',
+  stalePreviewA !== null &&
+    routerTwo.calls.some((call) => endpointOf(call.path) === '/query-plan' && call.path.includes('alpha-preview-goal')))
+
+routerTwo.setScope('beta')
+findByTestId(harnessTwo.tree, 'refresh-all')[0].props.onClick()
+await harnessTwo.settle()
+check('client switch clears client-A query preview form and result',
+  textOf(harnessTwo.tree).includes('agency/client_beta') &&
+    findByTestId(harnessTwo.tree, 'query-plan-goal')[0].props.value === '' &&
+    findByTestId(harnessTwo.tree, 'query-plan-city')[0].props.value === '' &&
+    findByTestId(harnessTwo.tree, 'query-plan-result').length === 0)
+
+stalePreviewA.resolve(Object.assign({}, makeIdentity('alpha'), {
+  plan: {
+    pack: { name: 'design', version: '1.0.0' },
+    goal: 'alpha-preview-goal',
+    city: 'alpha-preview-city',
+    base_queries: ['ALPHA-PREVIEW-ONLY'],
+    queries: ['ALPHA-PREVIEW-ONLY'],
+    tuning: [],
+    reject_histogram: {},
+    min_tuning_count: 2,
+    early_stop: {},
+    word_audit: {},
+  },
+}))
+await harnessTwo.settle()
+check('late same-pack client-A query preview is rejected from client-B page',
+  textOf(harnessTwo.tree).includes('agency/client_beta') &&
+    !textOf(harnessTwo.tree).includes('ALPHA-PREVIEW-ONLY') &&
+    findByTestId(harnessTwo.tree, 'query-plan-result').length === 0 &&
+    findByTestId(harnessTwo.tree, 'notice').length === 0)
+
+// (3) Client-A form values are cleared on the switch to client B, never sent
+// in client-B POST/GET requests, and submit is locked while switching.
+const alphaThree = buildScopeEndpoints('alpha', [])
+const betaThree = buildScopeEndpoints('beta', [])
+const routerThree = makeRouter(alphaThree, betaThree)
+const timersThree = createFakeTimers()
+const harnessThree = createHookHarness()
+const exportsThree = loadClient(harnessThree.react, {
+  fetch: routerThree.fetch,
+  setInterval: timersThree.setInterval,
+  clearInterval: timersThree.clearInterval,
+})
+harnessThree.mount(exportsThree.DeepSalePanel, {})
+await harnessThree.settle()
+findByTestId(harnessThree.tree, 'goal-input')[0].props.onChange({ target: { value: 'alpha-task-goal' } })
+findByTestId(harnessThree.tree, 'city-input')[0].props.onChange({ target: { value: 'alpha-task-city' } })
+findByTestId(harnessThree.tree, 'task-id-input')[0].props.onChange({ target: { value: 'task-alpha-input' } })
+findByTestId(harnessThree.tree, 'marker-input')[0].props.onChange({ target: { value: 'marker-alpha-input' } })
+harnessThree.rerender()
+check('client-A task form inputs are populated before the switch',
+  findByTestId(harnessThree.tree, 'goal-input')[0].props.value === 'alpha-task-goal' &&
+    findByTestId(harnessThree.tree, 'city-input')[0].props.value === 'alpha-task-city' &&
+    findByTestId(harnessThree.tree, 'task-id-input')[0].props.value === 'task-alpha-input' &&
+    findByTestId(harnessThree.tree, 'marker-input')[0].props.value === 'marker-alpha-input')
+
+const deferredSwitchThree = []
+routerThree.setOverride(() => {
+  const pending = deferredResponse()
+  deferredSwitchThree.push(pending)
+  return pending.promise
+})
+findByTestId(harnessThree.tree, 'refresh-all')[0].props.onClick()
+routerThree.setOverride(null)
+harnessThree.rerender()
+const callsBeforeBlockedSubmit = routerThree.calls.length
+const pendingStartButton = findByTestId(harnessThree.tree, 'start-run')[0]
+check('switch-in-progress disables run submit',
+  pendingStartButton.props.disabled === true)
+pendingStartButton.props.onClick()
+check('switch-in-progress blocks run submit from firing any request',
+  routerThree.calls.length === callsBeforeBlockedSubmit &&
+    !routerThree.calls.some((call) => endpointOf(call.path) === '/runs' && call.method === 'POST'))
+
+routerThree.setScope('beta')
+deferredSwitchThree.forEach((pending, index) => pending.resolve(betaThree[refreshOrder[index]]))
+await harnessThree.settle()
+check('client switch clears task form fields for client B',
+  textOf(harnessThree.tree).includes('agency/client_beta') &&
+    findByTestId(harnessThree.tree, 'goal-input')[0].props.value === '' &&
+    findByTestId(harnessThree.tree, 'city-input')[0].props.value === '' &&
+    findByTestId(harnessThree.tree, 'task-id-input')[0].props.value === '' &&
+    findByTestId(harnessThree.tree, 'marker-input')[0].props.value === '')
+
+findByTestId(harnessThree.tree, 'start-run')[0].props.onClick()
+await harnessThree.settle()
+const betaStart = routerThree.calls.filter(
+  (call) => endpointOf(call.path) === '/runs' && call.method === 'POST',
+).pop()
+check('client-B run POST contains none of client-A goal/city/taskId/marker',
+  Boolean(betaStart) &&
+    betaStart.body.goal === undefined &&
+    betaStart.body.city === undefined &&
+    betaStart.body.task_id === undefined &&
+    betaStart.body.marker === undefined &&
+    !JSON.stringify(betaStart.body).includes('alpha-task-goal') &&
+    !JSON.stringify(betaStart.body).includes('alpha-task-city') &&
+    !JSON.stringify(betaStart.body).includes('task-alpha-input') &&
+    !JSON.stringify(betaStart.body).includes('marker-alpha-input'))
+
+// (3b) Query-plan form in the insights view: clear on switch, lock preview
+// while switching, and never leak client-A preview inputs into client-B GET.
+const alphaFour = buildScopeEndpoints('alpha', [])
+const betaFour = buildScopeEndpoints('beta', [])
+const routerFour = makeRouter(alphaFour, betaFour)
+const timersFour = createFakeTimers()
+const harnessFour = createHookHarness()
+const exportsFour = loadClient(harnessFour.react, {
+  fetch: routerFour.fetch,
+  setInterval: timersFour.setInterval,
+  clearInterval: timersFour.clearInterval,
+})
+harnessFour.mount(exportsFour.DeepSalePanel, {})
+await harnessFour.settle()
+findByTestId(harnessFour.tree, 'tab-insights')[0].props.onClick()
+await harnessFour.settle()
+findByTestId(harnessFour.tree, 'query-plan-goal')[0].props.onChange({ target: { value: 'alpha-plan-goal' } })
+findByTestId(harnessFour.tree, 'query-plan-city')[0].props.onChange({ target: { value: 'alpha-plan-city' } })
+harnessFour.rerender()
+
+const deferredSwitchFour = []
+routerFour.setOverride(() => {
+  const pending = deferredResponse()
+  deferredSwitchFour.push(pending)
+  return pending.promise
+})
+findByTestId(harnessFour.tree, 'refresh-all')[0].props.onClick()
+routerFour.setOverride(null)
+harnessFour.rerender()
+const callsBeforeBlockedPreview = routerFour.calls.length
+const pendingPreviewButton = findByTestId(harnessFour.tree, 'query-plan-preview')[0]
+check('switch-in-progress disables query preview submit',
+  pendingPreviewButton.props.disabled === true)
+pendingPreviewButton.props.onClick()
+check('switch-in-progress blocks query preview from firing any request',
+  routerFour.calls.length === callsBeforeBlockedPreview &&
+    !routerFour.calls.some((call) => endpointOf(call.path) === '/query-plan'))
+
+routerFour.setScope('beta')
+deferredSwitchFour.forEach((pending, index) => pending.resolve(betaFour[refreshOrder[index]]))
+await harnessFour.settle()
+check('client switch clears query-plan goal/city form inputs',
+  textOf(harnessFour.tree).includes('agency/client_beta') &&
+    findByTestId(harnessFour.tree, 'query-plan-goal')[0].props.value === '' &&
+    findByTestId(harnessFour.tree, 'query-plan-city')[0].props.value === '')
+
+let betaPlanDoc = null
+routerFour.setOverride((path) => {
+  if (endpointOf(path) === '/query-plan') {
+    betaPlanDoc = Object.assign({}, makeIdentity('beta'), {
+      plan: {
+        pack: { name: 'design', version: '1.0.0' },
+        goal: null,
+        city: null,
+        base_queries: ['BETA-PREVIEW-ONLY'],
+        queries: ['BETA-PREVIEW-ONLY'],
+        tuning: [],
+        reject_histogram: {},
+        min_tuning_count: 2,
+        early_stop: {},
+        word_audit: {},
+      },
+    })
+    return responseOf(betaPlanDoc)
+  }
+  return null
+})
+findByTestId(harnessFour.tree, 'query-plan-preview')[0].props.onClick()
+await harnessFour.settle()
+routerFour.setOverride(null)
+const betaPreviewCall = routerFour.calls.filter((call) => endpointOf(call.path) === '/query-plan').pop()
+check('client-B preview GET contains none of client-A preview goal/city',
+  Boolean(betaPreviewCall) &&
+    !betaPreviewCall.path.includes('alpha-plan-goal') &&
+    !betaPreviewCall.path.includes('alpha-plan-city') &&
+    textOf(harnessFour.tree).includes('BETA-PREVIEW-ONLY'))
+
+// (4) Editing goal or city while a preview is in flight invalidates the late
+// response so it cannot be paired with the new input.
+const harnessFive = createHookHarness()
+const timersFive = createFakeTimers()
+const planCallsFive = []
+let deferredPlanFive = null
+let planModeFive = 'defer'
+const exportsFive = loadClient(harnessFive.react, {
+  fetch: (path, init) => {
+    planCallsFive.push({ path, init })
+    if (endpointOf(path) === '/query-plan') {
+      if (planModeFive === 'defer') {
+        deferredPlanFive = deferredResponse()
+        return deferredPlanFive.promise
+      }
+      const match = String(path).match(/[?&]goal=([^&]*)/)
+      const cityMatch = String(path).match(/[?&]city=([^&]*)/)
+      const goalText = match ? decodeURIComponent(match[1]) : ''
+      const cityText = cityMatch ? decodeURIComponent(cityMatch[1]) : ''
+      return responseOf(Object.assign({}, makeIdentity('alpha'), {
+        plan: {
+          pack: { name: 'design', version: '1.0.0' },
+          goal: goalText,
+          city: cityText,
+          base_queries: ['NEW-INPUT-PLAN'],
+          queries: ['NEW-INPUT-PLAN'],
+          tuning: [],
+          reject_histogram: {},
+          min_tuning_count: 2,
+          early_stop: {},
+          word_audit: {},
+        },
+      }))
+    }
+    return responseOf({ ok: false, error: 'unexpected_path' })
+  },
+  setInterval: timersFive.setInterval,
+  clearInterval: timersFive.clearInterval,
+})
+const doneMessagesFive = []
+const planPropsFive = {
+  packs: [{ name: 'design', version: '1.0.0', display_name: '设计', source: 'builtin' }],
+  selectedPackKey: 'design@1.0.0',
+  onSelectPackKey: () => {},
+  scopeKey: 'agency/client_alpha::client_alpha',
+  busy: false,
+  switchingClient: false,
+  onDone: (text) => doneMessagesFive.push(text),
+}
+harnessFive.mount(exportsFive.QueryPlanPanel, planPropsFive)
+findByTestId(harnessFive.tree, 'query-plan-goal')[0].props.onChange({ target: { value: 'old-goal' } })
+findByTestId(harnessFive.tree, 'query-plan-city')[0].props.onChange({ target: { value: 'old-city' } })
+harnessFive.rerender()
+findByTestId(harnessFive.tree, 'query-plan-preview')[0].props.onClick()
+check('preview with old goal/city is in flight', deferredPlanFive !== null)
+
+findByTestId(harnessFive.tree, 'query-plan-goal')[0].props.onChange({ target: { value: 'new-goal' } })
+harnessFive.rerender()
+deferredPlanFive.resolve(Object.assign({}, makeIdentity('alpha'), {
+  plan: {
+    pack: { name: 'design', version: '1.0.0' },
+    goal: 'old-goal',
+    city: 'old-city',
+    base_queries: ['STALE-GOAL-PLAN'],
+    queries: ['STALE-GOAL-PLAN'],
+    tuning: [],
+    reject_histogram: {},
+    min_tuning_count: 2,
+    early_stop: {},
+    word_audit: {},
+  },
+}))
+await harnessFive.settle()
+check('late preview after goal edit is discarded',
+  findByTestId(harnessFive.tree, 'query-plan-goal')[0].props.value === 'new-goal' &&
+    findByTestId(harnessFive.tree, 'query-plan-result').length === 0 &&
+    !textOf(harnessFive.tree).includes('STALE-GOAL-PLAN') &&
+    doneMessagesFive.length === 0)
+
+deferredPlanFive = null
+planModeFive = 'defer'
+findByTestId(harnessFive.tree, 'query-plan-preview')[0].props.onClick()
+check('preview with old city is in flight', deferredPlanFive !== null)
+findByTestId(harnessFive.tree, 'query-plan-city')[0].props.onChange({ target: { value: 'new-city' } })
+harnessFive.rerender()
+deferredPlanFive.resolve(Object.assign({}, makeIdentity('alpha'), {
+  plan: {
+    pack: { name: 'design', version: '1.0.0' },
+    goal: 'new-goal',
+    city: 'old-city',
+    base_queries: ['STALE-CITY-PLAN'],
+    queries: ['STALE-CITY-PLAN'],
+    tuning: [],
+    reject_histogram: {},
+    min_tuning_count: 2,
+    early_stop: {},
+    word_audit: {},
+  },
+}))
+await harnessFive.settle()
+check('late preview after city edit is discarded',
+  findByTestId(harnessFive.tree, 'query-plan-city')[0].props.value === 'new-city' &&
+    findByTestId(harnessFive.tree, 'query-plan-result').length === 0 &&
+    !textOf(harnessFive.tree).includes('STALE-CITY-PLAN') &&
+    doneMessagesFive.length === 0)
+
+planModeFive = 'immediate'
+findByTestId(harnessFive.tree, 'query-plan-preview')[0].props.onClick()
+await harnessFive.settle()
+check('preview with edited goal/city succeeds after stale responses are dropped',
+  textOf(harnessFive.tree).includes('NEW-INPUT-PLAN') &&
+    doneMessagesFive.length === 1 &&
+    planCallsFive[planCallsFive.length - 1].path.includes('goal=new-goal') &&
+    planCallsFive[planCallsFive.length - 1].path.includes('city=new-city'))
 
 console.log(JSON.stringify({ ok: true, tool: 'plugin_ux_regressions', checks }))
