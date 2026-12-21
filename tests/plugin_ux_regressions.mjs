@@ -56,6 +56,7 @@ function reactStub() {
       hookIndex += 1
     },
     useCallback: (fn) => fn,
+    useRef: (initial) => ({ current: initial }),
   }
 }
 
@@ -123,7 +124,8 @@ const rejectedTree = exports.LeadRow({
   },
 })
 const tuningButton = findByTestId(rejectedTree, 'goto-tuning-DS-UX-2')
-check('D2 rejected_human shows histogram label and tuning button', textOf(rejectedTree).includes('已计入本包拒因直方图') &&
+check('D2 rejected_human shows qualified histogram label and tuning button', textOf(rejectedTree).includes('人工拒因已记录（仅本工作区同包按批统计）') &&
+  !textOf(rejectedTree).includes('已计入本包拒因直方图') &&
   tuningButton.length === 1 &&
   textOf(tuningButton[0]).includes('查看调词与偏好'))
 tuningButton[0].props.onClick()
@@ -131,7 +133,12 @@ check('D2 tuning button passes the exact lead', navigated === lead)
 check('D2 query-plan histogram progress and min tuning threshold are rendered', source.includes('query-plan-reject-histogram') &&
   source.includes('当前拒因直方图：') &&
   source.includes('min_tuning_count') &&
-  source.includes('同类拒因满 '))
+  source.includes('同类拒因满 ') &&
+  source.includes('本工作区同包、按批隔离统计') &&
+  source.includes('仍需人工确认生效') &&
+  source.includes('不会自动重判或自动应用') &&
+  source.includes('仅人工点击后重判超时/解析失败等技术失败项') &&
+  source.includes('不会覆盖，也不会自动重判'))
 
 // D3: awaiting_authorize push card has local withdraw button.
 const pushItem = {
@@ -186,7 +193,20 @@ const stillRunning = exports.nextStopNotice(runningNotice, [{ run_id: 'run-abc12
 check('D5 still-running notice is left pending', stillRunning === runningNotice)
 const errorNotice = { kind: 'error', runId: 'run-abc123', text: 'x' }
 check('D5 error notice is not overwritten', exports.nextStopNotice(errorNotice, [{ run_id: 'run-abc123', status: 'stopped' }]) === errorNotice)
+const startNotice = {
+  kind: 'info',
+  runId: 'run-start-1',
+  noticeKind: 'started',
+  runStatus: 'running',
+  text: '已启动异步样例跑批：run-start-1（任务 demo，离线样例源，未访问任何真实平台）',
+}
+const settledStart = exports.nextStopNotice(startNotice, [{ run_id: 'run-start-1', status: 'stopped' }])
+check('D5 started run terminal status replaces old start banner',
+  settledStart.text === '跑批 run-start-1 已停止（当前状态：stopped）' &&
+    settledStart.runStatus === 'stopped' &&
+    !settledStart.text.includes('已启动'))
 check('D5 stop records runId and refresh button clears temporary info', source.includes('runId: run.run_id') &&
+  source.includes("noticeKind: 'started'") &&
   source.includes('refreshAll') &&
   source.includes("current.kind === 'info' ? null : current") &&
   source.includes('onClick: refreshAll'))
@@ -230,18 +250,62 @@ const prefTree = render(exports.PreferencesPanel, {
 })
 const prefPack = findByTestId(prefTree, 'preferences-pack-select')[0]
 check('D6 PreferencesPanel reads controlled selected pack', prefPack.props.value === 'travel@1.0.0')
-check('D6 DeepSalePanel lifts selectedPackKey and initializes from latest run/first pack',
-  source.includes("const [selectedPackKey, setSelectedPackKey] = React.useState('')") &&
-  source.includes('nextRuns[0]') &&
+check('D6 DeepSalePanel lifts selectedPackKey and resolves recent valid exact pack with fallback',
+  source.includes("const [packSelection, setPackSelection] = React.useState({ key: '', source: '' })") &&
+  source.includes('resolvePackSelection(current, nextPacks, nextRuns, nextScope)') &&
+  source.includes('panelPackKey(packs, props.selectedPackKey, localPackKey)') &&
+  source.includes('selected-pack-hint') &&
+  source.includes('本工作区无有效历史任务包，已明确回退到首个可用行业包') &&
   source.includes('selectedPackKey,') &&
   source.includes('onSelectPackKey: setSelectedPackKey') &&
-  source.includes('onGotoTuning: gotoInsights'))
+  source.includes('onGotoTuning: gotoInsights') &&
+  source.includes('requestSeqRef') &&
+  source.includes('visiblePlan') &&
+  source.includes('packKeyOf(nextPlan.pack) !== requestKey') &&
+  !source.includes('localStorage'))
 check('D6 runPackKey accepts pack_name/version, pack string and pack object',
   exports.runPackKey({ pack_name: 'design', pack_version: '1.0.0' }) === 'design@1.0.0' &&
     exports.runPackKey({ pack: 'travel@1.0.0' }) === 'travel@1.0.0' &&
     exports.runPackKey({ pack: { name: 'aivideo', version: '1.0.0' } }) === 'aivideo@1.0.0' &&
     source.includes('firstRun.pack') &&
     source.includes("typeof packRef === 'string'"))
+const d6Packs = [
+  { name: 'design', version: '1.0.0', display_name: '设计' },
+  { name: 'travel', version: '1.0.0', display_name: '旅行' },
+  { name: 'travel', version: '2.0.0', display_name: '旅行新版' },
+]
+const d6Runs = [
+  { run_id: 'r0', pack: 'deleted@9.9.9' },
+  { run_id: 'r1', pack: { name: 'travel', version: '1.0.0' } },
+  { run_id: 'r2', pack: { name: 'design', version: '1.0.0' } },
+]
+const d6Resolved = exports.resolvePackSelection({ key: '', source: '' }, d6Packs, d6Runs)
+check('D6 resolver skips unavailable latest run and picks recent valid exact version',
+  d6Resolved.key === 'travel@1.0.0' && d6Resolved.source === 'recent')
+const d6Manual = exports.resolvePackSelection({ key: 'design@1.0.0', source: 'manual' }, d6Packs, d6Runs)
+check('D6 manual selection wins while it remains valid',
+  d6Manual.key === 'design@1.0.0' && d6Manual.source === 'manual')
+const d6MissingVersion = exports.resolvePackSelection({ key: '', source: '' }, d6Packs, [
+  { run_id: 'r-bad-version', pack: { name: 'travel', version: '3.0.0' } },
+])
+check('D6 exact version missing falls back explicitly to first available pack',
+  d6MissingVersion.key === 'design@1.0.0' && d6MissingVersion.source === 'fallback')
+const d6RemovedManual = exports.resolvePackSelection({ key: 'gone@1.0.0', source: 'manual' }, d6Packs, d6Runs)
+check('D6 manual selection invalidated when pack disappears',
+  d6RemovedManual.key === 'travel@1.0.0' && d6RemovedManual.source === 'recent')
+const d6ScopeChanged = exports.resolvePackSelection(
+  { key: 'design@1.0.0', source: 'manual', scope: 'self-hosted/default/client_a' },
+  d6Packs,
+  [{ run_id: 'r-new', pack: { name: 'travel', version: '2.0.0' } }],
+  'self-hosted/default/client_b',
+)
+check('D6 client workspace switch invalidates manual selection and preview scope',
+  d6ScopeChanged.key === 'travel@2.0.0' && d6ScopeChanged.source === 'recent' &&
+    d6ScopeChanged.scope === 'self-hosted/default/client_b')
+check('D6 panelPackKey rejects stale/foreign selection and keeps exact controlled pack',
+  exports.panelPackKey(d6Packs, 'travel@2.0.0', 'design@1.0.0') === 'travel@2.0.0' &&
+    exports.panelPackKey(d6Packs, 'foreign@9.9.9', 'design@1.0.0') === 'design@1.0.0' &&
+    exports.packKeyOf({ name: 'travel', version: '2.0.0' }) === 'travel@2.0.0')
 
 // D7: target split hint in both target inputs.
 const splitHint = '提示：目标中的逗号、顿号或斜杠（/）会拆分为多个独立查询词。'

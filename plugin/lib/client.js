@@ -214,6 +214,13 @@ function nextStopNotice(current, nextRuns) {
   const run = (nextRuns || []).find((entry) => entry.run_id === current.runId)
   if (!run) return current
   if (!['stopped', 'completed', 'failed', 'interrupted'].includes(run.status)) return current
+  if (current.noticeKind === 'started' || String(current.text || '').startsWith('已启动')) {
+    const labels = { stopped: '已停止', completed: '已完成', failed: '已失败', interrupted: '已中断' }
+    return Object.assign({}, current, {
+      text: '跑批 ' + current.runId + ' ' + (labels[run.status] || '已结束') + '（当前状态：' + run.status + '）',
+      runStatus: run.status,
+    })
+  }
   return Object.assign({}, current, {
     text: '已请求停止 ' + current.runId + '（当前状态：' + run.status + '）',
     runStatus: run.status,
@@ -233,6 +240,48 @@ function runPackKey(firstRun) {
     return packRef.trim()
   }
   return ''
+}
+
+function packKeyOf(entry) {
+  return entry && typeof entry === 'object' && entry.name && entry.version
+    ? String(entry.name) + '@' + String(entry.version)
+    : ''
+}
+
+function recentValidPackKey(runs, packs) {
+  const available = new Set((packs || []).map(packKeyOf).filter(Boolean))
+  for (const run of runs || []) {
+    const key = runPackKey(run)
+    if (key && available.has(key)) return key
+  }
+  return ''
+}
+
+function resolvePackSelection(current, packs, runs, scope) {
+  const available = new Set((packs || []).map(packKeyOf).filter(Boolean))
+  const currentKey =
+    current && typeof current === 'object' ? String(current.key || '') : String(current || '')
+  const currentSource =
+    current && typeof current === 'object' ? String(current.source || '') : currentKey ? 'manual' : ''
+  const currentScope = current && typeof current === 'object' ? String(current.scope || '') : ''
+  const nextScope = String(scope || currentScope || '')
+  const sameScope = !scope || !currentScope || currentScope === String(scope)
+  if (currentKey && currentSource === 'manual' && available.has(currentKey) && sameScope) {
+    return { key: currentKey, source: 'manual', scope: nextScope }
+  }
+  const recent = recentValidPackKey(runs, packs)
+  if (recent) return { key: recent, source: 'recent', scope: nextScope }
+  const fallback = (packs || []).map(packKeyOf).find(Boolean) || ''
+  return fallback
+    ? { key: fallback, source: 'fallback', scope: nextScope }
+    : { key: '', source: '', scope: nextScope }
+}
+
+function panelPackKey(packs, preferredKey, localKey) {
+  const available = new Set((packs || []).map(packKeyOf).filter(Boolean))
+  if (preferredKey && available.has(preferredKey)) return preferredKey
+  if (localKey && available.has(localKey)) return localKey
+  return (packs || []).map(packKeyOf).find(Boolean) || ''
 }
 
 function formatBytes(value) {
@@ -409,7 +458,7 @@ function LeadRow(props) {
       h('span', { className: 'ds-chip' }, lead.state || ''),
       lead.pack_name ? h('span', { className: 'ds-chip' }, String(lead.pack_name) + '@' + String(lead.pack_version || '')) : null,
       lead.decision_actor ? h('span', { className: 'ds-chip' }, '人工 ' + (lead.decision_scope || '')) : null,
-      lead.state === 'rejected_human' ? h('span', { className: 'ds-chip' }, '已计入本包拒因直方图') : null,
+      lead.state === 'rejected_human' ? h('span', { className: 'ds-chip' }, '人工拒因已记录（仅本工作区同包按批统计）') : null,
       lead.feedback_code ? h('span', { className: 'ds-chip' }, '反馈 ' + lead.feedback_code) : null,
       lead.delivery_count ? h('span', { className: 'ds-chip' }, '已模拟交付 ' + lead.delivery_count) : null,
     ),
@@ -544,15 +593,12 @@ function TasksView(props) {
   const maxCostCents = smallTrialConsistent
     ? Number(smallTrialInfo.estimated_max_cost_cents)
     : Number((sourceInfo && sourceInfo.cost_cents) || 1) * 5
-  const packKey =
-    props.selectedPackKey ||
-    localPackKey ||
-    (packs.length ? packs[0].name + '@' + packs[0].version : '')
+  const packKey = panelPackKey(packs, props.selectedPackKey, localPackKey)
   const choosePack = (value) => {
     setLocalPackKey(value)
     if (typeof props.onSelectPackKey === 'function') props.onSelectPackKey(value)
   }
-  const selected = packs.find((item) => item.name + '@' + item.version === packKey) || null
+  const selected = packs.find((item) => packKeyOf(item) === packKey) || null
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') || null
   const start = () => {
     if (!selected || props.busy) return
@@ -584,8 +630,8 @@ function TasksView(props) {
     }
     props.act(
       () => requestJson(API + '/runs', { method: 'POST', body: payload }),
-      (doc) =>
-        realSource
+      (doc) => ({
+        text: realSource
           ? '已启动异步真实只读跑批：' +
             doc.run_id +
             '（任务 ' +
@@ -598,6 +644,10 @@ function TasksView(props) {
             '（任务 ' +
             doc.run.task_id +
             '，离线样例源，未访问任何真实平台）',
+        runId: doc.run_id,
+        runStatus: (doc.run && doc.run.status) || 'queued',
+        noticeKind: 'started',
+      }),
     ).then(() => {
       setMarker('')
     })
@@ -971,7 +1021,7 @@ function ReviewView(props) {
             )
           : null,
       ),
-      h('div', { className: 'ds-muted' }, '仅重判超时/解析失败等技术失败项；已人审或已交付的线索受保护，不会覆盖。'),
+      h('div', { className: 'ds-muted' }, '仅人工点击后重判超时/解析失败等技术失败项；已人审或已交付的线索受保护，不会覆盖，也不会自动重判。'),
       (queue.queue || []).length
         ? h(
             'ul',
@@ -1551,15 +1601,12 @@ function PreferencesPanel(props) {
   const [reloadTick, setReloadTick] = React.useState(0)
   const [form, setForm] = React.useState(emptyForm)
   const [selected, setSelected] = React.useState({})
-  const packKey =
-    props.selectedPackKey ||
-    localPackKey ||
-    (packs.length ? packs[0].name + '@' + packs[0].version : '')
+  const packKey = panelPackKey(packs, props.selectedPackKey, localPackKey)
   const choosePack = (value) => {
     setLocalPackKey(value)
     if (typeof props.onSelectPackKey === 'function') props.onSelectPackKey(value)
   }
-  const selectedPack = packs.find((item) => item.name + '@' + item.version === packKey) || null
+  const selectedPack = packs.find((item) => packKeyOf(item) === packKey) || null
   React.useEffect(() => {
     if (!selectedPack) {
       setDoc(null)
@@ -1595,6 +1642,12 @@ function PreferencesPanel(props) {
         if (!responsePack || responsePack.name !== expectedName || responsePack.version !== expectedVersion) {
           throw new Error('偏好响应与当前选择行业包不一致，已丢弃过期结果')
         }
+        if (
+          (props.expectedClient && result.client && result.client !== props.expectedClient) ||
+          (props.expectedWorkspace && result.workspace && result.workspace !== props.expectedWorkspace)
+        ) {
+          throw new Error('偏好响应与本工作区不一致，已丢弃过期结果')
+        }
         setDoc(result)
         setBoundKey(expectedKey)
         const prefs = result.preferences || {}
@@ -1618,7 +1671,7 @@ function PreferencesPanel(props) {
     return () => {
       cancelled = true
     }
-  }, [selectedPack && selectedPack.name, selectedPack && selectedPack.version, props.nonce, reloadTick])
+  }, [selectedPack && selectedPack.name, selectedPack && selectedPack.version, props.nonce, reloadTick, props.scopeKey])
   const bound = Boolean(
     selectedPack &&
       doc &&
@@ -1904,17 +1957,27 @@ function QueryPlanPanel(props) {
   const [plan, setPlan] = React.useState(null)
   const [busyLocal, setBusyLocal] = React.useState(false)
   const [error, setError] = React.useState('')
-  const packKey =
-    props.selectedPackKey ||
-    localPackKey ||
-    (packs.length ? packs[0].name + '@' + packs[0].version : '')
+  const selectedKeyRef = React.useRef ? React.useRef('') : { current: '' }
+  const requestSeqRef = React.useRef ? React.useRef(0) : { current: 0 }
+  const packKey = panelPackKey(packs, props.selectedPackKey, localPackKey)
   const choosePack = (value) => {
     setLocalPackKey(value)
     if (typeof props.onSelectPackKey === 'function') props.onSelectPackKey(value)
   }
-  const selected = packs.find((item) => item.name + '@' + item.version === packKey) || null
+  const selected = packs.find((item) => packKeyOf(item) === packKey) || null
+  const selectedKey = selected ? packKeyOf(selected) : ''
+  selectedKeyRef.current = selectedKey
+  React.useEffect(() => {
+    requestSeqRef.current += 1
+    setPlan(null)
+    setError('')
+    setBusyLocal(false)
+  }, [selectedKey, props.scopeKey])
   const preview = () => {
     if (!selected || busyLocal || props.busy) return
+    const requestKey = selectedKey
+    const seq = requestSeqRef.current + 1
+    requestSeqRef.current = seq
     setBusyLocal(true)
     setError('')
     requestJson(
@@ -1928,15 +1991,27 @@ function QueryPlanPanel(props) {
         }),
     )
       .then((doc) => {
-        setPlan(doc.plan || null)
-        props.onDone && props.onDone('已生成本任务/行业包的拒因调词预览（不调用模型、不发起抓取）')
+        if (seq !== requestSeqRef.current || selectedKeyRef.current !== requestKey) return
+        const nextPlan = doc.plan || null
+        if (!nextPlan || !nextPlan.pack || packKeyOf(nextPlan.pack) !== requestKey) {
+          setPlan(null)
+          setError('调词计划响应与当前行业包不一致，已丢弃过期结果')
+          return
+        }
+        setPlan(nextPlan)
+        setError('')
+        props.onDone && props.onDone('已生成本任务/行业包的拒因调词预览（仅预览，不调用模型、不发起抓取、不自动重判或应用偏好）')
       })
       .catch((failure) => {
+        if (seq !== requestSeqRef.current || selectedKeyRef.current !== requestKey) return
         setPlan(null)
         setError(errorText(failure))
       })
-      .then(() => setBusyLocal(false))
+      .then(() => {
+        if (seq === requestSeqRef.current && selectedKeyRef.current === requestKey) setBusyLocal(false)
+      })
   }
+  const visiblePlan = plan && plan.pack && packKeyOf(plan.pack) === selectedKey ? plan : null
   return h(
     'div',
     { className: 'ds-card', 'data-testid': 'query-plan-panel' },
@@ -1974,34 +2049,34 @@ function QueryPlanPanel(props) {
       '提示：目标中的逗号、顿号或斜杠（/）会拆分为多个独立查询词。',
     ),
     error ? h('div', { className: 'ds-error' }, '调词计划失败：' + error) : null,
-    plan
+    visiblePlan
       ? h(
           'div',
           { className: 'ds-col', 'data-testid': 'query-plan-result' },
-          h('div', { className: 'ds-muted' }, '基础词：' + (plan.base_queries || []).join(' ｜ ')),
-          h('div', { className: 'ds-muted' }, '本轮查询：' + (plan.queries || []).join(' ｜ ')),
+          h('div', { className: 'ds-muted' }, '基础词：' + (visiblePlan.base_queries || []).join(' ｜ ')),
+          h('div', { className: 'ds-muted' }, '本轮查询：' + (visiblePlan.queries || []).join(' ｜ ')),
           (() => {
-            const rejectHistogram = plan.reject_histogram || {}
+            const rejectHistogram = visiblePlan.reject_histogram || {}
             const histogramKeys = Object.keys(rejectHistogram)
             const histogramText = histogramKeys.length
               ? histogramKeys.map((key) => key + '×' + rejectHistogram[key]).join('，')
               : '暂无（0 次）'
-            const minCount = Number(plan.min_tuning_count || 2)
+            const minCount = Number(visiblePlan.min_tuning_count || 2)
             return h(
               'div',
               { className: 'ds-muted', 'data-testid': 'query-plan-reject-histogram' },
               '当前拒因直方图：' +
                 histogramText +
-                '（同类拒因满 ' +
+                '（本工作区同包、按批隔离统计；同类拒因满 ' +
                 String(minCount) +
-                ' 次后自动生成调词/偏好建议，仍需人工确认生效）',
+                ' 次后可生成调词/偏好建议，仍需人工确认生效，不会自动重判或自动应用）',
             )
           })(),
-          (plan.tuning || []).length
+          (visiblePlan.tuning || []).length
             ? h(
                 'ul',
                 null,
-                (plan.tuning || []).map((entry) =>
+                (visiblePlan.tuning || []).map((entry) =>
                   h(
                     'li',
                     { key: entry.code, className: 'ds-row ds-muted' },
@@ -2017,13 +2092,13 @@ function QueryPlanPanel(props) {
             'div',
             { className: 'ds-muted' },
             '早停阈值：空搜索 ' +
-              String((plan.early_stop && plan.early_stop.max_empty_searches) || '—') +
+              String((visiblePlan.early_stop && visiblePlan.early_stop.max_empty_searches) || '—') +
               ' 次 / 重复 ' +
-              String((plan.early_stop && plan.early_stop.max_duplicate_searches) || '—') +
+              String((visiblePlan.early_stop && visiblePlan.early_stop.max_duplicate_searches) || '—') +
               ' 次；词表对账：零产出 ' +
-              String(((plan.word_audit && plan.word_audit.zero_yield) || []).length) +
+              String(((visiblePlan.word_audit && visiblePlan.word_audit.zero_yield) || []).length) +
               ' 个，已移除 ' +
-              String(((plan.word_audit && plan.word_audit.removed) || []).length) +
+              String(((visiblePlan.word_audit && visiblePlan.word_audit.removed) || []).length) +
               ' 个',
           ),
         )
@@ -2034,6 +2109,8 @@ function QueryPlanPanel(props) {
 function InsightsView(props) {
   const data = props.data
   const workspace = data.workspace || {}
+  const workspaceStorage = workspace.storage || {}
+  const scopeKey = String(workspaceStorage.mode || '') + '/' + String(workspaceStorage.workspace || '') + '/' + String(workspaceStorage.client || '')
   const readiness = data.readiness || {}
   const status = data.status || {}
   const funnel = (status.status && status.status.funnel) || status.funnel || {}
@@ -2439,6 +2516,7 @@ function InsightsView(props) {
       packs: data.packs || [],
       selectedPackKey: props.selectedPackKey,
       onSelectPackKey: props.onSelectPackKey,
+      scopeKey,
       busy: props.busy || testingLlm,
       onDone: (text) => props.setNotice({ kind: 'info', text }),
     }),
@@ -2446,6 +2524,9 @@ function InsightsView(props) {
       packs: data.packs || [],
       selectedPackKey: props.selectedPackKey,
       onSelectPackKey: props.onSelectPackKey,
+      scopeKey,
+      expectedWorkspace: workspaceStorage.workspace || '',
+      expectedClient: workspaceStorage.client || '',
       busy: props.busy,
       nonce: props.nonce,
       act: props.act,
@@ -2462,7 +2543,13 @@ function DeepSalePanel() {
   const [notice, setNotice] = React.useState(null)
   const [view, setView] = React.useState('tasks')
   const [nonce, setNonce] = React.useState(0)
-  const [selectedPackKey, setSelectedPackKey] = React.useState('')
+  const [packSelection, setPackSelection] = React.useState({ key: '', source: '' })
+  const selectedPackKey = packSelection.key
+  const setSelectedPackKey = (value) => {
+    const available = ((data && data.packs) || []).some((entry) => packKeyOf(entry) === value)
+    if (!available) return
+    setPackSelection((current) => ({ key: value, source: 'manual', scope: (current && current.scope) || '' }))
+  }
 
   const refresh = React.useCallback(() => {
     setLoading(true)
@@ -2479,6 +2566,9 @@ function DeepSalePanel() {
       .then(([status, packs, runs, queue, deliveries, pending, workspace, readiness]) => {
         const nextPacks = packs.packs || []
         const nextRuns = runs.runs || []
+        const storage = (workspace && workspace.storage) || {}
+        const nextScope = String(storage.mode || '') + '/' + String(storage.workspace || '') + '/' + String(storage.client || '')
+        setPackSelection((current) => resolvePackSelection(current, nextPacks, nextRuns, nextScope))
         setData({
           status,
           packs: nextPacks,
@@ -2489,14 +2579,6 @@ function DeepSalePanel() {
           leads: pending.leads || [],
           workspace,
           readiness,
-        })
-        setSelectedPackKey((current) => {
-          const keyOf = (entry) => entry.name + '@' + entry.version
-          if (current && nextPacks.some((entry) => keyOf(entry) === current)) return current
-          const firstRun = nextRuns[0]
-          const runKey = runPackKey(firstRun)
-          if (runKey && nextPacks.some((entry) => keyOf(entry) === runKey)) return runKey
-          return nextPacks.length ? keyOf(nextPacks[0]) : ''
         })
         setNotice((current) => nextStopNotice(current, nextRuns))
         setError(null)
@@ -2571,13 +2653,24 @@ function DeepSalePanel() {
       lead && lead.pack_name && lead.pack_version
         ? lead.pack_name + '@' + lead.pack_version
         : ''
-    if (packKey) setSelectedPackKey(packKey)
+    const available = ((data && data.packs) || []).some((entry) => packKeyOf(entry) === packKey)
+    if (packKey && available) {
+      setPackSelection((current) => ({ key: packKey, source: 'manual', scope: (current && current.scope) || '' }))
+    }
     setView('insights')
     refresh()
   }
 
   const identity = data && data.status ? data.status : null
   const connected = Boolean(data) && !error
+  const packSelectionHint =
+    data && selectedPackKey
+      ? packSelection.source === 'fallback'
+        ? '本工作区无有效历史任务包，已明确回退到首个可用行业包：' + selectedPackKey
+        : packSelection.source === 'recent'
+          ? '已按本工作区最近有效任务包选中：' + selectedPackKey
+          : '当前手动选择行业包：' + selectedPackKey
+      : ''
   return h(
     'div',
     { id: STYLE_ID, 'data-testid': 'deepsale-root' },
@@ -2625,6 +2718,9 @@ function DeepSalePanel() {
       : null,
     notice ? h('div', { className: noticeClass(notice), 'data-testid': 'notice' }, noticeText(notice)) : null,
     !data && loading ? h('div', { className: 'ds-card ds-muted' }, '载入本机工作区数据…') : null,
+    packSelectionHint
+      ? h('div', { className: 'ds-muted', 'data-testid': 'selected-pack-hint' }, packSelectionHint)
+      : null,
     data
       ? h(
           'div',
@@ -2726,6 +2822,10 @@ module.exports = {
   formatAge,
   nextStopNotice,
   runPackKey,
+  packKeyOf,
+  recentValidPackKey,
+  resolvePackSelection,
+  panelPackKey,
   TasksView,
   PushCard,
   PushView,

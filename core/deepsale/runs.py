@@ -650,11 +650,17 @@ def get_run(store, run_id: str, workspace: str) -> dict | None:
     return _row_document(row) if row is not None else None
 
 
-def list_runs(store, workspace: str, *, limit: int = 100) -> list[dict]:
-    rows = store._connection.execute(
-        "SELECT * FROM runs WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
-        (workspace, int(limit)),
-    ).fetchall()
+def list_runs(
+    store, workspace: str, *, limit: int = 100, client: str | None = None
+) -> list[dict]:
+    query = "SELECT * FROM runs WHERE workspace_id = ?"
+    params: list = [workspace]
+    if client is not None:
+        query += " AND client_id = ?"
+        params.append(str(client))
+    query += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+    params.append(int(limit))
+    rows = store._connection.execute(query, params).fetchall()
     return [_row_document(row) for row in rows]
 
 

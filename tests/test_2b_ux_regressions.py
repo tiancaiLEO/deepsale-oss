@@ -73,6 +73,27 @@ def test_d2_query_plan_reports_min_tuning_count_and_reject_histogram(tmp_path) -
         )["plan"]
         assert plan["min_tuning_count"] == 2
         assert isinstance(plan["reject_histogram"], dict)
+        run = run_sample(client, "design", "1.0.0")
+        pending = pending_leads(client, task_id=run["task_id"])
+        rejected = pending[0]
+        client.v1_review(
+            rejected["lead_code"],
+            {
+                "actor": "human",
+                "decision": "reject",
+                "reason_code": "city_mismatch",
+                "reason_text": "非目标城市",
+            },
+        )
+        preview = client.v1_query_plan(
+            pack="design", version="1.0.0", goal="品牌VI", city="上海", max_queries=4
+        )["plan"]
+        assert preview["reject_histogram"].get("city_mismatch", 0) >= 1
+        queue = client.v1_rejudge_queue()
+        assert all(
+            item.get("lead_code") != rejected["lead_code"]
+            for item in queue.get("queue") or []
+        )
     finally:
         handle.stop()
 
@@ -163,6 +184,36 @@ def test_reject_histogram_isolates_batches_by_pack_and_client(tmp_path) -> None:
             assert "shared_auto_code" not in {
                 entry["code"] for entry in plan["tuning"]
             }
+    finally:
+        handle.stop()
+
+
+def test_runs_list_excludes_other_client_rows_for_dashboard_history(tmp_path) -> None:
+    handle = start_single(tmp_path / "instance", settings=settings(run_step_delay=0.0))
+    try:
+        client = handle.client()
+        run = run_sample(client, "design", "1.0.0")
+        connection = sqlite3.connect(str(handle.context.db_path))
+        try:
+            connection.execute(
+                "INSERT INTO runs(run_id, workspace_id, client_id, task_id, "
+                "pack_name, pack_version, source, status, stage, marker, batch_id, "
+                "task_json, batch_json, pack_json, replies_json, recovery_replies_json, "
+                "counts_json, config_json, error, stop_requested, created_at, "
+                "updated_at, started_at, finished_at) "
+                "SELECT 'foreign-run', workspace_id, 'client_beta', task_id, "
+                "pack_name, pack_version, source, status, stage, marker, batch_id, "
+                "task_json, batch_json, pack_json, replies_json, recovery_replies_json, "
+                "counts_json, config_json, error, stop_requested, "
+                "'9999-01-01T00:00:00+00:00', updated_at, started_at, finished_at "
+                "FROM runs WHERE run_id = ?",
+                (run["run_id"],),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        listed = client.v1_runs()["runs"]
+        assert [item["run_id"] for item in listed] == [run["run_id"]]
     finally:
         handle.stop()
 

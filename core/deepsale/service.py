@@ -2163,7 +2163,9 @@ def list_runs_payload(state: _State) -> dict:
     with state.db_lock:
         store = Store.open(state.context)
         try:
-            items = runs_module.list_runs(store, workspace)
+            items = runs_module.list_runs(
+                store, workspace, client=state.context.client
+            )
         finally:
             store.close()
     return {"ok": True, "runs": items, "notice": runs_module.RUN_NOTICE}
