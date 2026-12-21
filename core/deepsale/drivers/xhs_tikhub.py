@@ -514,11 +514,23 @@ def _declared_note_ids(node, depth: int = 0) -> set[str]:
     return found
 
 
+def _empty_error_value(value) -> bool:
+    if value is None or value is False:
+        return True
+    if isinstance(value, int) and not isinstance(value, bool) and value == 0:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, (list, dict)):
+        return not value
+    return False
+
+
 def _business_error(payload) -> str | None:
     """Validate an API envelope code without echoing provider text."""
     if not isinstance(payload, dict):
         return "invalid_response"
-    if payload.get("error"):
+    if "error" in payload and not _empty_error_value(payload.get("error")):
         return "api_error"
     if "code" not in payload:
         return None
@@ -594,6 +606,8 @@ def _explicit_failed_marker_node(node) -> bool:
         return False
     if node.get("ok") is False or node.get("success") is False:
         return True
+    if "error" in node and not _empty_error_value(node.get("error")):
+        return True
     for key in ("code", "status"):
         if key not in node:
             continue
@@ -616,7 +630,7 @@ def _explicit_business_failed(payload) -> bool:
     """Explicit provider business-failure markers on any paid route."""
     if not isinstance(payload, dict):
         return False
-    if payload.get("ok") is False or payload.get("success") is False:
+    if _explicit_failed_marker_node(payload):
         return True
     data = payload.get("data")
     if isinstance(data, dict):

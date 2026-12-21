@@ -8,6 +8,7 @@ import pytest
 
 from deepsale.drivers import xhs_tikhub as tikhub
 from deepsale.gates import EgressGate
+from p2a_harness import wait_run
 from p2b_harness import AUTHOR_A, NOTE_A, NOTE_B, FakeLLM, FakeTikHub
 from test_2b_small_trial import (
     SIDEBAR_SMALL_TRIAL_OPTIONS,
@@ -280,6 +281,364 @@ def test_small_trial_http200_business_failure_stops_at_one_and_three(tmp_path) -
         assert snapshot["spent"] == 1 and snapshot["reserved"] == 0
     finally:
         handle.stop()
+
+
+@pytest.mark.parametrize(
+    ("name", "failure_payload", "expected_reason"),
+    (
+        (
+            "search_status_403",
+            {
+                "code": 200,
+                "status": 403,
+                "data": {"items": []},
+            },
+            "search_business_failed",
+        ),
+        (
+            "search_data_error_dict",
+            {
+                "code": 200,
+                "data": {
+                    "error": {"code": 40013, "message": "SENSITIVE_SENTINEL_21"},
+                    "items": [],
+                },
+            },
+            "search_business_failed",
+        ),
+        (
+            "comments_status_403",
+            {
+                "code": 200,
+                "status": 403,
+                "data": {"comments": []},
+            },
+            "comment_business_failed",
+        ),
+        (
+            "comments_data_error_dict",
+            {
+                "code": 200,
+                "data": {
+                    "error": {"code": 40013, "message": "SENSITIVE_SENTINEL_21"},
+                    "comments": [],
+                },
+            },
+            "comment_business_failed",
+        ),
+    ),
+)
+def test_tikhub_envelope_status_and_error_markers_stop_before_success_or_cache(
+    tmp_path, name, failure_payload, expected_reason
+) -> None:
+    context = _workspace(tmp_path / name)
+    _open_with_budget(context, 10)
+    base_transport = FakeTikHub(note_ids=[NOTE_A])
+
+    def handler(path, params, headers, timeout_s):
+        if expected_reason == "search_business_failed" and path == tikhub.SEARCH_PATH:
+            return {"status": 200, "json": failure_payload, "error": None}
+        if expected_reason == "comment_business_failed" and path == tikhub.COMMENTS_PATH:
+            return {"status": 200, "json": failure_payload, "error": None}
+        return base_transport.get(path, params, headers, timeout_s)
+
+    fake = FakeTikHub(note_ids=[NOTE_A], handler=handler)
+    driver = tikhub.TikHubDriver(
+        context, transport=fake, max_retries=2, retry_backoff_s=0
+    )
+    driver.bind_task_scope(name)
+    with pytest.raises(tikhub.TikHubRequestError) as caught:
+        if expected_reason == "search_business_failed":
+            driver.search_notes("设计")
+        else:
+            driver.fetch_note(NOTE_A, include_comments=True, comment_limit=4)
+    error = caught.value
+    assert error.reason == expected_reason
+    assert error.fatal is True and error.retryable is False
+    assert error.http_status == 200
+    assert "SENSITIVE_SENTINEL_21" not in str(error)
+    if expected_reason == "search_business_failed":
+        assert [call["path"] for call in fake.calls] == [tikhub.SEARCH_PATH]
+        assert driver.requests_made == 1 and driver.success_requests == 0
+        docs = _cache_docs(context)
+        assert all(not doc.get("queries") for doc in docs)
+    else:
+        assert [call["path"] for call in fake.calls] == [
+            tikhub.DETAIL_PATH, tikhub.COMMENTS_PATH,
+        ]
+        assert driver.requests_made == 2 and driver.success_requests == 1
+        docs = _cache_docs(context)
+        entry = next(
+            doc["notes"][NOTE_A] for doc in docs if NOTE_A in (doc.get("notes") or {})
+        )
+        assert entry["note"]["note_id"] == NOTE_A
+        assert entry.get("comments_state") != "ok"
+    assert all(
+        "SENSITIVE_SENTINEL_21" not in json.dumps(doc, ensure_ascii=False)
+        for doc in _cache_docs(context)
+    )
+
+
+@pytest.mark.parametrize(
+    ("case_index", "empty"),
+    list(enumerate([None, "", "   ", [], {}, False, 0])),
+)
+def test_tikhub_search_and_comments_accept_empty_error_fields(
+    tmp_path, case_index, empty
+) -> None:
+    context = _workspace(
+        tmp_path / ("empty-search-comments-%d" % case_index)
+    )
+    _open_with_budget(context, 10)
+    detail = FakeTikHub(note_ids=[NOTE_A]).get(
+        tikhub.DETAIL_PATH, {"note_id": NOTE_A}, {}, 1
+    )
+
+    def handler(path, params, headers, timeout_s):
+        if path == tikhub.SEARCH_PATH:
+            return {
+                "status": 200,
+                "json": {
+                    "code": 200,
+                    "error": empty,
+                    "data": {
+                        "error": empty,
+                        "items": [
+                            {
+                                "note_id": NOTE_A,
+                                "display_title": "合法图文",
+                                "desc": "合法正文",
+                                "user": {"user_id": AUTHOR_A},
+                            },
+                        ],
+                    },
+                },
+                "error": None,
+            }
+        if path == tikhub.DETAIL_PATH:
+            return detail
+        if path == tikhub.COMMENTS_PATH:
+            return {
+                "status": 200,
+                "json": {
+                    "code": 200,
+                    "error": empty,
+                    "data": {
+                        "error": empty,
+                        "comments": [
+                            {
+                                "id": "%024x" % 1,
+                                "content": "合法评论",
+                                "user": {"user_id": AUTHOR_A, "nickname": "作者"},
+                                "time": 1700000000000,
+                            },
+                        ],
+                    },
+                },
+                "error": None,
+            }
+        return {"status": 0, "json": None, "error": "path_forbidden"}
+
+    driver = tikhub.TikHubDriver(
+        context, transport=FakeTikHub(note_ids=[NOTE_A], handler=handler)
+    )
+    notes = driver.search_notes("设计")
+    assert [note["note_id"] for note in notes] == [NOTE_A]
+    fetched = driver.fetch_note(NOTE_A, include_comments=True, comment_limit=4)
+    assert len(fetched["comments"]) == 1
+
+
+def test_tikhub_search_filters_explicit_comment_and_reply_targets(tmp_path) -> None:
+    context = _workspace(tmp_path / "comment-target-filter")
+    _open_with_budget(context, 10)
+    items = [
+        {
+            "note_id": NOTE_A,
+            "display_title": "合法图文",
+            "desc": "合法正文",
+            "user": {"user_id": AUTHOR_A},
+        },
+        {
+            "id": "1" * 24,
+            "type": "comment",
+            "content": "合成评论",
+            "comment_id": "1" * 24,
+            "user": {"user_id": "2" * 24},
+        },
+        {
+            "id": "3" * 24,
+            "desc": "合成评论",
+            "target_type": "comment",
+            "comment_id": "3" * 24,
+            "user": {"user_id": "4" * 24},
+        },
+        {
+            "id": "5" * 24,
+            "model_type": "comment",
+            "title": "回复",
+            "comment_id": "5" * 24,
+        },
+        {
+            "id": "6" * 24,
+            "object_type": "reply",
+            "desc": "回复",
+            "comment_id": "6" * 24,
+        },
+        {
+            "note_id": "7" * 24,
+            "model_type": "note",
+            "type": "video",
+            "display_title": "合法视频",
+            "desc": "合法视频正文",
+            "user": {"user_id": AUTHOR_A},
+        },
+        {
+            "note_id": "8" * 24,
+            "type": "image",
+            "display_title": "合法图文",
+            "desc": "合法图文正文",
+            "user": {"user_id": AUTHOR_A},
+        },
+    ]
+    fake = FakeTikHub(
+        note_ids=[NOTE_A],
+        handler=lambda path, params, headers, timeout_s: {
+            "status": 200,
+            "json": {"code": 200, "data": {"items": items}},
+            "error": None,
+        },
+    )
+    driver = tikhub.TikHubDriver(context, transport=fake)
+    notes = driver.search_notes("设计")
+    assert [note["note_id"] for note in notes] == [
+        NOTE_A, "7" * 24, "8" * 24,
+    ]
+    assert [call["path"] for call in fake.calls] == [tikhub.SEARCH_PATH]
+
+
+def test_small_trial_status_and_error_dict_stop_search_one_and_comments_three(
+    tmp_path,
+) -> None:
+    search_variants = (
+        ("search_status_403", {"status": 403, "data": {"items": []}}),
+        (
+            "search_error_dict",
+            {
+                "data": {
+                    "error": {"code": 40013, "message": "SENSITIVE_SENTINEL_21"},
+                    "items": [],
+                },
+            },
+        ),
+    )
+    for label, failure in search_variants:
+        context = _service_workspace(tmp_path / label)
+        base_transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+
+        def search_failure(path, params, headers, timeout_s, _failure=failure):
+            if path == tikhub.SEARCH_PATH:
+                payload = {"code": 200}
+                payload.update(_failure)
+                return {"status": 200, "json": payload, "error": None}
+            return base_transport.get(path, params, headers, timeout_s)
+
+        transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], handler=search_failure)
+        llm = FakeLLM(quote="预算充足")
+        handle = _start_handle(context, transport, llm)
+        try:
+            client = handle.client()
+            _open_source(client, budget_cents=20)
+            started = client.v1_start_run(
+                {
+                    "pack": {"name": "design", "version": "1.0.0"},
+                    "source": "tikhub",
+                    "task_id": label,
+                    "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+                }
+            )
+            run = wait_run(client, started["run_id"], timeout=20)
+            assert run["status"] == "failed"
+            assert run["error"] == "tikhub_search_failed: search_business_failed"
+            assert [call["path"] for call in transport.calls] == [tikhub.SEARCH_PATH]
+            assert llm.calls == 0
+            assert EgressGate(context).budget.snapshot()["spent"] == 1
+            assert all(not doc.get("queries") for doc in _cache_docs(context))
+            assert "SENSITIVE_SENTINEL_21" not in json.dumps(run, ensure_ascii=False)
+        finally:
+            handle.stop()
+
+    comment_variants = (
+        ("comment_status_403", {"status": 403, "data": {"comments": []}}),
+        (
+            "comment_error_dict",
+            {
+                "data": {
+                    "error": {"code": 40013, "message": "SENSITIVE_SENTINEL_21"},
+                    "comments": [
+                        {
+                            "id": "%024x" % 1,
+                            "content": "不应采用",
+                            "user": {"user_id": AUTHOR_A, "nickname": "作者"},
+                            "time": 1700000000000,
+                        },
+                    ],
+                },
+            },
+        ),
+    )
+    for label, failure in comment_variants:
+        context = _service_workspace(tmp_path / label)
+        base_transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+
+        def comment_failure(path, params, headers, timeout_s, _failure=failure):
+            if path == tikhub.COMMENTS_PATH:
+                payload = {"code": 200}
+                payload.update(_failure)
+                return {"status": 200, "json": payload, "error": None}
+            return base_transport.get(path, params, headers, timeout_s)
+
+        transport = FakeTikHub(
+            note_ids=[NOTE_A, NOTE_B], handler=comment_failure
+        )
+        llm = FakeLLM(quote="预算充足")
+        handle = _start_handle(context, transport, llm)
+        try:
+            client = handle.client()
+            _open_source(client, budget_cents=20)
+            started = client.v1_start_run(
+                {
+                    "pack": {"name": "design", "version": "1.0.0"},
+                    "source": "tikhub",
+                    "task_id": label,
+                    "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+                }
+            )
+            run = wait_run(client, started["run_id"], timeout=20)
+            assert run["status"] == "failed"
+            assert run["error"] == "tikhub_comments_failed: comment_business_failed"
+            assert [call["path"] for call in transport.calls] == [
+                tikhub.SEARCH_PATH,
+                tikhub.DETAIL_PATH,
+                tikhub.COMMENTS_PATH,
+            ]
+            assert llm.calls == 0
+            assert run["counts"]["posts_fetched"] == 0
+            assert EgressGate(context).budget.snapshot()["spent"] == 3
+            docs = _cache_docs(context)
+            entry = next(
+                doc["notes"][NOTE_A]
+                for doc in docs
+                if NOTE_A in (doc.get("notes") or {})
+            )
+            assert entry["note"]["note_id"] == NOTE_A
+            assert entry["comments_state"] != "ok"
+            assert "SENSITIVE_SENTINEL_21" not in json.dumps(run, ensure_ascii=False)
+            assert all(
+                "SENSITIVE_SENTINEL_21" not in json.dumps(doc, ensure_ascii=False)
+                for doc in docs
+            )
+        finally:
+            handle.stop()
 
     comment_context = _service_workspace(tmp_path / "stop-comments")
     base_transport2 = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)

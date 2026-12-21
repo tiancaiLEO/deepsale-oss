@@ -491,12 +491,12 @@ def test_tikhub_web_v3_detail_rejects_old_app_v2_payload(tmp_path) -> None:
         (
             "nested_envelope_error",
             lambda p: p["data"].update(error="SYNTHETIC_ERROR"),
-            "detail_unparseable",
+            "detail_business_failed",
         ),
         (
             "nested_inner_error",
             lambda p: p["data"]["data"].update(error="SYNTHETIC_ERROR"),
-            "detail_unparseable",
+            "detail_business_failed",
         ),
     ],
 )

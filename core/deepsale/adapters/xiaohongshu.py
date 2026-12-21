@@ -477,20 +477,30 @@ def normalize_note_mapping(mapping, *, fallback_id: str | None = None) -> dict |
 _NON_NOTE_TARGET_KINDS = frozenset({
     "user", "users", "ad", "ads", "advert", "advertisement", "promotion",
     "promoted", "banner", "topic", "hot_query", "hot_query_list", "query",
-    "related_query", "search_suggest",
+    "related_query", "search_suggest", "comment", "comments", "reply",
+    "replies", "sub_comment", "subcomment", "comment_reply",
+    "comment_replies", "note_comment", "user_comment", "评论", "回复",
 })
+_TARGET_TYPE_KEYS = (
+    "model_type", "object_type", "target_type", "content_type", "item_type",
+    "type", "kind", "card_type", "result_type", "data_type", "entity_type",
+    "resource_type",
+)
+_COMMENT_ID_KEYS = (
+    "comment_id", "commentId", "commentID", "reply_id", "replyId",
+    "parent_comment_id", "parentCommentId",
+)
 
 
 def _explicit_non_note_target(mapping) -> bool:
     if not isinstance(mapping, dict):
         return True
-    if "model_type" in mapping:
-        value = mapping.get("model_type")
-        if not isinstance(value, str) or value.strip().casefold() != "note":
-            return True
-    for key in ("object_type", "target_type", "content_type", "item_type", "type"):
+    for key in _TARGET_TYPE_KEYS:
         value = mapping.get(key)
         if isinstance(value, str) and value.strip().casefold() in _NON_NOTE_TARGET_KINDS:
+            return True
+    for key in _COMMENT_ID_KEYS:
+        if key in mapping and mapping.get(key) is not None:
             return True
     return False
 
