@@ -77,6 +77,96 @@ def test_d2_query_plan_reports_min_tuning_count_and_reject_histogram(tmp_path) -
         handle.stop()
 
 
+def test_reject_histogram_isolates_batches_by_pack_and_client(tmp_path) -> None:
+    handle = start_single(
+        tmp_path / "instance", settings=settings(run_step_delay=0.0)
+    )
+    try:
+        client = handle.client()
+        task_ids = {}
+        for pack_name, goal in (("design", "品牌VI"), ("dental", "隐形矫正")):
+            run = run_sample(
+                client, pack_name, "1.0.0", goal=goal, city="上海"
+            )
+            assert run["status"] == "completed"
+            task_ids[pack_name] = run["task_id"]
+
+        connection = sqlite3.connect(str(handle.context.db_path))
+        try:
+            for task_id in task_ids.values():
+                connection.execute(
+                    "UPDATE judgments SET reject_code = NULL "
+                    "WHERE lead_id IN (SELECT lead_id FROM leads WHERE task_id = ?)",
+                    (task_id,),
+                )
+                judgment = connection.execute(
+                    "SELECT j.judgment_id FROM judgments j "
+                    "JOIN leads l ON l.lead_id = j.lead_id "
+                    "WHERE l.task_id = ? ORDER BY j.judgment_id LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                assert judgment is not None
+                connection.execute(
+                    "UPDATE judgments SET reject_code = ?, reject_text = ? "
+                    "WHERE judgment_id = ?",
+                    (
+                        "shared_auto_code",
+                        "synthetic auto rejection",
+                        judgment[0],
+                    ),
+                )
+            source = connection.execute(
+                "SELECT b.workspace_id, b.snapshot_json, b.manifest, b.created_at, "
+                "l.source_id, l.content_id FROM leads l "
+                "JOIN batches b ON b.batch_id = l.first_batch_id "
+                "WHERE l.task_id = ? ORDER BY l.lead_id LIMIT 1",
+                (task_ids["design"],),
+            ).fetchone()
+            assert source is not None
+            connection.execute(
+                "INSERT INTO batches(batch_id, task_id, client, workspace_id, "
+                "trigger, run_at, snapshot_json, manifest, created_at) "
+                "VALUES ('foreign-batch', 'foreign-task', 'client_beta', ?, "
+                "'manual_run', ?, ?, ?, ?)",
+                (source[0], source[3], source[1], source[2], source[3]),
+            )
+            cursor = connection.execute(
+                "INSERT INTO leads(code, client, task_id, source_id, content_id, "
+                "first_batch_id, created_at) "
+                "VALUES ('foreign-lead', 'client_beta', 'foreign-task', ?, ?, "
+                "'foreign-batch', ?)",
+                (source[4], source[5], source[3]),
+            )
+            connection.execute(
+                "INSERT INTO judgments(lead_id, content_id, disposition, "
+                "reject_code, reject_text, rules_fingerprint, judge_version, "
+                "timeval_status, evidence_json, judged_at) "
+                "VALUES (?, ?, 'rejected', 'shared_auto_code', "
+                "'foreign client rejection', 'foreign-fp', 'foreign-v', "
+                "'valid', '{}', ?)",
+                (cursor.lastrowid, source[5], source[3]),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        for pack_name, goal in (("design", "品牌VI"), ("dental", "隐形矫正")):
+            plan = client.v1_query_plan(
+                pack=pack_name,
+                version="1.0.0",
+                goal=goal,
+                city="上海",
+                max_queries=4,
+            )["plan"]
+            assert plan["reject_histogram"] == {"shared_auto_code": 1}
+            assert plan["min_tuning_count"] == 2
+            assert "shared_auto_code" not in {
+                entry["code"] for entry in plan["tuning"]
+            }
+    finally:
+        handle.stop()
+
+
 def test_d3_withdraw_awaiting_authorize_is_local_durable_and_creates_nothing(tmp_path) -> None:
     root = tmp_path / "instance"
     handle = start_single(root, settings=settings(run_step_delay=0.0))

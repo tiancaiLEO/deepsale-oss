@@ -1252,7 +1252,9 @@ def extract_app_v2_note_detail(payload, note_id: str) -> dict | None:
         return None
     if _web_v3_error_present(payload.get("error")):
         return None
-    if payload.get("success") is False or payload.get("ok") is False:
+    if "success" in payload and payload.get("success") is not True:
+        return None
+    if "ok" in payload and payload.get("ok") is not True:
         return None
     if not _app_v2_code_is(payload.get("code"), 200):
         return None
@@ -1422,8 +1424,9 @@ def comment_items_from_payload(payload) -> list:
     if present:
         if len(present) != 1:
             raise ValueError("comment_container_invalid")
-        if isinstance(nested, dict) and any(
-            key in nested for key in _COMMENT_LIST_KEYS
+        if isinstance(nested, list) or (
+            isinstance(nested, dict)
+            and any(key in nested for key in _COMMENT_LIST_KEYS)
         ):
             raise ValueError("comment_container_invalid")
         items = data.get(present[0])

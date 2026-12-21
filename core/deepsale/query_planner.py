@@ -218,18 +218,19 @@ def reject_histogram(store, pack, *, task_id: str | None = None) -> dict:
     except Exception:
         pass
     try:
+        client = store.context.client
         query = (
             "SELECT j.reject_code AS code, COUNT(*) AS n, "
             "b.snapshot_json AS snapshot_json FROM judgments j "
             "JOIN leads l ON l.lead_id = j.lead_id "
             "JOIN batches b ON b.batch_id = l.first_batch_id "
-            "WHERE j.reject_code IS NOT NULL "
+            "WHERE j.reject_code IS NOT NULL AND l.client = ? AND b.client = ? "
         )
-        params: list = []
+        params: list = [client, client]
         if task_id is not None:
             query += "AND l.task_id = ? "
             params.append(str(task_id))
-        query += "GROUP BY j.reject_code"
+        query += "GROUP BY j.reject_code, b.batch_id"
         for row in store._connection.execute(query, params).fetchall():
             code = str(row["code"] or "").strip()
             if not code:

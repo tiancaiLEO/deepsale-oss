@@ -104,11 +104,20 @@ def test_extract_app_v2_note_detail_real_array_no_id_wrong_id_and_business_fail(
         mutate(bad)
         assert extract_app_v2_note_detail(bad, NOTE_A) is None
 
+    for field, value in (("success", "false"), ("ok", 0)):
+        bad = app_v2_detail_payload(NOTE_A)
+        bad[field] = value
+        assert extract_app_v2_note_detail(bad, NOTE_A) is None
+
 
 def test_comment_items_double_layer_cap_ambiguity_and_cross_note_identity(tmp_path):
     payload = _comments_payload(NOTE_A, count=7)
     items = comment_items_from_payload(payload)
     assert len(items) == 7 and all(item["note_id"] == NOTE_A for item in items)
+
+    with pytest.raises(ValueError) as caught:
+        comment_items_from_payload({"data": {"comments": [{}], "data": [{}]}})
+    assert str(caught.value) == "comment_container_invalid"
 
     for ambiguous in (
         {
