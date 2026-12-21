@@ -2,6 +2,30 @@
 
 ## Current Phase
 
+### 2B 离线复验回执（2026-12-21，独立审查仍未通过）
+
+施工候选 `722b507` 相对第 23 轮审查的 `4d3cb1e` 只缩短了合成测试的工作区目录，避免 Windows 缓存路径恰好达到 260 字符。产品逻辑不变。队列原始配置损坏、旧报价、非法查询计划经独审验证均未外发，普通批仍可入队。下节无类型选帖的 3 个反例在一次性工具与产品小批均可复现，未计入仓库常规测试。
+
+总控在干净副本按以下三组复验。总计 953 项通过，退出码均为 0，隔离守卫已加载，拦截列表为空，输入未变。包括隐私 34 项、防硬编码 11 项、工作区隔离 46 项、交付 9 项、免费及付费驱动专项各 28、50 项。每组报告位于副本 `.tmp/runs/<编号>/receipt.json` 和同目录的 `output.txt`。
+
+| 分组 | 通过 | 编号 |
+| --- | ---: | --- |
+| 2B 回归 | 170 | 1797826510241728100 |
+| 其余 2B | 245 | 1797826510237728100 |
+| 历史回归 | 538 | 1797826617404110000 |
+
+```powershell
+$tests = @(Get-ChildItem tests -File -Filter 'test_*.py' | ForEach-Object { "tests/$($_.Name)" })
+$reg = @($tests | Where-Object { $_ -like 'tests/test_2b_*regressions.py' })
+$rest = @($tests | Where-Object { $_ -like 'tests/test_2b_*' -and $_ -notlike '*regressions.py' })
+$old = @($tests | Where-Object { $_ -notlike 'tests/test_2b_*' })
+.venv/Scripts/python.exe -B .tmp/verify.py @reg
+.venv/Scripts/python.exe -B .tmp/verify.py @rest
+.venv/Scripts/python.exe -B .tmp/verify.py @old
+```
+
+`git diff --stat 93f264c 722b507` 共 52 文件，新增 26112 行，删除 372 行，核心 Python 文件 48 个。从该提交导出插件，运行 `node plugin/scripts/build.mjs` 与 `node plugin/scripts/build-client.mjs` 均退出 0，4 个发布文件与 Git 对象一致。隔离空宿主启停与重启烟测通过。付费实测、双源盲评、独立界面业务验收仍未完成，禁止据此合并。
+
 ### 2B 付费搜索候选身份未通过（2026-12-21，Lock 4）
 
 第 22 轮独审在 `4935f4d` 发现带商品、店铺或评论类型的结果可被误当成笔记。第 23 轮在 `4d3cb1e` 复跑，原 40 项、类型专项 10 项、共享路径 6 项通过。搜索、详情及首评明确失败分别停在第 1、2、3 次，缓存与入库每帖最多 4 条。但移除类型标识后，另 3 个合成反例仍失败。搜索适配器允许凭通用标识和文字推断笔记，即使没有明确笔记号，且该标识等于商品号、店铺号或评论号。三例都把异类标识写入缓存并用于第 2 次模拟请求。尚无证据表明真实供应商会返回这三种形状。
