@@ -37,6 +37,17 @@ SIDEBAR_SMALL_TRIAL_OPTIONS = {
     "max_requests": 5,
     "max_retries": 0,
 }
+SIDEBAR_SINGLE_NOTE_OPTIONS = {
+    "small_trial": True,
+    "max_cost_cents": 3,
+    "max_queries": 1,
+    "max_notes": 1,
+    "max_pages": 1,
+    "include_comments": True,
+    "max_comments": 4,
+    "max_requests": 3,
+    "max_retries": 0,
+}
 
 
 def _service_workspace(root: Path, *, llm_extra=None, cost=None):
@@ -219,6 +230,153 @@ def test_small_trial_options_preset_conflicts_and_normal_batch_preserved(
     assert source_runs.parse_options(None, "tikhub")["small_trial"] is False
 
 
+def test_single_note_options_are_exact_downward_preset_with_strict_quote(
+    tmp_path,
+) -> None:
+    parsed = source_runs.parse_options(
+        SIDEBAR_SINGLE_NOTE_OPTIONS, "tikhub"
+    )
+    assert parsed == {
+        **tikhub.TIKHUB_SMALL_TRIAL_DEFAULTS,
+        "small_trial": True,
+        "max_cost_cents": 3,
+        "max_notes": 1,
+        "max_comments": 4,
+        "max_requests": 3,
+    }
+    assert parsed["max_queries"] == 1 and parsed["max_pages"] == 1
+    assert parsed["include_comments"] is True
+    assert parsed["max_retries"] == 0
+
+    context = _workspace_with_key(
+        tmp_path / "single-quote",
+        extra="DEEPSALE_TIKHUB_CALL_COST_CENTS=2\n",
+    )
+    with pytest.raises(source_runs.OptionsError) as caught:
+        source_runs.validate_small_trial_cost(context, parsed)
+    assert str(caught.value) == "small_trial_quote_stale"
+    refreshed = {**parsed, "max_cost_cents": 6}
+    source_runs.validate_small_trial_cost(context, refreshed)
+
+    # Single-note options still cannot exceed the existing small-trial caps.
+    for tampered, expected in (
+        ({**SIDEBAR_SINGLE_NOTE_OPTIONS, "max_notes": 3}, "small_trial_conflict_max_notes"),
+        ({**SIDEBAR_SINGLE_NOTE_OPTIONS, "max_requests": 6}, "small_trial_conflict_max_requests"),
+        ({**SIDEBAR_SINGLE_NOTE_OPTIONS, "max_retries": 1}, "small_trial_conflict_max_retries"),
+        ({**SIDEBAR_SINGLE_NOTE_OPTIONS, "max_pages": 2}, "max_pages_out_of_range"),
+    ):
+        with pytest.raises(source_runs.OptionsError) as caught:
+            source_runs.parse_options(tampered, "tikhub")
+        assert str(caught.value) == expected
+
+
+def test_single_note_small_trial_executes_exactly_three_requests(tmp_path) -> None:
+    context = _service_workspace(tmp_path / "single-success")
+    transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=6)
+    llm = FakeLLM(quote="预算充足")
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        _open_source(client, budget_cents=20)
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "single-ok",
+                "options": SIDEBAR_SINGLE_NOTE_OPTIONS,
+            }
+        )
+        options = started["run"]["options"]
+        assert options["small_trial"] is True
+        assert options["max_queries"] == 1
+        assert options["max_notes"] == 1
+        assert options["max_pages"] == 1
+        assert options["include_comments"] is True
+        assert options["max_comments"] == 4
+        assert options["max_requests"] == 3
+        assert options["max_retries"] == 0
+        assert options["max_cost_cents"] == 3
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "completed", run
+        assert [call["path"] for call in transport.calls] == [
+            tikhub.SEARCH_PATH,
+            tikhub.DETAIL_PATH,
+            tikhub.COMMENTS_PATH,
+        ]
+        assert run["counts"]["posts_fetched"] == 1
+        assert run["counts"]["comments_fetched"] == 4
+        assert run["counts"]["requests_made"] == 3
+        assert run["counts"]["cost_cents"] == 3
+        snapshot = EgressGate(context).budget.snapshot()
+        assert snapshot == {
+            "budget": 20,
+            "spent": 3,
+            "reserved": 0,
+            "available": 17,
+        }
+        assert EgressGate(context).outbound_count() == 3
+        assert llm.calls >= 1
+    finally:
+        handle.stop()
+
+
+def test_single_note_rejects_stale_quote_and_unopened_gate_without_side_effects(
+    tmp_path,
+) -> None:
+    context = _service_workspace(tmp_path / "single-gate")
+    transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+    llm = FakeLLM(quote="预算充足")
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        baseline = EgressGate(context).budget.snapshot()
+
+        def post(options, task_id):
+            return _post(
+                handle,
+                "/api/v1/runs",
+                {
+                    "pack": {"name": "design", "version": "1.0.0"},
+                    "source": "tikhub",
+                    "task_id": task_id,
+                    "options": options,
+                },
+            )
+
+        # Closed gate/source permission stays closed even with a valid single quote.
+        status, answer = post(SIDEBAR_SINGLE_NOTE_OPTIONS, "single-closed")
+        assert status == 400 and answer["error"] == "source_not_available"
+        assert transport.calls == []
+        assert EgressGate(context).is_open() is False
+        assert EgressGate(context).budget.snapshot() == baseline
+        assert EgressGate(context).outbound_count() == 0
+        assert client.v1_runs()["runs"] == []
+        assert llm.calls == 0
+
+        _open_source(client, budget_cents=20)
+        gate_before = EgressGate(context).budget.snapshot()
+        bad_cases = (
+            ({**SIDEBAR_SINGLE_NOTE_OPTIONS, "max_cost_cents": 1}, "small_trial_quote_stale"),
+            ({**SIDEBAR_SINGLE_NOTE_OPTIONS, "max_cost_cents": 2}, "small_trial_quote_stale"),
+            ({**SIDEBAR_SINGLE_NOTE_OPTIONS, "max_cost_cents": 4}, "small_trial_quote_stale"),
+            ({**SIDEBAR_SINGLE_NOTE_OPTIONS, "max_cost_cents": 5}, "small_trial_quote_stale"),
+            ({**SIDEBAR_SINGLE_NOTE_OPTIONS, "max_cost_cents": 0}, "small_trial_quote_invalid"),
+            ({**SIDEBAR_SINGLE_NOTE_OPTIONS, "max_cost_cents": "3"}, "small_trial_quote_invalid"),
+            ({**SIDEBAR_SINGLE_NOTE_OPTIONS, "max_cost_cents": True}, "small_trial_quote_invalid"),
+        )
+        for index, (options, expected) in enumerate(bad_cases):
+            status, answer = post(options, "single-bad-%d" % index)
+            assert status == 400 and answer["error"] == "invalid_options"
+            assert expected in answer["detail"], answer
+            assert transport.calls == []
+            assert EgressGate(context).outbound_count() == 0
+            assert EgressGate(context).budget.snapshot() == gate_before
+            assert client.v1_runs()["runs"] == []
+            assert llm.calls == 0
+    finally:
+        handle.stop()
+
+
 def test_small_trial_defaults_and_unit_cost_come_from_drivers_facade(tmp_path) -> None:
     defaults = drivers_module.small_trial_defaults("tikhub")
     assert defaults == tikhub.TIKHUB_SMALL_TRIAL_DEFAULTS
@@ -287,9 +445,17 @@ def test_plugin_client_small_trial_contract_and_build_sync() -> None:
             "max_comments: 20",
             "max_requests: 5",
             "max_retries: 0",
+            "TIKHUB_SMALL_TRIAL_SINGLE_OPTIONS",
+            "small-trial-single-toggle",
+            "精简单篇（1 篇详情 / 最多 3 次请求 / 首屏评论最多 4 条）",
+            "resolveSmallTrialQuote",
+            "smallTrialSummaryText",
+            "smallTrialPayloadOptions",
+            "精简单篇本批上限",
         ):
             assert marker in text, marker
     assert "useState(true)" in source
+    assert "const [smallTrialSingle, setSmallTrialSingle] = React.useState(false)" in source
     preset = source_runs.parse_options(SIDEBAR_SMALL_TRIAL_OPTIONS, "tikhub")
     assert preset["max_requests"] == 5 and preset["small_trial"] is True
 

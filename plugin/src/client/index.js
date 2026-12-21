@@ -88,6 +88,16 @@ const TIKHUB_SMALL_TRIAL_OPTIONS = {
   max_retries: 0,
 }
 
+const TIKHUB_SMALL_TRIAL_SINGLE_OPTIONS = {
+  max_queries: 1,
+  max_notes: 1,
+  max_pages: 1,
+  include_comments: true,
+  max_comments: 4,
+  max_requests: 3,
+  max_retries: 0,
+}
+
 const SOURCE_STATUS_LABELS = {
   ready: '可用',
   disabled: '默认关闭',
@@ -278,6 +288,101 @@ function panelPackKey(packs, preferredKey, localKey) {
   if (preferredKey && available.has(preferredKey)) return preferredKey
   if (localKey && available.has(localKey)) return localKey
   return (packs || []).map(packKeyOf).find(Boolean) || ''
+}
+
+function resolveSmallTrialQuote(info, sourceCostCents, singleNote) {
+  const baseValid = Boolean(
+    info &&
+      typeof info === 'object' &&
+      info.include_comments === true &&
+      info.max_retries === 0 &&
+      info.max_queries === 1 &&
+      info.max_pages === 1 &&
+      Number.isInteger(info.max_notes) &&
+      info.max_notes >= 1 &&
+      info.max_notes <= 2 &&
+      Number.isInteger(info.max_comments) &&
+      info.max_comments >= 1 &&
+      info.max_comments <= 20 &&
+      Number.isInteger(info.max_requests) &&
+      info.max_requests >= 1 &&
+      info.max_requests <= 5 &&
+      Number.isInteger(info.estimated_max_cost_cents) &&
+      info.estimated_max_cost_cents > 0 &&
+      Number.isInteger(sourceCostCents) &&
+      sourceCostCents > 0 &&
+      info.estimated_max_cost_cents === info.max_requests * sourceCostCents,
+  )
+  if (!baseValid) {
+    return { consistent: false, caps: null, maxCostCents: null, singleNote: Boolean(singleNote) }
+  }
+  const requested = singleNote ? TIKHUB_SMALL_TRIAL_SINGLE_OPTIONS : TIKHUB_SMALL_TRIAL_OPTIONS
+  const caps = {
+    max_queries: Math.min(requested.max_queries, info.max_queries),
+    max_notes: Math.min(requested.max_notes, info.max_notes),
+    max_pages: Math.min(requested.max_pages, info.max_pages),
+    include_comments: true,
+    max_comments: Math.min(requested.max_comments, info.max_comments),
+    max_requests: Math.min(requested.max_requests, info.max_requests),
+    max_retries: Math.min(requested.max_retries, info.max_retries),
+  }
+  return {
+    consistent: true,
+    caps,
+    maxCostCents: caps.max_requests * sourceCostCents,
+    singleNote: Boolean(singleNote),
+  }
+}
+
+function smallTrialSummaryText(quote, singleNote) {
+  if (!quote || !quote.consistent || !quote.caps) {
+    return '小批试跑限额信息缺失或与后端不一致，请刷新后重试；当前已阻止开跑。'
+  }
+  const caps = quote.caps
+  return (
+    (singleNote ? '精简单篇本批上限：' : '本批上限：') +
+    String(caps.max_queries) +
+    ' 次查询（' +
+    String(caps.max_pages) +
+    ' 页）、' +
+    String(caps.max_notes) +
+    ' 篇详情、每篇 1 次首屏评论（最多 ' +
+    String(caps.max_comments) +
+    ' 条/帖）；合计最多 ' +
+    String(caps.max_requests) +
+    ' 次请求、' +
+    String(caps.max_retries) +
+    ' 重试；预计最高费用 $' +
+    (Number(quote.maxCostCents) / 100).toFixed(2) +
+    '（' +
+    String(quote.maxCostCents) +
+    ' 美分）；首个技术错误即停止新增外发、不重试、不翻页；若首篇评论403或结构异常，仅产品缓存保留已付详情供后续补回，当批不写入该帖记录。'
+  )
+}
+
+function smallTrialPayloadOptions(quote) {
+  if (
+    !quote ||
+    !quote.consistent ||
+    !quote.caps ||
+    !Number.isInteger(quote.maxCostCents) ||
+    quote.maxCostCents <= 0
+  ) {
+    return null
+  }
+  const smallCaps = quote.caps
+  const maxCostCents = quote.maxCostCents
+  return {
+    small_trial: true,
+    max_queries: smallCaps.max_queries,
+    max_notes: smallCaps.max_notes,
+    max_pages: smallCaps.max_pages,
+    include_comments: smallCaps.include_comments,
+    max_comments: smallCaps.max_comments,
+    max_requests: smallCaps.max_requests,
+    max_retries: smallCaps.max_retries,
+    max_cost_cents: maxCostCents,
+  }
 }
 
 function formatBytes(value) {
@@ -557,6 +662,7 @@ function TasksView(props) {
   const [taskId, setTaskId] = React.useState('')
   const [source, setSource] = React.useState('sample')
   const [smallTrial, setSmallTrial] = React.useState(true)
+  const [smallTrialSingle, setSmallTrialSingle] = React.useState(false)
   const readiness = data.readiness || {}
   const readinessSources = readiness.sources || []
   const sourceInfo = readinessSources.find((entry) => entry.id === source) || null
@@ -566,29 +672,10 @@ function TasksView(props) {
   const smallTrialInfo =
     (sourceInfo && sourceInfo.limits && sourceInfo.limits.small_trial) || null
   const sourceCostCents = Number(sourceInfo && sourceInfo.cost_cents)
-  const smallTrialConsistent = Boolean(
-    smallTrialInfo &&
-    typeof smallTrialInfo === 'object' &&
-    smallTrialInfo.include_comments === true &&
-    smallTrialInfo.max_retries === 0 &&
-    smallTrialInfo.max_queries === 1 &&
-    smallTrialInfo.max_pages === 1 &&
-    Number.isInteger(smallTrialInfo.max_notes) &&
-    smallTrialInfo.max_notes >= 1 && smallTrialInfo.max_notes <= 2 &&
-    Number.isInteger(smallTrialInfo.max_comments) &&
-    smallTrialInfo.max_comments >= 1 && smallTrialInfo.max_comments <= 20 &&
-    Number.isInteger(smallTrialInfo.max_requests) &&
-    smallTrialInfo.max_requests >= 1 && smallTrialInfo.max_requests <= 5 &&
-    Number.isInteger(smallTrialInfo.estimated_max_cost_cents) &&
-    smallTrialInfo.estimated_max_cost_cents > 0 &&
-    Number.isInteger(sourceCostCents) && sourceCostCents > 0 &&
-    smallTrialInfo.estimated_max_cost_cents ===
-      smallTrialInfo.max_requests * sourceCostCents
-  )
-  const smallCaps = smallTrialConsistent ? smallTrialInfo : TIKHUB_SMALL_TRIAL_OPTIONS
-  const maxCostCents = smallTrialConsistent
-    ? Number(smallTrialInfo.estimated_max_cost_cents)
-    : Number((sourceInfo && sourceInfo.cost_cents) || 1) * 5
+  const smallTrialQuote = resolveSmallTrialQuote(smallTrialInfo, sourceCostCents, smallTrialSingle)
+  const smallTrialConsistent = smallTrialQuote.consistent
+  const smallCaps = smallTrialQuote.caps || TIKHUB_SMALL_TRIAL_OPTIONS
+  const maxCostCents = smallTrialQuote.maxCostCents
   const packKey = panelPackKey(packs, props.selectedPackKey, localPackKey)
   const choosePack = (value) => {
     setLocalPackKey(value)
@@ -606,23 +693,22 @@ function TasksView(props) {
       props.setNotice({ kind: 'error', text: '小批试跑限额信息缺失或与后端不一致，请刷新后重试；已阻止开跑。' })
       return
     }
+    if (smallTrialActive && (!smallCaps || !Number.isInteger(maxCostCents))) {
+      props.setNotice({ kind: 'error', text: '小批试跑限额信息缺失或与后端不一致，请刷新后重试；已阻止开跑。' })
+      return
+    }
     const payload = { pack: { name: selected.name, version: selected.version }, source }
     if (goal.trim()) payload.goal = goal.trim()
     if (city.trim()) payload.city = city.trim()
     if (taskId.trim()) payload.task_id = taskId.trim()
     if (!realSource && marker.trim()) payload.marker = marker.trim()
     if (smallTrialActive) {
-      payload.options = {
-        small_trial: true,
-        max_queries: smallCaps.max_queries,
-        max_notes: smallCaps.max_notes,
-        max_pages: smallCaps.max_pages,
-        include_comments: smallCaps.include_comments,
-        max_comments: smallCaps.max_comments,
-        max_requests: smallCaps.max_requests,
-        max_retries: smallCaps.max_retries,
-        max_cost_cents: maxCostCents,
+      const options = smallTrialPayloadOptions(smallTrialQuote)
+      if (!options) {
+        props.setNotice({ kind: 'error', text: '小批试跑限额信息缺失或与后端不一致，请刷新后重试；已阻止开跑。' })
+        return
       }
+      payload.options = options
     }
     props.act(
       () => requestJson(API + '/runs', { method: 'POST', body: payload }),
@@ -735,29 +821,25 @@ function TasksView(props) {
                   smallTrial
                     ? h(
                         'div',
+                        { className: 'ds-check' },
+                        h('input', {
+                          type: 'checkbox',
+                          'data-testid': 'small-trial-single-toggle',
+                          checked: smallTrialSingle,
+                          disabled: Boolean(activeRun),
+                          onChange: (event) => setSmallTrialSingle(Boolean(event.target.checked)),
+                        }),
+                        h('span', null, '精简单篇（1 篇详情 / 最多 3 次请求 / 首屏评论最多 4 条）'),
+                      )
+                    : null,
+                  smallTrial
+                    ? h(
+                        'div',
                         {
                           className: smallTrialConsistent && sourceInfo && sourceInfo.available ? 'ds-notice' : 'ds-warn',
                           'data-testid': 'small-trial-summary',
                         },
-                        smallTrialConsistent
-                          ? '本批上限：' +
-                            String(smallCaps.max_queries) +
-                            ' 次查询（' +
-                            String(smallCaps.max_pages) +
-                            ' 页）、' +
-                            String(smallCaps.max_notes) +
-                            ' 篇详情、每篇 1 次首屏评论（最多 ' +
-                            String(smallCaps.max_comments) +
-                            ' 条/帖）；合计最多 ' +
-                            String(smallCaps.max_requests) +
-                            ' 次请求、' +
-                            String(smallCaps.max_retries) +
-                            ' 重试；预计最高费用 $' +
-                            (maxCostCents / 100).toFixed(2) +
-                            '（' +
-                            String(maxCostCents) +
-                            ' 美分）；首个技术错误即停止新增外发、不重试、不翻页；若首篇评论403或结构异常，仅产品缓存保留已付详情供后续补回，当批不写入该帖记录。'
-                          : '小批试跑限额信息缺失或与后端不一致，请刷新后重试；当前已阻止开跑。',
+                        smallTrialSummaryText(smallTrialQuote, smallTrialSingle),
                       )
                     : h(
                         'div',
@@ -817,7 +899,7 @@ function TasksView(props) {
                   type: 'button',
                   'data-primary': 'true',
                   'data-testid': 'start-run',
-                  disabled: props.busy || Boolean(activeRun) || !sourceReady,
+                  disabled: props.busy || Boolean(activeRun) || !sourceReady || (smallTrialActive && !smallTrialConsistent),
                   onClick: start,
                 },
                 activeRun
@@ -2822,6 +2904,11 @@ module.exports = {
   recentValidPackKey,
   resolvePackSelection,
   panelPackKey,
+  TIKHUB_SMALL_TRIAL_OPTIONS,
+  TIKHUB_SMALL_TRIAL_SINGLE_OPTIONS,
+  resolveSmallTrialQuote,
+  smallTrialSummaryText,
+  smallTrialPayloadOptions,
   TasksView,
   PushCard,
   PushView,

@@ -24,11 +24,25 @@ function check(name, condition, detail) {
   console.log('ok - ' + name)
 }
 
-function loadClient() {
+const fetchCalls = []
+
+function loadClient(reactImpl) {
   const registrations = []
   const sandbox = {
     window: { __ModuleLoader__: { load: (entry) => registrations.push(entry) } },
     console,
+    fetch: (path, init) => {
+      fetchCalls.push({ path, init, body: init && typeof init.body === 'string' ? JSON.parse(init.body) : null })
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({
+          ok: true,
+          run_id: 'run-ui-check',
+          run: { task_id: 'task-ui-check', status: 'queued' },
+        }),
+      })
+    },
   }
   sandbox.globalThis = sandbox
   vm.createContext(sandbox)
@@ -36,7 +50,7 @@ function loadClient() {
   assert.equal(registrations.length, 1)
   return registrations[0].factory((name) => {
     if (name !== 'react') throw new Error('unexpected require ' + name)
-    return reactStub()
+    return reactImpl || reactStub()
   })
 }
 
@@ -63,6 +77,44 @@ function reactStub() {
 function render(component, props) {
   hookIndex = 0
   return component(props)
+}
+
+function statefulReact() {
+  const hooks = []
+  let cursor = 0
+  return {
+    begin: () => {
+      cursor = 0
+    },
+    react: {
+      createElement: (type, props, ...children) => ({
+        type,
+        props: props || {},
+        children: children.flat(Infinity).filter((child) => child !== null && child !== undefined && child !== false),
+      }),
+      useState: (initial) => {
+        const index = cursor++
+        if (!(index in hooks)) {
+          hooks[index] = typeof initial === 'function' ? initial() : initial
+        }
+        return [
+          hooks[index],
+          (value) => {
+            hooks[index] = typeof value === 'function' ? value(hooks[index]) : value
+          },
+        ]
+      },
+      useEffect: () => {
+        cursor += 1
+      },
+      useCallback: (fn) => fn,
+      useRef: (initial) => {
+        const index = cursor++
+        if (!(index in hooks)) hooks[index] = { current: initial }
+        return hooks[index]
+      },
+    },
+  }
 }
 
 function walk(node, visit) {
@@ -97,7 +149,10 @@ check('bundle exports required components and helpers', typeof exports.TasksView
   typeof exports.PushCard === 'function' &&
   typeof exports.nextStopNotice === 'function' &&
   typeof exports.formatAge === 'function' &&
-  typeof exports.runPackKey === 'function')
+  typeof exports.runPackKey === 'function' &&
+  typeof exports.resolveSmallTrialQuote === 'function' &&
+  typeof exports.smallTrialPayloadOptions === 'function' &&
+  typeof exports.smallTrialSummaryText === 'function')
 
 // D2: rejected_human card has label and tuning-navigation button.
 const lead = {
@@ -429,5 +484,238 @@ check('R31 sidebar task records distinguish safe BSK/TikHub failures and keep le
     diagText.includes('异常：tikhub_comments_failed: auth_failed:http_403') &&
     diagText.includes('异常：tikhub_detail_failed: auth_failed:business_auth') &&
     diagText.includes('异常：environment_error: bsk_cli_exit'))
+
+// Small-trial single-note option: default unchanged, explicit single profile
+// takes the stricter of UI intent and server-verified limits/quote.
+const smallInfo = {
+  max_queries: 1,
+  max_notes: 2,
+  max_pages: 1,
+  include_comments: true,
+  max_comments: 20,
+  max_requests: 5,
+  max_retries: 0,
+  stop_on_first_error: true,
+  estimated_max_cost_cents: 5,
+}
+const defaultQuote = exports.resolveSmallTrialQuote(smallInfo, 1, false)
+const defaultOptions = exports.smallTrialPayloadOptions(defaultQuote)
+check('small-trial default stays two notes/five requests',
+  defaultQuote.consistent === true &&
+    defaultOptions.small_trial === true &&
+    defaultOptions.max_queries === 1 &&
+    defaultOptions.max_notes === 2 &&
+    defaultOptions.max_pages === 1 &&
+    defaultOptions.include_comments === true &&
+    defaultOptions.max_comments === 20 &&
+    defaultOptions.max_requests === 5 &&
+    defaultOptions.max_retries === 0 &&
+    defaultOptions.max_cost_cents === 5 &&
+    exports.smallTrialSummaryText(defaultQuote, false).includes('本批上限：1 次查询（1 页）、2 篇详情'))
+const singleQuote = exports.resolveSmallTrialQuote(smallInfo, 1, true)
+const singleOptions = exports.smallTrialPayloadOptions(singleQuote)
+check('small-trial single-note payload is exact one search/detail, max 4 comments and 3 requests',
+  singleQuote.consistent === true &&
+    singleOptions.small_trial === true &&
+    singleOptions.max_queries === 1 &&
+    singleOptions.max_notes === 1 &&
+    singleOptions.max_pages === 1 &&
+    singleOptions.include_comments === true &&
+    singleOptions.max_comments === 4 &&
+    singleOptions.max_requests === 3 &&
+    singleOptions.max_retries === 0 &&
+    singleOptions.max_cost_cents === 3)
+const singleSummary = exports.smallTrialSummaryText(singleQuote, true)
+check('small-trial single confirmation summary matches submitted caps and quote',
+  singleSummary.includes('精简单篇本批上限：1 次查询（1 页）、1 篇详情') &&
+    singleSummary.includes('最多 4 条/帖') &&
+    singleSummary.includes('合计最多 3 次请求、0 重试') &&
+    singleSummary.includes('预计最高费用 $0.03（3 美分）') &&
+    singleSummary.includes('首个技术错误即停止新增外发'))
+const costTwoSingle = exports.resolveSmallTrialQuote(
+  { ...smallInfo, estimated_max_cost_cents: 10 },
+  2,
+  true,
+)
+check('small-trial quote always equals effective request cap times backend unit cost',
+  costTwoSingle.consistent === true &&
+    costTwoSingle.caps.max_notes === 1 &&
+    costTwoSingle.caps.max_comments === 4 &&
+    costTwoSingle.caps.max_requests === 3 &&
+    costTwoSingle.maxCostCents === 6 &&
+    exports.smallTrialPayloadOptions(costTwoSingle).max_cost_cents === 6)
+const tighterBackend = exports.resolveSmallTrialQuote(
+  {
+    ...smallInfo,
+    max_notes: 1,
+    max_comments: 2,
+    max_requests: 2,
+    estimated_max_cost_cents: 2,
+  },
+  1,
+  true,
+)
+check('small-trial single option takes stricter backend-verified caps and quote',
+  tighterBackend.consistent === true &&
+    tighterBackend.caps.max_notes === 1 &&
+    tighterBackend.caps.max_comments === 2 &&
+    tighterBackend.caps.max_requests === 2 &&
+    tighterBackend.maxCostCents === 2 &&
+    exports.smallTrialPayloadOptions(tighterBackend).max_requests === 2 &&
+    exports.smallTrialPayloadOptions(tighterBackend).max_comments === 2)
+const staleQuote = exports.resolveSmallTrialQuote(
+  { ...smallInfo, estimated_max_cost_cents: 4 },
+  1,
+  true,
+)
+check('small-trial stale quote never downgrades or submits',
+  staleQuote.consistent === false &&
+    staleQuote.caps === null &&
+    staleQuote.maxCostCents === null &&
+    exports.smallTrialPayloadOptions(staleQuote) === null &&
+    exports.smallTrialSummaryText(staleQuote, true).includes('当前已阻止开跑'))
+check('small-trial UI exposes explicit single option while preserving default choices',
+  source.includes("const [smallTrial, setSmallTrial] = React.useState(true)") &&
+    source.includes("const [smallTrialSingle, setSmallTrialSingle] = React.useState(false)") &&
+    source.includes("'data-testid': 'small-trial-single-toggle'") &&
+    source.includes('精简单篇（1 篇详情 / 最多 3 次请求 / 首屏评论最多 4 条）') &&
+    source.includes('smallTrialPayloadOptions(smallTrialQuote)') &&
+    source.includes('smallTrialSummaryText(smallTrialQuote, smallTrialSingle)') &&
+    source.includes('(smallTrialActive && !smallTrialConsistent)'))
+
+const stateful = statefulReact()
+const statefulExports = loadClient(stateful.react)
+const smallTrialTreeProps = {
+  data: {
+    packs,
+    runs: [],
+    readiness: {
+      risk: {},
+      sources: [
+        {
+          id: 'tikhub',
+          available: true,
+          status: 'ready',
+          cost_cents: 1,
+          limits: {
+            batch_max_requests: 200,
+            small_trial: smallInfo,
+          },
+          trial: { active: false },
+        },
+      ],
+    },
+  },
+  busy: false,
+  act: (operation, message) => {
+    let promise
+    try {
+      promise = Promise.resolve(operation())
+    } catch (error) {
+      promise = Promise.reject(error)
+    }
+    return promise.then((doc) => {
+      if (typeof message === 'function') message(doc)
+      return doc
+    })
+  },
+  loading: false,
+  nonce: 0,
+  setNotice: () => {},
+  selectedPackKey: 'design@1.0.0',
+  onSelectPackKey: () => {},
+}
+stateful.begin()
+let smallTrialTree = statefulExports.TasksView(smallTrialTreeProps)
+findByTestId(smallTrialTree, 'source-select')[0].props.onChange({ target: { value: 'tikhub' } })
+stateful.begin()
+smallTrialTree = statefulExports.TasksView(smallTrialTreeProps)
+const defaultSummary = textOf(findByTestId(smallTrialTree, 'small-trial-summary')[0])
+fetchCalls.length = 0
+findByTestId(smallTrialTree, 'start-run')[0].props.onClick()
+const defaultBody = fetchCalls.find((call) => call.path.endsWith('/runs')).body
+check('small-trial UI default submit keeps two-note five-request payload',
+  defaultSummary.includes('本批上限：1 次查询（1 页）、2 篇详情') &&
+    defaultBody.options.small_trial === true &&
+    defaultBody.options.max_notes === 2 &&
+    defaultBody.options.max_requests === 5 &&
+    defaultBody.options.max_comments === 20 &&
+    defaultBody.options.max_cost_cents === 5)
+
+findByTestId(smallTrialTree, 'small-trial-single-toggle')[0].props.onChange({ target: { checked: true } })
+stateful.begin()
+smallTrialTree = statefulExports.TasksView(smallTrialTreeProps)
+const singleSummaryTree = textOf(findByTestId(smallTrialTree, 'small-trial-summary')[0])
+fetchCalls.length = 0
+findByTestId(smallTrialTree, 'start-run')[0].props.onClick()
+const singleBody = fetchCalls.find((call) => call.path.endsWith('/runs')).body
+check('small-trial UI explicit single submit matches confirmation summary exactly',
+  singleSummaryTree.includes('精简单篇本批上限：1 次查询（1 页）、1 篇详情') &&
+    singleSummaryTree.includes('最多 4 条/帖') &&
+    singleSummaryTree.includes('合计最多 3 次请求、0 重试') &&
+    singleSummaryTree.includes('预计最高费用 $0.03（3 美分）') &&
+    singleBody.options.small_trial === true &&
+    singleBody.options.max_queries === 1 &&
+    singleBody.options.max_notes === 1 &&
+    singleBody.options.max_pages === 1 &&
+    singleBody.options.include_comments === true &&
+    singleBody.options.max_comments === 4 &&
+    singleBody.options.max_requests === 3 &&
+    singleBody.options.max_retries === 0 &&
+    singleBody.options.max_cost_cents === 3)
+
+const unavailableProps = {
+  ...smallTrialTreeProps,
+  data: {
+    ...smallTrialTreeProps.data,
+    readiness: {
+      risk: {},
+      sources: [
+        {
+          ...smallTrialTreeProps.data.readiness.sources[0],
+          available: false,
+          status: 'disabled',
+          reason: 'egress_closed',
+        },
+      ],
+    },
+  },
+}
+stateful.begin()
+let blockedTree = statefulExports.TasksView(unavailableProps)
+fetchCalls.length = 0
+const blockedStart = findByTestId(blockedTree, 'start-run')[0]
+blockedStart.props.onClick()
+check('small-trial UI unavailable source keeps single option from downgrading or opening gate',
+  blockedStart.props.disabled === true &&
+    fetchCalls.length === 0)
+
+const staleProps = {
+  ...smallTrialTreeProps,
+  data: {
+    ...smallTrialTreeProps.data,
+    readiness: {
+      risk: {},
+      sources: [
+        {
+          ...smallTrialTreeProps.data.readiness.sources[0],
+          limits: {
+            ...smallTrialTreeProps.data.readiness.sources[0].limits,
+            small_trial: { ...smallInfo, estimated_max_cost_cents: 4 },
+          },
+        },
+      ],
+    },
+  },
+}
+stateful.begin()
+blockedTree = statefulExports.TasksView(staleProps)
+fetchCalls.length = 0
+const staleStart = findByTestId(blockedTree, 'start-run')[0]
+staleStart.props.onClick()
+check('small-trial UI stale quote blocks start without fallback downgrade',
+  staleStart.props.disabled === true &&
+    fetchCalls.length === 0 &&
+    textOf(findByTestId(blockedTree, 'small-trial-summary')[0]).includes('当前已阻止开跑'))
 
 console.log(JSON.stringify({ ok: true, tool: 'plugin_ux_regressions', checks }))
