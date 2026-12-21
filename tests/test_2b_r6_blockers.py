@@ -513,7 +513,7 @@ def test_tikhub_search_filters_explicit_comment_and_reply_targets(tmp_path) -> N
     driver = tikhub.TikHubDriver(context, transport=fake)
     notes = driver.search_notes("设计")
     assert [note["note_id"] for note in notes] == [
-        NOTE_A, "7" * 24, "8" * 24,
+        NOTE_A, "8" * 24, "7" * 24,
     ]
     assert [call["path"] for call in fake.calls] == [tikhub.SEARCH_PATH]
 

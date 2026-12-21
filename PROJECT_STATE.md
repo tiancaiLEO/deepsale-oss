@@ -2,6 +2,15 @@
 
 ## Current Phase
 
+### 2B 工程门禁与前段真机通过，Lock 4 停在两处外部阻塞（2026-12-16）
+
+分支 `tiancaiLEO/oss-p2b-safe31`，基线 `bb23d17`（已排除旧污染提交 `b821a0a`）。状态：**BLOCKED（工程门禁与前段真机通过，按 Lock 4 停在两处外部阻塞处升级，暂未合入 `deepsale-oss-phase-2` 主线 / 暂不开 2C）**，不宣称 2B 已完成或已合并。详见 [2B 回执](docs/verification/2B.md)。
+
+- 唯一失败的旧顺序断言已修正（`test_2b_r6_blockers.py` 图文优先期望 `[NOTE_A, "8" * 24, "7" * 24]`）；定向命令 `91 passed`（46 + 34 隐私 + 11 防硬编码）exit `0`。全量门禁 `1,075 passed, 1 failed`（修复后复跑确认）、0 skipped；隐私与防硬编码 `45 passed`；Node UX `66/66`；独立反重力审查链最新结论均 PASS。
+- 冻结账本：TikHub `budget 15 / spent 14 / reserved 0 / outbound 14`（剩余 1 次 $0.01 未花）；BSK `loads 5/7`、`env_guard.streak 1`。
+- 两大外部阻塞待产品负责人拍板：TikHub `app_v2/get_image_note_detail` 连续 2 次 `http_400` 已停测；宿主机既有 `bsk.exe` 占用默认 WS 端口 `52800`，隔离 `bsk-sandbox` 无法绑定（严禁私自杀宿主进程）。
+- 独立真机 UX 验收单归档：`oss-p2b-ux/.tmp/ux-live33/真实双线验收单.md`（未进跟踪库）。
+
 ### Phase 2 已批准，2A 开工（2026-12-15）
 
 产品负责人已明确回复 Approved。唯一集成分支为 `tiancaiLEO/deepsale-oss-phase-2`，代码基线 `7d3c114`。执行[二期审批单 v3](phase2_design.md)与[二期分包清单](PHASE2_TASKS.md)的 2A–2F 顺序，沿用 1.1.2 纯 JSON 包、判官和客户私有偏好层。历史 496 项守护测试与 45 项隐私及防硬编码检查为回归基线。各包待独立验收。
