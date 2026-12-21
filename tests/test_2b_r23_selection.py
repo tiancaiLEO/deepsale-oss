@@ -230,6 +230,195 @@ def test_selection_does_not_extract_links_from_arbitrary_text_or_fields() -> Non
     assert stats["pending"] == 1 and stats["conflict_or_non_note"] == 0
 
 
+@pytest.mark.parametrize(
+    "item",
+    (
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "product": {"productId": NOTE_A},
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "product": {"product_id": NOTE_A},
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "product": {"PRODUCT_ID": NOTE_A},
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "product": {"PRODUCTID": NOTE_A},
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "shop": {"shopId": NOTE_A},
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "shop": {"shop_id": NOTE_A},
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "shop": {"SHOPID": NOTE_A},
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "author": {"author_id": NOTE_A},
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "author": {"authorID": NOTE_A},
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "author": {"user_id": NOTE_A},
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "author": {"userId": NOTE_A},
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "user": {"userID": NOTE_A},
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "comment": {"commentId": NOTE_A},
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "comment": {"cid": NOTE_A},
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "product": {"id": NOTE_A},
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "shop": {"id": NOTE_A},
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "author": {"id": NOTE_A},
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "productID": NOTE_A,
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "PRODUCT_ID": NOTE_A,
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "shopId": NOTE_A,
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "authorID": NOTE_A,
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "USER_ID": NOTE_A,
+        },
+        {
+            "note_id": NOTE_A,
+            "title": "note",
+            "product": {"productId": NOTE_A},
+        },
+    ),
+)
+def test_unified_entity_id_aliases_reject_same_number_candidate(item) -> None:
+    notes, stats = _extract(item)
+    assert notes == []
+    assert stats["conflict_or_non_note"] == 1
+    assert stats["pending"] == 0 and stats["duplicates"] == 0
+
+
+@pytest.mark.parametrize(
+    "item",
+    (
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "product": {"productId": NOTE_B},
+            "shop": {"shopId": NOTE_C},
+            "author": {"author_id": AUTHOR_A, "userID": AUTHOR_A},
+        },
+        {
+            "id": NOTE_A,
+            "model_type": "note",
+            "title": "note",
+            "product": {"PRODUCT_ID": NOTE_B},
+            "shop": {"shop_id": NOTE_C},
+            "author": {"authorID": AUTHOR_A},
+        },
+        {
+            "note_id": NOTE_A,
+            "title": "note",
+            "user": {"userID": AUTHOR_A},
+            "relatedProduct": {"productId": NOTE_B},
+        },
+        {
+            "id": NOTE_A,
+            "type": "image",
+            "title": "note",
+            "related": {"product": {"productId": NOTE_A}},
+        },
+    ),
+)
+def test_unified_entity_id_different_related_entities_keep_note(item) -> None:
+    notes, stats = _extract(item)
+    assert [note["note_id"] for note in notes] == [NOTE_A]
+    assert stats["confirmed"] == 1
+    assert stats["conflict_or_non_note"] == 0
+
+
 def test_selection_bad_ipv6_link_does_not_crash_page_and_keeps_good_item() -> None:
     items = [
         {"url": "https://[::1/explore/%s" % NOTE_A},
@@ -488,8 +677,40 @@ def test_small_trial_mixed_page_skips_pending_and_invalid_without_detail_quota(
     items = [
         {"id": PRODUCT_ID, "product_id": PRODUCT_ID, "title": "product"},
         {"id": PENDING_ID, "title": "pending"},
-        {"note_id": NOTE_A, "title": "A"},
-        {"note_id": NOTE_B, "title": "B"},
+        # Same-number nested entity aliases must not consume detail slots.
+        {
+            "id": NOTE_C,
+            "type": "image",
+            "title": "same product entity id",
+            "product": {"productId": NOTE_C},
+        },
+        {
+            "id": NOTE_D,
+            "type": "image",
+            "title": "same shop entity id",
+            "shop": {"shopId": NOTE_D},
+        },
+        {
+            "id": NOTE_E,
+            "type": "image",
+            "title": "same author entity id",
+            "author": {"author_id": NOTE_E},
+        },
+        # Different-number related product/author fields keep real notes.
+        {
+            "note_id": NOTE_A,
+            "title": "A",
+            "product": {"productId": SHOP_ID},
+            "shop": {"shopId": PRODUCT_ID},
+            "author": {"author_id": AUTHOR_A},
+        },
+        {
+            "type": "image",
+            "id": NOTE_B,
+            "title": "B",
+            "product": {"product_id": COMMENT_ID},
+            "author": {"userID": AUTHOR_A},
+        },
     ]
 
     def handler(path, params, headers, timeout_s):

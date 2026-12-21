@@ -489,20 +489,21 @@ _COMMENT_ID_KEYS = (
     "comment_id", "commentId", "commentID", "reply_id", "replyId",
     "parent_comment_id", "parentCommentId",
 )
-_NON_NOTE_ID_KEYS = (
-    "cid", "comment_id", "commentId", "commentID", "reply_id", "replyId",
-    "parent_comment_id", "parentCommentId", "product_id", "productId",
-    "shop_id", "shopId", "user_id", "userId", "author_id", "authorId",
-    "seller_id", "sellerId", "goods_id", "goodsId", "ad_id", "adId",
-    "live_id", "liveId",
-)
+_ENTITY_ID_FIELDS = frozenset({
+    "user_id", "author_id", "product_id", "shop_id", "seller_id",
+    "goods_id", "item_id", "comment_id", "reply_id", "parent_comment_id",
+    "ad_id", "live_id", "cid", "uid",
+})
+_ENTITY_OBJECT_KEYS = frozenset({
+    "user", "users", "author", "authors", "user_info", "author_info",
+    "product", "products", "product_info", "goods", "shop", "shops",
+    "shop_info", "seller", "seller_info", "related_product",
+    "related_goods", "comment", "comments", "reply", "replies",
+    "parent_comment",
+})
 _NOTE_LINK_KEYS = (
     "url", "share_url", "shareUrl", "share_link", "shareLink", "link",
     "href", "canonical_url", "note_url", "noteUrl",
-)
-_NESTED_IDENTITY_KEYS = (
-    "user", "author", "user_info", "author_info", "userInfo", "authorInfo",
-    "product", "goods", "shop", "related_product", "related_goods",
 )
 _LINK_NOTE_ID = re.compile(r"^[A-Za-z0-9_-]{24}$")
 
@@ -632,32 +633,53 @@ def _link_note_ids(layers: list[dict]):
     return found, unsafe
 
 
-def _non_note_identity_ids(layers: list[dict]) -> set[str]:
-    values: set[str] = set()
+def _canonical_identifier(key) -> str:
+    if not isinstance(key, str):
+        return ""
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key)
+    text = re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_").casefold()
+    if text in _ENTITY_ID_FIELDS:
+        return text
+    if text.endswith("id") and len(text) > 2:
+        candidate = text[:-2] + "_id"
+        if candidate in _ENTITY_ID_FIELDS:
+            return candidate
+    return text
 
-    def add(value):
+
+def _collect_entity_ids(node, values: set[str], *, include_id: bool, descend: bool) -> None:
+    if not isinstance(node, dict):
+        return
+    for key, value in node.items():
+        canonical = _canonical_identifier(key)
+        if canonical not in _ENTITY_ID_FIELDS and not (
+            include_id and canonical == "id"
+        ):
+            continue
         if isinstance(value, bool) or value is None:
-            return
+            continue
         if isinstance(value, (str, int)):
             text = str(value).strip()
             if text:
                 values.add(text)
+    if not descend:
+        return
+    for key, value in node.items():
+        if (
+            _canonical_identifier(key) in _ENTITY_OBJECT_KEYS
+            and isinstance(value, dict)
+        ):
+            _collect_entity_ids(
+                value, values, include_id=True, descend=False
+            )
 
+
+def _non_note_identity_ids(layers: list[dict]) -> set[str]:
+    values: set[str] = set()
     for layer in layers:
-        for key in _NON_NOTE_ID_KEYS:
-            if key in layer:
-                add(layer.get(key))
-    for layer in layers:
-        for key in _NESTED_IDENTITY_KEYS:
-            nested = layer.get(key)
-            if not isinstance(nested, dict):
-                continue
-            for id_key in (
-                "id", "user_id", "userId", "product_id", "shop_id",
-                "seller_id", "goods_id", "item_id",
-            ):
-                if id_key in nested:
-                    add(nested.get(id_key))
+        _collect_entity_ids(
+            layer, values, include_id=False, descend=True
+        )
     return values
 
 
