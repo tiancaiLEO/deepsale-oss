@@ -2,14 +2,24 @@
 
 ## Current Phase
 
-### 2B 工程门禁与前段真机通过，Lock 4 停在两处外部阻塞（2026-12-16）
+### 2B 收口：READY FOR PO SIGN-OFF (A/B) — NOT MERGED YET（2026-12-22）
 
-分支 `tiancaiLEO/oss-p2b-safe31`，基线 `bb23d17`（已排除旧污染提交 `b821a0a`）。状态：**BLOCKED（工程门禁与前段真机通过，按 Lock 4 停在两处外部阻塞处升级，暂未合入 `deepsale-oss-phase-2` 主线 / 暂不开 2C）**，不宣称 2B 已完成或已合并。详见 [2B 回执](docs/verification/2B.md)。
+分支 `tiancaiLEO/oss-p2b-safe31`，基线 `5e1b489`（已确认旧污染提交 `b821a0a` 非祖先提交）。状态：**`READY FOR PO SIGN-OFF (A/B) — NOT MERGED YET`**。代码与 UI 工程、BSK 真机链路、独立 UX 验收与 `blind-38` 盲评均已通过；唯独存在 1 项外部上游阻塞（TikHub `app_v2/get_image_note_detail` 对连续 3 篇新鲜 `normal` 图文笔记返回上游 HTTP 400），因此**尚未合并入 `tiancaiLEO/deepsale-oss-phase-2`、尚未开启 2C**，等待产品负责人 A/B 拍板（A：批准合并并推进 2C，保留外部 400 记录待恢复后单篇复验；B：暂缓合并等待上游恢复或切换详情端点）。详见 [2B 回执](docs/verification/2B.md)。
 
-- 唯一失败的旧顺序断言已修正（`test_2b_r6_blockers.py` 图文优先期望 `[NOTE_A, "8" * 24, "7" * 24]`）；定向命令 `91 passed`（46 + 34 隐私 + 11 防硬编码）exit `0`。全量门禁 `1,075 passed, 1 failed`（修复后复跑确认）、0 skipped；隐私与防硬编码 `45 passed`；Node UX `66/66`；独立反重力审查链最新结论均 PASS。
-- 冻结账本：TikHub `budget 15 / spent 14 / reserved 0 / outbound 14`（剩余 1 次 $0.01 未花）；BSK `loads 5/7`、`env_guard.streak 1`。
-- 两大外部阻塞待产品负责人拍板：TikHub `app_v2/get_image_note_detail` 连续 2 次 `http_400` 已停测；宿主机既有 `bsk.exe` 占用默认 WS 端口 `52800`，隔离 `bsk-sandbox` 无法绑定（严禁私自杀宿主进程）。
-- 独立真机 UX 验收单归档：`oss-p2b-ux/.tmp/ux-live33/真实双线验收单.md`（未进跟踪库）。
+- 全量工程门禁（`.tmp/check2b` 干净副本 @ `5e1b489`）：60 个 `tests/test_*.py` 拆 4 组 × 15 文件经 `.tmp/verify.py` 隔离沙箱，全部 `exit 0, guard True, blocked [], inputs unchanged True`；`G1a 303 passed in 163.30s`、`G1b 391 passed in 133.87s`、`G2 206 passed in 33.22s`、`G3 243 passed in 26.40s`，合计 **`1,143 passed, 0 failed, 0 skipped`**。隐私与防行业硬编码专项 **`45 passed in 9.80s`**（`exit 0`）。Node UX `plugin/test/risk_resume_ui.test.mjs` **`9/9 passed`**、`tests/plugin_ux_regressions.mjs` **`66/66 checks passed`**。插件零差异重建 `REBUILD_EC=0, DIFF_COUNT=0`、`git status` 空。规模 `core/` `.py` 48、`plugin/src/` 4；`git diff --shortstat 93f264c 5e1b489` = `61 files changed, 37254 insertions(+), 490 deletions(-)`；已确认 `b821a0a` 非祖先提交。
+- 独立审查链：`verdict34.md`（`4c7d431` PASS，186/186）→ `verdict35.md`（`3f797fc` FAIL，检出 3 项前端缺陷）→ `verdict35b.md`（`d7146ab` PASS，6/6 + 4/4 探针 + 9/9 + 66/66 + 53/53）→ `verdict36.md`（`b0775e9` PASS，200/200 + 8×12 金丝雀探针 + 10/10 首错即停）→ `verdict37.md`（`ca856a6` PASS，150/150 + `probe_37.py` PASS，0 阻断/0 非阻断）→ `verdict38.md`（`a72226a` FAIL，检出 3 项 `no_active_session` 阻断）→ `verdict38b.md`（`5e1b489` **PASS**，23/23 `probe_38.py` + 12/12 `probe_38b_edges.py` + 185/185 定向 pytest；0 阻断，1 项低风险非阻断观察 `e8b`：非 JSON 纯文本 `exit=1` 含 daemon 标记）。
+- 真机证据链（均在隔离环境，宿主机端口 8520 / 52800 与原进程未动）：`ux-live35` 风控熔断下三源统一禁用并标注「风控熔断（需人工恢复）」，LLM `1671ms`，人工解除熔断后保留 `loads=5/7`、`spent=$0.14`、`risk_hits=2`、`rounds_today=3`，重置环境失败 `2/2 → 0/2`。`ux-live37` TikHub 精简单篇 `run-220e60aec9b6e3c5`（`$0.03`，`16→19/20`，`egress.enabled=false`，`reserved=0`，LLM `1639ms`），零泄漏诊断 `tikhub_last_http400.json` 确认上游 detail HTTP 400，连续跳过新鲜 `normal` 笔记 #1、#2 并尝试 #3，严格停在 `$0.03` 硬上限（`tikhub_detail_failed: http_400_upstream_retryable`），立即关闸 `egress_closed`，最后 `$0.01` 未动。历史 `paid_r8_report.json` 已修正为 `detail_parsed: true, note_id_match: true, title_length: 18, body_length: 101, author_present: true, comments_ok: false, comments_fetched: 0`（`data.data.comments` 列表长度 7 但触发 `comment_unparseable`），新费 `$0.02`、累计 `$0.10`；`paid_r7_report.json` `search_notes` 20→18；`run-05ed2c7fa8aec4b0` HTTP 200 缓存 17 条新鲜笔记（12 normal + 5 video）。`ux-live38` Fix 38B 后 BSK 真实界面验收（`$0.00`，`5/7 → 6/7`，自然 40 分钟冷却满后执行，使用中完整性 Python 修复 IPC pipe `os error 5`）：LLM `1656ms`，`run-f14f5a8e1cb478a0`（`travel@1.0.0`，`BSK 免费只读线`，`task-travel-310dbff8`）终态 **`completed`**，从旧会话 `no_active_session` 自动恢复并打开新隔离会话，`searches_made=1`、`discovered_total=1`、`skipped_reads=1`、`early_stopped=true`、`requests_made=4`、`billable_requests=0`、`cost_cents=0`、`loads_used=6`、`technical_failures=0`、`circuit_open=false`，零登录/验证码/风控拦截；终态 UI `BSK batch_cooldown 6/7`（剩余 `2365s`）、`TikHub 默认关闭 $0.19/$0.20`。清理零残留 `ux-live38`/`bsk-sandbox`/`64903` 进程，宿主机 PID `13800`（8520）与 `14132`（52800）未动，`secrets.env` 恢复 10 项 BSK 键，`ux-entry.txt` 已删，`UX38_TOKEN_LEAKS=0`，18/18 历史不可变哈希（`.tmp/2B-before-live32.sha256`）全部一致（`MISMATCHES=0`）。
+- 独立 UX 验收单（Track A，`.tmp/ux-live38/真实双线验收单.md`）：**`PASS: 23 / BLOCKED-EXTERNAL: 2 / N/A: 1 / FAIL: 0 / DEFECT: 0`**；4 项非阻塞 UX 观察（就绪卡未显式展示 `login_status`、`marker-input` 占位符文案、待审核空态提示仍写离线样例、历史失败运行卡保留内部命令诊断标记）。
+- 独立双盲评估（Track B，`blind-38`，`seed=20261222`，`pack_leak_hits=0`）：样本 `batch-bsk-travel-bd6ff033`（2 条历史真实 BSK 线索，`travel@1.0.0`，`30.00 s`，抓取费 `$0.0000`，模型调用 2 次，模型费 `N/A`，缓存命中 0）。盲评员（严格隔离，只读 `blind_eval_pack.json` 与 `packs/travel/pack.json`）评定 `0 有效 / 2 无效`；Phase 1.1 判官评定 `0 pending_review / 2 rejected_auto`；整体一致率 **`100.00% (2/2)`**，分歧 `0`。TikHub 实机详情对照与同帖配对因上游 400 如实标 **`N/A`**（`same_post_pairs=0`）。样本量 `n=2` 不可外推，交叉引用 [1.1.2.md](docs/verification/1.1.2.md) 大规模真实双盲基准（356 帖召回 `85.33%`、180 帖垃圾拦截 `88.67%` / 漏放 `2.67%`、214 帖开包 SOP F1 `85.03%` / 纯净 200 题 `86.22%`）。
+
+#### 2B 前段记录：Lock 4 停在两处外部阻塞（2026-12-16，历史存档，已被上一节收口取代）
+
+分支 `tiancaiLEO/oss-p2b-safe31`，当时基线 `bb23d17`（已排除旧污染提交 `b821a0a`）。当时状态为 **BLOCKED（工程门禁与前段真机通过，按 Lock 4 停在两处外部阻塞处升级，暂未合入 `deepsale-oss-phase-2` 主线 / 暂不开 2C）**。
+
+- 唯一失败的旧顺序断言已修正（`test_2b_r6_blockers.py` 图文优先期望 `[NOTE_A, "8" * 24, "7" * 24]`）；定向命令 `91 passed`（46 + 34 隐私 + 11 防硬编码）exit `0`。当时全量门禁 `1,075 passed, 1 failed`（修复后复跑确认）、0 skipped；隐私与防硬编码 `45 passed`；Node UX `66/66`；独立反重力审查链最新结论均 PASS。
+- 当时冻结账本：TikHub `budget 15 / spent 14 / reserved 0 / outbound 14`（剩余 1 次 $0.01 未花）；BSK `loads 5/7`、`env_guard.streak 1`。
+- 当时两大外部阻塞：TikHub `app_v2/get_image_note_detail` 连续 2 次 `http_400` 停测；宿主机既有 `bsk.exe` 占用默认 WS 端口 `52800`，隔离 `bsk-sandbox` 无法绑定（严禁私自杀宿主进程）。
+- 当时独立真机 UX 验收单归档：`oss-p2b-ux/.tmp/ux-live33/真实双线验收单.md`（未进跟踪库）。
 
 ### Phase 2 已批准，2A 开工（2026-12-15）
 
