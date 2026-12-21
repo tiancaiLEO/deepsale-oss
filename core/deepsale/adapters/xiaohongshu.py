@@ -1265,58 +1265,146 @@ def _app_v2_note_type(layer) -> bool:
     return False
 
 
-def extract_app_v2_note_detail(payload, note_id: str) -> dict | None:
-    """Parse the verified App V2 image-note-detail envelope.
+_APP_V2_NOTE_FIELDS = (
+    "title",
+    "display_title",
+    "desc",
+    "content",
+    "body",
+    "image_list",
+    "images_list",
+    "cover",
+    "note_card",
+)
+_APP_V2_TEXT_KEYS = (
+    "title",
+    "display_title",
+    "displayTitle",
+    "note_title",
+    "name",
+    "desc",
+    "content",
+    "body",
+    "text",
+    "description",
+    "note_content",
+)
+_APP_V2_IMAGE_KEYS = ("image_list", "images_list", "images", "cover")
+_DIAG_WHITELIST_KEYS = (
+    "code",
+    "data",
+    "msg",
+    "message",
+    "success",
+    "ok",
+    "error",
+)
 
-    The real response has ``root.code == 200`` and
-    ``data: {code: 0, success: true, data: [note]}``. A single dict in
-    ``data.data`` and a direct note dict in ``data`` (without nested ``data``)
-    are also accepted. Identity must be explicitly declared and match exactly;
-    an ID-less dict is never accepted.
-    """
-    target_id = validate_note_id(note_id)
-    if not isinstance(payload, dict):
-        return None
-    if _web_v3_error_present(payload.get("error")):
-        return None
-    if "success" in payload and payload.get("success") is not True:
-        return None
-    if "ok" in payload and payload.get("ok") is not True:
-        return None
-    if not _app_v2_code_is(payload.get("code"), 200):
-        return None
-    data = payload.get("data")
-    if not isinstance(data, dict):
-        return None
-    if _web_v3_error_present(data.get("error")):
-        return None
-    if "success" in data and data.get("success") is not True:
-        return None
-    if "ok" in data and data.get("ok") is not True:
-        return None
-    if not _app_v2_code_is(data.get("code"), 0):
-        return None
-    if "data" in data:
-        inner = data.get("data")
-        if isinstance(inner, list):
-            if len(inner) != 1 or not isinstance(inner[0], dict):
-                return None
-            candidate = inner[0]
-        elif isinstance(inner, dict):
-            candidate = inner
-        else:
-            return None
-    else:
-        candidate = data
+
+def _diag_type_name(value) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, dict):
+        return "dict"
+    if isinstance(value, list):
+        return "list"
+    if isinstance(value, str):
+        return "str"
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, float):
+        return "float"
+    return "other"
+
+
+def _diag_node_keys(node) -> dict:
+    if not isinstance(node, dict):
+        return {"count": 0, "types": {}}
+    return {
+        "count": len(node),
+        "types": {
+            key: _diag_type_name(node.get(key))
+            for key in _DIAG_WHITELIST_KEYS
+            if key in node
+        },
+    }
+
+
+def _diag_inner_len(value):
+    if isinstance(value, (list, dict, str)):
+        return len(value)
+    return None
+
+
+def _diag_candidate_flags(candidate) -> dict:
     if not isinstance(candidate, dict):
-        return None
-    if _web_v3_error_present(candidate.get("error")):
-        return None
-    layers = _note_layers(candidate)
-    identity_nodes = [payload, data]
-    for layer in layers:
-        if layer not in identity_nodes:
-            identity_nodes.append(layer)
+        return {
+            "candidate_has_id": False,
+            "candidate_has_note_id": False,
+            "candidate_has_type": False,
+            "candidate_has_text": False,
+            "candidate_has_images": False,
+        }
+    has_text = any(
+        isinstance(candidate.get(key), str) and candidate.get(key).strip()
+        for key in _APP_V2_TEXT_KEYS
+    )
+    has_images = any(
+        key in candidate
+        and candidate.get(key) not in (None, "", [], {})
+        for key in _APP_V2_IMAGE_KEYS
+    )
+    return {
+        "candidate_has_id": "id" in candidate
+        and candidate.get("id") is not None,
+        "candidate_has_note_id": any(
+            key in candidate and candidate.get(key) is not None
+            for key in _NOTE_ID_KEYS
+        ),
+        "candidate_has_type": any(
+            key in candidate and candidate.get(key) is not None
+            for key in _TARGET_TYPE_KEYS
+        ),
+        "candidate_has_text": has_text,
+        "candidate_has_images": has_images,
+    }
+
+
+def _new_app_v2_diag(payload) -> dict:
+    return {
+        "reject_step": "ok",
+        "root_keys": _diag_node_keys(payload),
+        "data_keys": {"count": 0, "types": {}},
+        "inner_type": None,
+        "inner_len": None,
+        "candidate_has_id": False,
+        "candidate_has_note_id": False,
+        "candidate_has_type": False,
+        "candidate_has_text": False,
+        "candidate_has_images": False,
+    }
+
+
+def _app_v2_layer_has_note_field(layer) -> bool:
+    if not isinstance(layer, dict):
+        return False
+    return any(key in layer for key in _APP_V2_NOTE_FIELDS)
+
+
+def _app_v2_layer_allows_id(layer_index: int, layer) -> bool:
+    if layer_index > 0:
+        return True
+    if _app_v2_note_type(layer):
+        return True
+    return (
+        not _layer_has_non_note_marker(layer)
+        and _app_v2_layer_has_note_field(layer)
+    )
+
+
+def _app_v2_declared_identities(identity_nodes: list[dict], layers: list[dict]):
     declared: list[str] = []
     invalid = False
 
@@ -1338,15 +1426,139 @@ def extract_app_v2_note_detail(payload, note_id: str) -> dict | None:
                 add_declared(node.get(key))
         if node in layers:
             layer_index = layers.index(node)
-            if (
-                (layer_index == 0 and _app_v2_note_type(node))
-                or layer_index > 0
-            ) and "id" in node:
+            if _app_v2_layer_allows_id(layer_index, node) and "id" in node:
                 add_declared(node.get("id"))
+    return declared, invalid
+
+
+def _app_v2_clean_element_match(element, target_id: str):
+    """Return (clean_match, conflict) for one multi-element candidate."""
+    if not isinstance(element, dict):
+        return False, True
+    if _web_v3_error_present(element.get("error")):
+        return False, True
+    layers = _note_layers(element)
+    if any(_layer_has_non_note_marker(layer) for layer in layers):
+        return False, True
+    declared, invalid = _app_v2_declared_identities(layers, layers)
+    if invalid:
+        return False, True
+    if not declared:
+        return False, False
+    if any(value != target_id for value in declared):
+        return False, True
+    return True, False
+
+
+def inspect_app_v2_note_detail(payload, note_id: str) -> tuple[dict | None, dict]:
+    """Parse an App V2 detail envelope and return (note, redacted_diag).
+
+    ``redacted_diag`` carries only fixed structural metadata; it never includes
+    response text, identifiers, URLs, titles, bodies or credentials.
+    """
+    target_id = validate_note_id(note_id)
+    diag = _new_app_v2_diag(payload)
+    if not isinstance(payload, dict):
+        diag["reject_step"] = "root_not_dict"
+        return None, diag
+    if _web_v3_error_present(payload.get("error")):
+        diag["reject_step"] = "root_error"
+        return None, diag
+    if "success" in payload and payload.get("success") is not True:
+        diag["reject_step"] = "root_code"
+        return None, diag
+    if "ok" in payload and payload.get("ok") is not True:
+        diag["reject_step"] = "root_code"
+        return None, diag
+    if not _app_v2_code_is(payload.get("code"), 200):
+        diag["reject_step"] = "root_code"
+        return None, diag
+    data = payload.get("data")
+    diag["data_keys"] = _diag_node_keys(data)
+    if not isinstance(data, dict):
+        diag["reject_step"] = "data_not_dict"
+        return None, diag
+    if _web_v3_error_present(data.get("error")):
+        diag["reject_step"] = "data_error"
+        return None, diag
+    if "success" in data and data.get("success") is not True:
+        diag["reject_step"] = "data_code"
+        return None, diag
+    if "ok" in data and data.get("ok") is not True:
+        diag["reject_step"] = "data_code"
+        return None, diag
+    if not _app_v2_code_is(data.get("code"), 0):
+        diag["reject_step"] = "data_code"
+        return None, diag
+    candidate = None
+    if "data" in data:
+        inner = data.get("data")
+        diag["inner_type"] = _diag_type_name(inner)
+        diag["inner_len"] = _diag_inner_len(inner)
+        if isinstance(inner, list):
+            if len(inner) == 0:
+                diag["reject_step"] = "inner_empty_list"
+                return None, diag
+            if len(inner) > 1:
+                matches = []
+                conflict = False
+                for element in inner:
+                    clean, bad = _app_v2_clean_element_match(
+                        element, target_id
+                    )
+                    if bad:
+                        conflict = True
+                        break
+                    if clean:
+                        matches.append(element)
+                if conflict or len(matches) != 1:
+                    diag["reject_step"] = "inner_multi_list"
+                    return None, diag
+                candidate = matches[0]
+            else:
+                if not isinstance(inner[0], dict):
+                    diag["reject_step"] = "inner_not_dict"
+                    return None, diag
+                candidate = inner[0]
+        elif isinstance(inner, dict):
+            candidate = inner
+        elif inner is None:
+            if (
+                _app_v2_code_is(data.get("code"), 0)
+                and data.get("success") is True
+            ):
+                diag["reject_step"] = "inner_empty_list"
+                return None, diag
+            diag["reject_step"] = "inner_not_dict"
+            return None, diag
+        else:
+            diag["reject_step"] = "inner_not_dict"
+            return None, diag
+    else:
+        candidate = data
+    if not isinstance(candidate, dict):
+        diag["reject_step"] = "inner_not_dict"
+        return None, diag
+    diag.update(_diag_candidate_flags(candidate))
+    if _web_v3_error_present(candidate.get("error")):
+        diag["reject_step"] = "candidate_error"
+        return None, diag
+    layers = _note_layers(candidate)
+    if any(_layer_has_non_note_marker(layer) for layer in layers):
+        diag["reject_step"] = "candidate_error"
+        return None, diag
+    identity_nodes = [payload, data]
+    for layer in layers:
+        if layer not in identity_nodes:
+            identity_nodes.append(layer)
+    declared, invalid = _app_v2_declared_identities(
+        identity_nodes, layers
+    )
     if invalid or any(value != target_id for value in declared):
         raise ValueError("note_identity_mismatch")
     if not declared:
-        return None
+        diag["reject_step"] = "identity_missing"
+        return None, diag
     title = _first_layer_text(
         layers, ("title", "display_title", "displayTitle", "note_title", "name")
     )
@@ -1354,7 +1566,8 @@ def extract_app_v2_note_detail(payload, note_id: str) -> dict | None:
         layers, ("desc", "content", "body", "text", "description", "note_content")
     )
     if not title and not body:
-        return None
+        diag["reject_step"] = "empty_text"
+        return None, diag
     title = _clean_text(title, 300)
     body = _clean_text(body)
     cover_text = _first_layer_text(
@@ -1365,7 +1578,8 @@ def extract_app_v2_note_detail(payload, note_id: str) -> dict | None:
         ("user", "author", "user_info", "author_info", "userInfo", "authorInfo"),
     )
     if author_value is not None and not isinstance(author_value, dict):
-        return None
+        diag["reject_step"] = "candidate_error"
+        return None, diag
     author_id, author_display = normalize_author(author_value)
     published_at = None
     for key in (
@@ -1394,12 +1608,14 @@ def extract_app_v2_note_detail(payload, note_id: str) -> dict | None:
         if raw_interactions is not None:
             break
     if raw_interactions is not None and not isinstance(raw_interactions, dict):
-        return None
+        diag["reject_step"] = "candidate_error"
+        return None, diag
     raw_interactions = raw_interactions if isinstance(raw_interactions, dict) else {}
     interactions = {
         key: _web_v3_count(raw_interactions.get(key))
         for key in _INTERACTION_COUNT_KEYS
     }
+    diag["reject_step"] = "ok"
     return {
         "note_id": target_id,
         "title": title,
@@ -1409,7 +1625,20 @@ def extract_app_v2_note_detail(payload, note_id: str) -> dict | None:
         "author_display": author_display,
         "published_at": published_at,
         "interactions": interactions,
-    }
+    }, diag
+
+
+def extract_app_v2_note_detail(payload, note_id: str) -> dict | None:
+    """Parse the verified App V2 image-note-detail envelope.
+
+    The real response has ``root.code == 200`` and
+    ``data: {code: 0, success: true, data: [note]}``. A single dict in
+    ``data.data`` and a direct note dict in ``data`` (without nested ``data``)
+    are also accepted. Identity must be explicitly declared and match exactly;
+    an ID-less dict is never accepted.
+    """
+    note, _diag = inspect_app_v2_note_detail(payload, note_id)
+    return note
 
 
 def minimal_comment_mapping(mapping, *, note_id: str) -> dict | None:

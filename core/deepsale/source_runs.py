@@ -676,6 +676,7 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
         error_text = None
         retryable_400_skips = 0
         skipped_retryable_400 = False
+        last_skippable_reason = ""
 
         _update_run(
             state,
@@ -908,16 +909,28 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                             break
                         if (
                             stage == "detail"
-                            and reason == "http_400_upstream_retryable"
+                            and reason
+                            in (
+                                "http_400_upstream_retryable",
+                                "detail_empty",
+                            )
                             and not getattr(error, "fatal", False)
                         ):
+                            skippable_reason = (
+                                drivers_module.safe_source_error_reason(
+                                    "tikhub", reason
+                                )
+                                if isinstance(reason, str) and reason
+                                else "error"
+                            )
+                            last_skippable_reason = skippable_reason
                             if retryable_400_skips < 2:
                                 retryable_400_skips += 1
                                 skipped_retryable_400 = True
                                 continue
                             error_text = (
                                 "tikhub_detail_failed: "
-                                "http_400_upstream_retryable"
+                                "%s" % last_skippable_reason
                             )
                             break
                         if getattr(error, "fatal", False) or strict_small_trial:
@@ -1006,8 +1019,8 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                 and not stopped_reason
                 and not circuit_reason
             ):
-                error_text = (
-                    "tikhub_detail_failed: http_400_upstream_retryable"
+                error_text = "tikhub_detail_failed: %s" % (
+                    last_skippable_reason or "error"
                 )
             if stopped_reason or circuit_reason or error_text:
                 break

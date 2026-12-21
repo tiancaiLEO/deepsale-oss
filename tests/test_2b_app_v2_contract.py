@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from deepsale.adapters.xiaohongshu import (
     comment_items_from_payload,
     extract_app_v2_note_detail,
+    inspect_app_v2_note_detail,
 )
 from deepsale.drivers import xhs_tikhub as tikhub
 from deepsale.gates import EgressGate
@@ -108,6 +111,235 @@ def test_extract_app_v2_note_detail_real_array_no_id_wrong_id_and_business_fail(
         bad = app_v2_detail_payload(NOTE_A)
         bad[field] = value
         assert extract_app_v2_note_detail(bad, NOTE_A) is None
+
+
+def test_app_v2_detail_typed_omitted_id_accepts_note_fields_and_rejects_markers():
+    note_id = "a" * 24
+    other_id = "b" * 24
+
+    def envelope(candidate):
+        return {
+            "code": 200,
+            "data": {
+                "ok": True,
+                "status": 0,
+                "code": 0,
+                "success": True,
+                "msg": "success",
+                "data": [candidate],
+            },
+        }
+
+    valid_candidates = (
+        {"id": note_id, "desc": "合成正文，无类型字段。"},
+        {
+            "id": note_id,
+            "desc": "合成正文，带图无类型字段。",
+            "image_list": [{"url_default": "https://synthetic.invalid/a"}],
+        },
+        {"id": note_id, "title": "合成标题，无类型字段。"},
+        {
+            "id": note_id,
+            "title": "合成标题",
+            "desc": "合成正文",
+            "cover": {"url_default": "https://synthetic.invalid/cover"},
+        },
+    )
+    for candidate in valid_candidates:
+        note, diag = inspect_app_v2_note_detail(
+            envelope(dict(candidate)), note_id
+        )
+        assert note is not None and note["note_id"] == note_id, candidate
+        assert diag["reject_step"] == "ok"
+        assert diag["candidate_has_id"] is True
+        assert diag["candidate_has_type"] is False
+        assert diag["candidate_has_text"] is True
+        assert set(diag) == {
+            "reject_step",
+            "root_keys",
+            "data_keys",
+            "inner_type",
+            "inner_len",
+            "candidate_has_id",
+            "candidate_has_note_id",
+            "candidate_has_type",
+            "candidate_has_text",
+            "candidate_has_images",
+        }
+        if "image_list" in candidate:
+            assert diag["candidate_has_images"] is True
+        assert extract_app_v2_note_detail(
+            envelope(dict(candidate)), note_id
+        ) is not None
+
+    wrong = {"id": other_id, "desc": "合成正文，错误 ID。"}
+    with pytest.raises(ValueError) as caught:
+        extract_app_v2_note_detail(envelope(wrong), note_id)
+    assert str(caught.value) == "note_identity_mismatch"
+    invalid = {"id": "bad id", "desc": "合成正文，非法 ID。"}
+    with pytest.raises(ValueError) as caught:
+        extract_app_v2_note_detail(envelope(invalid), note_id)
+    assert str(caught.value) == "note_identity_mismatch"
+
+    non_note_markers = (
+        {"model_type": "product"},
+        {"type": "shop"},
+        {"type": "comment"},
+        {"comment_id": "c" * 24},
+    )
+    for marker in non_note_markers:
+        candidate = {"id": note_id, "desc": "合成正文", **marker}
+        note, diag = inspect_app_v2_note_detail(envelope(candidate), note_id)
+        assert note is None, marker
+        assert diag["reject_step"] == "candidate_error", marker
+        assert extract_app_v2_note_detail(envelope(candidate), note_id) is None
+
+
+def test_inspect_app_v2_note_detail_empty_multi_and_zero_leak_diag():
+    note_id = "a" * 24
+    other_id = "b" * 24
+    token_canary = "Bearer CANARY_SECRET_TOKEN"
+    url_canary = "https://canary.invalid/private"
+    body_canary = "CANARY_BODY_TEXT"
+    title_canary = "CANARY_TITLE_TEXT"
+    canaries = (
+        note_id,
+        other_id,
+        token_canary,
+        url_canary,
+        body_canary,
+        title_canary,
+        "CANARY_SECRET_TOKEN",
+    )
+
+    empty_list = {
+        "code": 200,
+        "msg": token_canary + " " + url_canary,
+        "data": {
+            "code": 0,
+            "success": True,
+            "msg": url_canary,
+            "size": 0,
+            "data": [],
+        },
+    }
+    note, diag = inspect_app_v2_note_detail(empty_list, note_id)
+    assert note is None
+    assert diag["reject_step"] == "inner_empty_list"
+    assert diag["inner_type"] == "list" and diag["inner_len"] == 0
+    assert diag["root_keys"] == {
+        "count": 3,
+        "types": {"code": "int", "data": "dict", "msg": "str"},
+    }
+    assert diag["data_keys"] == {
+        "count": 5,
+        "types": {
+            "code": "int",
+            "data": "list",
+            "msg": "str",
+            "success": "bool",
+        },
+    }
+    rendered = json.dumps(diag, ensure_ascii=False)
+    for canary in canaries:
+        assert canary not in rendered
+    assert "Bearer" not in rendered and "https://" not in rendered
+
+    empty_none = {
+        "code": 200,
+        "data": {"code": 0, "success": True, "msg": url_canary, "data": None},
+    }
+    note, diag = inspect_app_v2_note_detail(empty_none, note_id)
+    assert note is None
+    assert diag["reject_step"] == "inner_empty_list"
+    assert diag["inner_type"] == "null" and diag["inner_len"] is None
+
+    match = {"id": note_id, "desc": body_canary}
+    neutral = {"title": title_canary, "desc": "other"}
+    unique = {
+        "code": 200,
+        "data": {"code": 0, "success": True, "data": [neutral, match]},
+    }
+    note, diag = inspect_app_v2_note_detail(unique, note_id)
+    assert note is not None and note["note_id"] == note_id
+    assert note["body"] == body_canary
+    assert diag["reject_step"] == "ok"
+    assert diag["candidate_has_id"] is True
+    assert diag["candidate_has_text"] is True
+
+    conflict = {
+        "code": 200,
+        "data": {
+            "code": 0,
+            "success": True,
+            "data": [match, {"id": other_id, "desc": body_canary}],
+        },
+    }
+    note, diag = inspect_app_v2_note_detail(conflict, note_id)
+    assert note is None and diag["reject_step"] == "inner_multi_list"
+    assert extract_app_v2_note_detail(conflict, note_id) is None
+
+    two_matches = {
+        "code": 200,
+        "data": {
+            "code": 0,
+            "success": True,
+            "data": [match, dict(match)],
+        },
+    }
+    note, diag = inspect_app_v2_note_detail(two_matches, note_id)
+    assert note is None and diag["reject_step"] == "inner_multi_list"
+
+    no_match = {
+        "code": 200,
+        "data": {
+            "code": 0,
+            "success": True,
+            "data": [
+                {"title": title_canary},
+                {"desc": body_canary},
+            ],
+        },
+    }
+    note, diag = inspect_app_v2_note_detail(no_match, note_id)
+    assert note is None and diag["reject_step"] == "inner_multi_list"
+
+    non_dict = {
+        "code": 200,
+        "data": {"code": 0, "success": True, "data": [match, body_canary]},
+    }
+    note, diag = inspect_app_v2_note_detail(non_dict, note_id)
+    assert note is None and diag["reject_step"] == "inner_multi_list"
+
+    empty_text = {
+        "code": 200,
+        "data": {
+            "code": 0,
+            "success": True,
+            "data": [
+                {
+                    "id": note_id,
+                    "model_type": "note",
+                    "title": "",
+                    "desc": "",
+                    "raw_body": body_canary,
+                }
+            ],
+        },
+    }
+    note, diag = inspect_app_v2_note_detail(empty_text, note_id)
+    assert note is None and diag["reject_step"] == "empty_text"
+
+    identity_missing = {
+        "code": 200,
+        "data": {
+            "code": 0,
+            "success": True,
+            "data": [{"title": title_canary, "desc": body_canary}],
+        },
+    }
+    note, diag = inspect_app_v2_note_detail(identity_missing, note_id)
+    assert note is None and diag["reject_step"] == "identity_missing"
 
 
 def test_comment_items_double_layer_cap_ambiguity_and_cross_note_identity(tmp_path):

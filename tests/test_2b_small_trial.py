@@ -1697,3 +1697,205 @@ def test_small_trial_other_upstream_errors_still_stop_on_first_error(
         assert EgressGate(context).outbound_count() == len(expected_paths), label
     finally:
         handle.stop()
+
+
+def test_small_trial_skips_empty_detail_and_fetches_second_note(tmp_path) -> None:
+    marker = "SYNTHETIC_EMPTY_DETAIL_CANARY"
+    base = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+
+    def handler(path, params, headers, timeout_s):
+        if (
+            path == tikhub.DETAIL_PATH
+            and params.get("note_id") == NOTE_A
+        ):
+            return {
+                "status": 200,
+                "json": {
+                    "code": 200,
+                    "msg": "Bearer " + marker,
+                    "data": {
+                        "code": 0,
+                        "success": True,
+                        "msg": "https://synthetic.invalid/" + NOTE_A,
+                        "data": [],
+                    },
+                },
+                "error": None,
+            }
+        return base.get(path, params, headers, timeout_s)
+
+    context = _service_workspace(tmp_path / "empty-detail-skip")
+    transport = FakeTikHub(handler=handler)
+    llm = FakeLLM(quote="预算充足")
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        _open_source(client)
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "empty-detail-skip",
+                "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+            }
+        )
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "completed", run
+        calls = transport.calls
+        assert len(calls) <= 5
+        assert [call["path"] for call in calls] == [
+            tikhub.SEARCH_PATH,
+            tikhub.DETAIL_PATH,
+            tikhub.DETAIL_PATH,
+            tikhub.COMMENTS_PATH,
+        ]
+        assert [
+            call["params"]["note_id"]
+            for call in calls
+            if call["path"] == tikhub.DETAIL_PATH
+        ] == [NOTE_A, NOTE_B]
+        counts = run["counts"]
+        assert counts["technical_failures"] == 1
+        assert counts["posts_fetched"] == 1
+        assert counts["comments_fetched"] == 1
+        assert counts["requests_made"] == 4
+        assert counts["billable_requests"] == 4
+        assert counts["cost_cents"] == 4
+        assert not run.get("error")
+        assert marker not in json.dumps(run, ensure_ascii=False)
+        diag_path = (
+            handle.context.base_dir
+            / "run"
+            / "tikhub_last_unparseable.json"
+        )
+        assert diag_path.exists()
+        diag = json.loads(diag_path.read_text(encoding="utf-8"))
+        assert diag["reject_step"] == "inner_empty_list"
+        assert diag["stage"] == "detail"
+        assert diag["http_status"] == 200
+        assert isinstance(diag["recorded_at"], str) and diag["recorded_at"]
+        text = diag_path.read_text(encoding="utf-8")
+        for canary in (
+            NOTE_A,
+            NOTE_B,
+            marker,
+            "Bearer",
+            "https://",
+            "synthetic.invalid",
+            "Authorization",
+        ):
+            assert canary not in text
+        snapshot = EgressGate(context).budget.snapshot()
+        assert snapshot["spent"] == 4 and snapshot["reserved"] == 0
+        assert EgressGate(context).outbound_count() == 4
+        assert any(
+            lead["state"] == "pending_review"
+            for lead in client.v1_leads()["leads"]
+        )
+    finally:
+        handle.stop()
+
+
+def test_small_trial_empty_text_detail_stops_and_writes_zero_leak_diag(
+    tmp_path,
+) -> None:
+    marker = "SYNTHETIC_UNPARSEABLE_DETAIL_CANARY"
+    body_canary = "CANARY_BODY_MUST_NOT_LEAK"
+    base = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
+
+    def handler(path, params, headers, timeout_s):
+        if (
+            path == tikhub.DETAIL_PATH
+            and params.get("note_id") == NOTE_A
+        ):
+            return {
+                "status": 200,
+                "json": {
+                    "code": 200,
+                    "msg": "Bearer " + marker,
+                    "data": {
+                        "code": 0,
+                        "success": True,
+                        "msg": "https://synthetic.invalid/" + marker,
+                        "data": [
+                            {
+                                "id": NOTE_A,
+                                "model_type": "note",
+                                "type": "normal",
+                                "title": "",
+                                "desc": "",
+                                "raw_body": body_canary,
+                                "share_url": "https://synthetic.invalid/"
+                                + marker,
+                                "message": "Bearer " + marker,
+                            }
+                        ],
+                    },
+                },
+                "error": None,
+            }
+        return base.get(path, params, headers, timeout_s)
+
+    context = _service_workspace(tmp_path / "empty-text-detail")
+    transport = FakeTikHub(handler=handler)
+    llm = FakeLLM(quote="预算充足")
+    handle = _start_handle(context, transport, llm)
+    try:
+        client = handle.client()
+        _open_source(client)
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "tikhub",
+                "task_id": "empty-text-detail",
+                "options": SIDEBAR_SMALL_TRIAL_OPTIONS,
+            }
+        )
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "failed", run
+        assert run["error"] == "tikhub_detail_failed: detail_unparseable"
+        assert len(transport.calls) == 2
+        assert [call["path"] for call in transport.calls] == [
+            tikhub.SEARCH_PATH,
+            tikhub.DETAIL_PATH,
+        ]
+        assert not any(
+            call["params"].get("note_id") == NOTE_B
+            for call in transport.calls
+        )
+        counts = run["counts"]
+        assert counts["technical_failures"] == 1
+        assert counts["posts_fetched"] == 0
+        assert counts["requests_made"] == 2
+        assert counts["billable_requests"] == 2
+        assert counts["cost_cents"] == 2
+        assert llm.calls == 0
+        assert marker not in json.dumps(run, ensure_ascii=False)
+        diag_path = (
+            handle.context.base_dir
+            / "run"
+            / "tikhub_last_unparseable.json"
+        )
+        assert diag_path.exists()
+        diag = json.loads(diag_path.read_text(encoding="utf-8"))
+        assert diag["reject_step"] == "empty_text"
+        assert diag["stage"] == "detail"
+        assert diag["http_status"] == 200
+        assert isinstance(diag["recorded_at"], str) and diag["recorded_at"]
+        text = diag_path.read_text(encoding="utf-8")
+        for canary in (
+            NOTE_A,
+            NOTE_B,
+            marker,
+            body_canary,
+            "Bearer",
+            "https://",
+            "synthetic.invalid",
+            "Authorization",
+        ):
+            assert canary not in text
+        snapshot = EgressGate(context).budget.snapshot()
+        assert snapshot["spent"] == 2 and snapshot["reserved"] == 0
+        assert EgressGate(context).outbound_count() == 2
+    finally:
+        handle.stop()

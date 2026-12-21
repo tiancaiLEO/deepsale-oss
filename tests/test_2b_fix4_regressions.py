@@ -507,7 +507,7 @@ def test_paid_detail_comment_never_reaches_judge_in_short_or_no_post_case(tmp_pa
 
     run, transport, llm, cache_text = run_case("no-post", no_post)
     assert run["status"] == "failed"
-    assert "detail_unparseable" in (run.get("error") or "")
+    assert "detail_empty" in (run.get("error") or "")
     assert "JUDGE_COMMENT_MARKER" not in cache_text
     assert [call["path"] for call in transport.calls] == [
         tikhub.SEARCH_PATH,

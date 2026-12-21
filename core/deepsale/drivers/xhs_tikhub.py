@@ -23,6 +23,7 @@ import json
 import hashlib
 import os
 import socket
+import tempfile
 import threading
 import time
 import urllib.error
@@ -30,6 +31,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from ..adapters.xiaohongshu import (
     PLATFORM,
@@ -43,6 +45,7 @@ from ..adapters.xiaohongshu import (
     extract_app_v2_note_detail,
     extract_notes_from_items_with_stats,
     extract_notes_from_payload,
+    inspect_app_v2_note_detail,
     minimal_comment_mapping,
     search_items_from_payload,
     validate_note_id,
@@ -73,6 +76,7 @@ TRIAL_SETTING_FILENAME = "tikhub_trial.json"
 TRIAL_SETTING_VERSION = 1
 TRIAL_MAX_REQUESTS = 42
 TRIAL_BUDGET_CENTS = 42
+UNPARSEABLE_DIAG_FILENAME = "tikhub_last_unparseable.json"
 TIKHUB_SMALL_TRIAL_CAPS = {
     "max_queries": 1,
     "max_notes": 2,
@@ -100,6 +104,7 @@ _SAFE_ERROR_REASONS = frozenset(
         "comment_identity_mismatch",
         "comment_unparseable",
         "detail_business_failed",
+        "detail_empty",
         "detail_unparseable",
         "http_400_upstream_retryable",
         "invalid_json",
@@ -692,6 +697,60 @@ def _explicit_business_failed(payload) -> bool:
                 ):
                     return True
     return False
+
+
+def _detail_empty_envelope(payload) -> bool:
+    """The explicit empty App V2 detail shape: code 0, success true, data null."""
+    if not isinstance(payload, dict):
+        return False
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return False
+    raw_code = data.get("code")
+    code_ok = (
+        isinstance(raw_code, int)
+        and not isinstance(raw_code, bool)
+        and raw_code == 0
+    ) or (isinstance(raw_code, str) and raw_code.strip() == "0")
+    return (
+        code_ok
+        and data.get("success") is True
+        and "data" in data
+        and data.get("data") is None
+        and not _explicit_failed_marker_node(payload)
+        and not _explicit_failed_marker_node(data)
+    )
+
+
+def _atomic_write_json(path, payload: dict) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    fd = None
+    scratch = None
+    try:
+        fd, scratch_name = tempfile.mkstemp(
+            prefix=".%s." % path.name,
+            suffix=".tmp",
+            dir=str(path.parent),
+        )
+        scratch = Path(scratch_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            fd = None
+            stream.write(text)
+        os.replace(str(scratch), str(path))
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if scratch is not None:
+            try:
+                if scratch.exists():
+                    scratch.unlink()
+            except OSError:
+                pass
 
 
 def _copy(value):
@@ -1508,6 +1567,12 @@ class TikHubDriver:
                     # Search classifies the pure missing-data shape as a
                     # structural search failure before success accounting.
                     explicit_failed = False
+                if (
+                    explicit_failed
+                    and path == DETAIL_PATH
+                    and _detail_empty_envelope(payload)
+                ):
+                    explicit_failed = False
                 if business_error is None and explicit_failed:
                     business_error = {
                         SEARCH_PATH: "search_business_failed",
@@ -1732,16 +1797,25 @@ class TikHubDriver:
             if self._cache is not None:
                 self._cache.ensure_writable()
             detail_payload = self._request(DETAIL_PATH, {"note_id": note_id})
-            if not isinstance(detail_payload, dict) or "data" not in detail_payload:
-                raise TikHubRequestError("detail_unparseable", fatal=True, stage="detail")
             try:
-                extracted = extract_app_v2_note_detail(detail_payload, note_id)
+                extracted, redacted_diag = inspect_app_v2_note_detail(
+                    detail_payload, note_id
+                )
             except ValueError as error:
                 reason = str(error) or "detail_unparseable"
                 if reason != "note_identity_mismatch":
                     reason = "detail_unparseable"
                 raise TikHubRequestError(reason, fatal=True, stage="detail") from None
             if extracted is None:
+                self._record_detail_unparseable(redacted_diag)
+                if redacted_diag.get("reject_step") == "inner_empty_list":
+                    raise TikHubRequestError(
+                        "detail_empty",
+                        retryable=False,
+                        http_status=200,
+                        fatal=False,
+                        stage="detail",
+                    )
                 raise TikHubRequestError("detail_unparseable", fatal=True, stage="detail")
             if (
                 extracted.get("note_id") != note_id
@@ -1884,6 +1958,27 @@ class TikHubDriver:
             failed_note = dict(note)
             failed_note["_comment_error"] = True
             return {"note": failed_note, "comments": []}
+
+    def _record_detail_unparseable(self, redacted_diag: dict) -> None:
+        context = getattr(self, "context", None)
+        if context is None:
+            return
+        base_dir = getattr(context, "base_dir", None)
+        if base_dir is None:
+            return
+        diag = dict(redacted_diag) if isinstance(redacted_diag, dict) else {}
+        diag["stage"] = "detail"
+        diag["http_status"] = 200
+        diag["recorded_at"] = datetime.now().astimezone().isoformat(
+            timespec="seconds"
+        )
+        try:
+            _atomic_write_json(
+                Path(base_dir) / "run" / UNPARSEABLE_DIAG_FILENAME,
+                diag,
+            )
+        except OSError:
+            pass
 
     def to_records(
         self,
