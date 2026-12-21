@@ -62,6 +62,7 @@ DRIVER_ID = "tikhub-paid"
 SOURCE_ID = "tikhub"
 API_HOST = "api.tikhub.io"
 API_BASE = "https://%s" % API_HOST
+USER_AGENT = "deepsale-core/0.1"
 SEARCH_PATH = "/api/v1/xiaohongshu/app_v2/search_notes"
 DETAIL_PATH = "/api/v1/xiaohongshu/app_v2/get_image_note_detail"
 COMMENTS_PATH = "/api/v1/xiaohongshu/app_v2/get_note_comments"
@@ -1016,9 +1017,10 @@ class UrllibTikHubTransport:
         parts = urllib.parse.urlsplit(url)
         if parts.scheme != "https" or parts.hostname != API_HOST or parts.port is not None:
             return None
+        merged = {"User-Agent": USER_AGENT, **dict(headers or {})}
         return urllib.request.Request(
             url,
-            headers=dict(headers or {}),
+            headers=merged,
             data=None,
             method="GET",
         )
@@ -1251,6 +1253,7 @@ class TikHubDriver:
         headers = {
             "Authorization": "Bearer " + self.config.api_key,
             "Accept": "application/json",
+            "User-Agent": USER_AGENT,
         }
         attempts = self.max_retries + 1
         last_reason = "transient_failed"

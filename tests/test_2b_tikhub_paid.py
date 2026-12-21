@@ -93,6 +93,7 @@ def test_tikhub_request_builder_get_no_body_fixed_host_and_no_redirect(tmp_path,
     assert parts.query == "note_id=" + NOTE_A
     assert request.get_header("Authorization") == "Bearer " + FAKE_KEY
     assert request.get_header("Accept") == "application/json"
+    assert request.get_header("User-agent") == "deepsale-core/0.1"
     assert tikhub.UrllibTikHubTransport.build_request(
         "https://evil.example/collect", {}, {}
     ) is None
@@ -225,11 +226,22 @@ def test_tikhub_app_v2_detail_contract_and_sensitive_fields(tmp_path) -> None:
     assert [call["path"] for call in fake.calls] == [tikhub.DETAIL_PATH]
     assert fake.calls[0]["params"] == {"note_id": NOTE_A}
     assert "xsec_token" not in fake.calls[0]["params"]
-    assert set(fake.calls[0]["headers"]) == {"Authorization", "Accept"}
+    assert set(fake.calls[0]["headers"]) == {"Authorization", "Accept", "User-Agent"}
+    assert fake.calls[0]["headers"]["User-Agent"] == "deepsale-core/0.1"
     endpoints = tikhub.tikhub_status(context)["endpoints"]
     assert endpoints["detail"] == "get_image_note_detail"
     assert endpoints["mode"] == "app_v2_search_image_detail_comments"
     assert "App V2 只读搜索/图文详情/评论" in tikhub.tikhub_status(context)["detail"]
+
+
+def test_tikhub_transport_build_request_defaults_user_agent() -> None:
+    request = tikhub.UrllibTikHubTransport.build_request(
+        tikhub.DETAIL_PATH,
+        {"note_id": NOTE_A},
+        {"Authorization": "Bearer k", "Accept": "application/json"},
+    )
+    assert request is not None
+    assert request.get_header("User-agent") == "deepsale-core/0.1"
 
 
 def test_tikhub_app_v2_detail_ignores_identity_decoys_outside_body_path(
