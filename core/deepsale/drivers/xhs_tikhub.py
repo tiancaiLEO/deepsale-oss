@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 
 from ..adapters.xiaohongshu import (
     PLATFORM,
+    SEARCH_IDENTITY_VERSION,
     XiaohongshuAdapter,
     build_comment_records,
     build_post_record,
@@ -771,9 +772,12 @@ class _PaidCache:
                 "queries": {},
                 "notes": {},
                 "validated_queries": [],
+                "validated_queries_version": SEARCH_IDENTITY_VERSION,
             }
         required = {"version", "task_id", "owner", "queries", "notes"}
-        allowed = required | {"validated_queries"}
+        allowed = required | {
+            "validated_queries", "validated_queries_version",
+        }
         if not required <= set(raw) or set(raw) - allowed:
             raise ValueError("cache_shape_invalid")
         if (
@@ -811,6 +815,13 @@ class _PaidCache:
         if any(keyword not in queries for keyword in raw_validated):
             raise ValueError("cache_shape_invalid")
         validated_queries = list(dict.fromkeys(raw_validated))
+        raw_validated_version = raw.get("validated_queries_version")
+        if raw_validated_version is not None and (
+            isinstance(raw_validated_version, bool)
+            or not isinstance(raw_validated_version, int)
+            or raw_validated_version < 1
+        ):
+            raise ValueError("cache_shape_invalid")
         notes_out: dict[str, dict] = {}
         for note_id, entry in raw_notes.items():
             if not isinstance(note_id, str) or not note_id or not isinstance(entry, dict):
@@ -893,6 +904,8 @@ class _PaidCache:
         }
         if "validated_queries" in raw:
             normalized["validated_queries"] = validated_queries
+        if raw_validated_version is not None:
+            normalized["validated_queries_version"] = raw_validated_version
         return normalized
 
     def _load(self) -> dict:
@@ -945,9 +958,16 @@ class _PaidCache:
 
         def mutate(data: dict) -> dict:
             data["queries"][keyword] = _copy(cleaned)
-            validated = list(data.get("validated_queries") or [])
-            if keyword not in validated:
-                validated.append(keyword)
+            if (
+                data.get("validated_queries_version")
+                != SEARCH_IDENTITY_VERSION
+            ):
+                validated = [keyword]
+                data["validated_queries_version"] = SEARCH_IDENTITY_VERSION
+            else:
+                validated = list(data.get("validated_queries") or [])
+                if keyword not in validated:
+                    validated.append(keyword)
             data["validated_queries"] = validated
             return data
 
@@ -1478,8 +1498,12 @@ class TikHubDriver:
             if not self.refresh:
                 cached = self._cache.cached_search(cleaned, cache_state)
                 if cached is not None:
-                    if cleaned not in set(
-                        cache_state.get("validated_queries") or []
+                    if (
+                        cache_state.get("validated_queries_version")
+                        != SEARCH_IDENTITY_VERSION
+                        or cleaned not in set(
+                            cache_state.get("validated_queries") or []
+                        )
                     ):
                         self.last_failure = "search_cache_unvalidated"
                         raise TikHubRequestError(

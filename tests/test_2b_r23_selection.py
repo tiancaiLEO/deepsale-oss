@@ -7,6 +7,7 @@ import json
 import pytest
 
 from deepsale.adapters.xiaohongshu import (
+    SEARCH_IDENTITY_VERSION,
     build_post_record,
     canonical_note_url,
     extract_notes_from_payload,
@@ -648,6 +649,201 @@ def test_legacy_unvalidated_search_cache_refused_without_request_or_spend(
     assert "旧词" not in json.loads(
         cache_file.read_text(encoding="utf-8")
     ).get("validated_queries", [])
+
+
+def _cache_file(context):
+    return next(
+        (context.base_dir / "cache" / "tikhub_paid").glob("*.json")
+    )
+
+
+def _old_cache_query_note(cached, *, note_id, title, body):
+    note = dict(cached["queries"]["种子"][0])
+    note["note_id"] = note_id
+    note["title"] = title
+    note["body"] = body
+    return note
+
+
+def _seed_legacy_cache(context, task_id):
+    seed = FakeTikHub(note_ids=[NOTE_A], comments_per_note=2)
+    driver = tikhub.TikHubDriver(context, transport=seed)
+    driver.bind_task_scope(task_id)
+    driver.search_notes("种子")
+    driver.fetch_note(NOTE_A, include_comments=True, comment_limit=4)
+    cache_file = _cache_file(context)
+    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    old_other = _old_cache_query_note(
+        cached, note_id=NOTE_B, title="旧有效词", body="旧全局词"
+    )
+    old_product = _old_cache_query_note(
+        cached,
+        note_id=PRODUCT_ID,
+        title="旧版误选商品",
+        body="旧误选正文",
+    )
+    cached["queries"]["旧误选"] = [old_product]
+    cached["queries"]["旧有效"] = [old_other]
+    cached["validated_queries"] = ["旧误选", "旧有效"]
+    cached.pop("validated_queries_version", None)
+    cache_file.write_text(
+        json.dumps(cached, ensure_ascii=False), encoding="utf-8"
+    )
+    return cache_file, old_other
+
+
+def test_unversioned_validated_queries_cache_refused_then_refresh_upgrades_only_word(
+    tmp_path,
+) -> None:
+    context = _workspace(tmp_path / "w")
+    _open_with_budget(context, 20)
+    cache_file, old_other = _seed_legacy_cache(context, "legacy-version")
+    legacy_bytes = cache_file.read_bytes()
+    baseline = EgressGate(context).budget.snapshot()
+    assert baseline["spent"] == 3
+
+    refused_transport = FakeTikHub(note_ids=[NOTE_A])
+    refused = tikhub.TikHubDriver(context, transport=refused_transport)
+    refused.bind_task_scope("legacy-version")
+    for keyword in ("旧误选", "旧有效"):
+        with pytest.raises(tikhub.TikHubRequestError) as caught:
+            refused.search_notes(keyword)
+        assert caught.value.reason == "search_cache_unvalidated"
+        assert caught.value.fatal is True
+    assert refused_transport.calls == []
+    assert refused.reused_searches == 0
+    assert EgressGate(context).budget.snapshot() == baseline
+    assert cache_file.read_bytes() == legacy_bytes
+
+    refresh_transport = FakeTikHub(note_ids=[NOTE_A])
+    refreshed = tikhub.TikHubDriver(context, transport=refresh_transport)
+    refreshed.bind_task_scope("legacy-version", refresh=True)
+    fresh_notes = refreshed.search_notes("旧误选")
+    assert [note["note_id"] for note in fresh_notes] == [NOTE_A]
+    assert [call["path"] for call in refresh_transport.calls] == [
+        tikhub.SEARCH_PATH,
+    ]
+    upgraded = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert upgraded["validated_queries"] == ["旧误选"]
+    assert upgraded["validated_queries_version"] == SEARCH_IDENTITY_VERSION
+    assert upgraded["queries"]["旧有效"] == [old_other]
+    assert upgraded["queries"]["旧误选"][0]["note_id"] == NOTE_A
+    assert NOTE_A in upgraded["notes"]
+    assert len(upgraded["notes"][NOTE_A]["comments"]) == 2
+    assert upgraded["notes"][NOTE_A]["comments_state"] == "ok"
+    upgraded_bytes = cache_file.read_bytes()
+    after_refresh = EgressGate(context).budget.snapshot()
+    assert after_refresh["spent"] == 4
+
+    reuse_transport = FakeTikHub(note_ids=[NOTE_A])
+    reuse = tikhub.TikHubDriver(context, transport=reuse_transport)
+    reuse.bind_task_scope("legacy-version")
+    cached_notes = reuse.search_notes("旧误选")
+    assert [note["note_id"] for note in cached_notes] == [NOTE_A]
+    assert reuse.reused_searches == 1
+    assert reuse_transport.calls == []
+    assert cache_file.read_bytes() == upgraded_bytes
+    with pytest.raises(tikhub.TikHubRequestError) as caught:
+        reuse.search_notes("旧有效")
+    assert caught.value.reason == "search_cache_unvalidated"
+    assert reuse_transport.calls == []
+    assert EgressGate(context).budget.snapshot() == after_refresh
+    assert cache_file.read_bytes() == upgraded_bytes
+
+
+def test_stale_identity_version_cache_refused_and_refresh_only_updates_current_word(
+    tmp_path,
+) -> None:
+    context = _workspace(tmp_path / "w")
+    _open_with_budget(context, 10)
+    fake = FakeTikHub(note_ids=[NOTE_A])
+    driver = tikhub.TikHubDriver(context, transport=fake)
+    driver.bind_task_scope("stale-version")
+    driver.search_notes("词一")
+    driver.search_notes("词二")
+    cache_file = _cache_file(context)
+    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert cached["validated_queries"] == ["词一", "词二"]
+    cached["validated_queries_version"] = SEARCH_IDENTITY_VERSION - 1
+    cache_file.write_text(
+        json.dumps(cached, ensure_ascii=False), encoding="utf-8"
+    )
+    stale_bytes = cache_file.read_bytes()
+    baseline = EgressGate(context).budget.snapshot()
+    refused_transport = FakeTikHub(note_ids=[NOTE_A])
+    refused = tikhub.TikHubDriver(context, transport=refused_transport)
+    refused.bind_task_scope("stale-version")
+    with pytest.raises(tikhub.TikHubRequestError) as caught:
+        refused.search_notes("词一")
+    assert caught.value.reason == "search_cache_unvalidated"
+    assert refused_transport.calls == []
+    assert EgressGate(context).budget.snapshot() == baseline
+    assert cache_file.read_bytes() == stale_bytes
+
+    refresh_transport = FakeTikHub(note_ids=[NOTE_A])
+    refreshed = tikhub.TikHubDriver(context, transport=refresh_transport)
+    refreshed.bind_task_scope("stale-version", refresh=True)
+    refreshed.search_notes("词一")
+    upgraded = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert upgraded["validated_queries"] == ["词一"]
+    assert upgraded["validated_queries_version"] == SEARCH_IDENTITY_VERSION
+    assert upgraded["queries"]["词二"] == cached["queries"]["词二"]
+
+
+def test_unmarked_cache_refused_and_current_version_rerun_has_no_duplicate_writes(
+    tmp_path,
+) -> None:
+    context = _workspace(tmp_path / "w")
+    _open_with_budget(context, 10)
+    first_transport = FakeTikHub(note_ids=[NOTE_A])
+    first = tikhub.TikHubDriver(context, transport=first_transport)
+    first.bind_task_scope("unmarked")
+    first.search_notes("词甲")
+    cache_file = _cache_file(context)
+    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    cached.pop("validated_queries", None)
+    cached.pop("validated_queries_version", None)
+    cache_file.write_text(
+        json.dumps(cached, ensure_ascii=False), encoding="utf-8"
+    )
+    unmarked_bytes = cache_file.read_bytes()
+    baseline = EgressGate(context).budget.snapshot()
+    unmarked_transport = FakeTikHub(note_ids=[NOTE_A])
+    unmarked = tikhub.TikHubDriver(context, transport=unmarked_transport)
+    unmarked.bind_task_scope("unmarked")
+    with pytest.raises(tikhub.TikHubRequestError) as caught:
+        unmarked.search_notes("词甲")
+    assert caught.value.reason == "search_cache_unvalidated"
+    assert unmarked_transport.calls == []
+    assert EgressGate(context).budget.snapshot() == baseline
+    assert cache_file.read_bytes() == unmarked_bytes
+
+    fresh_context = _workspace(tmp_path / "w2")
+    _open_with_budget(fresh_context, 10)
+    seed_transport = FakeTikHub(note_ids=[NOTE_A])
+    seed_driver = tikhub.TikHubDriver(
+        fresh_context, transport=seed_transport
+    )
+    seed_driver.bind_task_scope("current-version")
+    seed_driver.search_notes("当前词")
+    fresh_cache = _cache_file(fresh_context)
+    fresh_bytes = fresh_cache.read_bytes()
+    fresh = json.loads(fresh_bytes.decode("utf-8"))
+    assert fresh["validated_queries"] == ["当前词"]
+    assert fresh["validated_queries_version"] == SEARCH_IDENTITY_VERSION
+    rerun_transport = FakeTikHub(note_ids=[NOTE_B])
+    rerun = tikhub.TikHubDriver(
+        fresh_context, transport=rerun_transport
+    )
+    rerun.bind_task_scope("current-version")
+    rerun_notes = rerun.search_notes("当前词")
+    assert [note["note_id"] for note in rerun_notes] == [NOTE_A]
+    assert rerun_transport.calls == []
+    assert rerun.reused_searches == 1
+    assert fresh_cache.read_bytes() == fresh_bytes
+    assert [note["note_id"] for note in json.loads(
+        fresh_cache.read_text(encoding="utf-8")
+    )["queries"]["当前词"]] == [NOTE_A]
 
 
 def test_same_post_aligns_across_bsk_and_tikhub_records() -> None:

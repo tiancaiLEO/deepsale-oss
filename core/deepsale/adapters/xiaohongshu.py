@@ -476,6 +476,8 @@ def normalize_note_mapping(
     }
 
 
+SEARCH_IDENTITY_VERSION = 2
+
 _NOTE_TARGET_KINDS = frozenset({
     "note", "notes", "normal", "video", "image", "img", "picture", "post",
     "article", "图文", "视频", "笔记",
