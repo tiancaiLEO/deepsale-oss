@@ -80,7 +80,7 @@ def _cache_docs(context):
 def test_tikhub_http200_explicit_failure_rejects_before_success_or_retry(
     tmp_path, name, failure_payload, expected_reason
 ) -> None:
-    context = _workspace(tmp_path / name)
+    context = _workspace(tmp_path / "w")
     _open_with_budget(context, 10)
     base_transport = FakeTikHub(note_ids=[NOTE_A])
 
@@ -130,7 +130,7 @@ def test_tikhub_http200_explicit_failure_rejects_before_success_or_retry(
 
 
 def test_tikhub_search_filters_explicit_non_note_users_and_ads(tmp_path) -> None:
-    context = _workspace(tmp_path / "target-filter")
+    context = _workspace(tmp_path / "w")
     _open_with_budget(context, 10)
     items = [
         {
@@ -183,7 +183,7 @@ def test_tikhub_search_filters_explicit_non_note_users_and_ads(tmp_path) -> None
 
 
 def test_tikhub_first_comment_cache_write_respects_limit_and_identity(tmp_path) -> None:
-    context = _workspace(tmp_path / "limit-four")
+    context = _workspace(tmp_path / "w1")
     _open_with_budget(context, 20)
     fake = FakeTikHub(note_ids=[NOTE_A], comments_per_note=6)
     driver = tikhub.TikHubDriver(context, transport=fake)
@@ -195,7 +195,7 @@ def test_tikhub_first_comment_cache_write_respects_limit_and_identity(tmp_path) 
     assert len(entry["comments"]) == 4
     assert entry["note"]["note_id"] == NOTE_A
 
-    context2 = _workspace(tmp_path / "normal-twenty")
+    context2 = _workspace(tmp_path / "w2")
     _open_with_budget(context2, 20)
     fake2 = FakeTikHub(note_ids=[NOTE_A], comments_per_note=6)
     driver2 = tikhub.TikHubDriver(context2, transport=fake2)
@@ -205,7 +205,7 @@ def test_tikhub_first_comment_cache_write_respects_limit_and_identity(tmp_path) 
     entry2 = _cache_docs(context2)[0]["notes"][NOTE_A]
     assert entry2["comments_state"] == "ok" and len(entry2["comments"]) == 6
 
-    context3 = _workspace(tmp_path / "identity-beyond-limit")
+    context3 = _workspace(tmp_path / "w3")
     _open_with_budget(context3, 20)
     base_transport = FakeTikHub(note_ids=[NOTE_A], comments_per_note=1)
     conflict = _comment_payload(NOTE_A, 6, conflict_at=5)
@@ -234,7 +234,7 @@ def test_tikhub_first_comment_cache_write_respects_limit_and_identity(tmp_path) 
 
 
 def test_small_trial_http200_business_failure_stops_at_one_and_three(tmp_path) -> None:
-    search_context = _service_workspace(tmp_path / "stop-search")
+    search_context = _service_workspace(tmp_path / "w1")
     base_transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
 
     def search_failure(path, params, headers, timeout_s):
@@ -333,7 +333,7 @@ def test_small_trial_http200_business_failure_stops_at_one_and_three(tmp_path) -
 def test_tikhub_envelope_status_and_error_markers_stop_before_success_or_cache(
     tmp_path, name, failure_payload, expected_reason
 ) -> None:
-    context = _workspace(tmp_path / name)
+    context = _workspace(tmp_path / "w")
     _open_with_budget(context, 10)
     base_transport = FakeTikHub(note_ids=[NOTE_A])
 
@@ -389,7 +389,7 @@ def test_tikhub_search_and_comments_accept_empty_error_fields(
     tmp_path, case_index, empty
 ) -> None:
     context = _workspace(
-        tmp_path / ("empty-search-comments-%d" % case_index)
+        tmp_path / "w"
     )
     _open_with_budget(context, 10)
     detail = FakeTikHub(note_ids=[NOTE_A]).get(
@@ -451,7 +451,7 @@ def test_tikhub_search_and_comments_accept_empty_error_fields(
 
 
 def test_tikhub_search_filters_explicit_comment_and_reply_targets(tmp_path) -> None:
-    context = _workspace(tmp_path / "comment-target-filter")
+    context = _workspace(tmp_path / "w")
     _open_with_budget(context, 10)
     items = [
         {
@@ -533,8 +533,8 @@ def test_small_trial_status_and_error_dict_stop_search_one_and_comments_three(
             },
         ),
     )
-    for label, failure in search_variants:
-        context = _service_workspace(tmp_path / label)
+    for case_index, (label, failure) in enumerate(search_variants):
+        context = _service_workspace(tmp_path / ("s%d" % case_index))
         base_transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
 
         def search_failure(path, params, headers, timeout_s, _failure=failure):
@@ -588,8 +588,8 @@ def test_small_trial_status_and_error_dict_stop_search_one_and_comments_three(
             },
         ),
     )
-    for label, failure in comment_variants:
-        context = _service_workspace(tmp_path / label)
+    for case_index, (label, failure) in enumerate(comment_variants):
+        context = _service_workspace(tmp_path / ("c%d" % case_index))
         base_transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
 
         def comment_failure(path, params, headers, timeout_s, _failure=failure):
@@ -642,7 +642,7 @@ def test_small_trial_status_and_error_dict_stop_search_one_and_comments_three(
         finally:
             handle.stop()
 
-    comment_context = _service_workspace(tmp_path / "stop-comments")
+    comment_context = _service_workspace(tmp_path / "w2")
     base_transport2 = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
 
     def comment_failure(path, params, headers, timeout_s):
@@ -720,7 +720,7 @@ def test_small_trial_status_and_error_dict_stop_search_one_and_comments_three(
 def test_paid_worker_rejects_corrupted_persisted_config_before_request(
     tmp_path, monkeypatch, name, tamper
 ) -> None:
-    context = _service_workspace(tmp_path / ("persisted-" + name))
+    context = _service_workspace(tmp_path / "w")
     transport = FakeTikHub(note_ids=[NOTE_A, NOTE_B], comments_per_note=1)
     llm = FakeLLM(quote="预算充足")
     original_worker = source_runs.run_real_worker
@@ -772,7 +772,7 @@ def test_paid_worker_rejects_corrupted_persisted_config_before_request(
 def test_normal_paid_batch_without_options_uses_stored_full_options_format(
     tmp_path, monkeypatch
 ) -> None:
-    context = _service_workspace(tmp_path / "normal-stored-options")
+    context = _service_workspace(tmp_path / "w")
     transport = FakeTikHub(note_ids=[NOTE_A], comments_per_note=1)
     llm = FakeLLM(quote="预算充足")
     original_worker = source_runs.run_real_worker
