@@ -1088,3 +1088,210 @@ def test_bsk_limits_and_batch_clock_survive_failure_and_restart(tmp_path) -> Non
     assert [n["note_id"] for n in second.search_notes("设计")] == [NOTE_A]
     assert second.usage.loads() == 2
     second.close_session()
+
+
+REAL_NO_ACTIVE_SESSION_PAYLOAD = {
+    "code": "not_found",
+    "message": (
+        "no active session in scope 'scope-1'; run 'bsk open <url>' first "
+        "(or pass --session <id>)"
+    ),
+    "hint": "run bsk open <url>",
+    "exit_code": 1,
+    "data": {"reason": "no_active_session"},
+}
+
+
+class _StructuredSyncErrorBsk(FakeBsk):
+    def __init__(self, payload, *, returncode: int = 1, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.structured_payload = dict(payload)
+        self.structured_returncode = int(returncode)
+
+    def __call__(self, argv, env, timeout, creationflags, cwd):
+        if argv[1] == "sync" and not self.session_opened:
+            self.calls.append(
+                {
+                    "argv": list(argv[1:]),
+                    "env": dict(env),
+                    "timeout": timeout,
+                    "creationflags": creationflags,
+                    "cwd": str(cwd),
+                }
+            )
+            return _Completed(
+                self.structured_returncode,
+                json.dumps(self.structured_payload, ensure_ascii=False),
+                "",
+            )
+        return super().__call__(argv, env, timeout, creationflags, cwd)
+
+
+def test_bsk_structured_no_active_session_sync_exit_marks_session_missing(
+    tmp_path,
+) -> None:
+    context, _ = _workspace(tmp_path)
+    config = bsk.BskConfig.from_workspace(context)
+    payload = dict(REAL_NO_ACTIVE_SESSION_PAYLOAD)
+    calls = []
+
+    def exec_fn(argv, env, timeout, creationflags, cwd):
+        calls.append(argv[1:])
+        return _Completed(1, json.dumps(payload, ensure_ascii=False), "")
+
+    runner = bsk.BskCliRunner(
+        context,
+        config,
+        exec_fn=exec_fn,
+        clock=lambda: 0.0,
+        sleep_fn=lambda seconds: None,
+    )
+    with pytest.raises(bsk.BskCliError) as caught:
+        runner.invoke(["sync", "--scope", "scope-1", "--json"])
+    error = caught.value
+    assert error.reason == "bsk_cli_exit"
+    assert error.session_missing is True
+    assert error.session_idle_timeout is False
+    assert error.idle_sid is None
+    assert error.error_payload == payload
+    assert error.cli_command == "sync"
+    assert error.exit_code == 1
+    assert calls == [["sync", "--scope", "scope-1", "--json"]]
+    assert bsk._payload_missing_session(payload) is True
+    assert (
+        bsk._payload_missing_session(
+            {
+                "code": "not_found",
+                "message": (
+                    "no active session in scope 'scope-1'; "
+                    "run 'bsk open <url>' first"
+                ),
+            }
+        )
+        is True
+    )
+
+
+def test_bsk_structured_no_active_session_probe_sync_none_with_stale_usage_and_opens(
+    tmp_path,
+) -> None:
+    context, _ = _workspace(tmp_path, max_total_loads=10)
+    first = _driver(context, FakeBsk())
+    assert [n["note_id"] for n in first.search_notes("设计")] == [NOTE_A]
+    stale = bsk.BskUsage(context).session_record()
+    assert stale["session_id"] == "sess-1" and stale["tab_id"] == 1
+    rewind_bsk_batch_clock(context)
+
+    stale_fake = _StructuredSyncErrorBsk(REAL_NO_ACTIVE_SESSION_PAYLOAD)
+    stale_fake.session_id = "sess-new"
+    stale_fake.tab_id = 3
+    driver = _driver(context, stale_fake)
+    assert driver._probe_sync(allow_idle_timeout=True) is None
+    assert bsk.BskUsage(context).session_record()["session_id"] == "sess-1"
+
+    notes = driver.search_notes("设计")
+    assert [n["note_id"] for n in notes] == [NOTE_A]
+    commands = stale_fake.commands()
+    assert commands[:4] == ["sync", "status", "sync", "open"]
+    assert commands.count("sync") == 2
+    assert commands.count("open") == 1
+    assert driver.usage.loads() == 2
+    new_record = driver.usage.session_record()
+    assert new_record["session_id"] == "sess-new" and new_record["tab_id"] == 3
+    assert RiskGuard(context).walled() is False
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_error", "expected_reason"),
+    [
+        (
+            {
+                "code": "not_found",
+                "message": (
+                    "session sess-1 in scope scope-1 has ended "
+                    "(session_idle_timeout). run bsk open --scope scope-1 --json"
+                ),
+                "data": {
+                    "reason": "session_idle_timeout",
+                    "session_id": "sess-1",
+                    "scope": "scope-1",
+                },
+            },
+            bsk.BskCliError,
+            None,
+        ),
+        (
+            {
+                "code": "not_found",
+                "message": "no active session in scope 'scope-other'",
+                "data": {"reason": "scope_mismatch"},
+            },
+            bsk.BskCliError,
+            None,
+        ),
+        (
+            {
+                "code": "not_found",
+                "message": "no active session (session_idle_timeout) in scope 'scope-1'",
+                "data": {"reason": "no_active_session"},
+            },
+            bsk.BskCliError,
+            None,
+        ),
+        (
+            {
+                "code": "not_found",
+                "message": "no active session in scope 'scope-1'",
+                "data": {"reason": "rate_limited"},
+            },
+            bsk.BskHumanRequired,
+            "rate_limited",
+        ),
+        (
+            {
+                "code": "not_found",
+                "message": "no active session in scope 'scope-1'",
+                "data": {"reason": "captcha_required"},
+            },
+            bsk.BskHumanRequired,
+            "captcha_required",
+        ),
+        (
+            {
+                "code": "not_found",
+                "message": "target note not found",
+                "data": {"reason": "note_not_found"},
+            },
+            bsk.BskCliError,
+            None,
+        ),
+    ],
+)
+def test_bsk_structured_errors_never_masquerade_as_missing_session(
+    tmp_path, payload, expected_error, expected_reason
+) -> None:
+    assert bsk._payload_missing_session(payload) is False
+    context, _ = _workspace(tmp_path)
+    config = bsk.BskConfig.from_workspace(context)
+    runner = bsk.BskCliRunner(
+        context,
+        config,
+        exec_fn=lambda *args, **kwargs: _Completed(
+            1, json.dumps(payload, ensure_ascii=False), ""
+        ),
+        clock=lambda: 0.0,
+        sleep_fn=lambda seconds: None,
+    )
+    with pytest.raises(expected_error) as caught:
+        runner.invoke(["sync", "--scope", "scope-1", "--json"])
+    error = caught.value
+    if expected_error is bsk.BskCliError:
+        assert error.reason == "bsk_cli_exit"
+        assert error.session_missing is False
+        if payload["data"]["reason"] == "session_idle_timeout":
+            assert error.session_idle_timeout is True
+            assert error.idle_sid == "sess-1"
+        else:
+            assert error.session_idle_timeout is False
+    else:
+        assert error.reason == expected_reason

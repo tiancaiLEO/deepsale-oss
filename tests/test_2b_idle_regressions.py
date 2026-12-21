@@ -456,3 +456,205 @@ def test_idle_preflight_accepts_matching_explicit_identity_fields_and_opens(tmp_
     assert RiskGuard(context).walled() is False
     session = driver.usage.session_record()
     assert session["session_id"] == "sess-new" and session["tab_id"] == 3
+
+
+def _no_active_session_payload(*, message=None, data=None):
+    payload = {
+        "code": "not_found",
+        "message": message
+        or (
+            "no active session in scope 'scope-1'; run 'bsk open <url>' first "
+            "(or pass --session <id>)"
+        ),
+        "hint": "run bsk open <url>",
+        "exit_code": 1,
+        "data": {"reason": "no_active_session"} if data is None else dict(data),
+    }
+    return payload
+
+
+def test_no_active_session_structured_sync_is_missing_not_idle_timeout(tmp_path):
+    context = _workspace(tmp_path)
+    payload = _no_active_session_payload()
+    assert bsk._payload_missing_session(payload) is True
+    assert (
+        bsk._payload_missing_session(
+            {
+                "code": "not_found",
+                "message": (
+                    "no active session in scope 'scope-1'; "
+                    "run 'bsk open <url>' first"
+                ),
+            }
+        )
+        is True
+    )
+    non_missing = (
+        _idle_payload(),
+        _idle_payload(
+            message="no active session in scope scope-1",
+            data_override={"reason": "session_abnormal", "session_id": "sess-1"},
+        ),
+        _no_active_session_payload(data={"reason": "scope_mismatch"}),
+        _no_active_session_payload(data={"reason": "rate_limited"}),
+        _no_active_session_payload(data={"reason": "captcha_required"}),
+        _no_active_session_payload(data={"reason": "not_found"}),
+        _no_active_session_payload(
+            message="no active session (session_idle_timeout) in scope 'scope-1'"
+        ),
+    )
+    for candidate in non_missing:
+        assert bsk._payload_missing_session(candidate) is False
+
+    cfg = bsk.BskConfig.from_workspace(context)
+    runner = bsk.BskCliRunner(
+        context,
+        cfg,
+        exec_fn=lambda *args, **kwargs: FakeCompleted(
+            1, json.dumps(payload, ensure_ascii=False), ""
+        ),
+        clock=lambda: 0.0,
+        sleep_fn=lambda seconds: None,
+    )
+    with pytest.raises(bsk.BskCliError) as caught:
+        runner.sync()
+    error = caught.value
+    assert error.reason == "bsk_cli_exit"
+    assert error.session_missing is True
+    assert error.session_idle_timeout is False
+    assert error.idle_sid is None
+    assert error.error_payload == payload
+    assert error.cli_command == "sync"
+    assert error.exit_code == 1
+    assert error.detail is None
+
+
+def test_no_active_session_structured_probe_returns_none_with_stale_usage_and_opens(
+    tmp_path,
+):
+    context = _workspace(tmp_path, max_total_loads=10)
+    _prepare_second_batch(context)
+    stale = bsk.BskUsage(context).session_record()
+    assert stale["session_id"] == "sess-1" and stale["tab_id"] == 1
+
+    fake = IdleErrorFakeBsk(
+        idle_payload=_no_active_session_payload(),
+        idle_sync_calls={1, 2},
+        search_links=[("@e315", "设计需求")],
+    )
+    fake.session_id = "sess-new"
+    fake.tab_id = 3
+    driver = _driver(context, fake)
+    assert driver._probe_sync(allow_idle_timeout=True) is None
+    assert bsk.BskUsage(context).session_record()["session_id"] == "sess-1"
+
+    notes = driver.search_notes("设计")
+    assert [note["note_id"] for note in notes] == [NOTE_A]
+    commands = fake.commands()
+    assert commands[:4] == ["sync", "status", "sync", "open"]
+    assert commands.count("sync") == 2
+    assert commands.count("open") == 1
+    assert driver.usage.loads() == 2
+    session = driver.usage.session_record()
+    assert session["session_id"] == "sess-new" and session["tab_id"] == 3
+    assert RiskGuard(context).walled() is False
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_error", "expected_reason"),
+    [
+        (
+            _idle_payload(session_id="sess-other"),
+            bsk.BskHumanRequired,
+            "session_identity_changed",
+        ),
+        (
+            _no_active_session_payload(
+                data={"reason": "session_idle_timeout", "session_id": "sess-1"}
+            ),
+            bsk.BskCliError,
+            None,
+        ),
+        (
+            _no_active_session_payload(data={"reason": "scope_mismatch"}),
+            bsk.BskCliError,
+            None,
+        ),
+        (
+            _no_active_session_payload(
+                data={"reason": "scope_mismatch", "scope": "scope-other"}
+            ),
+            bsk.BskHumanRequired,
+            "scope_mismatch",
+        ),
+        (
+            _no_active_session_payload(
+                data={"reason": "no_active_session", "session_id": "sess-other"}
+            ),
+            bsk.BskHumanRequired,
+            "session_identity_changed",
+        ),
+        (
+            _no_active_session_payload(
+                data={"reason": "no_active_session", "scope": "scope-other"}
+            ),
+            bsk.BskHumanRequired,
+            "scope_mismatch",
+        ),
+        (
+            _no_active_session_payload(data={"reason": "rate_limited"}),
+            bsk.BskHumanRequired,
+            "rate_limited",
+        ),
+        (
+            _no_active_session_payload(data={"reason": "captcha_required"}),
+            bsk.BskHumanRequired,
+            "captcha_required",
+        ),
+        (
+            _no_active_session_payload(data={"reason": "not_found"}),
+            bsk.BskCliError,
+            None,
+        ),
+    ],
+)
+def test_no_active_session_structured_sync_never_bypasses_guards(
+    tmp_path, payload, expected_error, expected_reason
+):
+    context = _workspace(tmp_path)
+    _prepare_second_batch(context)
+    fake = IdleErrorFakeBsk(idle_payload=payload, idle_sync_calls={1})
+    driver = _driver(context, fake)
+    with pytest.raises(expected_error) as caught:
+        driver.search_notes("设计")
+    if expected_reason is not None:
+        assert caught.value.reason == expected_reason
+    assert fake.commands() == ["status", "sync"]
+    assert "open" not in fake.commands()
+    assert driver.usage.loads() == 1
+    assert RiskGuard(context).walled() is (expected_error is bsk.BskHumanRequired)
+
+
+def test_probe_sync_still_rejects_active_foreign_scope_and_session(tmp_path):
+    context = _workspace(tmp_path)
+    _prepare_second_batch(context)
+
+    class ForeignScopeBsk(FakeBsk):
+        def __call__(self, argv, env, timeout, creationflags, cwd):
+            completed = super().__call__(argv, env, timeout, creationflags, cwd)
+            if argv[1] == "sync" and completed.returncode == 0:
+                payload = json.loads(completed.stdout)
+                payload["scope"] = "scope-other"
+                return FakeCompleted(
+                    0, json.dumps(payload, ensure_ascii=False), ""
+                )
+            return completed
+
+    fake = ForeignScopeBsk(session_exists=True)
+    driver = _driver(context, fake)
+    with pytest.raises(bsk.BskHumanRequired) as caught:
+        driver.search_notes("设计")
+    assert caught.value.reason == "scope_mismatch"
+    assert fake.commands() == ["status", "sync"]
+    assert driver.usage.loads() == 1
+    assert RiskGuard(context).walled() is True

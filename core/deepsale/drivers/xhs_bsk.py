@@ -1388,10 +1388,49 @@ def _payload_missing_session(payload) -> bool:
     message = payload.get("message")
     code_text = code.strip().casefold() if isinstance(code, str) else ""
     message_text = message.strip() if isinstance(message, str) else ""
+    message_folded = message_text.casefold()
+    guarded_markers = (
+        "session_idle_timeout",
+        "scope_mismatch",
+        "session_identity_changed",
+    )
+    data = payload.get("data")
+    if isinstance(data, dict) and "reason" in data:
+        reason = data.get("reason")
+        if not isinstance(reason, str):
+            return False
+        if reason.strip().casefold() != "no_active_session":
+            return False
+        if code_text not in ("", "not_found"):
+            return False
+        if any(marker in message_folded for marker in guarded_markers):
+            return False
+        return True
+    if any(marker in message_folded for marker in guarded_markers):
+        return False
     if code_text == "not_found" and _looks_like_missing_session(message_text):
         return True
     if _looks_like_missing_session(message_text):
         return True
+    return False
+
+
+def _payload_scope_mismatch(payload, configured_scope) -> bool:
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(configured_scope, str)
+        or not configured_scope
+    ):
+        return False
+    containers = [payload]
+    data = payload.get("data")
+    if isinstance(data, dict):
+        containers.append(data)
+    for container in containers:
+        if "scope" in container:
+            value = container.get("scope")
+            if not isinstance(value, str) or value != configured_scope:
+                return True
     return False
 
 
@@ -1614,6 +1653,17 @@ class BskCliRunner:
                         "bsk_cli_exit",
                         session_idle_timeout=True,
                         idle_sid=idle_sid,
+                        error_payload=error_payload,
+                        cli_command=cli_command,
+                        exit_code=exit_code,
+                        detail=detail,
+                    )
+                if _payload_missing_session(error_payload) and not (
+                    _payload_scope_mismatch(error_payload, self.config.scope)
+                ):
+                    raise BskCliError(
+                        "bsk_cli_exit",
+                        session_missing=True,
                         error_payload=error_payload,
                         cli_command=cli_command,
                         exit_code=exit_code,
@@ -2797,7 +2847,10 @@ class BskDriver:
         try:
             payload = self._invoke(self.runner.sync)
         except BskCliError as error:
-            if allow_idle_timeout and isinstance(error.error_payload, dict):
+            if (
+                (allow_idle_timeout or error.session_missing)
+                and isinstance(error.error_payload, dict)
+            ):
                 self._validate_idle_preflight_payload(error.error_payload)
             if error.session_missing:
                 return None
@@ -2825,6 +2878,8 @@ class BskDriver:
             signal = _signed_out_signal(payload)
         if signal:
             raise BskHumanRequired(signal)
+        if _payload_scope_mismatch(payload, self.config.scope):
+            raise BskHumanRequired("scope_mismatch")
         if _payload_structured_reason(payload):
             error_text = _payload_error_text(payload)
             signal = _detect_human_required(error_text)
