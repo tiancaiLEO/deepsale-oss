@@ -263,6 +263,43 @@ def test_query_planner_split_and_base_queries_use_only_task_and_pack(tmp_path) -
     assert task["goal"] == "品牌VI 求推荐"
 
 
+def test_query_planner_quantity_prefix_strip_and_pack_relevance_ranking(tmp_path) -> None:
+    from types import SimpleNamespace
+
+    context = _context(tmp_path)
+    pack = PackRegistry(context, builtin_packs_dir=BUILTIN_PACKS).load("aivideo", "1.0.0")
+    goal = "找3条高报价的ai视频外包的需求线索"
+    terms = query_planner.split_terms(goal)
+    assert "ai视频外包" in terms and "高报价" in terms
+    assert all(not term.startswith("3条") for term in terms)
+    assert query_planner.split_terms("3条") == []
+    assert query_planner.split_terms("约2个海报设计") == ["海报设计"]
+    queries = query_planner.build_base_queries(
+        pack, {"goal": goal}, max_queries=1
+    )
+    assert queries == ["ai视频外包"]
+
+    synthetic = SimpleNamespace(
+        name="synthetic-pack",
+        version="1.0.0",
+        city_terms=(),
+        service_taxonomy={"合成服务": ("合成服务", "合成交付")},
+        direct_demand=("合成外包",),
+        indirect_intent=("合成交付",),
+        search_seeds=("{city} 合成交付 求推荐",),
+    )
+    synthetic_goal = "找3条高报价的合成交付的需求线索"
+    synthetic_terms = query_planner.split_terms(synthetic_goal)
+    assert "合成交付" in synthetic_terms and "高报价" in synthetic_terms
+    assert "3条高报价" not in synthetic_terms
+    assert (
+        query_planner.build_base_queries(
+            synthetic, {"goal": synthetic_goal}, max_queries=1
+        )
+        == ["合成交付"]
+    )
+
+
 def test_query_planner_reject_histogram_tuning_rules_and_word_audit(tmp_path) -> None:
     context = _context(tmp_path)
     pack = PackRegistry(context, builtin_packs_dir=BUILTIN_PACKS).load("design", "1.0.0")

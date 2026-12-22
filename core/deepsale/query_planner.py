@@ -19,6 +19,11 @@ from .feedback_profile import build_feedback_profile
 
 _SPLIT_RE = re.compile(r"[，,。；;、/\\|\n\r\t]+")
 _WS_RE = re.compile(r"\s+")
+_QUANTITY_PREFIX_RE = re.compile(
+    r"^\s*(?:约|至少|大概|前)?\s*"
+    r"[0-9一二两三四五六七八九十百千万]+\s*"
+    r"(?:条|个|篇|份|家|批|单|位)\s*"
+)
 _FILLERS = (
     "想找",
     "寻找",
@@ -33,6 +38,7 @@ _FILLERS = (
     "靠谱",
     "合作",
     "需求",
+    "线索",
     "客户",
     "团队",
     "公司",
@@ -125,7 +131,7 @@ def split_terms(value: str, *, limit: int = 8) -> list[str]:
                     next_pieces.append(piece)
             pieces = next_pieces
         for piece in pieces:
-            candidate = _clean_text(piece)
+            candidate = _clean_text(_QUANTITY_PREFIX_RE.sub("", piece, count=1))
             if len(candidate) >= 2:
                 terms.append(candidate)
             if len(terms) >= limit:
@@ -164,6 +170,63 @@ def _render_seed(
     return _clean_text(text)
 
 
+def _pack_vocabulary(pack) -> list[str]:
+    """Declared pack words only: no industry or city literal lives here."""
+    vocabulary: list[str] = []
+    taxonomy = getattr(pack, "service_taxonomy", None)
+    if hasattr(taxonomy, "items"):
+        try:
+            for key, value in taxonomy.items():
+                if isinstance(key, str):
+                    vocabulary.append(key)
+                if isinstance(value, str):
+                    vocabulary.append(value)
+                elif isinstance(value, (list, tuple, set)):
+                    vocabulary.extend(
+                        item for item in value if isinstance(item, str)
+                    )
+        except Exception:
+            pass
+    for field_name in ("direct_demand", "indirect_intent", "search_seeds"):
+        values = getattr(pack, field_name, ()) or ()
+        if isinstance(values, str):
+            values = (values,)
+        for item in values:
+            if isinstance(item, str):
+                vocabulary.append(item)
+    return [
+        token.strip().casefold()
+        for token in vocabulary
+        if isinstance(token, str) and token.strip()
+    ]
+
+
+def _pack_relevance(term: str, vocabulary: list[str]) -> int:
+    folded = term.casefold().strip()
+    if not folded:
+        return 0
+    score = 0
+    for token in vocabulary:
+        if folded == token:
+            score += 4
+        elif token in folded:
+            score += 3
+        elif folded in token:
+            score += 1
+    return score
+
+
+def _rank_goal_terms(pack, terms: list[str]) -> list[str]:
+    """Stable relevance order against the current pack's own vocabulary."""
+    vocabulary = _pack_vocabulary(pack)
+    scored = [
+        (index, term, _pack_relevance(term, vocabulary))
+        for index, term in enumerate(terms)
+    ]
+    scored.sort(key=lambda item: (-item[2], item[0]))
+    return [term for _index, term, _score in scored]
+
+
 def build_base_queries(pack, task: dict, *, max_queries: int = DEFAULT_MAX_QUERIES) -> list[str]:
     task = task if isinstance(task, dict) else {}
     city_terms = tuple(getattr(pack, "city_terms", ()) or ())
@@ -177,6 +240,7 @@ def build_base_queries(pack, task: dict, *, max_queries: int = DEFAULT_MAX_QUERI
         goal_terms = [quoted] if quoted else split_terms(raw_goal)
     else:
         goal_terms = split_terms(raw_goal)
+    goal_terms = _rank_goal_terms(pack, goal_terms)
     for term in goal_terms:
         candidates.append(term)
         if city and city.casefold() not in term.casefold():
