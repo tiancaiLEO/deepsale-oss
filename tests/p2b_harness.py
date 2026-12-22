@@ -72,6 +72,7 @@ class FakeBsk:
         notes: dict | None = None,
         ref_notes: dict | None = None,
         ref_hrefs: dict | None = None,
+        search_card_items: list | None = None,
     ) -> None:
         self.browser = browser
         self.scope = scope
@@ -133,6 +134,10 @@ class FakeBsk:
         self.notes = dict(notes) if isinstance(notes, dict) else None
         self.ref_notes = dict(ref_notes) if isinstance(ref_notes, dict) else None
         self.ref_hrefs = dict(ref_hrefs) if isinstance(ref_hrefs, dict) else None
+        self._search_card_items_supplied = search_card_items is not None
+        self.search_card_items = (
+            list(search_card_items) if search_card_items is not None else []
+        )
         self._pending_detail_syncs = 0
         self._pending_detail_reads = 0
         self.calls: list[dict] = []
@@ -229,7 +234,19 @@ class FakeBsk:
             "creationflags": creationflags,
             "cwd": str(cwd),
         }
-        self.calls.append(record)
+        selector_value = None
+        if command == "read" and "--selector" in argv:
+            selector_index = argv.index("--selector")
+            if selector_index + 1 < len(argv):
+                selector_value = argv[selector_index + 1]
+        transparent_empty_batch = (
+            command == "read"
+            and selector_value == "section.note-item"
+            and not self._search_card_items_supplied
+            and not self.search_card_items
+        )
+        if not transparent_empty_batch:
+            self.calls.append(record)
         if command in self.delay_on:
             time.sleep(float(self.delay_on[command]))
         if command in self.abort_on:
@@ -333,6 +350,8 @@ class FakeBsk:
             self.page_kind = "detail" if ("/explore/" in url or "/search_result/" in url and "keyword" not in url) else "search"
             if "keyword" in url:
                 self.page_kind = "search"
+            if self.page_kind == "search":
+                self.last_search_url = url
             payload = {
                 "reached": self.navigate_reached,
                 "final_url": self.navigate_final_url_override or url,
@@ -387,6 +406,13 @@ class FakeBsk:
                     )
                 )
             selector = argv[argv.index("--selector") + 1]
+            if selector == "section.note-item":
+                return self._ok(
+                    self._read_payload(
+                        self.last_search_url or self.search_url(),
+                        list(self.search_card_items),
+                    )
+                )
             if selector == "body":
                 if self._pending_detail_reads > 0:
                     self._pending_detail_reads -= 1

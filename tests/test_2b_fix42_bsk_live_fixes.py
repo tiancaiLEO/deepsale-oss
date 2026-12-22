@@ -1,0 +1,615 @@
+"""Phase 2B Fix 42: bsk 0.6.0 live navigation, batch cards and page-load throttle."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from deepsale.adapters.xiaohongshu import canonical_note_url
+from deepsale.drivers import xhs_bsk as bsk
+from deepsale.gates import RiskGuard
+from deepsale.workspace import WorkspaceContext
+from p2a_harness import settings as service_settings
+from p2a_harness import start_single, wait_run
+from p2b_harness import (
+    AUTHOR_A,
+    NOTE_A,
+    FakeBsk,
+    FakeCompleted,
+    FakeLLM,
+    bsk_secrets_lines,
+    llm_secrets_lines,
+    make_bsk_home,
+)
+
+LLM_BASE = "http://127.0.0.1:9/v1"
+CANARY = "XSEC_TOKEN_CANARY_42"
+
+
+def _workspace(
+    root: Path,
+    *,
+    extra: list[str] | None = None,
+    max_total_loads: int = 20,
+    min_interval: str | None = "0",
+):
+    context = WorkspaceContext.open(
+        root / "inst", mode="self-hosted", client="default", create=True
+    )
+    home = make_bsk_home(root)
+    lines = bsk_secrets_lines(
+        home,
+        max_total_loads=max_total_loads,
+        min_interval=min_interval,
+        extra=list(extra or []),
+    )
+    context.secrets_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return context, home
+
+
+def _driver(context, fake, **kwargs):
+    cfg = bsk.BskConfig.from_workspace(context)
+    runner = bsk.BskCliRunner(
+        context,
+        cfg,
+        exec_fn=fake,
+        clock=lambda: 0.0,
+        sleep_fn=lambda seconds: None,
+    )
+    return bsk.BskDriver(context, cfg, runner=runner, **kwargs)
+
+
+def _note_id(index: int) -> str:
+    return "n%023d" % index
+
+
+def _card(
+    note_id: str,
+    *,
+    title_href=None,
+    cover_href=None,
+    any_href=None,
+    title: str = "",
+    author: str = "",
+) -> dict:
+    values = {"title": title, "author": author}
+    if title_href is not None:
+        values["title_href"] = title_href
+    if cover_href is not None:
+        values["cover_href"] = cover_href
+    if any_href is not None:
+        values["any_href"] = any_href
+    return {"values": values}
+
+
+def _batch_reads(fake: FakeBsk) -> list[dict]:
+    return [
+        call
+        for call in fake.calls
+        if call["argv"][0] == "read"
+        and "--selector" in call["argv"]
+        and call["argv"][call["argv"].index("--selector") + 1]
+        == "section.note-item"
+    ]
+
+
+@pytest.mark.parametrize(
+    "value",
+    (True, "load", "domcontentloaded", "networkidle", "commit", " Load "),
+)
+def test_fix42_navigation_reached_accepts_string_phases(tmp_path, value) -> None:
+    assert bsk._is_navigation_reached(value) is True
+    context, _ = _workspace(tmp_path / "good")
+    driver = _driver(context, FakeBsk())
+    driver._search_keyword = "设计"
+    url = bsk.canonical_search_url("设计")
+    driver._validate_page(
+        {"url": url, "reached": value},
+        "search",
+    )
+    driver._validate_final_url(
+        {"final_url": url, "reached": value},
+        "search",
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    (
+        False,
+        None,
+        "",
+        "timeout",
+        "failed",
+        "aborted",
+        1,
+        0,
+        {},
+        [],
+        "   ",
+    ),
+)
+def test_fix42_navigation_reached_rejects_bad_values(tmp_path, value) -> None:
+    assert bsk._is_navigation_reached(value) is False
+    context, _ = _workspace(tmp_path / "bad")
+    driver = _driver(context, FakeBsk())
+    driver._search_keyword = "设计"
+    url = bsk.canonical_search_url("设计")
+    with pytest.raises(bsk.BskEnvironmentError) as caught:
+        driver._validate_page({"url": url, "reached": value}, "search")
+    assert caught.value.reason == "navigation_not_reached"
+    with pytest.raises(bsk.BskEnvironmentError) as caught:
+        driver._validate_final_url({"final_url": url, "reached": value}, "search")
+    assert caught.value.reason == "navigation_not_reached"
+
+
+def test_fix42_navigation_reached_missing_field_fails_closed(tmp_path) -> None:
+    context, _ = _workspace(tmp_path / "missing")
+    driver = _driver(context, FakeBsk())
+    driver._search_keyword = "设计"
+    url = bsk.canonical_search_url("设计")
+    driver._validate_page({"url": url}, "search")
+    with pytest.raises(bsk.BskEnvironmentError) as caught:
+        driver._validate_final_url({"final_url": url}, "search")
+    assert caught.value.reason == "navigation_not_reached"
+
+    fake = FakeBsk(
+        navigate_reached="timeout",
+        search_card_items=[
+            _card(
+                NOTE_A,
+                title_href="/explore/" + NOTE_A + "?xsec_token=" + CANARY,
+                title="设计需求",
+                author="作者",
+            )
+        ],
+        search_links=[],
+    )
+    driver2 = _driver(context, fake)
+    notes = driver2.search_notes("设计")
+    assert [note["note_id"] for note in notes] == [NOTE_A]
+    with pytest.raises(bsk.BskEnvironmentError) as caught:
+        driver2.fetch_note(NOTE_A, include_comments=False)
+    assert caught.value.reason == "navigation_not_reached"
+
+
+def test_fix42_batch_cards_harvest_and_direct_in_memory_navigation(tmp_path) -> None:
+    context, _ = _workspace(tmp_path / "batch")
+    ids = [_note_id(i) for i in range(1, 16)]
+    items = [
+        _card(
+            note_id,
+            title_href="/search_result/%s?xsec_token=%s" % (note_id, CANARY),
+            title="  求推荐\n标题 %d  " % index,
+            author="  作者\t%d " % index,
+        )
+        for index, note_id in enumerate(ids, 1)
+    ]
+    notes_map = {
+        note_id: {
+            "title": "详情标题 %d" % index,
+            "body": "想找靠谱团队做方案，预算充足 %d" % index,
+            "author_id": AUTHOR_A,
+        }
+        for index, note_id in enumerate(ids[:3], 1)
+    }
+    fake = FakeBsk(
+        search_card_items=items,
+        search_links=[],
+        notes=notes_map,
+        navigate_reached="load",
+    )
+    driver = _driver(context, fake)
+    notes = driver.search_notes("设计")
+    assert [note["note_id"] for note in notes] == ids
+    assert len(notes) == 15
+    assert notes[0]["title"] == "求推荐 标题 1"
+    assert notes[0]["author_display"] == "作者 1"
+    assert notes[0]["body"] == "" and notes[0]["comments"] == []
+    assert driver._search_link_reads_left == driver.config.max_link_reads
+    assert len(_batch_reads(fake)) == 1
+    batch_call = _batch_reads(fake)[0]
+    assert batch_call["argv"][batch_call["argv"].index("--max-nodes") + 1] == "20"
+    assert not any("--ref" in call["argv"] for call in fake.calls)
+    assert CANARY not in json.dumps(notes, ensure_ascii=False)
+
+    for note_id in ids:
+        candidate = driver._search_candidates[note_id]
+        assert candidate["ref"] is None
+        assert candidate["in_memory_url"] == (
+            "https://www.xiaohongshu.com/explore/%s?xsec_token=%s"
+            % (note_id, CANARY)
+        )
+
+    fetched = [
+        driver.fetch_note(note_id, include_comments=False)
+        for note_id in ids[:3]
+    ]
+    assert [item["note"]["note_id"] for item in fetched] == ids[:3]
+    assert fake.commands().count("navigate") == 3
+    assert "click" not in fake.commands()
+    navigate_urls = [
+        call["argv"][1] for call in fake.calls if call["argv"][0] == "navigate"
+    ]
+    assert len(navigate_urls) == 3
+    assert all("/explore/" in url and "/search_result/" not in url for url in navigate_urls)
+    assert all("xsec_token=" + CANARY in url for url in navigate_urls)
+
+    for index, item in enumerate(fetched, 1):
+        assert CANARY not in json.dumps(item, ensure_ascii=False)
+        records = driver.to_records(
+            item["note"],
+            item["comments"],
+            include_comments=False,
+        )
+        record_text = json.dumps(records, ensure_ascii=False)
+        assert CANARY not in record_text and "xsec_token" not in record_text
+        assert canonical_note_url(ids[index - 1]) in record_text
+
+    fake.navigate_reached = "failed"
+    with pytest.raises(bsk.BskEnvironmentError) as caught:
+        driver.fetch_note(ids[3], include_comments=False)
+    assert caught.value.reason == "navigation_not_reached"
+    assert CANARY not in str(caught.value)
+
+
+def test_fix42_batch_cards_service_db_and_response_no_token_leak(tmp_path) -> None:
+    ids = [_note_id(i) for i in range(20, 24)]
+    items = [
+        _card(
+            note_id,
+            title_href="/search_result/%s?xsec_token=%s" % (note_id, CANARY),
+            title="求推荐 标题 %d" % index,
+            author="作者 %d" % index,
+        )
+        for index, note_id in enumerate(ids, 1)
+    ]
+    notes_map = {
+        note_id: {
+            "title": "求推荐 标题 %d" % index,
+            "body": "想找靠谱团队做方案，预算充足 %d" % index,
+            "author_id": AUTHOR_A,
+        }
+        for index, note_id in enumerate(ids, 1)
+    }
+    fake = FakeBsk(
+        search_card_items=items,
+        search_links=[],
+        notes=notes_map,
+        navigate_reached="load",
+    )
+    handle = start_single(
+        tmp_path / "service",
+        settings=service_settings(bsk_exec_fn=fake, llm_opener=FakeLLM()),
+    )
+    home = make_bsk_home(tmp_path, name="bsk-home-token")
+    handle.context.secrets_path.write_text(
+        "\n".join(
+            bsk_secrets_lines(home, max_total_loads=20)
+            + llm_secrets_lines(base_url=LLM_BASE)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    try:
+        client = handle.client()
+        started = client.v1_start_run(
+            {
+                "pack": {"name": "design", "version": "1.0.0"},
+                "source": "bsk",
+                "options": {
+                    "max_queries": 1,
+                    "max_notes": 2,
+                    "include_comments": False,
+                    "max_duration_s": 600,
+                },
+            }
+        )
+        run = wait_run(client, started["run_id"], timeout=20)
+        assert run["status"] == "completed", run
+        assert run["counts"]["posts_fetched"] == 2
+        assert run["counts"]["loads_used"] == 3
+        response_text = json.dumps(
+            [client.v1_run(started["run_id"]), client.v1_leads()],
+            ensure_ascii=False,
+        )
+        assert CANARY not in response_text and "xsec_token" not in response_text
+        files = [
+            path
+            for path in handle.context.base_dir.rglob("*")
+            if path.is_file()
+        ] + [Path(handle.context.db_path)]
+        for path in files:
+            assert CANARY not in path.read_bytes().decode(
+                "utf-8", errors="ignore"
+            ), path
+    finally:
+        handle.stop()
+
+
+def test_fix42_batch_cards_reject_malicious_hrefs_and_validate_page(tmp_path) -> None:
+    good_id = _note_id(1)
+    assert bsk._normalize_note_href(
+        "/search_result/%s?xsec_token=%s" % (good_id, CANARY)
+    ) == (
+        good_id,
+        "https://www.xiaohongshu.com/explore/%s?xsec_token=%s"
+        % (good_id, CANARY),
+    )
+    for raw in (
+        "https://evil.example/explore/" + _note_id(2),
+        "//evil.example/explore/" + _note_id(3),
+        "https://www.xiaohongshu.com/explore/" + _note_id(4) + "\n",
+        "https://www.xiaohongshu.com/explore/" + _note_id(5) + "\x00",
+        "https://www.xiaohongshu.com/user/profile/" + AUTHOR_A,
+        "https://www.xiaohongshu.com/explore/short",
+        "javascript:alert(1)",
+        None,
+        123,
+    ):
+        assert bsk._normalize_note_href(raw) is None
+
+    context, _ = _workspace(tmp_path / "malicious")
+    cards = [
+        _card(
+            "unused",
+            title_href="https://evil.example/explore/" + _note_id(2),
+        ),
+        _card(
+            "unused",
+            title_href="//evil.example/explore/" + _note_id(3),
+        ),
+        _card(
+            "unused",
+            title_href="/explore/" + _note_id(4) + "?x=\x00",
+        ),
+        _card(
+            "unused",
+            title_href="/user/profile/" + AUTHOR_A,
+        ),
+    ]
+    fake = FakeBsk(search_card_items=cards, search_links=[])
+    driver = _driver(context, fake)
+    assert driver.search_notes("设计") == []
+    assert driver._search_candidates == {}
+    assert len(_batch_reads(fake)) >= 1
+
+    valid_id = _note_id(6)
+    mixed = [
+        _card(
+            "unused",
+            title_href="https://evil.example/explore/" + _note_id(7),
+            cover_href="/explore/" + valid_id + "?x=" + CANARY,
+            title="混合卡片",
+            author="作者",
+        )
+    ]
+    mixed_context, _ = _workspace(tmp_path / "mixed")
+    mixed_fake = FakeBsk(search_card_items=mixed, search_links=[])
+    mixed_driver = _driver(mixed_context, mixed_fake)
+    mixed_notes = mixed_driver.search_notes("设计")
+    assert [note["note_id"] for note in mixed_notes] == [valid_id]
+    assert mixed_driver._search_candidates[valid_id]["in_memory_url"].endswith(
+        "/explore/%s?x=%s" % (valid_id, CANARY)
+    )
+
+    def run_override(index, override, exception, reason):
+        case_context, _ = _workspace(
+            tmp_path / ("page-check-%d" % index)
+        )
+        base = FakeBsk(
+            search_card_items=[
+                _card(
+                    valid_id,
+                    title_href="/explore/%s?x=%s" % (valid_id, CANARY),
+                    title="标题",
+                    author="作者",
+                )
+            ],
+            search_links=[],
+        )
+        state = {"done": False}
+
+        def exec_fn(argv, *args, **kwargs):
+            result = base(argv, *args, **kwargs)
+            if (
+                not state["done"]
+                and argv[1] == "read"
+                and "--selector" in argv
+                and argv[argv.index("--selector") + 1] == "section.note-item"
+            ):
+                state["done"] = True
+                payload = json.loads(result.stdout)
+                payload.update(override)
+                return base._ok(payload)
+            return result
+
+        cfg = bsk.BskConfig.from_workspace(case_context)
+        runner = bsk.BskCliRunner(
+            case_context,
+            cfg,
+            exec_fn=exec_fn,
+            clock=lambda: 0.0,
+            sleep_fn=lambda seconds: None,
+        )
+        driver = bsk.BskDriver(case_context, cfg, runner=runner)
+        with pytest.raises(exception) as caught:
+            driver.search_notes("设计")
+        if reason is not None:
+            assert caught.value.reason == reason
+        if exception is bsk.BskHumanRequired:
+            assert RiskGuard(case_context).walled() is True
+        else:
+            assert isinstance(caught.value, bsk.BskEnvironmentError)
+
+    for index, (override, exception, reason) in enumerate(
+        [
+            (
+                {"page_url": "https://evil.example/search_result?keyword=design"},
+                bsk.BskEnvironmentError,
+                "unexpected_host",
+            ),
+            (
+                {
+                    "page_url": "https://www.xiaohongshu.com/search_result?keyword=other"
+                },
+                bsk.BskHumanRequired,
+                "page_identity_changed",
+            ),
+            (
+                {"page_url": "https://www.xiaohongshu.com/login"},
+                bsk.BskHumanRequired,
+                "login_required",
+            ),
+            (
+                {"page_url": None},
+                bsk.BskHumanRequired,
+                "page_identity_changed",
+            ),
+            (
+                {"error": "访问受限"},
+                bsk.BskHumanRequired,
+                None,
+            ),
+        ]
+    ):
+        run_override(index, override, exception, reason)
+
+    nonhuman_context, _ = _workspace(tmp_path / "nonhuman-error")
+    nonhuman_base = FakeBsk(
+        search_card_items=[
+            _card(
+                valid_id,
+                title_href="/explore/%s?x=%s" % (valid_id, CANARY),
+            )
+        ],
+        search_links=[],
+    )
+    def nonhuman_exec(argv, *args, **kwargs):
+        result = nonhuman_base(argv, *args, **kwargs)
+        if (
+            argv[1] == "read"
+            and "--selector" in argv
+            and argv[argv.index("--selector") + 1] == "section.note-item"
+        ):
+            payload = json.loads(result.stdout)
+            payload["error"] = "temporary backend error"
+            return nonhuman_base._ok(payload)
+        return result
+
+    cfg = bsk.BskConfig.from_workspace(nonhuman_context)
+    runner = bsk.BskCliRunner(
+        nonhuman_context,
+        cfg,
+        exec_fn=nonhuman_exec,
+        clock=lambda: 0.0,
+        sleep_fn=lambda seconds: None,
+    )
+    nonhuman_driver = bsk.BskDriver(nonhuman_context, cfg, runner=runner)
+    assert nonhuman_driver.search_notes("设计") == []
+
+
+def test_fix42_empty_batch_falls_back_without_spending_link_reads(tmp_path) -> None:
+    context, _ = _workspace(tmp_path / "fallback")
+    fake = FakeBsk(
+        search_card_items=[],
+        search_links=[("@e315", "设计需求"), ("@e316", "用户主页")],
+    )
+    driver = _driver(context, fake)
+    notes = driver.search_notes("设计")
+    assert [note["note_id"] for note in notes] == [NOTE_A]
+    assert len(_batch_reads(fake)) == 1
+    ref_reads = [
+        call["argv"][call["argv"].index("--ref") + 1]
+        for call in fake.calls
+        if call["argv"][0] == "read" and "--ref" in call["argv"]
+    ]
+    assert ref_reads == ["@e315", "@e316"]
+    assert driver._search_link_reads_left == (
+        driver.config.max_link_reads - len(ref_reads)
+    )
+
+
+def test_fix42_throttle_only_page_load_actions_and_real_jitter(
+    tmp_path, monkeypatch
+) -> None:
+    context, _ = _workspace(tmp_path / "throttle", min_interval=None)
+    cfg = bsk.BskConfig.from_workspace(context)
+    assert cfg.min_interval_s == 3.0
+    fake = FakeBsk()
+    now = {"t": 0.0}
+    sleeps = []
+    runner = bsk.BskCliRunner(
+        context,
+        cfg,
+        exec_fn=fake,
+        clock=lambda: now["t"],
+        sleep_fn=sleeps.append,
+    )
+    monkeypatch.setattr(
+        bsk.random,
+        "uniform",
+        lambda *args: (_ for _ in ()).throw(AssertionError("jitter called")),
+    )
+    runner.invoke(["status", "--json"])
+    assert sleeps == []
+    now["t"] = 2.0
+    with pytest.raises(bsk.BskCliError):
+        runner.invoke(["sync", "--scope", "scope-1", "--json"])
+    runner.read(
+        context_id="ctx-1",
+        ref="@e1",
+        fields=[{"key": "href", "read": "attribute", "attribute": "href"}],
+    )
+    assert sleeps == []
+    assert runner._last_call == 0.0
+
+    runner.open("https://www.xiaohongshu.com/search_result?keyword=test")
+    assert sleeps == [1.0]
+    assert runner._last_call == 2.0
+    runner.navigate(
+        "https://www.xiaohongshu.com/explore/" + NOTE_A,
+        "ctx-1",
+        "obs-0",
+    )
+    assert sleeps == [1.0, 3.0]
+    assert runner._last_call == 2.0
+    runner.click("@e1", "ctx-1", "obs-0")
+    assert sleeps == [1.0, 3.0, 3.0]
+    assert runner._last_call == 2.0
+
+    now["t"] = 100.0
+    runner.invoke(["status", "--json"])
+    runner.read(
+        context_id=fake.context_id,
+        ref="@e1",
+        fields=[{"key": "href", "read": "attribute", "attribute": "href"}],
+    )
+    assert sleeps == [1.0, 3.0, 3.0]
+    assert runner._last_call == 2.0
+    runner.navigate(
+        "https://www.xiaohongshu.com/explore/" + NOTE_A,
+        "ctx-1",
+        "obs-0",
+    )
+    assert sleeps == [1.0, 3.0, 3.0]
+    assert runner._last_call == 100.0
+
+    real_runner = bsk.BskCliRunner(context, cfg, exec_fn=FakeBsk())
+    assert real_runner._allow_jitter is True
+    bounds = []
+
+    def uniform(low, high):
+        bounds.append((low, high))
+        return 2.5
+
+    monkeypatch.setattr(bsk.random, "uniform", uniform)
+    real_runner._clock = lambda: 1.0
+    real_runner._last_call = 0.0
+    real_sleeps = []
+    real_runner._sleep = real_sleeps.append
+    real_runner._throttle()
+    assert bounds == [(2.5, 4.5)]
+    assert real_sleeps == [1.5]
