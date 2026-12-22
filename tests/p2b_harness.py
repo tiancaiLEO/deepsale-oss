@@ -69,6 +69,9 @@ class FakeBsk:
         detail_read_pending: int = 0,
         detail_sync_human_marker: str | None = None,
         detail_sync_url_override: str | None = None,
+        notes: dict | None = None,
+        ref_notes: dict | None = None,
+        ref_hrefs: dict | None = None,
     ) -> None:
         self.browser = browser
         self.scope = scope
@@ -127,6 +130,9 @@ class FakeBsk:
         self.detail_read_pending = int(detail_read_pending or 0)
         self.detail_sync_human_marker = detail_sync_human_marker
         self.detail_sync_url_override = detail_sync_url_override
+        self.notes = dict(notes) if isinstance(notes, dict) else None
+        self.ref_notes = dict(ref_notes) if isinstance(ref_notes, dict) else None
+        self.ref_hrefs = dict(ref_hrefs) if isinstance(ref_hrefs, dict) else None
         self._pending_detail_syncs = 0
         self._pending_detail_reads = 0
         self.calls: list[dict] = []
@@ -167,6 +173,13 @@ class FakeBsk:
         return "\n".join(lines)
 
     def _href_for_ref(self, ref: str) -> str:
+        if self.ref_hrefs and ref in self.ref_hrefs:
+            return self.ref_hrefs[ref]
+        if self.ref_notes and ref in self.ref_notes:
+            return "/search_result/%s?%s=1" % (
+                self.ref_notes[ref],
+                self.token,
+            )
         if ref == "@e316":
             return "/user/profile/%s?%s=1" % (AUTHOR_B, self.token)
         if ref == "@e317":
@@ -176,6 +189,20 @@ class FakeBsk:
         if ref == "@e319":
             return "/search_result/short?%s=1" % self.token
         return "/search_result/%s?%s=1" % (self.note_id, self.token)
+
+    @staticmethod
+    def _note_id_from_url(value) -> str | None:
+        import re
+
+        if not isinstance(value, str):
+            return None
+        match = re.search(r"/(?:explore|search_result)/([A-Za-z0-9_-]{24})", value)
+        return match.group(1) if match else None
+
+    def _current_note_entry(self) -> tuple[str, dict]:
+        note_id = self._note_id_from_url(self.page_url) or self.note_id
+        entry = (self.notes or {}).get(note_id)
+        return note_id, entry if isinstance(entry, dict) else {}
 
     def _ok(self, payload: dict):
         return FakeCompleted(0, json.dumps(payload, ensure_ascii=False), "")
@@ -255,7 +282,8 @@ class FakeBsk:
                 "session_id": self.session_id,
                 "tab_id": self.tab_id,
                 "title": self.title,
-                "url": self.page_url or self.detail_url(),
+                "url": self.page_url
+                or self.detail_url(self._current_note_entry()[0]),
                 "text": "",
             }
             if self.detail_sync_human_marker:
@@ -322,7 +350,12 @@ class FakeBsk:
                 else (target[1:] if target.startswith("@") else target)
             )
             self.page_kind = "detail"
-            self.page_url = self.detail_url()
+            click_note = (
+                (self.ref_notes or {}).get(target)
+                or self._note_id_from_url(self._href_for_ref(target))
+                or self.note_id
+            )
+            self.page_url = self.detail_url(click_note)
             self._next_observation()
             self._context_seq += 1
             self.context_id = "ctx-%d" % self._context_seq
@@ -362,27 +395,37 @@ class FakeBsk:
                             self.last_search_url or self.search_url(), []
                         )
                     )
-                page_url = self.page_url_override or self.detail_url()
+                note_id, entry = self._current_note_entry()
+                if self.page_url_override:
+                    page_url = self.page_url_override
+                elif (
+                    self.notes is not None
+                    and self.page_url
+                    and "/search_result?" not in self.page_url
+                ):
+                    page_url = self.page_url
+                else:
+                    page_url = self.detail_url()
                 return self._ok(
                     self._read_payload(
                         page_url,
                         [
                             {
                                 "values": {
-                                    "title": self.title,
-                                    "desc": self.body,
-                                    "date": self.date,
+                                    "title": entry.get("title", self.title),
+                                    "desc": entry.get("body", self.body),
+                                    "date": entry.get("date", self.date),
                                 }
                             }
                         ],
                     )
                 )
             if selector == ".author-container a":
-                ids = (
-                    self.detail_author_ids
-                    if self.detail_author_ids is not None
-                    else [self.author_id]
-                )
+                _note_id, entry = self._current_note_entry()
+                if self.detail_author_ids is not None:
+                    ids = self.detail_author_ids
+                else:
+                    ids = [entry.get("author_id", self.author_id)]
                 items = [
                     {
                         "values": {
@@ -397,21 +440,29 @@ class FakeBsk:
                     )
                 )
             if selector == ".comments-container .comment-item":
+                _note_id, entry = self._current_note_entry()
+                comment_entries = entry.get("comments", self.comments)
                 items = []
-                for entry in self.comments:
+                for comment_entry in comment_entries:
                     items.append(
                         {
                             "values": {
-                                "id": entry.get("id"),
-                                "content": entry.get("content"),
-                                "date": entry.get("date"),
-                                "author": entry.get("author_href"),
+                                "id": comment_entry.get("id"),
+                                "content": comment_entry.get("content"),
+                                "date": comment_entry.get("date"),
+                                "author": comment_entry.get("author_href"),
                             }
                         }
                     )
                 return self._ok(
                     self._read_payload(
-                        self.page_url or self.detail_url(), items
+                        (
+                            self.detail_url()
+                            if self.page_url_override
+                            else self.page_url
+                            or self.detail_url()
+                        ),
+                        items,
                     )
                 )
         raise AssertionError("unexpected bsk argv: %r" % (argv,))
@@ -735,8 +786,8 @@ def bsk_secrets_lines(
     browser: str = "b-1",
     scope: str = "scope-1",
     dedicated: str = "1",
-    max_total_loads: int = 10,
-    min_interval: str = "0",
+    max_total_loads: int | None = 10,
+    min_interval: str | None = "0",
     extra: list[str] | None = None,
 ) -> list[str]:
     lines = [
@@ -744,10 +795,12 @@ def bsk_secrets_lines(
         "DEEPSALE_BSK_BROWSER=" + browser,
         "DEEPSALE_BSK_SCOPE=" + scope,
         "DEEPSALE_BSK_DEDICATED=" + dedicated,
-        "DEEPSALE_BSK_MIN_INTERVAL_S=" + min_interval,
-        "DEEPSALE_BSK_MAX_TOTAL_LOADS=" + str(max_total_loads),
         "DEEPSALE_BSK_SETTLE_DELAY_S=0",
     ]
+    if min_interval is not None:
+        lines.append("DEEPSALE_BSK_MIN_INTERVAL_S=" + min_interval)
+    if max_total_loads is not None:
+        lines.append("DEEPSALE_BSK_MAX_TOTAL_LOADS=" + str(max_total_loads))
     if extra:
         lines.extend(extra)
     return lines

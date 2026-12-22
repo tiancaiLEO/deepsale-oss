@@ -277,7 +277,12 @@ def test_query_planner_quantity_prefix_strip_and_pack_relevance_ranking(tmp_path
     queries = query_planner.build_base_queries(
         pack, {"goal": goal}, max_queries=1
     )
-    assert queries == ["ai视频外包"]
+    assert len(queries) == 1
+    assert "ai视频外包" in queries[0]
+    ask_cue = next(
+        cue.strip() for cue in pack.buyer_ask_cues if isinstance(cue, str) and cue.strip()
+    )
+    assert ask_cue in queries[0]
 
     synthetic = SimpleNamespace(
         name="synthetic-pack",

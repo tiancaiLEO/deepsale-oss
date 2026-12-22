@@ -515,11 +515,11 @@ def test_bsk_history_keeps_subsecond_precision_and_usage_error_counts_once(tmp_p
     cfg = bsk.BskConfig.from_workspace(context)
     start = __import__("datetime").datetime.now().astimezone().replace(microsecond=900000)
     assert bsk.BskUsage(context).begin_batch(cfg, now=start)["started"] is True
-    before_ready = start + __import__("datetime").timedelta(seconds=2399.2)
+    before_ready = start + __import__("datetime").timedelta(seconds=44.2)
     with pytest.raises(bsk.BskBlocked) as caught:
         bsk.BskUsage(context).begin_batch(cfg, now=before_ready)
     assert caught.value.reason == "batch_cooldown"
-    after_ready = start + __import__("datetime").timedelta(seconds=2400)
+    after_ready = start + __import__("datetime").timedelta(seconds=45)
     assert bsk.BskUsage(context).begin_batch(cfg, now=after_ready)["started"] is True
 
 

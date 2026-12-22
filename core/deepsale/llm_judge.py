@@ -638,6 +638,133 @@ def parse_judge_json(content: str) -> dict | None:
     return parsed
 
 
+def complete_json(
+    config: LLMJudgeConfig,
+    messages: list[dict],
+    *,
+    max_tokens: int = 384,
+    timeout_s: float = 15.0,
+    opener=None,
+) -> tuple[dict | None, str | None]:
+    """One bounded JSON completion attempt; returns only a parsed dict or safe code."""
+    response = None
+    try:
+        if not isinstance(config, LLMJudgeConfig):
+            return None, "config_invalid"
+        if (
+            not isinstance(messages, list)
+            or not messages
+            or not all(isinstance(message, dict) for message in messages)
+        ):
+            return None, "invalid_messages"
+        try:
+            timeout = float(timeout_s)
+        except (TypeError, ValueError):
+            timeout = 15.0
+        if not math.isfinite(timeout) or timeout <= 0:
+            timeout = 15.0
+        timeout = min(float(config.timeout_s), timeout)
+        try:
+            token_budget = int(max_tokens)
+        except (TypeError, ValueError):
+            token_budget = 384
+        if token_budget <= 0:
+            token_budget = 384
+        magpie_or_deepseek, thinking = _provider_family_and_thinking(
+            config, config.model
+        )
+        body: dict = {
+            "model": config.model,
+            "messages": messages,
+            "max_tokens": token_budget,
+            "temperature": (
+                config.temperature
+                if config.temperature is not None
+                else (0 if magpie_or_deepseek else 0.0)
+            ),
+            "stream": False,
+        }
+        response_format = config.response_format
+        if magpie_or_deepseek and response_format is None:
+            response_format = {"type": "json_object"}
+        if response_format is not None:
+            body["response_format"] = json.loads(json.dumps(response_format))
+        if thinking is not None:
+            body["thinking"] = thinking
+        request = urllib.request.Request(
+            config.base_url + "/chat/completions",
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + config.api_key,
+            },
+            method="POST",
+        )
+        selected_opener = opener if opener is not None else _direct_opener()
+        try:
+            try:
+                response = selected_opener(request, timeout=timeout)
+            except TypeError:
+                response = selected_opener(request)
+        except Exception as error:
+            kind, code = _classify_exception(error)
+            if kind == "timeout":
+                return None, "timeout"
+            if kind == "redirect_forbidden":
+                return None, "redirect_forbidden"
+            if kind == "invalid_response":
+                return None, code or "INVALID_JSON"
+            return None, code or "TRANSPORT_ERROR"
+        try:
+            status = getattr(response, "status", None)
+            if status is None:
+                try:
+                    status = response.getcode()
+                except Exception:
+                    status = None
+            if isinstance(status, int) and 300 <= status < 400:
+                return None, "redirect_forbidden"
+            if isinstance(status, int) and status >= 400:
+                return None, "http_%d" % status
+            try:
+                raw = response.read()
+            except (TimeoutError, socket.timeout):
+                return None, "timeout"
+            except Exception:
+                return None, "INVALID_JSON"
+        finally:
+            closer = getattr(response, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
+        if isinstance(raw, bytes):
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                return None, "INVALID_JSON"
+        elif isinstance(raw, str):
+            text = raw
+        else:
+            return None, "INVALID_JSON"
+        try:
+            payload = json.loads(text)
+        except (ValueError, TypeError):
+            return None, "INVALID_JSON"
+        if not isinstance(payload, dict):
+            return None, "INVALID_JSON"
+        if payload.get("error"):
+            return None, "api_error"
+        content = extract_content_only(payload)
+        parsed = parse_judge_json(content)
+        if not isinstance(parsed, dict):
+            return None, "INVALID_JSON"
+        return parsed, None
+    except Exception:
+        return None, "TRANSPORT_ERROR"
+
+
 class _AttemptFailure(Exception):
     """Internal safe failure marker (never carries response bytes)."""
 

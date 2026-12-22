@@ -175,11 +175,12 @@ def test_bsk_footer_heavy_vom_uses_bare_result_link_without_reading_footer(tmp_p
     fake = DomFakeBsk()
     driver = _driver(context, fake)
     notes = driver.search_notes("设计")
-    assert [note["note_id"] for note in notes] == [NOTE_A]
+    assert [note["note_id"] for note in notes] == [NOTE_A, NOTE_B]
     assert notes[0]["title"] == "标题（含平台/广告等字样）"
     read_refs = _read_ref_calls(fake)
-    assert read_refs == ["@e44"]
-    assert not any(ref in ("@e42", "@e43", "@e46") for ref in read_refs)
+    assert read_refs[:2] == ["@e44", "@e45"]
+    assert len(read_refs) <= 24 and len(read_refs) == len(set(read_refs))
+    assert set(driver._search_candidates) == {NOTE_A, NOTE_B}
     assert not any(call["argv"][0] == "click" for call in fake.calls)
     assert driver.loads_used == 1
 
@@ -198,17 +199,17 @@ def test_bsk_dynamic_render_finds_tail_bare_link_with_fresh_context_and_budget(
 ):
     context = _workspace(
         tmp_path / "dynamic",
-        extra=["DEEPSALE_BSK_MAX_LINK_READS=4", "DEEPSALE_BSK_MAX_SETTLE_STEPS=2"],
+        extra=["DEEPSALE_BSK_MAX_LINK_READS=32", "DEEPSALE_BSK_MAX_SETTLE_STEPS=2"],
         max_total_loads=10,
     )
     fake = DomFakeBsk(dynamic=True)
     driver = _driver(context, fake)
     notes = driver.search_notes("设计")
-    assert [note["note_id"] for note in notes] == [NOTE_A]
+    assert [note["note_id"] for note in notes] == [NOTE_A, NOTE_B]
     read_refs = _read_ref_calls(fake)
-    assert len(read_refs) <= 4
+    assert len(read_refs) <= 32
     assert len(read_refs) == len(set(read_refs))
-    assert read_refs[-1] == "@e44"
+    assert read_refs[-2:] == ["@e44", "@e45"]
     assert not any(ref in ("@e42", "@e43", "@e46") for ref in read_refs)
     assert fake.commands().count("open") == 1
     assert fake.commands().count("sync") >= 2
@@ -242,8 +243,10 @@ def test_bsk_adjacent_result_link_used_when_bare_link_is_not_a_note(tmp_path):
     notes = driver.search_notes("设计")
     assert [note["note_id"] for note in notes] == [NOTE_B]
     read_refs = _read_ref_calls(fake)
-    assert read_refs == ["@e44", "@e45"]
-    assert not any(ref in ("@e42", "@e43", "@e46") for ref in read_refs)
+    assert read_refs[:4] == ["@e44", "@e45", "@e42", "@e46"]
+    assert "@e30" in read_refs
+    assert len(read_refs) <= 24 and len(read_refs) == len(set(read_refs))
+    assert set(driver._search_candidates) == {NOTE_B}
     assert not any(call["argv"][0] == "click" for call in fake.calls)
     fetched = driver.fetch_note(NOTE_B)
     assert fetched["note"]["note_id"] == NOTE_B

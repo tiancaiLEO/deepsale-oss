@@ -86,10 +86,10 @@ def test_bsk_real_run_judges_caches_read_skip_and_redacts(tmp_path) -> None:
         bsk_view = next(s for s in readiness["sources"] if s["id"] == "bsk")
         assert bsk_view["available"] is True and bsk_view["status"] == "ready"
         assert bsk_view["login_guide"]
-        assert bsk_view["limits"]["max_searches_per_round"] == 1
-        assert bsk_view["limits"]["max_details_per_round"] == 1
-        assert bsk_view["limits"]["max_comments"] == 4
-        assert bsk_view["limits"]["min_batch_interval_s"] >= 2400
+        assert bsk_view["limits"]["max_searches_per_round"] == 3
+        assert bsk_view["limits"]["max_details_per_round"] == 15
+        assert bsk_view["limits"]["max_comments"] == 10
+        assert bsk_view["limits"]["min_batch_interval_s"] == 45
         readiness_text = json.dumps(readiness, ensure_ascii=False)
         assert str(home) not in readiness_text
         assert "b-1" not in readiness_text and "scope-1" not in readiness_text
@@ -112,12 +112,12 @@ def test_bsk_real_run_judges_caches_read_skip_and_redacts(tmp_path) -> None:
         counts = run["counts"]
         assert counts["posts_fetched"] == 1 and counts["comments_fetched"] == 1
         assert counts["discovered_total"] >= 1
-        assert counts["queries_done"] == 1 and counts["queries_planned"] == 1
+        assert counts["queries_done"] == 3 and counts["queries_planned"] == 3
         assert counts["model_calls"] >= 1
         assert counts["cache_hits"] == 0
         assert counts["needs_rejudge"] == 0
         assert counts["pending_review"] >= 1
-        assert counts["loads_used"] == 2
+        assert counts["loads_used"] == 4
         assert counts["requests_made"] >= 1
         assert fake_llm.calls >= 1
 
@@ -140,7 +140,7 @@ def test_bsk_real_run_judges_caches_read_skip_and_redacts(tmp_path) -> None:
         run_text = json.dumps(client.v1_run(started["run_id"]), ensure_ascii=False)
         assert TOKEN_MARK not in run_text and "fake-judge-key" not in run_text
 
-        # Second run after the persisted 40-minute batch interval: the read
+        # Second run after the persisted 45s batch interval: the read
         # ledger skips the detail with no extra detail CLI call or model cost.
         rewind_bsk_batch_clock(handle)
         before_commands = list(fake_bsk.calls)
@@ -292,7 +292,7 @@ def test_risk_wall_blocks_all_sources_and_human_resume_preserves_quotas_and_coun
         )
         run = wait_run(client, started["run_id"], timeout=15)
         assert run["status"] == "completed", run
-        assert run["counts"]["loads_used"] == 2
+        assert run["counts"]["loads_used"] == 4
 
         gate = EgressGate(handle.context)
         reservation = gate.budget.reserve(5)
@@ -319,7 +319,7 @@ def test_risk_wall_blocks_all_sources_and_human_resume_preserves_quotas_and_coun
         )
         bsk_view = next(s for s in readiness["sources"] if s["id"] == "bsk")
         assert bsk_view["available"] is False and bsk_view["status"] == "risk_wall"
-        assert bsk_view["limits"]["loads_used"] == 2
+        assert bsk_view["limits"]["loads_used"] == 4
         tikhub_view = next(
             s for s in readiness["sources"] if s["id"] == "tikhub"
         )
@@ -366,7 +366,7 @@ def test_risk_wall_blocks_all_sources_and_human_resume_preserves_quotas_and_coun
         assert after["risk"]["rounds_today"] == rounds_today
         assert after["risk"]["risk_hits"] == risk_hits
         bsk_after = next(s for s in after["sources"] if s["id"] == "bsk")
-        assert bsk_after["limits"]["loads_used"] == 2
+        assert bsk_after["limits"]["loads_used"] == 4
         assert bsk_after["status"] != "risk_wall"
         tikhub_after = next(
             s for s in after["sources"] if s["id"] == "tikhub"

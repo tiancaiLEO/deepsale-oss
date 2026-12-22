@@ -98,10 +98,10 @@ def test_bsk_config_requires_explicit_dedicated_isolated_environment(tmp_path, m
 
     context.secrets_path.write_text(
         "\n".join(
-            bsk_secrets_lines(
-                home,
-                extra=["DEEPSALE_BSK_MIN_BATCH_INTERVAL_S=1"],
-            )
+                bsk_secrets_lines(
+                    home,
+                    extra=["DEEPSALE_BSK_MIN_BATCH_INTERVAL_S=-1"],
+                )
         )
         + "\n",
         encoding="utf-8",
@@ -159,7 +159,7 @@ def test_bsk_search_detail_real_cli_contract_and_token_isolation(tmp_path, monke
     assert fetched["note"]["title"] == "设计需求"
     assert fetched["note"]["body"].startswith("想找靠谱团队做方案")
     assert fetched["note"]["author_id"] == AUTHOR_A
-    assert len(fetched["comments"]) <= 4
+    assert len(fetched["comments"]) <= 10
     assert fetched["comments"][0]["comment_id"] == "%024x" % 1
 
     commands = fake.commands()
@@ -221,7 +221,7 @@ def test_bsk_search_detail_real_cli_contract_and_token_isolation(tmp_path, monke
         and "--selector" in c["argv"]
         and c["argv"][c["argv"].index("--selector") + 1] == ".comments-container .comment-item"
     )
-    assert comments_call["argv"][comments_call["argv"].index("--max-nodes") + 1] == "4"
+    assert comments_call["argv"][comments_call["argv"].index("--max-nodes") + 1] == "10"
 
     records = driver.to_records(
         fetched["note"], fetched["comments"], comment_limit=10
@@ -400,7 +400,7 @@ def test_bsk_single_search_single_detail_no_pagination_and_bounded_links(tmp_pat
         tmp_path, extra=["DEEPSALE_BSK_MAX_LINK_READS=3"], max_total_loads=20
     )
     fake = FakeBsk()
-    driver = _driver(context, fake)
+    driver = _driver(context, fake, max_searches=1, max_details=1)
     with pytest.raises(bsk.BskBlocked) as caught:
         driver.search_notes("设计", page=2)
     assert caught.value.reason == "pagination_forbidden"
