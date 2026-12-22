@@ -10,8 +10,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from .state import StateStore
-from .workspace import WorkspaceContext
+from .state import StateError, owned_state_store
+from .workspace import WorkspaceContext, WorkspaceError
 
 
 def _as_datetime(now) -> datetime:
@@ -24,7 +24,13 @@ def _as_datetime(now) -> datetime:
 
 class NoteLedger:
     def __init__(self, context: WorkspaceContext) -> None:
-        self.state = StateStore(context.base_dir / "run" / "notes.json")
+        self.state = owned_state_store(context, context.base_dir / "run" / "notes.json")
+
+    def _update(self, mutate) -> dict:
+        try:
+            return self.state.update(mutate)
+        except (StateError, WorkspaceError, OSError):
+            raise ValueError("ledger_state_abnormal") from None
 
     def mark_read(self, source_id: str, now, *, ttl_s: int) -> None:
         moment = _as_datetime(now)
@@ -35,7 +41,7 @@ class NoteLedger:
             entry["read_until"] = valid_until
             return data
 
-        self.state.update(mutate)
+        self._update(mutate)
 
     def mark_failed(self, source_id: str, now, *, cooldown_s: int) -> None:
         moment = _as_datetime(now)
@@ -46,7 +52,7 @@ class NoteLedger:
             entry["failed_until"] = until
             return data
 
-        self.state.update(mutate)
+        self._update(mutate)
 
     def invalidate(self, source_id: str) -> None:
         def mutate(data: dict) -> dict:
@@ -54,7 +60,7 @@ class NoteLedger:
             entry["invalidated"] = True
             return data
 
-        self.state.update(mutate)
+        self._update(mutate)
 
     def should_skip(self, source_id: str, now) -> bool:
         moment = _as_datetime(now)

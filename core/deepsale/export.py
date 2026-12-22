@@ -13,6 +13,7 @@ from __future__ import annotations
 import csv
 import html
 import json
+from datetime import datetime
 from pathlib import Path
 
 REQUIRED_COLUMNS = (
@@ -144,11 +145,12 @@ def _cell_value(item: dict, header: str):
 
 
 def _log(store, *, kind: str, path: Path, items: list[dict]) -> int:
+    stamp = datetime.now().astimezone().isoformat(timespec="seconds")
     with store._transaction() as connection:
         cursor = connection.execute(
             "INSERT INTO export_logs(workspace_id, client_id, kind, path, item_count, "
             "item_keys_json, execution_card_delta, exported_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, 0, datetime('now'))",
+            "VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
             (
                 store.context.workspace,
                 store.context.client,
@@ -156,6 +158,7 @@ def _log(store, *, kind: str, path: Path, items: list[dict]) -> int:
                 str(path),
                 len(items),
                 json.dumps([item["object_key"] for item in items], ensure_ascii=False),
+                stamp,
             ),
         )
         return int(cursor.lastrowid)

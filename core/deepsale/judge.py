@@ -23,11 +23,15 @@ layer, never in the storage/ingest split.
 
 from __future__ import annotations
 
+import secrets
+from datetime import datetime, timedelta
 from typing import Protocol
 
 from .admission import cache_lookup, signal_digest
+from .backoff import next_retry_at as compute_next_retry_at
 from .claims import enforce_voice_in_source
 from .evidence import MaterialInvalid, build_evidence_packet
+from .errors import JudgmentProtected
 from .models import LeadSignal
 from .prefilter import (
     RejectReason,
@@ -384,6 +388,294 @@ def _timeval(signal: LeadSignal, spec) -> str:
     ).status
 
 
+def _judge_model_object(
+    store,
+    spec,
+    judge_client,
+    signal,
+    lead,
+    code,
+    *,
+    timeval_status: str,
+    previous,
+) -> dict:
+    """Claim one judgment identity, call the model, then write back safely."""
+    lead_id = lead["lead_id"]
+    content_id = lead["content_id"]
+    claim_judgment_id = None
+    claim_id = None
+    if previous is not None and previous.get("disposition") == "needs_rejudge":
+        claim_judgment_id = int(previous["judgment_id"])
+        claim_id = "judge-%s" % secrets.token_hex(8)
+        moment = datetime.now().astimezone()
+        claimed = store.claim_rejudge_item(
+            claim_judgment_id,
+            claim_id,
+            moment.isoformat(timespec="seconds"),
+            (moment - timedelta(minutes=5)).isoformat(timespec="seconds"),
+        )
+        if not claimed:
+            return {
+                "model_calls": 0,
+                "quality_rejection_count_delta": 0,
+                "failure_count_delta": 0,
+                "object": {
+                    "code": code,
+                    "disposition": "needs_rejudge",
+                    "model_calls": 0,
+                    "from_cache": False,
+                    "reject_reason": None,
+                    "timeval_status": timeval_status,
+                    "error_code": previous.get("error_code"),
+                    "attempts": previous.get("attempts"),
+                    "failure_reason": previous.get("failure_reason"),
+                    "failure_count": int(previous.get("failure_count") or 0),
+                    "retryable": True,
+                    "concurrent_skip": True,
+                },
+            }
+    try:
+        reply = judge_client.judge(signal, spec)
+        transport = reply.get("transport") or {}
+        outcome = transport.get("outcome")
+        previous_count = (
+            int(previous.get("failure_count") or 0)
+            if previous is not None
+            and previous.get("disposition") == "needs_rejudge"
+            else 0
+        )
+        if outcome != "ok":
+            error_code = transport.get("error_code") or "JUDGE_ERROR"
+            failure_at = datetime.now().astimezone()
+            failure_count = previous_count + 1
+            failure_reason = "transport: %s" % outcome
+            try:
+                store.record_judgment(
+                    lead_id=lead_id,
+                    content_id=content_id,
+                    disposition="needs_rejudge",
+                    rules_fingerprint=spec.rules_fingerprint,
+                    judge_version=judge_client.version,
+                    timeval_status=timeval_status,
+                    evidence={"transport": transport},
+                    error_code=error_code,
+                    attempts=transport.get("attempts"),
+                    failure_reason=failure_reason,
+                    retryable=True,
+                    failure_count=failure_count,
+                    last_failure_at=failure_at.isoformat(timespec="seconds"),
+                    next_retry_at=compute_next_retry_at(
+                        failure_count, failure_at
+                    ),
+                    expected_claim_id=claim_id,
+                )
+            except JudgmentProtected as protected:
+                return {
+                    "model_calls": 1,
+                    "quality_rejection_count_delta": 0,
+                    "failure_count_delta": 0,
+                    "object": {
+                        "code": code,
+                        "disposition": "needs_rejudge",
+                        "model_calls": 1,
+                        "from_cache": False,
+                        "reject_reason": None,
+                        "timeval_status": timeval_status,
+                        "protected": True,
+                        "reason": str(protected),
+                    },
+                }
+            return {
+                "model_calls": 1,
+                "quality_rejection_count_delta": 0,
+                "failure_count_delta": 1,
+                "object": {
+                    "code": code,
+                    "disposition": "needs_rejudge",
+                    "model_calls": 1,
+                    "from_cache": False,
+                    "reject_reason": None,
+                    "timeval_status": timeval_status,
+                    "error_code": error_code,
+                    "attempts": transport.get("attempts"),
+                    "failure_reason": failure_reason,
+                    "failure_count": failure_count,
+                    "retryable": True,
+                },
+            }
+        try:
+            packet = build_evidence_packet(signal, reply.get("material"))
+        except MaterialInvalid as failure:
+            failure_at = datetime.now().astimezone()
+            failure_count = previous_count + 1
+            failure_reason = str(failure)
+            try:
+                store.record_judgment(
+                    lead_id=lead_id,
+                    content_id=content_id,
+                    disposition="needs_rejudge",
+                    rules_fingerprint=spec.rules_fingerprint,
+                    judge_version=judge_client.version,
+                    timeval_status=timeval_status,
+                    evidence={},
+                    error_code="MATERIAL_UNVERIFIABLE",
+                    attempts=transport.get("attempts"),
+                    failure_reason=failure_reason,
+                    retryable=True,
+                    failure_count=failure_count,
+                    last_failure_at=failure_at.isoformat(timespec="seconds"),
+                    next_retry_at=compute_next_retry_at(
+                        failure_count, failure_at
+                    ),
+                    expected_claim_id=claim_id,
+                )
+            except JudgmentProtected as protected:
+                return {
+                    "model_calls": 1,
+                    "quality_rejection_count_delta": 0,
+                    "failure_count_delta": 0,
+                    "object": {
+                        "code": code,
+                        "disposition": "needs_rejudge",
+                        "model_calls": 1,
+                        "from_cache": False,
+                        "reject_reason": None,
+                        "timeval_status": timeval_status,
+                        "protected": True,
+                        "reason": str(protected),
+                    },
+                }
+            return {
+                "model_calls": 1,
+                "quality_rejection_count_delta": 0,
+                "failure_count_delta": 1,
+                "object": {
+                    "code": code,
+                    "disposition": "needs_rejudge",
+                    "model_calls": 1,
+                    "from_cache": False,
+                    "reject_reason": None,
+                    "timeval_status": timeval_status,
+                    "error_code": "MATERIAL_UNVERIFIABLE",
+                    "attempts": transport.get("attempts"),
+                    "failure_reason": failure_reason,
+                    "failure_count": failure_count,
+                    "retryable": True,
+                },
+            }
+
+        disposition, reject_code, reject_text = decide_disposition(
+            signal, spec, packet, timeval_status
+        )
+        item_model_calls = 1
+        borderline_failed = False
+        if (
+            disposition == "rejected"
+            and reject_code == "task_mismatch"
+            and packet.get("classification") == "buyer_active"
+            and packet.get("window") == "open"
+        ):
+            review_hook = getattr(judge_client, "review_borderline", None)
+            if callable(review_hook):
+                review_skipped = False
+                try:
+                    reviewed = review_hook(signal, spec)
+                except MaterialInvalid:
+                    reviewed = None
+                else:
+                    review_skipped = reviewed is None
+                if not review_skipped:
+                    item_model_calls = 2
+                    reviewed_material = None
+                    review_ok = False
+                    if isinstance(reviewed, dict):
+                        if "transport" in reviewed or "material" in reviewed:
+                            review_transport = reviewed.get("transport") or {}
+                            reviewed_material = reviewed.get("material")
+                            review_ok = (
+                                not review_transport
+                                or review_transport.get("outcome") == "ok"
+                            )
+                        else:
+                            reviewed_material = reviewed
+                            review_ok = True
+                    if review_ok and reviewed_material is not None:
+                        try:
+                            reviewed_packet = build_evidence_packet(
+                                signal, reviewed_material
+                            )
+                        except MaterialInvalid:
+                            reviewed_packet = None
+                            borderline_failed = True
+                        if reviewed_packet is not None:
+                            packet = reviewed_packet
+                            disposition, reject_code, reject_text = decide_disposition(
+                                signal, spec, packet, timeval_status
+                            )
+                    else:
+                        borderline_failed = True
+        try:
+            store.record_judgment(
+                lead_id=lead_id,
+                content_id=content_id,
+                disposition=disposition,
+                reject_code=reject_code,
+                reject_text=reject_text,
+                rules_fingerprint=spec.rules_fingerprint,
+                judge_version=judge_client.version,
+                timeval_status=timeval_status,
+                evidence=packet,
+                expected_claim_id=claim_id,
+            )
+        except JudgmentProtected as protected:
+            return {
+                "model_calls": item_model_calls,
+                "quality_rejection_count_delta": 0,
+                "failure_count_delta": 0,
+                "object": {
+                    "code": code,
+                    "disposition": "needs_rejudge",
+                    "model_calls": item_model_calls,
+                    "from_cache": False,
+                    "reject_reason": None,
+                    "timeval_status": timeval_status,
+                    "protected": True,
+                    "reason": str(protected),
+                },
+            }
+        if not borderline_failed:
+            store.cache_put(
+                store.context.workspace,
+                signal_digest(signal),
+                spec.rules_fingerprint,
+                judge_client.version,
+                disposition,
+                timeval_status,
+                packet,
+                reject_code=reject_code,
+                reject_text=reject_text,
+            )
+        return {
+            "model_calls": item_model_calls,
+            "quality_rejection_count_delta": 1 if disposition == "rejected" else 0,
+            "failure_count_delta": 0,
+            "object": {
+                "code": code,
+                "disposition": disposition,
+                "model_calls": item_model_calls,
+                "from_cache": False,
+                "reject_reason": _reject_reason(reject_code, reject_text),
+                "timeval_status": timeval_status,
+            },
+        }
+    finally:
+        if claim_judgment_id is not None and claim_id is not None:
+            try:
+                store.release_rejudge_claim(claim_judgment_id, claim_id)
+            except Exception:
+                pass
+
+
 def judge_batch(store, spec, judge_client, *, signals) -> dict:
     """Run the single flow for every distinct object already ingested."""
     workspace = store.context.workspace
@@ -476,153 +768,25 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
             }
             continue
 
-        model_calls += 1
-        reply = judge_client.judge(signal, spec)
-        transport = reply.get("transport") or {}
-        outcome = transport.get("outcome")
-        if outcome != "ok":
-            failure_count_delta += 1
-            error_code = transport.get("error_code") or "JUDGE_ERROR"
-            store.record_judgment(
-                lead_id=lead_id,
-                content_id=content_id,
-                disposition="needs_rejudge",
-                rules_fingerprint=spec.rules_fingerprint,
-                judge_version=judge_client.version,
-                timeval_status=timeval_status,
-                evidence={"transport": transport},
-                error_code=error_code,
-                attempts=transport.get("attempts"),
-                failure_reason="transport: %s" % outcome,
-                retryable=True,
-            )
-            objects[object_key] = {
-                "code": code,
-                "disposition": "needs_rejudge",
-                "model_calls": 1,
-                "from_cache": False,
-                "reject_reason": None,
-                "timeval_status": timeval_status,
-                "error_code": error_code,
-                "attempts": transport.get("attempts"),
-                "failure_reason": "transport: %s" % outcome,
-                "retryable": True,
-            }
-            continue
-
-        try:
-            packet = build_evidence_packet(signal, reply.get("material"))
-        except MaterialInvalid as failure:
-            failure_count_delta += 1
-            store.record_judgment(
-                lead_id=lead_id,
-                content_id=content_id,
-                disposition="needs_rejudge",
-                rules_fingerprint=spec.rules_fingerprint,
-                judge_version=judge_client.version,
-                timeval_status=timeval_status,
-                evidence={},
-                error_code="MATERIAL_UNVERIFIABLE",
-                attempts=transport.get("attempts"),
-                failure_reason=str(failure),
-                retryable=True,
-            )
-            objects[object_key] = {
-                "code": code,
-                "disposition": "needs_rejudge",
-                "model_calls": 1,
-                "from_cache": False,
-                "reject_reason": None,
-                "timeval_status": timeval_status,
-                "error_code": "MATERIAL_UNVERIFIABLE",
-                "attempts": transport.get("attempts"),
-                "failure_reason": str(failure),
-                "retryable": True,
-            }
-            continue
-
-        disposition, reject_code, reject_text = decide_disposition(signal, spec, packet, timeval_status)
-        item_model_calls = 1
-        borderline_failed = False
-        if (
-            disposition == "rejected"
-            and reject_code == "task_mismatch"
-            and packet.get("classification") == "buyer_active"
-            and packet.get("window") == "open"
-        ):
-            review_hook = getattr(judge_client, "review_borderline", None)
-            if callable(review_hook):
-                review_skipped = False
-                try:
-                    reviewed = review_hook(signal, spec)
-                except MaterialInvalid:
-                    reviewed = None
-                else:
-                    review_skipped = reviewed is None
-                if not review_skipped:
-                    model_calls += 1
-                    item_model_calls = 2
-                    reviewed_material = None
-                    review_ok = False
-                    if isinstance(reviewed, dict):
-                        if "transport" in reviewed or "material" in reviewed:
-                            review_transport = reviewed.get("transport") or {}
-                            reviewed_material = reviewed.get("material")
-                            review_ok = (
-                                not review_transport
-                                or review_transport.get("outcome") == "ok"
-                            )
-                        else:
-                            reviewed_material = reviewed
-                            review_ok = True
-                    if review_ok and reviewed_material is not None:
-                        try:
-                            reviewed_packet = build_evidence_packet(
-                                signal, reviewed_material
-                            )
-                        except MaterialInvalid:
-                            reviewed_packet = None
-                            borderline_failed = True
-                        if reviewed_packet is not None:
-                            packet = reviewed_packet
-                            disposition, reject_code, reject_text = decide_disposition(
-                                signal, spec, packet, timeval_status
-                            )
-                    else:
-                        borderline_failed = True
-        if disposition == "rejected":
-            quality_rejection_count_delta += 1
-        store.record_judgment(
-            lead_id=lead_id,
-            content_id=content_id,
-            disposition=disposition,
-            reject_code=reject_code,
-            reject_text=reject_text,
-            rules_fingerprint=spec.rules_fingerprint,
-            judge_version=judge_client.version,
-            timeval_status=timeval_status,
-            evidence=packet,
+        previous_failure = store.judgment_for(
+            lead_id, content_id, spec.rules_fingerprint, judge_client.version
         )
-        if not borderline_failed:
-            store.cache_put(
-                workspace,
-                digest,
-                spec.rules_fingerprint,
-                judge_client.version,
-                disposition,
-                timeval_status,
-                packet,
-                reject_code=reject_code,
-                reject_text=reject_text,
-            )
-        objects[object_key] = {
-            "code": code,
-            "disposition": disposition,
-            "model_calls": item_model_calls,
-            "from_cache": False,
-            "reject_reason": _reject_reason(reject_code, reject_text),
-            "timeval_status": timeval_status,
-        }
+        result = _judge_model_object(
+            store,
+            spec,
+            judge_client,
+            signal,
+            lead,
+            code,
+            timeval_status=timeval_status,
+            previous=previous_failure,
+        )
+        model_calls += int(result["model_calls"])
+        quality_rejection_count_delta += int(
+            result["quality_rejection_count_delta"]
+        )
+        failure_count_delta += int(result["failure_count_delta"])
+        objects[object_key] = result["object"]
 
     dispositions: dict[str, int] = {}
     for entry in objects.values():

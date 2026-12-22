@@ -106,7 +106,7 @@ def test_packs_workspace_readiness_truthful_and_secret_free(service, tmp_path) -
     assert readiness["judge"]["available"] is True and readiness["judge"]["real_model_configured"] is False
     sources = {entry["id"]: entry for entry in readiness["sources"]}
     assert sources["sample"]["available"] is True and sources["sample"]["synthetic"] is True
-    assert sources["bsk"]["available"] is False and sources["bsk"]["status"] == "not_implemented"
+    assert sources["bsk"]["available"] is False and sources["bsk"]["status"] == "not_configured"
     assert sources["tikhub"]["available"] is False and sources["tikhub"]["enabled"] is False
     sinks = {entry["id"]: entry for entry in readiness["sinks"]}
     assert sinks["simulated_local"]["available"] is True and sinks["simulated_local"]["real_outbound"] is False

@@ -133,6 +133,9 @@ CREATE TABLE IF NOT EXISTS judgments(
     attempts INTEGER,
     failure_reason TEXT,
     retryable INTEGER,
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    last_failure_at TEXT,
+    next_retry_at TEXT,
     judged_at TEXT NOT NULL,
     UNIQUE(lead_id, content_id, rules_fingerprint, judge_version)
 );
@@ -156,6 +159,18 @@ CREATE TABLE IF NOT EXISTS deliveries(
     content_id INTEGER NOT NULL REFERENCES contents(content_id),
     target TEXT NOT NULL,
     delivered_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS delivery_withdrawals(
+    withdrawal_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    lead_id INTEGER NOT NULL,
+    content_id INTEGER NOT NULL,
+    lead_code TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    reason TEXT,
+    withdrawn_at TEXT NOT NULL,
+    UNIQUE(lead_id, content_id)
 );
 CREATE TABLE IF NOT EXISTS review_messages(
     workspace_id TEXT NOT NULL,
@@ -289,6 +304,7 @@ CREATE TABLE IF NOT EXISTS runs(
     replies_json TEXT NOT NULL,
     recovery_replies_json TEXT NOT NULL,
     counts_json TEXT NOT NULL,
+    config_json TEXT NOT NULL DEFAULT '{}',
     error TEXT,
     stop_requested INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
@@ -321,6 +337,12 @@ _ADDED_COLUMNS = (
     ("deliveries", "content_revision", "TEXT"),
     ("deliveries", "payload_hash", "TEXT"),
     ("deliveries", "workspace_id", "TEXT"),
+    ("runs", "config_json", "TEXT"),
+    ("judgments", "failure_count", "INTEGER"),
+    ("judgments", "last_failure_at", "TEXT"),
+    ("judgments", "next_retry_at", "TEXT"),
+    ("judgments", "rejudge_claim_id", "TEXT"),
+    ("judgments", "rejudge_claimed_at", "TEXT"),
 )
 
 # Indexes that reference an added column must run after the ALTER statements, so
@@ -972,6 +994,10 @@ class Store:
         attempts: int | None = None,
         failure_reason: str | None = None,
         retryable: bool | None = None,
+        failure_count: int | None = None,
+        last_failure_at: str | None = None,
+        next_retry_at: str | None = None,
+        expected_claim_id: str | None = None,
     ) -> int:
         """Persist one pipeline disposition for one (lead, content revision).
 
@@ -982,13 +1008,18 @@ class Store:
         while re-recording the same state is an idempotent refresh.
         """
         payload = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
+        if failure_count is None:
+            failure_count = 0 if disposition != "needs_rejudge" else 1
         identity = (lead_id, content_id, rules_fingerprint, judge_version)
         with self._transaction() as connection:
             existing = connection.execute(
-                "SELECT judgment_id, disposition FROM judgments "
+                "SELECT judgment_id, disposition, rejudge_claim_id FROM judgments "
                 "WHERE lead_id = ? AND content_id = ? AND rules_fingerprint = ? AND judge_version = ?",
                 identity,
             ).fetchone()
+            if expected_claim_id is not None:
+                if existing is None or existing["rejudge_claim_id"] != expected_claim_id:
+                    raise JudgmentProtected("claim_lost")
             if existing is not None and existing["disposition"] != disposition:
                 protected = connection.execute(
                     "SELECT 1 FROM decisions WHERE lead_id = ? AND content_id = ? "
@@ -1000,14 +1031,18 @@ class Store:
             connection.execute(
                 "INSERT INTO judgments(lead_id, content_id, disposition, reject_code, "
                 "reject_text, rules_fingerprint, judge_version, timeval_status, evidence_json, "
-                "error_code, attempts, failure_reason, retryable, judged_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "error_code, attempts, failure_reason, retryable, failure_count, "
+                "last_failure_at, next_retry_at, judged_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(lead_id, content_id, rules_fingerprint, judge_version) DO UPDATE SET "
                 "disposition = excluded.disposition, reject_code = excluded.reject_code, "
                 "reject_text = excluded.reject_text, timeval_status = excluded.timeval_status, "
                 "evidence_json = excluded.evidence_json, error_code = excluded.error_code, "
                 "attempts = excluded.attempts, failure_reason = excluded.failure_reason, "
-                "retryable = excluded.retryable, judged_at = excluded.judged_at",
+                "retryable = excluded.retryable, failure_count = excluded.failure_count, "
+                "last_failure_at = excluded.last_failure_at, next_retry_at = excluded.next_retry_at, "
+                "rejudge_claim_id = NULL, rejudge_claimed_at = NULL, "
+                "judged_at = excluded.judged_at",
                 (
                     lead_id,
                     content_id,
@@ -1022,6 +1057,9 @@ class Store:
                     attempts,
                     failure_reason,
                     1 if retryable else 0,
+                    int(failure_count),
+                    last_failure_at,
+                    next_retry_at,
                     _now(),
                 ),
             )
@@ -1037,7 +1075,8 @@ class Store:
     ) -> dict | None:
         row = self._connection.execute(
             "SELECT judgment_id, disposition, reject_code, reject_text, timeval_status, "
-            "evidence_json, error_code, attempts, failure_reason, retryable "
+            "evidence_json, error_code, attempts, failure_reason, retryable, "
+            "failure_count, last_failure_at, next_retry_at "
             "FROM judgments WHERE lead_id = ? AND content_id = ? AND rules_fingerprint = ? AND judge_version = ?",
             (lead_id, content_id, rules_fingerprint, judge_version),
         ).fetchone()
@@ -1054,6 +1093,9 @@ class Store:
             "attempts": row["attempts"],
             "failure_reason": row["failure_reason"],
             "retryable": bool(row["retryable"]),
+            "failure_count": int(row["failure_count"] or 0),
+            "last_failure_at": row["last_failure_at"],
+            "next_retry_at": row["next_retry_at"],
         }
 
     def cache_get(
@@ -1118,7 +1160,8 @@ class Store:
         """Only technical failures that no human decision or delivery protects."""
         rows = self._connection.execute(
             "SELECT j.judgment_id, j.lead_id, j.content_id, j.error_code, j.attempts, "
-            "j.failure_reason, j.rules_fingerprint, j.judge_version "
+            "j.failure_reason, j.rules_fingerprint, j.judge_version, "
+            "j.failure_count, j.last_failure_at, j.next_retry_at "
             "FROM judgments j "
             "WHERE j.disposition = 'needs_rejudge' "
             "AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.lead_id = j.lead_id AND d.content_id = j.content_id) "
@@ -1138,6 +1181,7 @@ class Store:
         reject_text: str | None = None,
         expected_rules_fingerprint: str | None = None,
         expected_judge_version: str | None = None,
+        expected_claim_id: str | None = None,
     ) -> None:
         """Write a successful re-judgement back in place, re-checking the lock.
 
@@ -1148,12 +1192,18 @@ class Store:
         payload = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
         with self._transaction() as connection:
             row = connection.execute(
-                "SELECT lead_id, content_id, disposition, rules_fingerprint, judge_version "
+                "SELECT lead_id, content_id, disposition, rules_fingerprint, judge_version, "
+                "rejudge_claim_id "
                 "FROM judgments WHERE judgment_id = ?",
                 (judgment_id,),
             ).fetchone()
             if row is None:
                 raise StoreError("judgment_missing")
+            if (
+                expected_claim_id is not None
+                and row["rejudge_claim_id"] != expected_claim_id
+            ):
+                raise JudgmentProtected("claim_lost")
             if row["disposition"] != "needs_rejudge":
                 raise JudgmentProtected("not_needs_rejudge")
             if (
@@ -1175,8 +1225,52 @@ class Store:
             connection.execute(
                 "UPDATE judgments SET disposition = ?, reject_code = ?, reject_text = ?, "
                 "timeval_status = ?, evidence_json = ?, error_code = NULL, attempts = NULL, "
-                "failure_reason = NULL, retryable = 0, judged_at = ? WHERE judgment_id = ?",
+                "failure_reason = NULL, retryable = 0, failure_count = 0, "
+                "last_failure_at = NULL, next_retry_at = NULL, "
+                "rejudge_claim_id = NULL, rejudge_claimed_at = NULL, "
+                "judged_at = ? WHERE judgment_id = ?",
                 (disposition, reject_code, reject_text, timeval_status, payload, _now(), judgment_id),
+            )
+
+    def claim_rejudge_item(
+        self,
+        judgment_id: int,
+        claim_id: str,
+        claimed_at: str,
+        stale_before: str,
+    ) -> bool:
+        """Atomically claim one queued failure before a model call."""
+        if not isinstance(claim_id, str) or not claim_id:
+            return False
+        with self._transaction() as connection:
+            row = connection.execute(
+                "SELECT disposition, rejudge_claim_id, rejudge_claimed_at "
+                "FROM judgments WHERE judgment_id = ?",
+                (judgment_id,),
+            ).fetchone()
+            if row is None or row["disposition"] != "needs_rejudge":
+                return False
+            existing = row["rejudge_claim_id"]
+            claimed = row["rejudge_claimed_at"]
+            if existing and existing != claim_id:
+                if not isinstance(claimed, str) or claimed >= stale_before:
+                    return False
+            cursor = connection.execute(
+                "UPDATE judgments SET rejudge_claim_id = ?, rejudge_claimed_at = ? "
+                "WHERE judgment_id = ? AND disposition = 'needs_rejudge' "
+                "AND (rejudge_claim_id IS NULL OR rejudge_claim_id = '' "
+                "OR rejudge_claim_id = ? OR rejudge_claimed_at IS NULL "
+                "OR rejudge_claimed_at < ?)",
+                (claim_id, claimed_at, judgment_id, claim_id, stale_before),
+            )
+            return cursor.rowcount == 1
+
+    def release_rejudge_claim(self, judgment_id: int, claim_id: str) -> None:
+        with self._transaction() as connection:
+            connection.execute(
+                "UPDATE judgments SET rejudge_claim_id = NULL, rejudge_claimed_at = NULL "
+                "WHERE judgment_id = ? AND rejudge_claim_id = ?",
+                (judgment_id, claim_id),
             )
 
     def has_human_decision(self, lead_id: int, content_id: int) -> bool:
@@ -1419,6 +1513,13 @@ class Store:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def delivery_withdrawn(self, lead_id: int, content_id: int) -> bool:
+        row = self._connection.execute(
+            "SELECT 1 FROM delivery_withdrawals WHERE lead_id = ? AND content_id = ?",
+            (int(lead_id), int(content_id)),
+        ).fetchone()
+        return row is not None
+
     def stats(self) -> dict:
         """Row counts for the status command; no business state is derived here."""
         names = (
@@ -1452,6 +1553,9 @@ class Store:
         error_code: str,
         failure_reason: str,
         evidence: dict | None = None,
+        next_retry_at: str | None = None,
+        last_failure_at: str | None = None,
+        expected_claim_id: str | None = None,
     ) -> int:
         """Refresh a still-failing technical row in place without changing its state.
 
@@ -1466,12 +1570,18 @@ class Store:
         )
         with self._transaction() as connection:
             row = connection.execute(
-                "SELECT lead_id, content_id, disposition, attempts, evidence_json "
+                "SELECT lead_id, content_id, disposition, attempts, evidence_json, failure_count, "
+                "rejudge_claim_id "
                 "FROM judgments WHERE judgment_id = ?",
                 (judgment_id,),
             ).fetchone()
             if row is None:
                 raise StoreError("judgment_missing")
+            if (
+                expected_claim_id is not None
+                and row["rejudge_claim_id"] != expected_claim_id
+            ):
+                raise JudgmentProtected("claim_lost")
             if row["disposition"] != "needs_rejudge":
                 raise JudgmentProtected("not_needs_rejudge")
             decision = connection.execute(
@@ -1485,10 +1595,24 @@ class Store:
             if decision is not None or delivery is not None:
                 raise JudgmentProtected("human_decision_or_delivery_exists")
             attempts = int(row["attempts"] or 0) + 1
+            failure_count = int(row["failure_count"] or 0) + 1
             connection.execute(
                 "UPDATE judgments SET attempts = ?, failure_reason = ?, error_code = ?, "
-                "evidence_json = COALESCE(?, evidence_json), retryable = 1, judged_at = ? "
+                "evidence_json = COALESCE(?, evidence_json), retryable = 1, "
+                "failure_count = ?, last_failure_at = COALESCE(?, last_failure_at), "
+                "next_retry_at = COALESCE(?, next_retry_at), "
+                "rejudge_claim_id = NULL, rejudge_claimed_at = NULL, judged_at = ? "
                 "WHERE judgment_id = ? AND disposition = 'needs_rejudge'",
-                (attempts, failure_reason, error_code, payload, _now(), judgment_id),
+                (
+                    attempts,
+                    failure_reason,
+                    error_code,
+                    payload,
+                    failure_count,
+                    last_failure_at,
+                    next_retry_at,
+                    _now(),
+                    judgment_id,
+                ),
             )
             return attempts

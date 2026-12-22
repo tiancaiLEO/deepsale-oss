@@ -36,6 +36,7 @@ const STATES = [
   { value: '', label: '全部状态' },
   { value: 'pending_review', label: '待审核' },
   { value: 'needs_rejudge', label: '待重判' },
+  { value: 'unresolved', label: '未判定/中止' },
   { value: 'rejected_auto', label: '自动拒绝' },
   { value: 'approved', label: '已通过' },
   { value: 'rejected_human', label: '人工拒绝' },
@@ -63,6 +64,7 @@ const DELIVERY_STATUS_LABELS = {
 const STAGE_LABELS = {
   queued: '排队中',
   preparing: '准备中',
+  fetching: '抓取中',
   ingesting: '入库中',
   judging: '预筛与判官中',
   completed: '已完成',
@@ -70,6 +72,73 @@ const STAGE_LABELS = {
   failed: '失败',
   interrupted: '已中断（服务重启/停止）',
   running: '运行中',
+  circuit_open: '已熔断（需人工恢复）',
+  budget_exhausted: '预算耗尽已停止',
+}
+
+const SOURCE_LABELS = {
+  sample: '离线样例',
+  bsk: 'BSK 免费只读线',
+  tikhub: 'TikHub 付费只读线',
+}
+
+const TIKHUB_SMALL_TRIAL_OPTIONS = {
+  max_queries: 1,
+  max_notes: 2,
+  max_pages: 1,
+  include_comments: true,
+  max_comments: 20,
+  max_requests: 5,
+  max_retries: 0,
+}
+
+const TIKHUB_SMALL_TRIAL_SINGLE_OPTIONS = {
+  max_queries: 1,
+  max_notes: 1,
+  max_pages: 1,
+  include_comments: true,
+  max_comments: 4,
+  max_requests: 3,
+  max_retries: 0,
+}
+
+const SOURCE_STATUS_LABELS = {
+  ready: '可用',
+  disabled: '默认关闭',
+  not_configured: '未配置',
+  credential_missing: '缺少凭据',
+  budget_missing: '缺少预算',
+  budget_below_unit_cost: '预算低于单次成本',
+  unit_cost_invalid: '单次成本配置异常',
+  risk_wall: '风控熔断（需人工恢复）',
+  cooldown: '失败冷却中',
+  load_cap_reached: '已达加载总上限',
+  batch_cooldown: '批间冷却中（≥40 分钟）',
+  state_abnormal: '状态异常（不放行）',
+}
+
+function sourceStatusLabel(source, riskWalled) {
+  if (riskWalled) return SOURCE_STATUS_LABELS.risk_wall
+  if (!source) return '未知'
+  if (source.available) return '可用'
+  return SOURCE_STATUS_LABELS[source.status] || String(source.status || '不可用')
+}
+
+function riskWallActive(risk) {
+  if (!risk || typeof risk !== 'object') return false
+  return Boolean(
+    risk.abnormal === true ||
+      risk.wall === true ||
+      risk.walled === true ||
+      risk.tripped === true ||
+      risk.can_resume === true ||
+      risk.blocked_reason === 'wall',
+  )
+}
+
+function riskResumable(risk) {
+  if (!risk || typeof risk !== 'object') return false
+  return Boolean(!risk.abnormal && risk.can_resume === true)
 }
 
 const STYLE = `
@@ -152,12 +221,196 @@ function requestJson(path, options) {
 }
 
 function errorText(error) {
-  return String((error && error.message) || error)
+  const text = String((error && error.message) || error)
+  if (
+    text.includes('small_trial_quote_stale') ||
+    text.includes('small_trial_quote_required') ||
+    text.includes('small_trial_quote_invalid')
+  ) {
+    return text + '；请刷新页面确认最新单价与本批费用上限后重试'
+  }
+  if (text.includes('unauthorized_actor')) {
+    return text + '；仅人工显式操作（actor=human）可解除熔断'
+  }
+  if (text.includes('risk_state_abnormal')) {
+    return text + '；风险状态异常，按不放行处理，不会自动清理或重置'
+  }
+  return text
 }
 
 function formatAge(stamp) {
   if (!stamp) return ''
-  return String(stamp).replace('T', ' ').replace(/\.\d+/, '').replace(/([+-]\d\d:\d\d|Z)$/, '')
+  return String(stamp).replace('T', ' ').replace(/\.\d+/, '')
+}
+
+function nextStopNotice(current, nextRuns) {
+  if (!current || current.kind !== 'info' || !current.runId) return current
+  const run = (nextRuns || []).find((entry) => entry.run_id === current.runId)
+  if (!run) return current
+  if (!['stopped', 'completed', 'failed', 'interrupted'].includes(run.status)) return current
+  if (current.noticeKind === 'started' || String(current.text || '').startsWith('已启动')) {
+    const labels = { stopped: '已停止', completed: '已完成', failed: '已失败', interrupted: '已中断' }
+    return Object.assign({}, current, {
+      text: '跑批 ' + current.runId + ' ' + (labels[run.status] || '已结束') + '（当前状态：' + run.status + '）',
+      runStatus: run.status,
+    })
+  }
+  return Object.assign({}, current, {
+    text: '已请求停止 ' + current.runId + '（当前状态：' + run.status + '）',
+    runStatus: run.status,
+  })
+}
+
+function runPackKey(firstRun) {
+  if (!firstRun || typeof firstRun !== 'object') return ''
+  const packRef = firstRun.pack
+  if (firstRun.pack_name && firstRun.pack_version) {
+    return String(firstRun.pack_name) + '@' + String(firstRun.pack_version)
+  }
+  if (packRef && typeof packRef === 'object' && packRef.name && packRef.version) {
+    return String(packRef.name) + '@' + String(packRef.version)
+  }
+  if (typeof packRef === 'string' && packRef.trim()) {
+    return packRef.trim()
+  }
+  return ''
+}
+
+function packKeyOf(entry) {
+  return entry && typeof entry === 'object' && entry.name && entry.version
+    ? String(entry.name) + '@' + String(entry.version)
+    : ''
+}
+
+function recentValidPackKey(runs, packs) {
+  const available = new Set((packs || []).map(packKeyOf).filter(Boolean))
+  for (const run of runs || []) {
+    const key = runPackKey(run)
+    if (key && available.has(key)) return key
+  }
+  return ''
+}
+
+function resolvePackSelection(current, packs, runs, scope) {
+  const available = new Set((packs || []).map(packKeyOf).filter(Boolean))
+  const currentKey =
+    current && typeof current === 'object' ? String(current.key || '') : String(current || '')
+  const currentSource =
+    current && typeof current === 'object' ? String(current.source || '') : currentKey ? 'manual' : ''
+  const currentScope = current && typeof current === 'object' ? String(current.scope || '') : ''
+  const nextScope = String(scope || currentScope || '')
+  const sameScope = !scope || !currentScope || currentScope === String(scope)
+  if (currentKey && currentSource === 'manual' && available.has(currentKey) && sameScope) {
+    return { key: currentKey, source: 'manual', scope: nextScope }
+  }
+  const recent = recentValidPackKey(runs, packs)
+  if (recent) return { key: recent, source: 'recent', scope: nextScope }
+  const fallback = (packs || []).map(packKeyOf).find(Boolean) || ''
+  return fallback
+    ? { key: fallback, source: 'fallback', scope: nextScope }
+    : { key: '', source: '', scope: nextScope }
+}
+
+function panelPackKey(packs, preferredKey, localKey) {
+  const available = new Set((packs || []).map(packKeyOf).filter(Boolean))
+  if (preferredKey && available.has(preferredKey)) return preferredKey
+  if (localKey && available.has(localKey)) return localKey
+  return (packs || []).map(packKeyOf).find(Boolean) || ''
+}
+
+function resolveSmallTrialQuote(info, sourceCostCents, singleNote) {
+  const baseValid = Boolean(
+    info &&
+      typeof info === 'object' &&
+      info.include_comments === true &&
+      info.max_retries === 0 &&
+      info.max_queries === 1 &&
+      info.max_pages === 1 &&
+      Number.isInteger(info.max_notes) &&
+      info.max_notes >= 1 &&
+      info.max_notes <= 2 &&
+      Number.isInteger(info.max_comments) &&
+      info.max_comments >= 1 &&
+      info.max_comments <= 20 &&
+      Number.isInteger(info.max_requests) &&
+      info.max_requests >= 1 &&
+      info.max_requests <= 5 &&
+      Number.isInteger(info.estimated_max_cost_cents) &&
+      info.estimated_max_cost_cents > 0 &&
+      Number.isInteger(sourceCostCents) &&
+      sourceCostCents > 0 &&
+      info.estimated_max_cost_cents === info.max_requests * sourceCostCents,
+  )
+  if (!baseValid) {
+    return { consistent: false, caps: null, maxCostCents: null, singleNote: Boolean(singleNote) }
+  }
+  const requested = singleNote ? TIKHUB_SMALL_TRIAL_SINGLE_OPTIONS : TIKHUB_SMALL_TRIAL_OPTIONS
+  const caps = {
+    max_queries: Math.min(requested.max_queries, info.max_queries),
+    max_notes: Math.min(requested.max_notes, info.max_notes),
+    max_pages: Math.min(requested.max_pages, info.max_pages),
+    include_comments: true,
+    max_comments: Math.min(requested.max_comments, info.max_comments),
+    max_requests: Math.min(requested.max_requests, info.max_requests),
+    max_retries: Math.min(requested.max_retries, info.max_retries),
+  }
+  return {
+    consistent: true,
+    caps,
+    maxCostCents: caps.max_requests * sourceCostCents,
+    singleNote: Boolean(singleNote),
+  }
+}
+
+function smallTrialSummaryText(quote, singleNote) {
+  if (!quote || !quote.consistent || !quote.caps) {
+    return '小批试跑限额信息缺失或与后端不一致，请刷新后重试；当前已阻止开跑。'
+  }
+  const caps = quote.caps
+  return (
+    (singleNote ? '精简单篇本批上限：' : '本批上限：') +
+    String(caps.max_queries) +
+    ' 次查询（' +
+    String(caps.max_pages) +
+    ' 页）、' +
+    String(caps.max_notes) +
+    ' 篇详情、每篇 1 次首屏评论（最多 ' +
+    String(caps.max_comments) +
+    ' 条/帖）；合计最多 ' +
+    String(caps.max_requests) +
+    ' 次请求、' +
+    String(caps.max_retries) +
+    ' 重试；预计最高费用 $' +
+    (Number(quote.maxCostCents) / 100).toFixed(2) +
+    '（' +
+    String(quote.maxCostCents) +
+    ' 美分）；首个技术错误即停止新增外发、不重试、不翻页；若首篇评论403或结构异常，仅产品缓存保留已付详情供后续补回，当批不写入该帖记录。'
+  )
+}
+
+function smallTrialPayloadOptions(quote) {
+  if (
+    !quote ||
+    !quote.consistent ||
+    !quote.caps ||
+    !Number.isInteger(quote.maxCostCents) ||
+    quote.maxCostCents <= 0
+  ) {
+    return null
+  }
+  const smallCaps = quote.caps
+  const maxCostCents = quote.maxCostCents
+  return {
+    small_trial: true,
+    max_queries: smallCaps.max_queries,
+    max_notes: smallCaps.max_notes,
+    max_pages: smallCaps.max_pages,
+    include_comments: smallCaps.include_comments,
+    max_comments: smallCaps.max_comments,
+    max_requests: smallCaps.max_requests,
+    max_retries: smallCaps.max_retries,
+    max_cost_cents: maxCostCents,
+  }
 }
 
 function formatBytes(value) {
@@ -183,6 +436,47 @@ function withQuery(path, query) {
     pairs.push(encodeURIComponent(name) + '=' + encodeURIComponent(String(value)))
   }
   return pairs.length ? path + '?' + pairs.join('&') : path
+}
+
+function scopeKeyOf(workspace, client) {
+  const workspaceText = workspace === undefined || workspace === null ? '' : String(workspace)
+  const clientText = client === undefined || client === null ? '' : String(client)
+  if (!workspaceText && !clientText) return ''
+  return workspaceText + '::' + clientText
+}
+
+function scopeKeyFromDocuments(workspaceDocument, statusDocument) {
+  const storage = (workspaceDocument && workspaceDocument.storage) || {}
+  const workspace =
+    storage.workspace !== undefined && storage.workspace !== null && storage.workspace !== ''
+      ? storage.workspace
+      : statusDocument && typeof statusDocument.workspace === 'string'
+        ? statusDocument.workspace
+        : ''
+  const client =
+    storage.client !== undefined && storage.client !== null && storage.client !== ''
+      ? storage.client
+      : statusDocument && typeof statusDocument.client === 'string'
+        ? statusDocument.client
+        : ''
+  return scopeKeyOf(workspace, client)
+}
+
+function responseScopeMatches(scopeKey, document) {
+  const current = String(scopeKey || '')
+  if (!current || !document || typeof document !== 'object') return true
+  const parts = current.split('::')
+  const workspace = parts.shift() || ''
+  const client = parts.join('::')
+  const declaredWorkspace = document.workspace
+  if (typeof declaredWorkspace === 'string' && declaredWorkspace && declaredWorkspace !== workspace) {
+    return false
+  }
+  const declaredClient = document.client
+  if (typeof declaredClient === 'string' && declaredClient && declaredClient !== client) {
+    return false
+  }
+  return true
 }
 
 function copyText(text) {
@@ -334,6 +628,7 @@ function LeadRow(props) {
       h('span', { className: 'ds-chip' }, lead.state || ''),
       lead.pack_name ? h('span', { className: 'ds-chip' }, String(lead.pack_name) + '@' + String(lead.pack_version || '')) : null,
       lead.decision_actor ? h('span', { className: 'ds-chip' }, '人工 ' + (lead.decision_scope || '')) : null,
+      lead.state === 'rejected_human' ? h('span', { className: 'ds-chip' }, '人工拒因已记录（仅本工作区同包按批统计）') : null,
       lead.feedback_code ? h('span', { className: 'ds-chip' }, '反馈 ' + lead.feedback_code) : null,
       lead.delivery_count ? h('span', { className: 'ds-chip' }, '已模拟交付 ' + lead.delivery_count) : null,
     ),
@@ -368,7 +663,34 @@ function LeadRow(props) {
         )
       : null,
     lead.failure_reason
-      ? h('div', { className: 'ds-evidence' }, '技术失败：' + lead.failure_reason + '（待重判，不计质量拒绝）')
+      ? h(
+          'div',
+          { className: 'ds-evidence' },
+          '技术失败：' +
+            (lead.error_code ? '[' + lead.error_code + '] ' : '') +
+            lead.failure_reason +
+            (lead.failure_count ? '（累计 ' + lead.failure_count + ' 次）' : '') +
+            (lead.next_retry_at ? '；最早可重试时点 ' + formatAge(lead.next_retry_at) : '') +
+            '；待重判，不计质量拒绝',
+        )
+      : null,
+    lead.state === 'rejected_human'
+      ? h(
+          'div',
+          { className: 'ds-row' },
+          h(
+            'button',
+            {
+              type: 'button',
+              'data-testid': 'goto-tuning-' + lead.lead_code,
+              disabled: props.busy,
+              onClick: () => {
+                if (typeof props.onGotoTuning === 'function') props.onGotoTuning(lead)
+              },
+            },
+            '查看调词与偏好',
+          ),
+        )
       : null,
     showActions ? h(ReviewActions, { lead, busy: props.busy, onReview: props.onReview }) : null,
     showFeedback
@@ -402,32 +724,121 @@ function TasksView(props) {
   const data = props.data
   const packs = data.packs || []
   const runs = data.runs || []
-  const [packKey, setPackKey] = React.useState('')
+  const [localPackKey, setLocalPackKey] = React.useState('')
   const [goal, setGoal] = React.useState('')
   const [city, setCity] = React.useState('')
   const [marker, setMarker] = React.useState('')
+  const [taskId, setTaskId] = React.useState('')
+  const [source, setSource] = React.useState('sample')
+  const [smallTrial, setSmallTrial] = React.useState(true)
+  const [smallTrialSingle, setSmallTrialSingle] = React.useState(false)
   React.useEffect(() => {
-    if (!packKey && packs.length) setPackKey(packs[0].name + '@' + packs[0].version)
-  }, [packKey, packs])
-  const selected = packs.find((item) => item.name + '@' + item.version === packKey) || null
+    setGoal('')
+    setCity('')
+    setTaskId('')
+    setMarker('')
+    setSmallTrialSingle(false)
+  }, [props.scopeKey])
+  const readiness = data.readiness || {}
+  const readinessSources = readiness.sources || []
+  const sourceInfo = readinessSources.find((entry) => entry.id === source) || null
+  const riskWalled = riskWallActive(readiness.risk)
+  const riskResumeAllowed = riskResumable(readiness.risk)
+  const realSource = source !== 'sample'
+  const sourceReady = riskWalled ? false : !realSource || Boolean(sourceInfo && sourceInfo.available)
+  const smallTrialActive = source === 'tikhub' && smallTrial
+  const smallTrialInfo =
+    (sourceInfo && sourceInfo.limits && sourceInfo.limits.small_trial) || null
+  const sourceCostCents = Number(sourceInfo && sourceInfo.cost_cents)
+  const smallTrialQuote = resolveSmallTrialQuote(smallTrialInfo, sourceCostCents, smallTrialSingle)
+  const smallTrialConsistent = smallTrialQuote.consistent
+  const smallCaps = smallTrialQuote.caps || TIKHUB_SMALL_TRIAL_OPTIONS
+  const maxCostCents = smallTrialQuote.maxCostCents
+  const packKey = panelPackKey(packs, props.selectedPackKey, localPackKey)
+  const choosePack = (value) => {
+    setLocalPackKey(value)
+    if (typeof props.onSelectPackKey === 'function') props.onSelectPackKey(value)
+  }
+  const selected = packs.find((item) => packKeyOf(item) === packKey) || null
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') || null
   const start = () => {
-    if (!selected || props.busy) return
-    const payload = { pack: { name: selected.name, version: selected.version }, source: 'sample' }
+    if (!selected || props.busy || props.switchingClient) return
+    if (!sourceReady) {
+      const statusText = riskWalled
+        ? riskResumeAllowed
+          ? SOURCE_STATUS_LABELS.risk_wall
+          : SOURCE_STATUS_LABELS.state_abnormal
+        : sourceInfo
+          ? sourceStatusLabel(sourceInfo)
+          : '未配置'
+      props.setNotice({
+        kind: 'error',
+        text:
+          '当前抓取源未就绪：' +
+          statusText +
+          '；不会回退到样例或发出请求。' +
+          (riskWalled
+            ? riskResumeAllowed
+              ? '请到「看板与设置」→「就绪体检与熔断状态」由人工解除熔断。'
+              : '风险状态异常，按不放行处理，不会自动清理；请人工检查本机风险状态。'
+            : ''),
+      })
+      return
+    }
+    if (smallTrialActive && !smallTrialConsistent) {
+      props.setNotice({ kind: 'error', text: '小批试跑限额信息缺失或与后端不一致，请刷新后重试；已阻止开跑。' })
+      return
+    }
+    if (smallTrialActive && (!smallCaps || !Number.isInteger(maxCostCents))) {
+      props.setNotice({ kind: 'error', text: '小批试跑限额信息缺失或与后端不一致，请刷新后重试；已阻止开跑。' })
+      return
+    }
+    const payload = { pack: { name: selected.name, version: selected.version }, source }
     if (goal.trim()) payload.goal = goal.trim()
     if (city.trim()) payload.city = city.trim()
-    if (marker.trim()) payload.marker = marker.trim()
+    if (taskId.trim()) payload.task_id = taskId.trim()
+    if (!realSource && marker.trim()) payload.marker = marker.trim()
+    if (smallTrialActive) {
+      const options = smallTrialPayloadOptions(smallTrialQuote)
+      if (!options) {
+        props.setNotice({ kind: 'error', text: '小批试跑限额信息缺失或与后端不一致，请刷新后重试；已阻止开跑。' })
+        return
+      }
+      payload.options = options
+    }
     props.act(
       () => requestJson(API + '/runs', { method: 'POST', body: payload }),
-      (doc) => '已启动异步样例跑批：' + doc.run_id + '（任务 ' + doc.run.task_id + '，离线样例源，未访问任何真实平台）',
+      (doc) => ({
+        text: realSource
+          ? '已启动异步真实只读跑批：' +
+            doc.run_id +
+            '（任务 ' +
+            doc.run.task_id +
+            '，来源 ' +
+            (SOURCE_LABELS[source] || source) +
+            '；仅只读，严格限额）'
+          : '已启动异步样例跑批：' +
+            doc.run_id +
+            '（任务 ' +
+            doc.run.task_id +
+            '，离线样例源，未访问任何真实平台）',
+        runId: doc.run_id,
+        runStatus: (doc.run && doc.run.status) || 'queued',
+        noticeKind: 'started',
+      }),
     ).then(() => {
       setMarker('')
     })
   }
   const stop = (run) => {
+    if (props.busy || props.switchingClient) return
     props.act(
       () => requestJson(API + '/runs/' + encodeURIComponent(run.run_id) + '/stop', { method: 'POST', body: {} }),
-      (doc) => '已请求停止 ' + run.run_id + '（当前状态：' + (doc.run.status || '') + '）',
+      (doc) => ({
+        text: '已请求停止 ' + run.run_id + '（当前状态：' + ((doc.run && doc.run.status) || '') + '）',
+        runId: run.run_id,
+        runStatus: (doc.run && doc.run.status) || '',
+      }),
     )
   }
   return h(
@@ -450,7 +861,7 @@ function TasksView(props) {
                 {
                   'data-testid': 'pack-select',
                   value: packKey,
-                  onChange: (event) => setPackKey(event.target.value),
+                  onChange: (event) => choosePack(event.target.value),
                 },
                 packs.map((item) =>
                   h(
@@ -461,6 +872,91 @@ function TasksView(props) {
                 ),
               ),
             ),
+            h(
+              'div',
+              { className: 'ds-row' },
+              h('span', { className: 'ds-muted' }, '抓取源'),
+              h(
+                'select',
+                {
+                  'data-testid': 'source-select',
+                  value: source,
+                  disabled: riskWalled,
+                  onChange: (event) => setSource(event.target.value),
+                },
+                ['sample', 'bsk', 'tikhub'].map((value) => {
+                  const entry = readinessSources.find((item) => item.id === value)
+                  const statusText = riskWalled
+                    ? riskResumeAllowed
+                      ? SOURCE_STATUS_LABELS.risk_wall
+                      : SOURCE_STATUS_LABELS.state_abnormal
+                    : value === 'sample'
+                      ? '可用'
+                      : entry
+                        ? sourceStatusLabel(entry)
+                        : '未接入'
+                  return h(
+                    'option',
+                    { key: value, value, disabled: riskWalled },
+                    (SOURCE_LABELS[value] || value) + '（' + statusText + '）',
+                  )
+                }),
+              ),
+            ),
+            source === 'tikhub'
+              ? h(
+                  'div',
+                  { className: 'ds-col', 'data-testid': 'small-trial-box' },
+                  h(
+                    'div',
+                    { className: 'ds-check' },
+                    h('input', {
+                      type: 'checkbox',
+                      'data-testid': 'small-trial-toggle',
+                      checked: smallTrial,
+                      disabled: Boolean(activeRun),
+                      onChange: (event) => setSmallTrial(Boolean(event.target.checked)),
+                    }),
+                    h('span', null, '小批试跑（默认）'),
+                  ),
+                  smallTrial
+                    ? h(
+                        'div',
+                        { className: 'ds-check' },
+                        h('input', {
+                          type: 'checkbox',
+                          'data-testid': 'small-trial-single-toggle',
+                          checked: smallTrialSingle,
+                          disabled: Boolean(activeRun),
+                          onChange: (event) => setSmallTrialSingle(Boolean(event.target.checked)),
+                        }),
+                        h('span', null, '精简单篇（1 篇详情 / 最多 3 次请求 / 首屏评论最多 4 条）'),
+                      )
+                    : null,
+                  smallTrial
+                    ? h(
+                        'div',
+                        {
+                          className:
+                            smallTrialConsistent && sourceInfo && sourceInfo.available && !riskWalled
+                              ? 'ds-notice'
+                              : 'ds-warn',
+                          'data-testid': 'small-trial-summary',
+                        },
+                        smallTrialSummaryText(smallTrialQuote, smallTrialSingle),
+                      )
+                    : h(
+                        'div',
+                        { className: 'ds-muted', 'data-testid': 'small-trial-summary' },
+                        '普通批：沿用现有 API 批选项（全局 API 单批上限 ≤' +
+                          String(
+                            (sourceInfo && sourceInfo.limits && sourceInfo.limits.batch_max_requests) ||
+                              200,
+                          ) +
+                          '，默认 21 次/0 重试）；不套用小批试跑上限。',
+                      ),
+                )
+              : null,
             h(
               'div',
               { className: 'ds-row' },
@@ -479,6 +975,21 @@ function TasksView(props) {
             ),
             h(
               'div',
+              { className: 'ds-muted', 'data-testid': 'goal-split-hint' },
+              '提示：目标中的逗号、顿号或斜杠（/）会拆分为多个独立查询词。',
+            ),
+            h(
+              'div',
+              { className: 'ds-row' },
+              h('input', {
+                value: taskId,
+                'data-testid': 'task-id-input',
+                placeholder: '沿用任务编号（选填，跨源对照延续同任务去重）',
+                onChange: (event) => setTaskId(event.target.value),
+              }),
+            ),
+            h(
+              'div',
               { className: 'ds-row' },
               h('input', {
                 value: marker,
@@ -492,16 +1003,62 @@ function TasksView(props) {
                   type: 'button',
                   'data-primary': 'true',
                   'data-testid': 'start-run',
-                  disabled: props.busy || Boolean(activeRun),
+                  disabled: props.busy || props.switchingClient || Boolean(activeRun) || !sourceReady || (smallTrialActive && !smallTrialConsistent),
                   onClick: start,
                 },
-                activeRun ? '跑批进行中…' : '开始跑批（离线样例）',
+                activeRun
+                  ? '跑批进行中…'
+                  : riskWalled
+                    ? riskResumeAllowed
+                      ? '已阻断：风控熔断（需人工恢复）'
+                      : '已阻断：' + SOURCE_STATUS_LABELS.state_abnormal
+                    : realSource
+                      ? '开始真实只读跑批（' + (SOURCE_LABELS[source] || source) + '）'
+                      : '开始跑批（离线样例）',
               ),
             ),
             h(
               'div',
-              { className: 'ds-muted' },
-              '抓取源：离线样例（合成素材，未访问任何真实平台）。真实 BSK/TikHub 抓取与真实判官在 2B 接入，本版本不显示也不伪装。',
+              { className: 'ds-col', 'data-testid': 'source-hint' },
+              realSource
+                ? h(
+                    'div',
+                    {
+                      className:
+                        sourceInfo && sourceInfo.available && !riskWalled ? 'ds-notice' : 'ds-warn',
+                    },
+                    (SOURCE_LABELS[source] || source) +
+                      '：' +
+                      (riskWalled
+                        ? riskResumeAllowed
+                          ? SOURCE_STATUS_LABELS.risk_wall
+                          : SOURCE_STATUS_LABELS.state_abnormal
+                        : sourceStatusLabel(sourceInfo)) +
+                      (riskWalled
+                        ? riskResumeAllowed
+                          ? '（所有抓取源暂时被后端 409 阻断，请到「看板与设置」→「就绪体检与熔断状态」由人工解除熔断）'
+                          : '（风险状态异常，按不放行处理，不会自动清理；请人工检查本机风险状态）'
+                        : sourceInfo && sourceInfo.reason
+                          ? '（' + sourceInfo.reason + '）'
+                          : '') +
+                      (source === 'bsk'
+                        ? '；每轮仅 1 次搜索、1 篇详情、最多 4 条首屏评论，不翻页不重试，批间至少 40 分钟，加载总上限持久化。'
+                        : '；逐请求原子预留并扣减预算，单次调用有明确上界；仅 App V2 只读搜索/图文详情/评论三个只读 GET；分页/重试由批选项控制，默认不翻页不重试。') +
+                      (sourceInfo && sourceInfo.detail ? ' ' + sourceInfo.detail : ''),
+                  )
+                : riskWalled
+                  ? h(
+                      'div',
+                      { className: 'ds-warn', 'data-testid': 'source-wall-hint' },
+                      riskResumeAllowed
+                        ? '抓取源：风控熔断（需人工恢复）生效中，离线样例与真实只读线均被后端 409 统一阻断；请到「看板与设置」→「就绪体检与熔断状态」由人工解除熔断。'
+                        : '抓取源：风险状态异常（不放行）生效中，离线样例与真实只读线均被后端 409 统一阻断；不会自动清理，请人工检查本机风险状态。',
+                    )
+                  : h(
+                      'div',
+                      { className: 'ds-muted' },
+                      '抓取源：离线样例（合成素材，未访问任何真实平台）。真实 BSK 免费线与 TikHub 付费线需在「看板与设置」按就绪状态与限额选用，未就绪时不会回退样例或伪装成功。',
+                    ),
             ),
           )
         : h(
@@ -526,7 +1083,7 @@ function TasksView(props) {
               {
                 type: 'button',
                 'data-testid': 'stop-run',
-                disabled: props.busy,
+                disabled: props.busy || props.switchingClient,
                 onClick: () => stop(activeRun),
               },
               '立即停止',
@@ -550,7 +1107,7 @@ function TasksView(props) {
                   h('strong', null, run.run_id),
                   h('span', { className: 'ds-chip' }, run.pack.name + '@' + run.pack.version),
                   h('span', { className: 'ds-chip ' + (active ? 'ds-chip-warn' : run.status === 'failed' || run.status === 'interrupted' ? 'ds-chip-bad' : 'ds-chip-ok') }, label),
-                  h('span', { className: 'ds-chip' }, '离线样例'),
+                  h('span', { className: 'ds-chip' }, SOURCE_LABELS[run.source] || (run.synthetic === false ? String(run.source || '真实来源') : '离线样例')),
                 ),
                 h(
                   'div',
@@ -564,12 +1121,24 @@ function TasksView(props) {
                   'div',
                   { className: 'ds-grid' },
                   h(Metric, { label: '已入库', value: String(counts.observations_ingested || 0) + '/' + String(counts.observations_total || 0) }),
+                  h(Metric, { label: '发现/抓到', value: String(counts.discovered_total || 0) + '/' + String(counts.fetched_total || 0) }),
                   h(Metric, { label: '已判', value: String(counts.judged_total || 0) + '/' + String(counts.leads_total || 0) }),
                   h(Metric, { label: '待审核', value: counts.pending_review || 0 }),
                   h(Metric, { label: '自动拒绝', value: counts.rejected || 0 }),
                   h(Metric, { label: '待重判', value: counts.needs_rejudge || 0 }),
                   h(Metric, { label: '缓存命中', value: counts.cache_hits || 0 }),
+                  h(Metric, { label: '技术失败', value: counts.technical_failures || 0 }),
+                  h(Metric, { label: '已过滤', value: counts.filtered_total || 0 }),
+                  h(Metric, { label: '已读跳过', value: counts.skipped_reads || 0 }),
+                  h(Metric, { label: '请求/计费', value: String(counts.requests_made || 0) + '/' + String(counts.billable_requests || 0) }),
+                  h(Metric, { label: '成本(美分)', value: counts.cost_cents || 0 }),
+                  h(Metric, { label: '加载次数', value: counts.loads_used || 0 }),
                 ),
+                run.notice ? h('div', { className: 'ds-muted' }, run.notice) : null,
+                counts.circuit_open ? h('div', { className: 'ds-error' }, '已触发熔断：需人工解除后才能再次从该来源抓取。') : null,
+                counts.budget_exhausted ? h('div', { className: 'ds-warn' }, '预算耗尽已停止；未超支，未发起新请求。') : null,
+                counts.load_limit_reached ? h('div', { className: 'ds-warn' }, '已达到持久化加载总上限；未发起新请求。') : null,
+                counts.early_stopped ? h('div', { className: 'ds-muted' }, '零产出/已读跳过/重复触发早停；未继续加载或重试。') : null,
                 run.error ? h('div', { className: 'ds-error' }, '异常：' + run.error) : null,
                 run.status === 'interrupted' ? h('div', { className: 'ds-warn' }, '服务重启或停止导致任务中断，状态已明确记录；可重新发起样例跑批。') : null,
                 run.status === 'stopped' ? h('div', { className: 'ds-muted' }, '任务已按停止请求中途停止。') : null,
@@ -582,7 +1151,7 @@ function TasksView(props) {
                         {
                           type: 'button',
                           'data-testid': 'stop-run-' + run.run_id,
-                          disabled: props.busy,
+                          disabled: props.busy || props.switchingClient,
                           onClick: () => stop(run),
                         },
                         '立即停止',
@@ -659,7 +1228,24 @@ function ReviewView(props) {
             )
           : null,
       ),
-      h('div', { className: 'ds-muted' }, '仅重判超时/解析失败等技术失败项；已人审或已交付的线索受保护，不会覆盖。'),
+      h('div', { className: 'ds-muted' }, '仅人工点击后重判超时/解析失败等技术失败项；已人审或已交付的线索受保护，不会覆盖，也不会自动重判。'),
+      (queue.queue || []).length
+        ? h(
+            'ul',
+            null,
+            (queue.queue || []).slice(0, 10).map((item) =>
+              h(
+                'li',
+                { key: String(item.judgment_id), className: 'ds-row ds-muted', 'data-testid': 'rejudge-item-' + String(item.judgment_id) },
+                h('span', null, '错误 ' + String(item.error_code || '—')),
+                h('span', null, String(item.failure_reason || '')),
+                h('span', null, '累计失败 ' + String(item.failure_count || 0) + ' 次'),
+                item.next_retry_at ? h('span', null, '最早重试 ' + formatAge(item.next_retry_at)) : null,
+                item.judge_version ? h('span', null, String(item.judge_version)) : null,
+              ),
+            ),
+          )
+        : null,
     ),
     h(
       'div',
@@ -764,6 +1350,19 @@ function PushCard(props) {
         body: { actor: 'human', reason: 'sidebar_cancel' },
       }),
       (doc) => '已撤销待推送授权：' + (doc.authorization_id || item.task_ref || ''),
+    )
+  }
+  const withdraw = () => {
+    if (busy || item.status !== 'awaiting_authorize') return
+    props.act(
+      () => requestJson(API + '/deliveries/' + encodeURIComponent(item.lead_code) + '/cancel', {
+        method: 'POST',
+        body: { actor: 'human', reason: 'sidebar_withdraw' },
+      }),
+      (doc) =>
+        '已从待推送撤出：' +
+        (doc.lead_code || item.lead_code) +
+        '（仅本地记录，零授权/零任务/零交付，不会发生任何外发）',
     )
   }
   const feedback = (letter) => {
@@ -948,8 +1547,22 @@ function PushCard(props) {
             : null,
         )
       : null,
-    item.can_cancel && item.status === 'awaiting_authorize'
-      ? h('div', { className: 'ds-muted' }, '普通通过仅进入待推送，未授权前不会产生任何交付记录。')
+    item.status === 'awaiting_authorize'
+      ? h(
+          'div',
+          { className: 'ds-row' },
+          h(
+            'button',
+            {
+              type: 'button',
+              'data-testid': 'push-withdraw-' + item.lead_code,
+              disabled: busy,
+              onClick: withdraw,
+            },
+            '取消/撤出待推送',
+          ),
+          h('span', { className: 'ds-muted' }, '普通通过仅进入待推送，未授权前不会产生任何交付记录；取消/撤出待推送仅本地记录，不会发生任何外发。'),
+        )
       : null,
     item.status === 'delivered'
       ? h(
@@ -1175,6 +1788,7 @@ function LeadsView(props) {
                   lead,
                   busy: props.busy,
                   onFeedback: feedbackLead,
+                  onGotoTuning: props.onGotoTuning,
                 }),
               ),
             )
@@ -1186,7 +1800,7 @@ function LeadsView(props) {
 function PreferencesPanel(props) {
   const packs = props.packs || []
   const emptyForm = { work_mode: 'any', contract_entity: 'any', excluded_subtypes: '', min_budget_note: '', extra_exclusions: '' }
-  const [packKey, setPackKey] = React.useState('')
+  const [localPackKey, setLocalPackKey] = React.useState('')
   const [doc, setDoc] = React.useState(null)
   const [loading, setLoading] = React.useState(false)
   const [loadError, setLoadError] = React.useState(null)
@@ -1194,10 +1808,12 @@ function PreferencesPanel(props) {
   const [reloadTick, setReloadTick] = React.useState(0)
   const [form, setForm] = React.useState(emptyForm)
   const [selected, setSelected] = React.useState({})
-  React.useEffect(() => {
-    if (!packKey && packs.length) setPackKey(packs[0].name + '@' + packs[0].version)
-  }, [packKey, packs])
-  const selectedPack = packs.find((item) => item.name + '@' + item.version === packKey) || null
+  const packKey = panelPackKey(packs, props.selectedPackKey, localPackKey)
+  const choosePack = (value) => {
+    setLocalPackKey(value)
+    if (typeof props.onSelectPackKey === 'function') props.onSelectPackKey(value)
+  }
+  const selectedPack = packs.find((item) => packKeyOf(item) === packKey) || null
   React.useEffect(() => {
     if (!selectedPack) {
       setDoc(null)
@@ -1233,6 +1849,12 @@ function PreferencesPanel(props) {
         if (!responsePack || responsePack.name !== expectedName || responsePack.version !== expectedVersion) {
           throw new Error('偏好响应与当前选择行业包不一致，已丢弃过期结果')
         }
+        if (
+          (props.expectedClient && result.client && result.client !== props.expectedClient) ||
+          (props.expectedWorkspace && result.workspace && result.workspace !== props.expectedWorkspace)
+        ) {
+          throw new Error('偏好响应与本工作区不一致，已丢弃过期结果')
+        }
         setDoc(result)
         setBoundKey(expectedKey)
         const prefs = result.preferences || {}
@@ -1256,7 +1878,7 @@ function PreferencesPanel(props) {
     return () => {
       cancelled = true
     }
-  }, [selectedPack && selectedPack.name, selectedPack && selectedPack.version, props.nonce, reloadTick])
+  }, [selectedPack && selectedPack.name, selectedPack && selectedPack.version, props.nonce, reloadTick, props.scopeKey])
   const bound = Boolean(
     selectedPack &&
       doc &&
@@ -1383,7 +2005,7 @@ function PreferencesPanel(props) {
             {
               'data-testid': 'preferences-pack-select',
               value: packKey,
-              onChange: (event) => setPackKey(event.target.value),
+              onChange: (event) => choosePack(event.target.value),
               disabled: props.busy,
             },
             packs.map((item) => {
@@ -1534,29 +2156,326 @@ function PreferencesPanel(props) {
   )
 }
 
+function QueryPlanPanel(props) {
+  const packs = props.packs || []
+  const [localPackKey, setLocalPackKey] = React.useState('')
+  const [goal, setGoal] = React.useState('')
+  const [city, setCity] = React.useState('')
+  const [plan, setPlan] = React.useState(null)
+  const [busyLocal, setBusyLocal] = React.useState(false)
+  const [error, setError] = React.useState('')
+  const selectedKeyRef = React.useRef ? React.useRef('') : { current: '' }
+  const localPreviewSeqRef = React.useRef ? React.useRef(0) : { current: 0 }
+  const previewSeqRef = props.previewSeqRef || localPreviewSeqRef
+  const requestSeqRef = previewSeqRef
+  const scopeKeyRef = React.useRef ? React.useRef(String(props.scopeKey || '')) : { current: String(props.scopeKey || '') }
+  const goalRef = React.useRef ? React.useRef('') : { current: '' }
+  const cityRef = React.useRef ? React.useRef('') : { current: '' }
+  const packKey = panelPackKey(packs, props.selectedPackKey, localPackKey)
+  const choosePack = (value) => {
+    setLocalPackKey(value)
+    if (typeof props.onSelectPackKey === 'function') props.onSelectPackKey(value)
+  }
+  const selected = packs.find((item) => packKeyOf(item) === packKey) || null
+  const selectedKey = selected ? packKeyOf(selected) : ''
+  selectedKeyRef.current = selectedKey
+  scopeKeyRef.current = String(props.scopeKey || '')
+  goalRef.current = goal
+  cityRef.current = city
+  React.useEffect(() => {
+    previewSeqRef.current += 1
+    setPlan(null)
+    setError('')
+    setBusyLocal(false)
+  }, [selectedKey, props.scopeKey])
+  React.useEffect(() => {
+    previewSeqRef.current += 1
+    goalRef.current = ''
+    cityRef.current = ''
+    setGoal('')
+    setCity('')
+    setPlan(null)
+    setError('')
+    setBusyLocal(false)
+  }, [props.scopeKey])
+  const changeGoal = (value) => {
+    goalRef.current = value
+    previewSeqRef.current += 1
+    setGoal(value)
+    setPlan(null)
+    setError('')
+    setBusyLocal(false)
+  }
+  const changeCity = (value) => {
+    cityRef.current = value
+    previewSeqRef.current += 1
+    setCity(value)
+    setPlan(null)
+    setError('')
+    setBusyLocal(false)
+  }
+  const previewQueryPlan = () => {
+    if (!selected || busyLocal || props.busy || props.switchingClient) return
+    const requestKey = selectedKey
+    const requestGoal = goal.trim()
+    const requestCity = city.trim()
+    const requestScope = String(props.scopeKey || scopeKeyRef.current || '')
+    const seq = previewSeqRef.current + 1
+    previewSeqRef.current = seq
+    setBusyLocal(true)
+    setError('')
+    requestJson(
+      API +
+        '/query-plan' +
+        withQuery('', {
+          pack: selected.name,
+          version: selected.version,
+          goal: requestGoal,
+          city: requestCity,
+        }),
+    )
+      .then((doc) => {
+        const currentScope = scopeKeyRef.current
+        if (seq !== previewSeqRef.current || selectedKeyRef.current !== requestKey) return
+        if (requestScope !== currentScope || !responseScopeMatches(currentScope, doc)) return
+        if (goalRef.current.trim() !== requestGoal || cityRef.current.trim() !== requestCity) return
+        const nextPlan = doc.plan || null
+        if (!nextPlan || !nextPlan.pack || packKeyOf(nextPlan.pack) !== requestKey) {
+          setPlan(null)
+          setError('调词计划响应与当前行业包不一致，已丢弃过期结果')
+          return
+        }
+        setPlan(nextPlan)
+        setError('')
+        props.onDone && props.onDone('已生成本任务/行业包的拒因调词预览（仅预览，不调用模型、不发起抓取、不自动重判或应用偏好）')
+      })
+      .catch((failure) => {
+        const currentScope = scopeKeyRef.current
+        if (seq !== previewSeqRef.current || selectedKeyRef.current !== requestKey) return
+        if (requestScope !== currentScope) return
+        if (goalRef.current.trim() !== requestGoal || cityRef.current.trim() !== requestCity) return
+        setPlan(null)
+        setError(errorText(failure))
+      })
+      .then(() => {
+        if (
+          seq === previewSeqRef.current &&
+          selectedKeyRef.current === requestKey &&
+          goalRef.current.trim() === requestGoal &&
+          cityRef.current.trim() === requestCity
+        ) {
+          setBusyLocal(false)
+        }
+      })
+  }
+  const visiblePlan = plan && plan.pack && packKeyOf(plan.pack) === selectedKey ? plan : null
+  return h(
+    'div',
+    { className: 'ds-card', 'data-testid': 'query-plan-panel' },
+    h('div', { className: 'ds-title' }, '拒因调词与词表对账（仅当前任务/行业包）'),
+    h(
+      'div',
+      { className: 'ds-row' },
+      h(
+        'select',
+        {
+          'data-testid': 'query-plan-pack',
+          value: packKey,
+          onChange: (event) => choosePack(event.target.value),
+        },
+        packs.map((item) =>
+          h('option', { key: item.name + '@' + item.version, value: item.name + '@' + item.version }, item.display_name + '（' + item.name + '@' + item.version + '）'),
+        ),
+      ),
+      h('input', { value: goal, 'data-testid': 'query-plan-goal', placeholder: '目标（选填）', onChange: (event) => changeGoal(event.target.value) }),
+      h('input', { value: city, 'data-testid': 'query-plan-city', placeholder: '目标城市（选填）', onChange: (event) => changeCity(event.target.value) }),
+      h(
+        'button',
+        {
+          type: 'button',
+          'data-testid': 'query-plan-preview',
+          disabled: busyLocal || props.busy || props.switchingClient || !selected,
+          onClick: previewQueryPlan,
+        },
+        '预览调词计划',
+      ),
+    ),
+    h(
+      'div',
+      { className: 'ds-muted', 'data-testid': 'query-plan-split-hint' },
+      '提示：目标中的逗号、顿号或斜杠（/）会拆分为多个独立查询词。',
+    ),
+    error ? h('div', { className: 'ds-error' }, '调词计划失败：' + error) : null,
+    visiblePlan
+      ? h(
+          'div',
+          { className: 'ds-col', 'data-testid': 'query-plan-result' },
+          h('div', { className: 'ds-muted' }, '基础词：' + (visiblePlan.base_queries || []).join(' ｜ ')),
+          h('div', { className: 'ds-muted' }, '本轮查询：' + (visiblePlan.queries || []).join(' ｜ ')),
+          (() => {
+            const rejectHistogram = visiblePlan.reject_histogram || {}
+            const histogramKeys = Object.keys(rejectHistogram)
+            const histogramText = histogramKeys.length
+              ? histogramKeys.map((key) => key + '×' + rejectHistogram[key]).join('，')
+              : '暂无（0 次）'
+            const minCount = Number(visiblePlan.min_tuning_count || 2)
+            return h(
+              'div',
+              { className: 'ds-muted', 'data-testid': 'query-plan-reject-histogram' },
+              '当前拒因直方图：' +
+                histogramText +
+                '（本工作区同包、按批隔离统计；同类拒因满 ' +
+                String(minCount) +
+                ' 次后可生成调词/偏好建议，仍需人工确认生效，不会自动重判或自动应用）',
+            )
+          })(),
+          (visiblePlan.tuning || []).length
+            ? h(
+                'ul',
+                null,
+                (visiblePlan.tuning || []).map((entry) =>
+                  h(
+                    'li',
+                    { key: entry.code, className: 'ds-row ds-muted' },
+                    h('span', null, '拒因 ' + entry.code + ' ×' + entry.count),
+                    h('span', { className: 'ds-chip' }, entry.action),
+                    entry.added_terms && entry.added_terms.length ? h('span', null, '追加 ' + entry.added_terms.join('、')) : null,
+                    h('span', null, entry.note || ''),
+                  ),
+                ),
+              )
+            : h('div', { className: 'ds-muted' }, '当前拒因直方图未达到调词阈值，本轮不自动改写查询词。'),
+          h(
+            'div',
+            { className: 'ds-muted' },
+            '早停阈值：空搜索 ' +
+              String((visiblePlan.early_stop && visiblePlan.early_stop.max_empty_searches) || '—') +
+              ' 次 / 重复 ' +
+              String((visiblePlan.early_stop && visiblePlan.early_stop.max_duplicate_searches) || '—') +
+              ' 次；词表对账：零产出 ' +
+              String(((visiblePlan.word_audit && visiblePlan.word_audit.zero_yield) || []).length) +
+              ' 个，已移除 ' +
+              String(((visiblePlan.word_audit && visiblePlan.word_audit.removed) || []).length) +
+              ' 个',
+          ),
+        )
+      : null,
+  )
+}
+
 function InsightsView(props) {
   const data = props.data
   const workspace = data.workspace || {}
+  const workspaceStorage = workspace.storage || {}
+  const scopeKey = String(workspaceStorage.mode || '') + '/' + String(workspaceStorage.workspace || '') + '/' + String(workspaceStorage.client || '')
   const readiness = data.readiness || {}
   const status = data.status || {}
   const funnel = (status.status && status.status.funnel) || status.funnel || {}
   const feedback = funnel.feedback || {}
   const risk = readiness.risk || {}
+  const riskWalled = riskWallActive(risk)
+  const riskResumeAllowed = riskResumable(risk)
+  const readinessSources = readiness.sources || []
+  const bskSource = readinessSources.find((entry) => entry.id === 'bsk') || {}
+  const tikhubSource = readinessSources.find((entry) => entry.id === 'tikhub') || {}
+  const tikhubBudget = tikhubSource.budget || {}
+  const [testingLlm, setTestingLlm] = React.useState(false)
+  const [llmResult, setLlmResult] = React.useState(null)
+  const [budgetUsd, setBudgetUsd] = React.useState(
+    Number(tikhubBudget.budget_cents || 0) > 0
+      ? tikhubBudget.budget_usd === undefined || tikhubBudget.budget_usd === null
+        ? ''
+        : String(tikhubBudget.budget_usd)
+      : '',
+  )
+  const resumeInFlightRef = React.useRef ? React.useRef(false) : { current: false }
+  React.useEffect(() => {
+    resumeInFlightRef.current = false
+  }, [scopeKey])
+  const budgetUsdReady = !(!budgetUsd.trim() || !(Number(budgetUsd.trim()) > 0))
   const copied = (value) => props.setNotice('已复制路径：' + value)
   const copyError = (reason) => props.setNotice({ kind: 'error', text: '复制失败：' + reason })
-  const resumeRisk = () => {
+  const testLlm = () => {
+    if (testingLlm || props.busy) return
+    setTestingLlm(true)
+    setLlmResult(null)
+    requestJson(API + '/settings/test-llm', { method: 'POST', body: { actor: 'human' } })
+      .then((doc) => {
+        setLlmResult(doc)
+        props.setNotice({
+          kind: doc.ok ? 'info' : 'error',
+          text: doc.ok
+            ? '真实模型连通检测通过（耗时 ' + String(doc.latency_ms || 0) + ' ms）；未返回密钥或地址'
+            : '真实模型连通检测失败：' + String(doc.error_code || doc.error || '未知错误') + '；未回退样例判官',
+        })
+      })
+      .catch((failure) => {
+        props.setNotice({ kind: 'error', text: '真实模型连通检测失败：' + errorText(failure) })
+      })
+      .then(() => setTestingLlm(false))
+  }
+  const configureTikhub = (enabled) => {
+    if (props.busy) return
+    if (enabled && !budgetUsdReady) {
+      props.setNotice({ kind: 'error', text: '请先输入大于 0 的美元上限后再手动开闸' })
+      return
+    }
+    const body = { actor: 'human', confirm: true, source: 'tikhub', enabled }
+    if (enabled) body.budget_usd = budgetUsd.trim()
     props.act(
-      () => requestJson(API + '/risk/resume', { method: 'POST', body: { actor: 'human' } }),
+      () => requestJson(API + '/settings/sources', { method: 'POST', body }),
       (doc) =>
-        doc.changed
-          ? '已人工解除熔断；额度/冷却/累计计数保持不变' + (doc.risk && doc.risk.blocked_reason ? '；当前仍受 ' + doc.risk.blocked_reason + ' 限制' : '')
-          : '当前没有可解除的熔断墙（额度/冷却限制不会通过解除熔断重置）',
+        doc.enabled
+          ? '付费源已开闸（仅本工作区设置，不发起任何请求）：预算上限 $' +
+            String((doc.budget && doc.budget.budget_usd) || '0.00') +
+            '，当前状态 ' +
+            sourceStatusLabel(doc, riskWalled)
+          : '付费源已关闭；本次操作不发起任何请求，样例源不受影响。',
+    )
+  }
+  const resumeRisk = () => {
+    if (props.busy || props.switchingClient) return
+    if (resumeInFlightRef.current) return
+    resumeInFlightRef.current = true
+    let pending
+    try {
+      pending = props.act(
+        () => requestJson(API + '/risk/resume', { method: 'POST', body: { actor: 'human' } }),
+        (doc) => {
+          const notice =
+            doc && doc.notice
+              ? String(doc.notice)
+              : '人工解除熔断清除熔断墙并重置环境失败计数/冷却；已用额度、当日计数、累计命中与加载计数保持不变。'
+          const changed = Boolean(doc && doc.changed)
+          return {
+            text:
+              notice +
+              (changed
+                ? ''
+                : '（当前没有可解除的熔断墙；已用额度/当日计数/累计命中/加载计数与冷却不会重置）'),
+            riskResume: true,
+            riskChanged: changed,
+          }
+        },
+      )
+    } catch (error) {
+      resumeInFlightRef.current = false
+      throw error
+    }
+    Promise.resolve(pending).then(
+      () => {
+        resumeInFlightRef.current = false
+      },
+      () => {
+        resumeInFlightRef.current = false
+      },
     )
   }
   const risks = [
     ['总线索', funnel.total_leads],
     ['待审核', funnel.pending_review],
     ['待重判', funnel.needs_rejudge],
+    ['未判定/中止', funnel.unresolved || 0],
     ['自动拒绝', funnel.rejected_auto],
     ['已通过', funnel.approved],
     ['人工拒绝', funnel.rejected_human],
@@ -1580,6 +2499,11 @@ function InsightsView(props) {
         'div',
         { className: 'ds-grid' },
         risks.map((entry) => h(Metric, { key: entry[0], label: entry[0], value: entry[1] || 0 })),
+      ),
+      h(
+        'div',
+        { className: 'ds-muted' },
+        '口径：总线索 = 待审核 + 待重判 + 未判定/中止 + 自动拒绝 + 已通过 + 人工拒绝；待推送为「已通过」中尚未交付的子集。',
       ),
       h('div', { className: 'ds-muted' }, 'A 已联系不计为成交；仅 D 自成单。回执登记经本工作区本地记录与防重校验。'),
     ),
@@ -1641,19 +2565,58 @@ function InsightsView(props) {
       h(
         'div',
         { className: 'ds-row' },
-        h('span', { className: 'ds-chip ' + (risk.walled || risk.tripped || risk.blocked_reason ? 'ds-chip-bad' : 'ds-chip-ok') }, risk.walled || risk.tripped ? '已熔断（人工恢复）' : risk.blocked_reason ? '已阻断：' + risk.blocked_reason : '正常'),
+        h(
+          'span',
+          {
+            className:
+              'ds-chip ' +
+              (risk.abnormal || riskWalled || risk.walled || risk.tripped || risk.blocked_reason
+                ? 'ds-chip-bad'
+                : 'ds-chip-ok'),
+          },
+          risk.abnormal
+            ? SOURCE_STATUS_LABELS.state_abnormal
+            : riskWalled && riskResumeAllowed
+              ? '风控熔断（需人工恢复）'
+              : riskWalled
+                ? '已熔断（不可人工解除）'
+                : risk.walled || risk.tripped
+                  ? '已熔断（人工恢复）'
+                  : risk.blocked_reason
+                    ? '已阻断：' + risk.blocked_reason
+                    : '正常',
+        ),
         h('span', { className: 'ds-chip' }, '累计命中 ' + (risk.risk_hits === undefined ? '—' : risk.risk_hits)),
         h('span', { className: 'ds-chip' }, '今日 ' + (risk.rounds_today === undefined ? '—' : risk.rounds_today) + '/' + (risk.daily_limit === undefined ? '—' : risk.daily_limit)),
         h('span', { className: 'ds-chip' }, '冷却 ' + (risk.cooldown_s === undefined ? '—' : risk.cooldown_s) + 's'),
       ),
-      risk.wall_reason
-        ? h('div', { className: 'ds-error' }, '熔断原因：' + risk.wall_reason)
-        : risk.blocked_reason
-          ? h('div', { className: 'ds-warn' }, '阻断原因：' + risk.blocked_reason + '；人工恢复只清除熔断墙，不重置额度或冷却。')
-          : risk.abnormal
-            ? h('div', { className: 'ds-error' }, '风险状态异常：按不放行处理，不会自动清理。')
-            : h('div', { className: 'ds-muted' }, '当前无熔断；真实判官/抓取/IM 尚未接入，本版本仅离线样例与本地模拟出口可用。'),
-      risk.can_resume
+      riskWalled && riskResumeAllowed
+        ? h(
+            'div',
+            { className: 'ds-error', 'data-testid': 'risk-wall-banner' },
+            '风控熔断（需人工恢复）：所有抓取源（含 BSK 免费只读线、TikHub 付费只读线与离线样例）启动都会被后端 409 阻断；请确认后点击「人工解除熔断」。',
+          )
+        : null,
+      risk.abnormal
+        ? h(
+            'div',
+            { className: 'ds-error', 'data-testid': 'risk-abnormal-banner' },
+            '风险状态异常：按不放行处理，不会自动清理。',
+          )
+        : risk.wall_reason
+          ? h('div', { className: 'ds-error' }, '熔断原因：' + risk.wall_reason)
+          : risk.blocked_reason
+            ? h(
+                'div',
+                { className: 'ds-warn' },
+                '阻断原因：' +
+                  risk.blocked_reason +
+                  (riskResumeAllowed
+                    ? '；人工恢复清除熔断墙并重置环境失败计数/冷却，不重置额度或当日计数。'
+                    : '；当前不可人工解除，按不放行处理。'),
+              )
+            : h('div', { className: 'ds-muted' }, '当前无熔断；真实判官、BSK 免费只读线与 TikHub 付费线按本工作区配置与限额就绪，未就绪时不会回退样例。'),
+      riskResumeAllowed
         ? h(
             'div',
             { className: 'ds-row' },
@@ -1661,13 +2624,17 @@ function InsightsView(props) {
               'button',
               {
                 type: 'button',
-                'data-testid': 'risk-resume',
-                disabled: props.busy,
+                'data-testid': 'risk-resume-btn',
+                disabled: props.busy || props.switchingClient,
                 onClick: resumeRisk,
               },
               '人工解除熔断',
             ),
-            h('span', { className: 'ds-muted' }, '不会重置已用额度、冷却、当日计数与累计命中。'),
+            h(
+              'span',
+              { className: 'ds-muted' },
+              '不会重置已用额度、当日计数、累计命中与 BSK 加载计数；仅清除熔断墙并重置环境失败计数/冷却。',
+            ),
           )
         : null,
       h(
@@ -1676,18 +2643,214 @@ function InsightsView(props) {
         (readiness.sources || []).map((source) =>
           h(
             'div',
-            { key: source.id, className: 'ds-row' },
-            h('span', { className: 'ds-chip ' + (source.available ? 'ds-chip-ok' : 'ds-chip-warn') }, source.available ? '可用' : '未接入'),
-            h('span', null, source.label),
-            h('span', { className: 'ds-muted' }, source.status + (source.configured ? ' · 已检测到配置项' : ' · 未配置') + (source.detail ? ' · ' + source.detail : '')),
+            { key: source.id, className: 'ds-col', 'data-testid': 'source-status-' + source.id },
+            h(
+              'div',
+              { className: 'ds-row' },
+              h(
+                'span',
+                {
+                  className:
+                    'ds-chip ' +
+                    (riskWalled ? 'ds-chip-bad' : source.available ? 'ds-chip-ok' : 'ds-chip-warn'),
+                },
+                riskWalled
+                  ? risk.abnormal
+                    ? SOURCE_STATUS_LABELS.state_abnormal
+                    : SOURCE_STATUS_LABELS.risk_wall
+                  : sourceStatusLabel(source),
+              ),
+              h('span', null, source.label),
+              h(
+                'span',
+                { className: 'ds-muted' },
+                source.id +
+                  (source.configured ? ' · 已检测到配置项' : ' · 未配置') +
+                  (source.reason ? ' · 原因 ' + source.reason : '') +
+                  (source.detail ? ' · ' + source.detail : ''),
+              ),
+            ),
+            source.id === 'bsk' && source.login_guide
+              ? h('div', { className: 'ds-muted', 'data-testid': 'bsk-login-guide' }, '登录/隔离指引：' + source.login_guide)
+              : null,
+            source.id === 'bsk' && source.missing_keys && source.missing_keys.length
+              ? h('div', { className: 'ds-warn' }, '缺少配置项：' + source.missing_keys.join('、') + '（仅读取本工作区 secrets.env）')
+              : null,
+            source.id === 'bsk' && source.limits
+              ? h(
+                  'div',
+                  { className: 'ds-muted' },
+                  '限额：每轮搜索 ' +
+                    String(source.limits.max_searches_per_round) +
+                    ' / 详情 ' +
+                    String(source.limits.max_details_per_round) +
+                    ' / 首屏评论 ' +
+                    String(source.limits.max_comments) +
+                    '；批间隔≥' +
+                    String(source.limits.min_batch_interval_s) +
+                    's；已加载 ' +
+                    String(source.limits.loads_used) +
+                    '/' +
+                    String(source.limits.max_total_loads) +
+                    (source.limits.batch_cooldown_remaining_s
+                      ? '；批间剩余 ' + String(source.limits.batch_cooldown_remaining_s) + 's'
+                      : '') +
+                    (source.limits.failure_streak !== undefined
+                      ? '；环境失败 ' + String(source.limits.failure_streak) + '/' + String(source.limits.failure_threshold)
+                      : ''),
+                )
+              : null,
+            source.id === 'tikhub' && source.budget
+              ? h(
+                  'div',
+                  { className: 'ds-muted', 'data-testid': 'tikhub-cost-summary' },
+                  '付费预算：上限 $' +
+                    String(source.budget.budget_usd || '0.00') +
+                    '（' +
+                    String(source.budget.budget_cents || 0) +
+                    ' 美分），已用 $' +
+                    String(source.budget.spent_usd || '0.00') +
+                    '，预留 $' +
+                    String(source.budget.reserved_usd || '0.00') +
+                    '，可用 $' +
+                    String(source.budget.available_usd || '0.00') +
+                    '；单次 $' +
+                    String(source.cost_usd || '0.01') +
+                    '；全局 API 单批上限 ≤' +
+                    String((source.limits && source.limits.batch_max_requests) || '—') +
+                    '；小批试跑本批 ≤' +
+                    String(
+                      ((source.limits && source.limits.small_trial) || TIKHUB_SMALL_TRIAL_OPTIONS)
+                        .max_requests,
+                    ) +
+                    ' 次（' +
+                    String(
+                      ((source.limits && source.limits.small_trial) || TIKHUB_SMALL_TRIAL_OPTIONS)
+                        .max_queries,
+                    ) +
+                    ' 查询/' +
+                    String(
+                      ((source.limits && source.limits.small_trial) || TIKHUB_SMALL_TRIAL_OPTIONS)
+                        .max_notes,
+                    ) +
+                    ' 详情/每篇 1 次首屏评论，0 重试，最高 $' +
+                    String(
+                      ((source.limits && source.limits.small_trial) || {})
+                        .estimated_max_cost_usd || '0.05',
+                    ) +
+                    '）' +
+                    (source.trial && source.trial.active
+                      ? '；本次试跑累计 ' +
+                        String(source.trial.requests_used || 0) +
+                        '/' +
+                        String(source.trial.max_requests || 0) +
+                        ' 次，试跑预算 ' +
+                        String(source.trial.budget_cents || 0) +
+                        ' 美分'
+                      : '；累计按显式预算') +
+                    '，不翻页',
+                )
+              : null,
           ),
         ),
         h(
           'div',
-          { className: 'ds-row' },
-          h('span', { className: 'ds-chip ' + ((readiness.judge && readiness.judge.available) ? 'ds-chip-ok' : 'ds-chip-warn') }, '判官'),
-          h('span', null, '离线样例判官'),
-          h('span', { className: 'ds-muted' }, (readiness.judge && readiness.judge.detail) || ''),
+          { className: 'ds-col' },
+          h(
+            'div',
+            { className: 'ds-row' },
+            h('span', { className: 'ds-chip ' + ((readiness.judge && readiness.judge.available) ? 'ds-chip-ok' : 'ds-chip-warn') }, '真实判官'),
+            h(
+              'span',
+              null,
+              readiness.judge && readiness.judge.real_model_ready ? '已配置（OpenAI 兼容）' : '未配置（真实来源不回退样例）',
+            ),
+            h('span', { className: 'ds-muted' }, (readiness.judge && readiness.judge.detail) || ''),
+          ),
+          readiness.judge && readiness.judge.error_code
+            ? h('div', { className: 'ds-warn' }, '模型配置原因：' + readiness.judge.error_code)
+            : null,
+          h(
+            'div',
+            { className: 'ds-row' },
+            h(
+              'button',
+              {
+                type: 'button',
+                'data-testid': 'test-llm',
+                disabled: props.busy || testingLlm,
+                onClick: testLlm,
+              },
+              testingLlm ? '检测中…' : '检测模型连通',
+            ),
+            llmResult
+              ? h(
+                  'span',
+                  { className: 'ds-muted', 'data-testid': 'test-llm-result' },
+                  (llmResult.ok ? '连通正常' : '连通失败：' + String(llmResult.error_code || llmResult.error || 'error')) +
+                    '（' +
+                    String(llmResult.latency_ms || 0) +
+                    'ms；不回传密钥/地址/原文）',
+                )
+              : null,
+          ),
+        ),
+        h(
+          'div',
+          { className: 'ds-card', 'data-testid': 'tikhub-controls' },
+          h('div', { className: 'ds-subtitle' }, 'TikHub 付费源开关与预算（人类显式操作）'),
+          h(
+            'div',
+            { className: 'ds-row' },
+            h('span', { className: 'ds-muted' }, '预算上限（美元）'),
+            h('input', {
+              value: budgetUsd,
+              'data-testid': 'tikhub-budget-input',
+              placeholder: '例如 0.42',
+              onChange: (event) => setBudgetUsd(event.target.value),
+            }),
+            h(
+              'button',
+              {
+                type: 'button',
+                'data-testid': 'tikhub-open',
+                disabled: props.busy || !budgetUsdReady,
+                onClick: () => configureTikhub(true),
+              },
+              '开闸并设置预算',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                'data-testid': 'tikhub-close',
+                disabled: props.busy || !tikhubSource.enabled,
+                onClick: () => configureTikhub(false),
+              },
+              '关闭付费源',
+            ),
+          ),
+          !budgetUsdReady
+            ? h(
+                'div',
+                { className: 'ds-warn', 'data-testid': 'tikhub-budget-hint' },
+                '请先输入大于 0 的美元上限后再手动开闸',
+              )
+            : null,
+          h(
+            'div',
+            { className: 'ds-muted' },
+            '默认锁闭零请求。仅本工作区、人工确认（actor=human, confirm=true）、凭据与正数预算共同满足后才会请求；开闸/关闸本身不发起任何网络请求，样例源不受影响。当前状态：' +
+              (riskWalled
+                ? risk.abnormal
+                  ? SOURCE_STATUS_LABELS.state_abnormal
+                  : SOURCE_STATUS_LABELS.risk_wall
+                : sourceStatusLabel(tikhubSource)) +
+              '，已用 $' +
+              String(tikhubBudget.spent_usd || '0.00') +
+              ' / 上限 $' +
+              String(tikhubBudget.budget_usd || '0.00'),
+          ),
         ),
         (readiness.sinks || []).map((sink) =>
           h(
@@ -1700,8 +2863,23 @@ function InsightsView(props) {
         ),
       ),
     ),
+    h(QueryPlanPanel, {
+      packs: data.packs || [],
+      selectedPackKey: props.selectedPackKey,
+      onSelectPackKey: props.onSelectPackKey,
+      scopeKey: props.scopeKey !== undefined ? String(props.scopeKey || '') : scopeKey,
+      switchingClient: Boolean(props.switchingClient),
+      previewSeqRef: props.previewSeqRef,
+      busy: props.busy || testingLlm,
+      onDone: (text) => props.setNotice({ kind: 'info', text }),
+    }),
     h(PreferencesPanel, {
       packs: data.packs || [],
+      selectedPackKey: props.selectedPackKey,
+      onSelectPackKey: props.onSelectPackKey,
+      scopeKey: props.scopeKey !== undefined ? String(props.scopeKey || '') : scopeKey,
+      expectedWorkspace: workspaceStorage.workspace || '',
+      expectedClient: workspaceStorage.client || '',
       busy: props.busy,
       nonce: props.nonce,
       act: props.act,
@@ -1718,8 +2896,27 @@ function DeepSalePanel() {
   const [notice, setNotice] = React.useState(null)
   const [view, setView] = React.useState('tasks')
   const [nonce, setNonce] = React.useState(0)
+  const [packSelection, setPackSelection] = React.useState({ key: '', source: '' })
+  const [switchingClient, setSwitchingClient] = React.useState(false)
+  const refreshSeqRef = React.useRef ? React.useRef(0) : { current: 0 }
+  const runsPollSeqRef = React.useRef ? React.useRef(0) : { current: 0 }
+  const previewSeqRef = React.useRef ? React.useRef(0) : { current: 0 }
+  const activeScopeRef = React.useRef ? React.useRef('') : { current: '' }
+  const actSeqRef = React.useRef ? React.useRef(0) : { current: 0 }
+  const actInFlightRef = React.useRef ? React.useRef(false) : { current: false }
+  const selectedPackKey = packSelection.key
+  const setSelectedPackKey = (value) => {
+    const available = ((data && data.packs) || []).some((entry) => packKeyOf(entry) === value)
+    if (!available) return
+    setPackSelection((current) => ({ key: value, source: 'manual', scope: (current && current.scope) || '' }))
+  }
 
   const refresh = React.useCallback(() => {
+    const seq = refreshSeqRef.current + 1
+    refreshSeqRef.current = seq
+    runsPollSeqRef.current += 1
+    const requestScope = activeScopeRef.current
+    setSwitchingClient(true)
     setLoading(true)
     return Promise.all([
       requestJson(API + '/status'),
@@ -1732,10 +2929,29 @@ function DeepSalePanel() {
       requestJson(API + '/readiness'),
     ])
       .then(([status, packs, runs, queue, deliveries, pending, workspace, readiness]) => {
+        if (seq !== refreshSeqRef.current) return
+        if (requestScope !== activeScopeRef.current) return
+        const nextPacks = packs.packs || []
+        const nextRuns = runs.runs || []
+        const nextScope = scopeKeyFromDocuments(workspace, status)
+        const responses = [status, packs, runs, queue, deliveries, pending, workspace, readiness]
+        if (nextScope && !responses.every((document) => responseScopeMatches(nextScope, document))) {
+          return
+        }
+        const previousScope = activeScopeRef.current
+        const scopeChanged = Boolean(previousScope) && Boolean(nextScope) && nextScope !== previousScope
+        if (scopeChanged) {
+          runsPollSeqRef.current += 1
+          previewSeqRef.current += 1
+          actSeqRef.current += 1
+          actInFlightRef.current = false
+        }
+        if (nextScope) activeScopeRef.current = nextScope
+        setPackSelection((current) => resolvePackSelection(current, nextPacks, nextRuns, nextScope))
         setData({
           status,
-          packs: packs.packs || [],
-          runs: runs.runs || [],
+          packs: nextPacks,
+          runs: nextRuns,
           queue: queue || { queue: [], count: 0 },
           deliveries: deliveries || { items: [], targets: [] },
           leadsPending: pending.leads || [],
@@ -1743,11 +2959,26 @@ function DeepSalePanel() {
           workspace,
           readiness,
         })
-        setError(null)
+        if (scopeChanged) {
+          setNotice(null)
+          setError(null)
+          setBusy(false)
+        } else {
+          setNotice((current) => nextStopNotice(current, nextRuns))
+          setError(null)
+        }
         setNonce((value) => value + 1)
       })
-      .catch((failure) => setError(errorText(failure)))
-      .then(() => setLoading(false))
+      .catch((failure) => {
+        if (seq !== refreshSeqRef.current) return
+        if (requestScope !== activeScopeRef.current) return
+        setError(errorText(failure))
+      })
+      .then(() => {
+        if (seq !== refreshSeqRef.current) return
+        setLoading(false)
+        setSwitchingClient(false)
+      })
   }, [])
 
   React.useEffect(() => {
@@ -1757,31 +2988,74 @@ function DeepSalePanel() {
   const activeRunId = data
     ? (data.runs || []).filter((run) => run.status === 'queued' || run.status === 'running').map((run) => run.run_id)[0] || ''
     : ''
+  const refreshRuns = React.useCallback(() => {
+    const seq = runsPollSeqRef.current + 1
+    runsPollSeqRef.current = seq
+    const requestScope = activeScopeRef.current
+    return requestJson(API + '/runs')
+      .then((doc) => {
+        if (seq !== runsPollSeqRef.current) return null
+        if (requestScope !== activeScopeRef.current) return null
+        if (!responseScopeMatches(activeScopeRef.current, doc)) return null
+        const nextRuns = doc.runs || []
+        setData((previous) => (previous ? Object.assign({}, previous, { runs: nextRuns }) : previous))
+        setNotice((current) => nextStopNotice(current, nextRuns))
+        return nextRuns.some((run) => run.status === 'queued' || run.status === 'running')
+      })
+      .catch(() => null)
+  }, [])
   React.useEffect(() => {
     if (!activeRunId) return undefined
+    const pollRuns = () => {
+      refreshRuns().then((stillActive) => {
+        if (stillActive === false) {
+          clearInterval(timer)
+          refresh()
+        }
+      })
+    }
     const timer = setInterval(() => {
-      requestJson(API + '/runs')
-        .then((doc) => {
-          setData((previous) => (previous ? Object.assign({}, previous, { runs: doc.runs || [] }) : previous))
-        })
-        .catch(() => {})
+      pollRuns()
     }, 500)
     return () => clearInterval(timer)
-  }, [activeRunId])
+  }, [activeRunId, refresh, refreshRuns])
 
   const act = React.useCallback(
     (operation, message) => {
+      if (actInFlightRef.current) return Promise.resolve(null)
+      const seq = actSeqRef.current + 1
+      actSeqRef.current = seq
+      actInFlightRef.current = true
+      const requestScope = activeScopeRef.current
       setBusy(true)
       setNotice(null)
       return Promise.resolve()
         .then(operation)
         .then((document) => {
-          const text = typeof message === 'function' ? message(document) : message || '操作成功'
-          setNotice({ kind: 'info', text })
+          if (actSeqRef.current !== seq) return null
+          if (requestScope !== activeScopeRef.current) return null
+          if (!responseScopeMatches(activeScopeRef.current, document)) return null
+          const result = typeof message === 'function' ? message(document) : message || '操作成功'
+          if (result && typeof result === 'object') {
+            if (!responseScopeMatches(activeScopeRef.current, result)) return null
+            setNotice(Object.assign({ kind: 'info' }, result))
+          } else {
+            setNotice({ kind: 'info', text: String(result) })
+          }
           return refresh()
         })
-        .catch((failure) => setNotice({ kind: 'error', text: '操作失败：' + errorText(failure) }))
-        .then(() => setBusy(false))
+        .catch((failure) => {
+          if (actSeqRef.current !== seq) return null
+          if (requestScope !== activeScopeRef.current) return null
+          setNotice({ kind: 'error', text: '操作失败：' + errorText(failure) })
+          return refresh().catch(() => {})
+        })
+        .then(() => {
+          if (actSeqRef.current !== seq) return null
+          actInFlightRef.current = false
+          setBusy(false)
+          return null
+        })
     },
     [refresh],
   )
@@ -1791,8 +3065,35 @@ function DeepSalePanel() {
     refresh()
   }
 
+  const refreshAll = () => {
+    setNotice((current) => (current && current.kind === 'info' ? null : current))
+    refresh()
+  }
+
+  const gotoInsights = (lead) => {
+    const packKey =
+      lead && lead.pack_name && lead.pack_version
+        ? lead.pack_name + '@' + lead.pack_version
+        : ''
+    const available = ((data && data.packs) || []).some((entry) => packKeyOf(entry) === packKey)
+    if (packKey && available) {
+      setPackSelection((current) => ({ key: packKey, source: 'manual', scope: (current && current.scope) || '' }))
+    }
+    setView('insights')
+    refresh()
+  }
+
   const identity = data && data.status ? data.status : null
+  const activeScopeKey = data ? scopeKeyFromDocuments(data.workspace, data.status) : ''
   const connected = Boolean(data) && !error
+  const packSelectionHint =
+    data && selectedPackKey
+      ? packSelection.source === 'fallback'
+        ? '本工作区无有效历史任务包，已明确回退到首个可用行业包：' + selectedPackKey
+        : packSelection.source === 'recent'
+          ? '已按本工作区最近有效任务包选中：' + selectedPackKey
+          : '当前手动选择行业包：' + selectedPackKey
+      : ''
   return h(
     'div',
     { id: STYLE_ID, 'data-testid': 'deepsale-root' },
@@ -1813,7 +3114,7 @@ function DeepSalePanel() {
             { className: 'ds-row ds-muted' },
             h('span', null, '工作区 ' + String(identity.workspace || '')),
             h('span', null, '实例 ' + String(identity.instance_id || '')),
-            h('span', null, '离线样例模式'),
+            h('span', null, data && data.readiness && data.readiness.real_integrations_ready ? '真实能力已按配置就绪（来源与判官按工作区）' : '离线样例模式'),
           )
         : h('div', { className: 'ds-muted' }, '尚未取得本实例身份。'),
       h(
@@ -1832,7 +3133,7 @@ function DeepSalePanel() {
             entry.label,
           ),
         ),
-        h('button', { type: 'button', 'data-testid': 'refresh-all', disabled: busy || loading, onClick: refresh }, '刷新'),
+        h('button', { type: 'button', 'data-testid': 'refresh-all', disabled: busy || loading, onClick: refreshAll }, '刷新'),
       ),
     ),
     error
@@ -1840,19 +3141,52 @@ function DeepSalePanel() {
       : null,
     notice ? h('div', { className: noticeClass(notice), 'data-testid': 'notice' }, noticeText(notice)) : null,
     !data && loading ? h('div', { className: 'ds-card ds-muted' }, '载入本机工作区数据…') : null,
+    packSelectionHint
+      ? h('div', { className: 'ds-muted', 'data-testid': 'selected-pack-hint' }, packSelectionHint)
+      : null,
     data
       ? h(
           'div',
           { className: 'ds-col', 'data-testid': 'view-' + view },
           view === 'tasks'
-            ? h(TasksView, { data, busy, act, loading, nonce, setNotice })
+            ? h(TasksView, {
+                data,
+                busy,
+                act,
+                loading,
+                nonce,
+                setNotice,
+                selectedPackKey,
+                onSelectPackKey: setSelectedPackKey,
+                scopeKey: activeScopeKey,
+                switchingClient,
+              })
             : view === 'review'
               ? h(ReviewView, { data, busy, act, loading })
               : view === 'push'
                 ? h(PushView, { data, busy, act, loading })
                 : view === 'leads'
-                  ? h(LeadsView, { data, busy, act, loading, nonce, setNotice })
-                  : h(InsightsView, { data, busy, act, nonce, setNotice }),
+                  ? h(LeadsView, {
+                      data,
+                      busy,
+                      act,
+                      loading,
+                      nonce,
+                      setNotice,
+                      onGotoTuning: gotoInsights,
+                    })
+                  : h(InsightsView, {
+                      data,
+                      busy,
+                      act,
+                      nonce,
+                      setNotice,
+                      selectedPackKey,
+                      onSelectPackKey: setSelectedPackKey,
+                      scopeKey: activeScopeKey,
+                      switchingClient,
+                      previewSeqRef,
+                    }),
         )
       : null,
   )
@@ -1913,10 +3247,34 @@ module.exports = {
   DeepSaleIcon,
   LeadRow,
   safeSourceUrl,
+  formatAge,
+  nextStopNotice,
+  runPackKey,
+  packKeyOf,
+  recentValidPackKey,
+  resolvePackSelection,
+  panelPackKey,
+  TIKHUB_SMALL_TRIAL_OPTIONS,
+  TIKHUB_SMALL_TRIAL_SINGLE_OPTIONS,
+  resolveSmallTrialQuote,
+  smallTrialSummaryText,
+  smallTrialPayloadOptions,
+  TasksView,
+  PushCard,
+  PushView,
+  LeadsView,
+  QueryPlanPanel,
+  PreferencesPanel,
+  InsightsView,
   formatBytes,
   PANEL_ID,
   VIEWS,
   QUICK_REJECT_REASONS,
   DELIVERY_STATUS_LABELS,
+  STAGE_LABELS,
+  SOURCE_LABELS,
+  SOURCE_STATUS_LABELS,
+  sourceStatusLabel,
+  riskWallActive,
 }
 return module.exports}})

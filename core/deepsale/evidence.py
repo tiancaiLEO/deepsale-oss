@@ -232,7 +232,9 @@ def build_evidence_packet(signal, material) -> dict:
         if "claims" in material:
             raise MaterialInvalid("mixed_claims_and_semantic_material")
         return _validate_semantic_material(signal, material)
-    claims = material.get("claims") or []
+    if "claims" not in material:
+        raise MaterialInvalid("material_contract_missing")
+    claims = material.get("claims")
     if not isinstance(claims, list):
         raise MaterialInvalid("claims_not_a_list")
     text = getattr(signal, "text", None) or ""
@@ -240,9 +242,9 @@ def build_evidence_packet(signal, material) -> dict:
     if problems:
         raise MaterialInvalid("; ".join(problems))
     annotated = []
-    for claim in claims:
+    for index, claim in enumerate(claims, start=1):
         if not isinstance(claim, dict):
-            raise MaterialInvalid("claim_not_an_object")
+            raise MaterialInvalid("claim_not_an_object#%d" % index)
         basis = claim.get("evidence_basis")
         if basis == "text":
             status = "VERIFIED"
@@ -250,7 +252,13 @@ def build_evidence_packet(signal, material) -> dict:
             status = "INFERRED"
         else:
             status = "UNKNOWN"
-        annotated.append({**claim, "status": status})
+        sanitized = {}
+        for key in ("kind", "value", "quote", "evidence_basis"):
+            if key in claim:
+                sanitized[key] = claim[key]
+        sanitized["claim_id"] = "claim-%d" % index
+        sanitized["status"] = status
+        annotated.append(sanitized)
     unknowns = material.get("unknowns")
     if not isinstance(unknowns, list):
         unknowns = []

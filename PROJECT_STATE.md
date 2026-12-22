@@ -2,92 +2,24 @@
 
 ## Current Phase
 
-### 2B 真实搜索停在列表解析（2026-12-21，未合并）
+### 2B 收口：READY FOR PO SIGN-OFF (A/B) — NOT MERGED YET（2026-12-22）
 
-产品负责人要求同时验证漏采与错取。候选 `d86b4b2` 按笔记字段、笔记卡片或官方笔记路径交叉识别，允许同页补证，排除同号异类实体。第 25 轮独审通过第 23、24 轮原反例。固定 14 项合成页中，标注笔记入选从 3/8 提升到 8/8，已知异类误入从 3 降到 0，另 1 项身份待确认。两版前两篇均为笔记，不能用此结果推算真实获客率。独审只放行强制使用当页新结果的第一组采样。普通批复用旧版已验证词表时可能误取商品，工程未放行。
+分支 `tiancaiLEO/oss-p2b-safe31`，基线 `5e1b489`（已确认旧污染提交 `b821a0a` 非祖先提交）。状态：**`READY FOR PO SIGN-OFF (A/B) — NOT MERGED YET`**。代码与 UI 工程、BSK 真机链路、独立 UX 验收与 `blind-38` 盲评均已通过；唯独存在 1 项外部上游阻塞（TikHub `app_v2/get_image_note_detail` 对连续 3 篇新鲜 `normal` 图文笔记返回上游 HTTP 400），因此**尚未合并入 `tiancaiLEO/deepsale-oss-phase-2`、尚未开启 2C**，等待产品负责人 A/B 拍板（A：批准合并并推进 2C，保留外部 400 记录待恢复后单篇复验；B：暂缓合并等待上游恢复或切换详情端点）。详见 [2B 回执](docs/verification/2B.md)。
 
-总控在干净副本复跑一次性工具自测 25/25，通过预检。受控执行 `2b_r6_once.py` 退出 2。按批准顺序调用 App V2 搜索 1 次，HTTP 200、JSON，报 `search_unparseable`，未取得可用列表。回执没有完整字段结构，无法确定失败层级或原始条数，也无法计算真实漏采。旧版请求成功计数为 1，仅反映通过初步响应检查。没有详情、评论、判官、BSK、重试或翻页。首错关闸，账本 `42/5/0/5 → 42/6/0/6`，本地保守新增 0.01 美元，服务商实际扣费未知。12 份历史文件及 BSK 记录摘要未变，保留 `paid_r6.once` 和 `paid_r6_report.json`。未经新批准禁止续调。
+- 全量工程门禁（`.tmp/check2b` 干净副本 @ `5e1b489`）：60 个 `tests/test_*.py` 拆 4 组 × 15 文件经 `.tmp/verify.py` 隔离沙箱，全部 `exit 0, guard True, blocked [], inputs unchanged True`；`G1a 303 passed in 163.30s`、`G1b 391 passed in 133.87s`、`G2 206 passed in 33.22s`、`G3 243 passed in 26.40s`，合计 **`1,143 passed, 0 failed, 0 skipped`**。隐私与防行业硬编码专项 **`45 passed in 9.80s`**（`exit 0`）。Node UX `plugin/test/risk_resume_ui.test.mjs` **`9/9 passed`**、`tests/plugin_ux_regressions.mjs` **`66/66 checks passed`**。插件零差异重建 `REBUILD_EC=0, DIFF_COUNT=0`、`git status` 空。规模 `core/` `.py` 48、`plugin/src/` 4；`git diff --shortstat 93f264c 5e1b489` = `61 files changed, 37254 insertions(+), 490 deletions(-)`；已确认 `b821a0a` 非祖先提交。
+- 独立审查链：`verdict34.md`（`4c7d431` PASS，186/186）→ `verdict35.md`（`3f797fc` FAIL，检出 3 项前端缺陷）→ `verdict35b.md`（`d7146ab` PASS，6/6 + 4/4 探针 + 9/9 + 66/66 + 53/53）→ `verdict36.md`（`b0775e9` PASS，200/200 + 8×12 金丝雀探针 + 10/10 首错即停）→ `verdict37.md`（`ca856a6` PASS，150/150 + `probe_37.py` PASS，0 阻断/0 非阻断）→ `verdict38.md`（`a72226a` FAIL，检出 3 项 `no_active_session` 阻断）→ `verdict38b.md`（`5e1b489` **PASS**，23/23 `probe_38.py` + 12/12 `probe_38b_edges.py` + 185/185 定向 pytest；0 阻断，1 项低风险非阻断观察 `e8b`：非 JSON 纯文本 `exit=1` 含 daemon 标记）。
+- 真机证据链（均在隔离环境，宿主机端口 8520 / 52800 与原进程未动）：`ux-live35` 风控熔断下三源统一禁用并标注「风控熔断（需人工恢复）」，LLM `1671ms`，人工解除熔断后保留 `loads=5/7`、`spent=$0.14`、`risk_hits=2`、`rounds_today=3`，重置环境失败 `2/2 → 0/2`。`ux-live37` TikHub 精简单篇 `run-220e60aec9b6e3c5`（`$0.03`，`16→19/20`，`egress.enabled=false`，`reserved=0`，LLM `1639ms`），零泄漏诊断 `tikhub_last_http400.json` 确认上游 detail HTTP 400，连续跳过新鲜 `normal` 笔记 #1、#2 并尝试 #3，严格停在 `$0.03` 硬上限（`tikhub_detail_failed: http_400_upstream_retryable`），立即关闸 `egress_closed`，最后 `$0.01` 未动。历史 `paid_r8_report.json` 已修正为 `detail_parsed: true, note_id_match: true, title_length: 18, body_length: 101, author_present: true, comments_ok: false, comments_fetched: 0`（`data.data.comments` 列表长度 7 但触发 `comment_unparseable`），新费 `$0.02`、累计 `$0.10`；`paid_r7_report.json` `search_notes` 20→18；`run-05ed2c7fa8aec4b0` HTTP 200 缓存 17 条新鲜笔记（12 normal + 5 video）。`ux-live38` Fix 38B 后 BSK 真实界面验收（`$0.00`，`5/7 → 6/7`，自然 40 分钟冷却满后执行，使用中完整性 Python 修复 IPC pipe `os error 5`）：LLM `1656ms`，`run-f14f5a8e1cb478a0`（`travel@1.0.0`，`BSK 免费只读线`，`task-travel-310dbff8`）终态 **`completed`**，从旧会话 `no_active_session` 自动恢复并打开新隔离会话，`searches_made=1`、`discovered_total=1`、`skipped_reads=1`、`early_stopped=true`、`requests_made=4`、`billable_requests=0`、`cost_cents=0`、`loads_used=6`、`technical_failures=0`、`circuit_open=false`，零登录/验证码/风控拦截；终态 UI `BSK batch_cooldown 6/7`（剩余 `2365s`）、`TikHub 默认关闭 $0.19/$0.20`。清理零残留 `ux-live38`/`bsk-sandbox`/`64903` 进程，宿主机 PID `13800`（8520）与 `14132`（52800）未动，`secrets.env` 恢复 10 项 BSK 键，`ux-entry.txt` 已删，`UX38_TOKEN_LEAKS=0`，18/18 历史不可变哈希（`.tmp/2B-before-live32.sha256`）全部一致（`MISMATCHES=0`）。
+- 独立 UX 验收单（Track A，`.tmp/ux-live38/真实双线验收单.md`）：**`PASS: 23 / BLOCKED-EXTERNAL: 2 / N/A: 1 / FAIL: 0 / DEFECT: 0`**；4 项非阻塞 UX 观察（就绪卡未显式展示 `login_status`、`marker-input` 占位符文案、待审核空态提示仍写离线样例、历史失败运行卡保留内部命令诊断标记）。
+- 独立双盲评估（Track B，`blind-38`，`seed=20261222`，`pack_leak_hits=0`）：样本 `batch-bsk-travel-bd6ff033`（2 条历史真实 BSK 线索，`travel@1.0.0`，`30.00 s`，抓取费 `$0.0000`，模型调用 2 次，模型费 `N/A`，缓存命中 0）。盲评员（严格隔离，只读 `blind_eval_pack.json` 与 `packs/travel/pack.json`）评定 `0 有效 / 2 无效`；Phase 1.1 判官评定 `0 pending_review / 2 rejected_auto`；整体一致率 **`100.00% (2/2)`**，分歧 `0`。TikHub 实机详情对照与同帖配对因上游 400 如实标 **`N/A`**（`same_post_pairs=0`）。样本量 `n=2` 不可外推，交叉引用 [1.1.2.md](docs/verification/1.1.2.md) 大规模真实双盲基准（356 帖召回 `85.33%`、180 帖垃圾拦截 `88.67%` / 漏放 `2.67%`、214 帖开包 SOP F1 `85.03%` / 纯净 200 题 `86.22%`）。
 
-该候选全量复跑 1017 项通过，1 项失败为测试构造的带用户信息网址被隐私扫描识别成邮箱。保持扫描规则，修正合成夹具后再验。双源实证与独立用户验收仍待完成。
+#### 2B 前段记录：Lock 4 停在两处外部阻塞（2026-12-16，历史存档，已被上一节收口取代）
 
-### 2B 离线复验回执（2026-12-21，独立审查仍未通过）
+分支 `tiancaiLEO/oss-p2b-safe31`，当时基线 `bb23d17`（已排除旧污染提交 `b821a0a`）。当时状态为 **BLOCKED（工程门禁与前段真机通过，按 Lock 4 停在两处外部阻塞处升级，暂未合入 `deepsale-oss-phase-2` 主线 / 暂不开 2C）**。
 
-施工候选 `722b507` 相对第 23 轮审查的 `4d3cb1e` 只缩短了合成测试的工作区目录，避免 Windows 缓存路径恰好达到 260 字符。产品逻辑不变。队列原始配置损坏、旧报价、非法查询计划经独审验证均未外发，普通批仍可入队。下节无类型选帖的 3 个反例在一次性工具与产品小批均可复现，未计入仓库常规测试。
-
-总控在干净副本按以下三组复验。总计 953 项通过，退出码均为 0，隔离守卫已加载，拦截列表为空，输入未变。包括隐私 34 项、防硬编码 11 项、工作区隔离 46 项、交付 9 项、免费及付费驱动专项各 28、50 项。每组报告位于副本 `.tmp/runs/<编号>/receipt.json` 和同目录的 `output.txt`。
-
-| 分组 | 通过 | 编号 |
-| --- | ---: | --- |
-| 2B 回归 | 170 | 1797826510241728100 |
-| 其余 2B | 245 | 1797826510237728100 |
-| 历史回归 | 538 | 1797826617404110000 |
-
-```powershell
-$tests = @(Get-ChildItem tests -File -Filter 'test_*.py' | ForEach-Object { "tests/$($_.Name)" })
-$reg = @($tests | Where-Object { $_ -like 'tests/test_2b_*regressions.py' })
-$rest = @($tests | Where-Object { $_ -like 'tests/test_2b_*' -and $_ -notlike '*regressions.py' })
-$old = @($tests | Where-Object { $_ -notlike 'tests/test_2b_*' })
-.venv/Scripts/python.exe -B .tmp/verify.py @reg
-.venv/Scripts/python.exe -B .tmp/verify.py @rest
-.venv/Scripts/python.exe -B .tmp/verify.py @old
-```
-
-`git diff --stat 93f264c 722b507` 共 52 文件，新增 26112 行，删除 372 行，核心 Python 文件 48 个。从该提交导出插件，运行 `node plugin/scripts/build.mjs` 与 `node plugin/scripts/build-client.mjs` 均退出 0，4 个发布文件与 Git 对象一致。隔离空宿主启停与重启烟测通过。付费实测、双源盲评、独立界面业务验收仍未完成，禁止据此合并。
-
-### 2B 付费搜索候选身份未通过（2026-12-21，Lock 4）
-
-第 22 轮独审在 `4935f4d` 发现带商品、店铺或评论类型的结果可被误当成笔记。第 23 轮在 `4d3cb1e` 复跑，原 40 项、类型专项 10 项、共享路径 6 项通过。搜索、详情及首评明确失败分别停在第 1、2、3 次，缓存与入库每帖最多 4 条。但移除类型标识后，另 3 个合成反例仍失败。搜索适配器允许凭通用标识和文字推断笔记，即使没有明确笔记号，且该标识等于商品号、店铺号或评论号。三例都把异类标识写入缓存并用于第 2 次模拟请求。尚无证据表明真实供应商会返回这三种形状。
-
-同一选帖边界连续两轮未通过，暂停该路径并上报产品负责人。建议仅对付费候选要求可核查的笔记身份，跳过不确定条目，接受召回率可能下降。未执行本轮真实请求，实际账本仍为 `42/5/0/5`，闸门关闭。独审回执位于隔离审查树的 `.tmp/verdict22.md` 与 `.tmp/verdict23-r6.md`。工程与独立用户验收未签收，2B 未合并。
-
-### 2B 搜索优先的采样变更与复审（2026-12-21，未放行）
-
-产品负责人批准调整原帖失败后的剩余 10 次请求顺序，合计上限 0.10 美元，分组上限和取样规则见 `PHASE2_TASKS.md`。旧帖不再请求，独立界面批预留同帖名额。预检时本地账本为 `42/5/0/5`，付费闸门关闭，一次性标记未使用，12 份历史文件和 BSK 用量记录未变。
-
-独立审查在合成环境发现四项阻断。异常队列中的整型标记可绕过报价复核，搜索或评论明确返回失败时仍可能继续发请求，用户资料项可能误入详情请求，首屏评论缓存可能超过上限。另有驱动层边界和 Windows 长路径两项回归。修复后须重新验证，单独通过一次性工具自测不能放行实调。双源盲评、工程终验和独立用户验收均待完成。
-
-### 2B 第 16 轮复审通过，原帖详情业务失败（2026-12-20）
-
-第 16 轮移除按关键词推测扣费的逻辑，仅接受明确字段和已验证的完整短句。上轮否定语句的回执和回放均正确。独立审查的 7 组入口、8 组回放、35 项自测，以及总控在干净副本运行的 35 项自测均退出 0。审查只放行一次原帖详情读取。
-
-候选 `455d5f4` 在原隔离工作区执行 Web V3 详情 GET 一次，退出码 2。HTTP 200，外层成功，内层 `ok=true`、`success=false`、业务码非成功、`data=null`。没有笔记卡片，帖号、标题与正文长度均不可测，无法核对作者或同帖关系。新增观察 0 条。脱敏样本散列与报告吻合，离线回放重现 `envelope_markers_invalid`。上游返回业务失败，具体原因未知。不得由此推断令牌、账号权限或原帖可用性。
-
-按首错停测，未重试、翻页、搜索、请求评论或调用判官。付费闸门已关闭，账本由 `42/4/0/4` 变为 `42/5/0/5`，本地保守记账 0.01 美元，服务商实际扣费未知。四轮历史标记和报告、试用配置、BSK 用量记录均未变。BSK 累计加载仍为 5 次。需区分上游明确失败和本地结构解析失败，修正产品成功计数与提示。双源盲评、工程终验和独立用户操作验收尚未完成，2B 未合并。
-
-### 2B 单次详情诊断工具复审未放行（2026-12-20，Lock 4）
-
-施工已在产品负责人指定的 OpenRouter DeepSeek V4.1 Flash 1214 会话恢复。产品候选仍为 `455d5f4`。本轮改动仅涉及隔离环境中的一次性工具与合成自测，未修改产品代码。两轮独立复审均发现计费提示误判，按 Lock 4 停止并上报产品负责人。
-
-第 14 轮发现否定和不确定语句误判为已扣费、密钥验证成功误判为权限拒绝。第 15 轮确认这些指定用例和回放差异已修复，独立审查及总控干净副本均通过 35 项合成自测。但独立反例 `No credits were deducted for this request.` 仍被判为已扣费。工具单独匹配 `deducted`，忽略了前面的否定，脱敏样本也固化了错误结果。下一步建议仅按明确的结构化计费字段和经过验证的完整语句分类，其余标为未知。服务商计费证据与本地预算记账分开报告。
-
-本轮新增 TikHub 实调 0 次，BSK 新增加载 0 次。历史账本 `42/4/0/4`，闸门关闭，BSK 累计加载 5 次。未放行真实详情、搜索、评论、双盲对照或独立用户操作验收。2B 未合并。
-
-### 2B 续接与施工额度阻塞（2026-12-20，Lock 4）
-
-补充审批已落到 `986188e` 的[施工清单](PHASE2_TASKS.md)、[审批单](phase2_design.md)和[总执行规划](EXECUTION_PLAN.md)。按真实双源采集与双盲对照、独立工程复审与干净复验、独立 DSH 用户界面验收的顺序交付。2B 未合并，2C 未启动。
-
-候选仍为 `455d5f4`。指定的 DeepSeek V4.1 Flash · Magpie 路由组在施工续派和同组重试时连续两次返回 HTTP 429，WorkBuddy 上游明确返回 `insufficient_quota`（14018）。已停止该路径并上报产品负责人。失败来自施工模型，期间没有发起 TikHub、BSK 或判官请求。付费闸门关闭，累计账本仍为 `42/4/0/4`，BSK 累计加载 5 次。
-
-恢复时先完成单次详情的脱敏诊断和离线自测，验证能区分 HTTP 状态、业务失败、结构缺失和身份冲突。核验旧账及全部标记，在原隔离工作区按单独授权顺序执行。首错即停。真实搜索、评论、同帖去重、双盲质量成本对照和独立用户验收均未放行。
-
-### Phase 2B · Web V3 详情单次验证（2026-12-20）
-
-**本次 HTTP 200，正文解析未通过。** 2A 已合并，2B 施工和审查候选均为 `455d5f4`，尚未合并。产品只将详情改为 `GET /api/v1/xiaohongshu/web_v3/fetch_note_detail`，仅传 `note_id`，不再回退到旧详情。App V2 搜索和评论调用保持原样。负责人此前反馈搜索曾返回 400，评论可用性未知。两项本轮均未实测，付费整链路仍待验收。
-
-- **离线复验**　独立审查第 11、12 轮退回的身份、历史校验等问题已修复。第 13 轮仅放行原隔离根原帖一次请求，产品定向 14 项、工具合成 24 项、独立反例 6 项通过。总控干净克隆分组 185 + 169 + 536 = 890 项通过，另复跑隐私及防硬编码 45 项，退出码均为 0。相对上次详情候选 `5e0dba1` 共 13 文件、增加 815 行、删除 446 行。核心仍为 48 个 Python 模块。
-- **现场结果**　只发出 1 次详情请求，收到 JSON 和计费相关提示，单次工具退出 2。解析器未能确认有效 `note_card`，回执为 `structure_error`。帖号、标题、正文的长度均未取到，回执中的 0 是默认值。同帖与跨源去重未验证，新增观察和对象均为 0。分类器对包括键名在内的文本做关键词匹配，粗分类不足以认定权限错误。未留存原始响应，无法从本次回执定位具体失败字段。
-- **预算和边界**　账本按预算美分、已记美分、预留美分、累计请求数的顺序从 `42/3/0/3` 变为 `42/4/0/4`，新增保守记账 0.01 美元。未另查供应商账单。零重试、翻页、搜索、评论、模型和 BSK 请求。付费闸门已关，独占标记保留，前三轮标记与回执、免费线用量、试跑配置的散列均不变。本轮授权已用完。
-- **续接**　先用已有的脱敏响应结构离线核对各层状态的类型和值、条目数量、父子身份一致性和正文类型。后续诊断应区分业务状态、结构缺失和身份冲突，只保留脱敏的分支与计数。禁止清账、重用标记或将 HTTP 200 当成同帖通过。任何新增付费实测均须重新获得条数及预算授权。
-
-### Phase 2B 付费实测阻塞与 Lock 4 上报（2026-12-16）
-
-2A 已合并。真实 BSK 与判官已跑通。2B 最新候选 `5e0dba1` 已通过独立产品复审及干净克隆分组复验（536 + 169 + 157 = 862 项，退出码均为 0）。付费详情尚未取回，真实跨源同帖去重和成本效果对照未验收，2B 未合并。
-
-两次分别授权的 TikHub 联调都在同帖详情 `GET /api/v1/xiaohongshu/app_v2/get_note_detail` 收到 HTTP 403。第二次收到 JSON 错误，脱敏分类为 `permission_denied`。已核对运行时凭据与授权来源一致，具体拒绝规则尚未查明。每轮仅一次详情请求，未重试、未翻页，搜索和评论请求均为零。两轮累计按尝试保守记账 0.02 美元，预留为零，实际扣费以服务商账单为准。付费闸门已关闭，原账本和两轮标记均保留。
-
-第三轮另获同帖单次授权，上限 0.01 美元。候选只用 `GET /api/v1/xiaohongshu/app_v2/get_image_note_detail` 读取正文，仅传笔记编号，无自动回退。一次性工具经退回复修，合成自测 14 项及独立反例 4 项通过。真实请求 1 次仍为 HTTP 403，工具退出 2，立即停止。脱敏分类 `route_or_token_permission` 包含 403 兜底，不能据此确定拒绝规则。三轮共 3 次详情，0 次搜索、评论或重试，累计保守记账 0.03 美元，预留为零。闸门已关闭，第三轮授权已用完，前两轮审计文件、免费线用量和试跑配置校验未变。
-
-已停止付费实测并上报产品负责人。待确认服务商侧拒绝原因、授权条件及新的测试授权和预算后再安排。恢复时保留历史计数，不得重置账本或用模拟结果代替双线实证。
+- 唯一失败的旧顺序断言已修正（`test_2b_r6_blockers.py` 图文优先期望 `[NOTE_A, "8" * 24, "7" * 24]`）；定向命令 `91 passed`（46 + 34 隐私 + 11 防硬编码）exit `0`。当时全量门禁 `1,075 passed, 1 failed`（修复后复跑确认）、0 skipped；隐私与防硬编码 `45 passed`；Node UX `66/66`；独立反重力审查链最新结论均 PASS。
+- 当时冻结账本：TikHub `budget 15 / spent 14 / reserved 0 / outbound 14`（剩余 1 次 $0.01 未花）；BSK `loads 5/7`、`env_guard.streak 1`。
+- 当时两大外部阻塞：TikHub `app_v2/get_image_note_detail` 连续 2 次 `http_400` 停测；宿主机既有 `bsk.exe` 占用默认 WS 端口 `52800`，隔离 `bsk-sandbox` 无法绑定（严禁私自杀宿主进程）。
+- 当时独立真机 UX 验收单归档：`oss-p2b-ux/.tmp/ux-live33/真实双线验收单.md`（未进跟踪库）。
 
 ### Phase 2 已批准，2A 开工（2026-12-15）
 
@@ -107,6 +39,15 @@ $old = @($tests | Where-Object { $_ -notlike 'tests/test_2b_*' })
 #### 2A 通过，转入 2B（2026-12-16）
 
 复审退回 `244e1ce` 的七个新变体，DSH 返修至 `477d127`。独立 Codex 6.3 Extra high 第三轮审查通过，总控干净克隆验证 536 项、隐私与硬编码 45 项、定向反例 43 项、Node 122 项、真宿主 66 项、Playwright 50 项均通过。浏览器阻塞已由全新隔离 Playwright 配置及按状态处理首次引导解决。[2A 中文回执](docs/verification/2A.md)记录原始证据与边界。2B 先接独立 BSK 只读免费链路与真判官，TikHub 未获单独预算批准前保持零请求。
+
+#### 2B 二次返修 Lock 4 记录（2026-12-16）
+
+- 同一外部阻碍第一次出现：`6e419e5` 独立复审在 Windows 长测试夹具路径下触发长度限制失败；已通过短夹具与调词状态文件名修订（`af17753`/`c702eea`）修正并复验通过。
+- 同一类阻碍第二次出现：`cce8dcc` 在独立干净副本复验得 718 通过、4 失败；新增回归中 3 项付费缓存用例因 `state.py` 把缓存全名再追加 `.tmp-` 与随机串，临时路径达 262–268 字符超出 Windows 长度限制而 `FileNotFoundError`；同因导致 `test_concurrent_rejudge_and_source_rerun_claim_once_either_order` 首次付费缓存落盘失败（首跑 `failed`）。按 Lock 4 已停止原条件重复重试并上报；随后从根因将 `state.py` 改为同目录排他创建与目标文件名无关的固定短随机临时文件（16 位 hex + `.tmp`），保留随机性、防跨户 guard、防覆盖排他创建、原子替换与异常清理，并同步核查文件锁/调词临时写入与短夹具；不记录任何真实路径、凭据或私有信息。修复与更深独立副本验证证据见 `.tmp/2B-length.md`。
+
+#### 2B 链接标识修复 Lock 4 外部工具阻塞记录（2026-12-16）
+
+外部工具阻塞：原会话上下文压缩后仍高于阈值，第二次摘要未能缩短；已停用原会话并同模型新上下文接力，继续执行已批准的 2B 最小链接标识修复。全部验证仅本树合成离线，无外联、真实凭据、默认环境或其他工作树。
 
 ### 历史阶段与交接记录
 - **Phase 0: Repository Foundation** — Completed (`main` initialized, public GitHub repo created, governance & plan committed).

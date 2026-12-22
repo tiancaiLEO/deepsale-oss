@@ -47,6 +47,7 @@ const GET_ROUTES = [
   /^\/api\/v1\/packs\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/(?:preferences|suggestions)(?:\?|$)/,
   /^\/api\/v1\/workspace(?:\?|$)/,
   /^\/api\/v1\/readiness(?:\?|$)/,
+  /^\/api\/v1\/query-plan(?:\?|$)/,
   /^\/api\/v1\/runs(?:\?|$)/,
   /^\/api\/v1\/runs\/run-[0-9a-f]{6,32}(?:\?|$)/,
   /^\/api\/v1\/rejudge\/queue(?:\?|$)/,
@@ -64,6 +65,9 @@ const POST_ROUTES = [
   /^\/api\/v1\/packs\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/preferences(?:\?|$)/,
   /^\/api\/v1\/packs\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/suggestions\/confirm(?:\?|$)/,
   /^\/api\/v1\/risk\/resume$/,
+  /^\/api\/v1\/settings\/test-llm$/,
+  /^\/api\/v1\/settings\/sources$/,
+  /^\/api\/v1\/leads\/[^/]+\/verify$/,
 ]
 const PROOF = /^[0-9a-f]{64}$/
 
@@ -220,7 +224,10 @@ function requestOn(agent, target, method, path, payload, credential) {
         })
       },
     )
-    request.setTimeout(15000, () => request.destroy(new Error('timeout')))
+    // Real judge calls may wait on the configured model deadline (default 60s);
+    // keep the local proxy above that so a slow call does not look like a
+    // failure and invite a duplicate manual submission.
+    request.setTimeout(180000, () => request.destroy(new Error('timeout')))
     request.on('error', (error) => resolve({ status: 0, json: null, text: '', socket: request.socket, error }))
     if (body) request.write(body)
     request.end()
@@ -240,7 +247,7 @@ function proofMatches(expected, provided) {
  * same connection. Nothing is sent if the proof is missing, stale or foreign.
  */
 async function openVerified(target) {
-  const agent = new http.Agent({ keepAlive: true, maxSockets: 1, maxFreeSockets: 1, timeout: 15000 })
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1, maxFreeSockets: 1, timeout: 180000 })
   const challenge = randomBytes(16).toString('hex')
   const peer = await requestOn(agent, target, 'POST', '/challenge', { challenge })
   const close = () => agent.destroy()
@@ -441,6 +448,25 @@ export function workspace() {
 
 export function readiness() {
   return call('/api/v1/readiness')
+}
+
+export function queryPlan(query) {
+  return call(withQuery('/api/v1/query-plan', query))
+}
+
+export function testLlm(payload) {
+  return call('/api/v1/settings/test-llm', { method: 'POST', body: payload || {} })
+}
+
+export function configureSource(payload) {
+  return call('/api/v1/settings/sources', { method: 'POST', body: payload || {} })
+}
+
+export function verifyLead(leadRef, payload) {
+  return call('/api/v1/leads/' + encodeURIComponent(String(leadRef)) + '/verify', {
+    method: 'POST',
+    body: payload || {},
+  })
 }
 
 export function riskResume(payload) {

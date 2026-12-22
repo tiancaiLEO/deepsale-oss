@@ -77,7 +77,8 @@ def _latest_judgments(store, scoped_leads: list[tuple[int, int]]) -> dict:
     rows = store._connection.execute(
         "SELECT j.lead_id, j.content_id, j.disposition, j.reject_code, j.reject_text, "
         "j.timeval_status, j.error_code, j.failure_reason, j.judged_at, j.evidence_json, "
-        "j.retryable, j.attempts, j.judgment_id FROM judgments j ORDER BY j.judgment_id"
+        "j.retryable, j.attempts, j.judgment_id, j.failure_count, j.next_retry_at, "
+        "j.last_failure_at FROM judgments j ORDER BY j.judgment_id"
     ).fetchall()
     latest: dict = {}
     for row in rows:
@@ -139,6 +140,13 @@ def _delivery_counts(store, scoped_leads: list[tuple[int, int]]) -> dict:
     return {"cards": cards, "pending_tasks": pending_tasks, "table_rows": table_rows}
 
 
+def _withdrawn_delivery_pairs(store) -> set[tuple[int, int]]:
+    rows = store._connection.execute(
+        "SELECT lead_id, content_id FROM delivery_withdrawals"
+    ).fetchall()
+    return {(int(row["lead_id"]), int(row["content_id"])) for row in rows}
+
+
 def _feedback_by_delivery(store, cards: dict) -> dict:
     """Map one delivery row id to its latest recorded feedback state."""
     wanted = {
@@ -198,12 +206,14 @@ def funnel(store, *, task_id=None, batch_id=None) -> dict:
     judgments = _latest_judgments(store, pairs)
     decisions = _decisions(store, pairs)
     deliveries = _delivery_counts(store, pairs)
+    withdrawn = _withdrawn_delivery_pairs(store)
     feedback = _feedback_by_delivery(store, deliveries["cards"])
 
     counts = {
         "total_leads": len(leads),
         "pending_review": 0,
         "needs_rejudge": 0,
+        "unresolved": 0,
         "rejected_auto": 0,
         "approved": 0,
         "rejected_human": 0,
@@ -212,9 +222,15 @@ def funnel(store, *, task_id=None, batch_id=None) -> dict:
     for lead in leads:
         key = (lead["lead_id"], lead["content_id"])
         bucket = _bucket(judgments.get(key), decisions.get(key))
-        if bucket in counts:
+        if bucket in ("unresolved", "decided_other"):
+            counts["unresolved"] += 1
+        elif bucket in counts:
             counts[bucket] += 1
-        if bucket == "approved" and not deliveries["cards"].get(key):
+        if (
+            bucket == "approved"
+            and not deliveries["cards"].get(key)
+            and key not in withdrawn
+        ):
             counts["pending_push"] += 1
 
     card_rows = [delivery for entries in deliveries["cards"].values() for delivery in entries]
@@ -367,6 +383,7 @@ def lead_list(
     judgments = _latest_judgments(store, pairs)
     decisions = _decisions(store, pairs)
     deliveries = _delivery_counts(store, pairs)
+    withdrawn = _withdrawn_delivery_pairs(store)
     feedback = _feedback_by_delivery(store, deliveries["cards"])
     wanted_state = str(state) if state not in (None, "", "all", "any") else None
     pack_filter_name = None
@@ -390,9 +407,16 @@ def lead_list(
         # Old rows keep their decision for an older revision; the current funnel
         # counts only the current revision, and so does this list.
         if wanted_state is not None:
-            matched = bucket == wanted_state
+            if wanted_state == "unresolved":
+                matched = bucket in ("unresolved", "decided_other")
+            else:
+                matched = bucket == wanted_state
             if wanted_state == "pending_push":
-                matched = bucket == "approved" and not cards
+                matched = (
+                    bucket == "approved"
+                    and not cards
+                    and key not in withdrawn
+                )
             if not matched:
                 continue
         document = store.lead_context(lead["lead_id"])
@@ -454,6 +478,11 @@ def lead_list(
                 "timeval_status": judgment.get("timeval_status") if judgment else None,
                 "error_code": judgment.get("error_code") if judgment else None,
                 "failure_reason": judgment.get("failure_reason") if judgment else None,
+                "failure_count": (
+                    int(judgment.get("failure_count") or 0) if judgment else 0
+                ),
+                "next_retry_at": judgment.get("next_retry_at") if judgment else None,
+                "last_failure_at": judgment.get("last_failure_at") if judgment else None,
                 "claims": {
                     "claims": claims,
                     "unknowns": evidence.get("unknowns") or [],

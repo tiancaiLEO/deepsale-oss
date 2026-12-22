@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import stat
 import time
 import hashlib
@@ -34,6 +35,7 @@ _EXPLICIT_ONLY_TAIL = (
     "仅标入 missing_fields 提醒人工复核；严禁以路人评论数量多、竞争激烈"
     "或路人发言为由拒单。"
 )
+_SCRATCH_ATTEMPTS = 10
 _HUMAN_PREFIX_RE = re.compile(
     r"(?i)^\s*human\s*[:：]\s*[yn](?![A-Za-z0-9_])[\s:：,，;；|\-–—]*"
 )
@@ -278,6 +280,62 @@ def _row_pack_names(snapshot_json) -> set[str]:
     except (ValueError, TypeError):
         return set()
     return _snapshot_pack_names(snapshot)
+
+
+def _snapshot_pack_pairs(snapshot) -> set[tuple[str, str | None]]:
+    pairs: set[tuple[str, str | None]] = set()
+    stack = [(snapshot, 0)]
+    while stack:
+        current, level = stack.pop()
+        if level > 6:
+            continue
+        if isinstance(current, Mapping):
+            for key in ("pack", "pack_name"):
+                if key not in current:
+                    continue
+                value = current.get(key)
+                if isinstance(value, Mapping):
+                    name = value.get("name")
+                    version = value.get("version")
+                    if isinstance(name, str) and name.strip():
+                        pairs.add(
+                            (
+                                name.strip(),
+                                str(version).strip() if version is not None else None,
+                            )
+                        )
+                elif isinstance(value, str) and value.strip():
+                    text = value.strip()
+                    if "@" in text:
+                        name, _, version = text.partition("@")
+                        pairs.add((name.strip(), version.strip() or None))
+                    else:
+                        pairs.add((text, None))
+            for value in current.values():
+                if isinstance(value, (Mapping, list, tuple)):
+                    stack.append((value, level + 1))
+        elif isinstance(current, (list, tuple)):
+            for item in current:
+                if isinstance(item, (Mapping, list, tuple)):
+                    stack.append((item, level + 1))
+    return pairs
+
+
+def _row_matches_pack(
+    snapshot_json, pack_name: str, pack_version: str | None
+) -> bool:
+    if not isinstance(snapshot_json, str) or not snapshot_json.strip():
+        return False
+    try:
+        snapshot = json.loads(snapshot_json)
+    except (ValueError, TypeError):
+        return False
+    if not pack_version:
+        return pack_name in _snapshot_pack_names(snapshot)
+    for name, version in _snapshot_pack_pairs(snapshot):
+        if name == pack_name and version == str(pack_version):
+            return True
+    return False
 
 
 def _first_text(*values) -> str:
@@ -589,6 +647,8 @@ def build_feedback_profile(
     *,
     min_exclude_count: int = 2,
     min_hint_count: int = 2,
+    task_id: str | None = None,
+    pack_version: str | None = None,
 ) -> dict:
     """Aggregate one pack's feedback inside the current workspace store."""
     if isinstance(min_exclude_count, bool) or not isinstance(min_exclude_count, int):
@@ -646,6 +706,7 @@ def build_feedback_profile(
 
     decision_rows = connection.execute(
         "SELECT d.decision, d.reason_code, d.reason_text, d.note, "
+        "l.task_id AS lead_task_id, "
         "c.text AS text, c.extended_json AS extended_json, "
         "b.snapshot_json AS snapshot_json "
         "FROM decisions d "
@@ -653,12 +714,13 @@ def build_feedback_profile(
         "JOIN contents c ON c.content_id = d.content_id "
         "JOIN batches b ON b.batch_id = COALESCE(d.batch_id, l.first_batch_id) "
         "WHERE d.actor = 'human' AND l.client = ? AND b.client = ? "
-        "ORDER BY d.lead_id, d.content_id",
-        (client, client),
+        + ("AND l.task_id = ? " if task_id is not None else "")
+        + "ORDER BY d.lead_id, d.content_id",
+        (client, client) + ((str(task_id),) if task_id is not None else ()),
     ).fetchall()
 
     for row in decision_rows:
-        if pack_name not in _row_pack_names(row["snapshot_json"]):
+        if not _row_matches_pack(row["snapshot_json"], pack_name, pack_version):
             continue
         decision = row["decision"]
         author_text = _author_text_from_row(row["text"], row["extended_json"])
@@ -721,7 +783,7 @@ def build_feedback_profile(
                 entry[1] += 1
 
     feedback_rows = connection.execute(
-        "SELECT fe.state AS state, c.text AS text, "
+        "SELECT fe.state AS state, l.task_id AS lead_task_id, c.text AS text, "
         "c.extended_json AS extended_json, b.snapshot_json AS snapshot_json "
         "FROM feedback_events fe "
         "JOIN deliveries d ON d.delivery_id = fe.delivery_row_id "
@@ -729,12 +791,13 @@ def build_feedback_profile(
         "JOIN contents c ON c.content_id = d.content_id "
         "JOIN batches b ON b.batch_id = COALESCE(fe.batch_id, d.batch_id, l.first_batch_id) "
         "WHERE fe.client_id = ? AND l.client = ? AND b.client = ? "
-        "ORDER BY fe.event_id",
-        (client, client, client),
+        + ("AND l.task_id = ? " if task_id is not None else "")
+        + "ORDER BY fe.event_id",
+        (client, client, client) + ((str(task_id),) if task_id is not None else ()),
     ).fetchall()
 
     for row in feedback_rows:
-        if pack_name not in _row_pack_names(row["snapshot_json"]):
+        if not _row_matches_pack(row["snapshot_json"], pack_name, pack_version):
             continue
         state = row["state"]
         author_text = _author_text_from_row(row["text"], row["extended_json"])
@@ -1000,24 +1063,61 @@ def _write_override(
     }
     if client_preferences is not None:
         payload["client_preferences"] = dict(client_preferences)
-    temp_path = context.require_owned(
-        owned_dir
-        / (".fb.%x.%x.tmp" % (os.getpid(), time.time_ns() & 0xFFFFFFFF))
-    )
+    scratch = None
+    handle = None
     try:
-        temp_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
+        text = (
+            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         )
-        os.replace(temp_path, target)
-    except Exception:
-        try:
-            if temp_path.exists():
-                temp_path.unlink()
-        except OSError:
-            pass
-        raise FeedbackCalibrationError("feedback_override_write_failed") from None
+        for _ in range(_SCRATCH_ATTEMPTS):
+            candidate = context.require_owned(
+                owned_dir / _override_scratch_name(target)
+            )
+            try:
+                handle = os.open(
+                    str(candidate),
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                )
+            except FileExistsError:
+                continue
+            except OSError:
+                raise FeedbackCalibrationError("feedback_override_write_failed") from None
+            scratch = candidate
+            break
+        if handle is None or scratch is None:
+            raise FeedbackCalibrationError("feedback_override_write_failed")
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            handle = None
+            stream.write(text)
+        os.replace(scratch, target)
+    except BaseException as error:
+        if handle is not None:
+            try:
+                os.close(handle)
+            except OSError:
+                pass
+        if scratch is not None:
+            try:
+                scratch.unlink()
+            except OSError:
+                pass
+        if isinstance(error, FeedbackCalibrationError):
+            raise
+        if isinstance(error, Exception):
+            raise FeedbackCalibrationError("feedback_override_write_failed") from None
+        raise
     return target, confirmed_at
+
+
+def _override_scratch_name(target: Path) -> str:
+    """Random same-directory scratch name no longer than the target name."""
+    max_hex = len(target.name) - 4
+    if max_hex < 2:
+        raise FeedbackCalibrationError("feedback_override_write_failed")
+    hex_len = min(16, max_hex)
+    raw = secrets.token_hex((hex_len + 1) // 2)[:hex_len]
+    return "%s.tmp" % raw
 
 
 def _resolve_selected_suggestions(profile, selected) -> list[str]:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from c_harness import load_spec, open_store, open_workspace, write_pack
+from deepsale import feedback_profile
 from deepsale.feedback_profile import (
     FeedbackCalibrationDenied,
     FeedbackCalibrationError,
@@ -659,6 +661,86 @@ def test_structural_constraints_excluded_from_candidate_exclude_and_safe_apply(
     buyer = _signal("求靠谱设计团队合作，全程远程不需要坐班，预算充足")
     assert prefilter_list_item(updated_spec, buyer) is None
     store.close()
+
+
+def test_override_write_short_exclusive_temp_near_path_limit_and_cleanup(
+    tmp_path, monkeypatch
+) -> None:
+    tail = (
+        Path("instance")
+        / "workspaces"
+        / "clients"
+        / "client_alpha"
+        / "config"
+        / "feedback_overrides"
+    )
+    old_name_len = len(".fb.%x.%x.tmp" % (os.getpid(), 0xFFFFFFFF))
+    desired_parent_len = 261 - old_name_len
+    pad_len = desired_parent_len - len(str(tmp_path / tail)) - 1
+    assert pad_len > 0
+    parts = []
+    remaining = pad_len
+    while remaining > 0:
+        take = remaining if remaining <= 200 else 100
+        parts.append("p" * take)
+        remaining -= take + (1 if remaining > take else 0)
+    long_root = tmp_path.joinpath(*parts)
+    assert len(str(long_root / tail)) == desired_parent_len
+    store, context, spec, batch, pack = _calibration_case(
+        long_root, [("SRC-LONG-1", "想找靠谱团队做方案，预算充足")]
+    )
+    target = (
+        context.base_dir / "config" / "feedback_overrides" / (pack.name + ".json")
+    )
+    assert len(str(target)) <= 259
+    old_temp = target.parent / (".fb.%x.%x.tmp" % (os.getpid(), 0xFFFFFFFF))
+    assert len(str(old_temp)) > 259
+    override_dir = target.parent
+    override_dir.mkdir(parents=True, exist_ok=True)
+    hex_len = min(16, len(target.name) - 4)
+    tokens = iter(["a" * 16, "b" * 16, "c" * 16])
+    monkeypatch.setattr(
+        feedback_profile.secrets, "token_hex", lambda size: next(tokens)
+    )
+    colliding = override_dir / ("a" * hex_len + ".tmp")
+    colliding.write_text("foreign-temp", encoding="utf-8")
+    applied = apply_feedback_calibration(
+        store, pack.name, actor="human", confirm=True,
+        feedback_hints=["长路径偏好"],
+    )
+    assert applied["applied"] is True
+    assert colliding.read_text(encoding="utf-8") == "foreign-temp"
+    assert target.is_file()
+    assert [p.name for p in override_dir.glob("*.tmp")] == [colliding.name]
+    before = target.read_text(encoding="utf-8")
+
+    def fail_replace(src, dst):
+        raise PermissionError("synthetic replace failure")
+
+    monkeypatch.setattr(feedback_profile.os, "replace", fail_replace)
+    with pytest.raises(FeedbackCalibrationError) as caught:
+        apply_feedback_calibration(
+            store, pack.name, actor="human", confirm=True,
+            feedback_hints=["失败清理"],
+        )
+    assert str(caught.value) == "feedback_override_write_failed"
+    assert target.read_text(encoding="utf-8") == before
+    assert colliding.read_text(encoding="utf-8") == "foreign-temp"
+    assert [p.name for p in override_dir.glob("*.tmp")] == [colliding.name]
+    store.close()
+
+
+def test_override_scratch_name_not_longer_than_target_even_with_long_parent(
+    tmp_path,
+) -> None:
+    long_parent = tmp_path / ("p" * 300)
+    assert len(str(long_parent)) > 253
+    for filename in ("demo_pack_a.json", "ab.json", "x" * 40 + ".json"):
+        name = feedback_profile._override_scratch_name(long_parent / filename)
+        assert name.endswith(".tmp")
+        assert len(name) <= len(filename)
+        hex_part = name[:-4]
+        assert hex_part and all(ch in "0123456789abcdef" for ch in hex_part)
 
 
 def test_human_prefix_attachment_multiline_reason_code_and_competition_noise(

@@ -38,6 +38,8 @@ _RESERVED_PORT = 8520
 _DEFAULT_SEPARATOR = "="
 _FENCE_OPEN_RE = re.compile(r"^```[A-Za-z0-9_-]*\s*")
 _FENCE_CLOSE_RE = re.compile(r"\s*```$")
+_PROBE_PROMPT = "Reply only OK"
+_PROBE_MAX_TOKENS = 32
 
 _FALLBACK_ENV = "DEEPSALE_LLM_FALLBACK_MODELS"
 _BASE_URL_ENV = "DEEPSALE_LLM_BASE_URL"
@@ -48,6 +50,19 @@ _ATTEMPTS_ENV = "DEEPSALE_LLM_MAX_ATTEMPTS"
 _PROVIDER_ENV = "DEEPSALE_LLM_PROVIDER"
 _DISABLE_THINKING_ENV = "DEEPSALE_LLM_DISABLE_THINKING"
 _BORDERLINE_ENV = "DEEPSALE_LLM_BORDERLINE_REVIEW"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect; the credential stays on the configured origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _direct_opener():
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirect()
+    ).open
 
 
 class LLMConfigError(RuntimeError):
@@ -408,6 +423,178 @@ def extract_content_only(response_payload: dict) -> str:
     return content
 
 
+def _provider_family_and_thinking(config: LLMJudgeConfig, model: str) -> tuple:
+    """Shared provider-family recognition for probe and judge request quirks."""
+    hint = (config.provider_hint or "").strip().lower()
+    folded_model = (model or "").strip().lower()
+    magpie_or_deepseek = (
+        hint.startswith("magpie")
+        or hint.startswith("deepseek")
+        or "deepseek" in folded_model
+        or "magpie" in folded_model
+    )
+    thinking = None
+    if magpie_or_deepseek or config.disable_thinking:
+        thinking = {"type": "disabled"}
+    return magpie_or_deepseek, thinking
+
+
+def _probe_content_valid(content) -> bool:
+    """Only a non-empty ordinary message content counts as a live probe."""
+    if not isinstance(content, str):
+        return False
+    text = content.strip()
+    if not text:
+        return False
+    if text in ("{}", "[]") or text.casefold() == "null":
+        return False
+    return True
+
+
+def build_judge_client_from_workspace(
+    context,
+    *,
+    opener=None,
+    feedback_hints: Sequence[str] = (),
+    should_stop=None,
+) -> OpenAICompatibleJudgeClient:
+    """Build the real client strictly from this workspace's ``secrets.env``."""
+    config = LLMJudgeConfig.from_workspace(context)
+    if opener is not None:
+        return OpenAICompatibleJudgeClient(
+            config,
+            feedback_hints=feedback_hints,
+            opener=opener,
+            should_stop=should_stop,
+        )
+    return OpenAICompatibleJudgeClient(
+        config, feedback_hints=feedback_hints, should_stop=should_stop
+    )
+
+
+def probe_connectivity(
+    config: LLMJudgeConfig,
+    *,
+    opener=None,
+    timeout_s: float | None = None,
+) -> dict:
+    """Bounded connectivity probe; never returns key, address, model or body."""
+    if not isinstance(config, LLMJudgeConfig):
+        raise LLMConfigError("config_must_be_an_LLMJudgeConfig")
+    try:
+        timeout = min(config.timeout_s, float(timeout_s or 10.0), 15.0)
+    except (TypeError, ValueError):
+        timeout = min(config.timeout_s, 10.0)
+    if timeout <= 0:
+        timeout = min(config.timeout_s, 10.0)
+    _, thinking = _provider_family_and_thinking(config, config.model)
+    body = {
+        "model": config.model,
+        "messages": [{"role": "user", "content": _PROBE_PROMPT}],
+        "max_tokens": _PROBE_MAX_TOKENS,
+        "temperature": 0,
+        "stream": False,
+    }
+    if thinking is not None:
+        body["thinking"] = thinking
+    request = urllib.request.Request(
+        config.base_url + "/chat/completions",
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + config.api_key,
+        },
+        method="POST",
+    )
+    started = time.monotonic()
+
+    def result(ok: bool, reachable: bool, error_code: str | None) -> dict:
+        return {
+            "ok": bool(ok),
+            "configured": True,
+            "reachable": bool(reachable),
+            "error_code": error_code,
+            "latency_ms": max(0, int((time.monotonic() - started) * 1000)),
+        }
+
+    response = None
+    status = None
+    try:
+        if opener is not None:
+            try:
+                response = opener(request, timeout=timeout)
+            except TypeError:
+                response = opener(request)
+        else:
+            response = _direct_opener()(request, timeout=timeout)
+        status = getattr(response, "status", None)
+        if status is None:
+            try:
+                status = response.getcode()
+            except Exception:
+                status = None
+        if isinstance(status, int) and 300 <= status < 400:
+            return result(False, True, "redirect_forbidden")
+        if isinstance(status, int) and status >= 400:
+            return result(False, True, "http_%d" % status)
+        try:
+            raw = response.read(65536)
+        except Exception:
+            return result(False, True, "response_unreadable")
+        if isinstance(raw, bytes):
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError, TypeError):
+                return result(False, True, "invalid_response")
+        elif isinstance(raw, str):
+            try:
+                payload = json.loads(raw)
+            except (ValueError, TypeError):
+                return result(False, True, "invalid_response")
+        else:
+            return result(False, True, "invalid_response")
+        if not isinstance(payload, dict):
+            return result(False, True, "invalid_response")
+        if payload.get("error"):
+            return result(False, True, "api_error")
+        choices = payload.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return result(False, True, "invalid_response")
+        first = choices[0]
+        if not isinstance(first, dict):
+            return result(False, True, "invalid_response")
+        message = first.get("message")
+        if not isinstance(message, dict):
+            return result(False, True, "invalid_response")
+        content = message.get("content")
+        if not _probe_content_valid(content):
+            return result(False, True, "invalid_response")
+        return result(True, True, None)
+    except urllib.error.HTTPError as error:
+        code = _http_error_code(error)
+        if code is not None and 300 <= code < 400:
+            return result(False, True, "redirect_forbidden")
+        return result(False, True, ("http_%d" % code) if code is not None else "http_error")
+    except (TimeoutError, socket.timeout):
+        return result(False, False, "TIMEOUT")
+    except urllib.error.URLError as error:
+        reason = getattr(error, "reason", None)
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return result(False, False, "TIMEOUT")
+        return result(False, False, "NETWORK_ERROR")
+    except (ConnectionError, OSError):
+        return result(False, False, "NETWORK_ERROR")
+    except Exception:
+        return result(False, False, "TRANSPORT_ERROR")
+    finally:
+        closer = getattr(response, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                pass
+
+
 def _reject_constant(value):
     raise ValueError("non_standard_json_constant")
 
@@ -471,6 +658,8 @@ def _classify_exception(error: BaseException) -> tuple[str, str]:
     """Classify an exception into a safe label and optional error code."""
     if isinstance(error, urllib.error.HTTPError):
         code = _http_error_code(error)
+        if code is not None and 300 <= code < 400:
+            return "redirect_forbidden", "redirect_forbidden"
         if code in _TRANSIENT_HTTP_CODES:
             return "transient_http", "http_%d" % code
         if code in _HARD_HTTP_CODES:
@@ -505,6 +694,7 @@ class OpenAICompatibleJudgeClient:
         opener=None,
         clock_fn: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
+        should_stop: Callable[[], bool] | None = None,
     ) -> None:
         if not isinstance(config, LLMJudgeConfig):
             raise LLMConfigError("config_must_be_an_LLMJudgeConfig")
@@ -516,11 +706,36 @@ class OpenAICompatibleJudgeClient:
             for hint in feedback_hints
             if isinstance(hint, str) and hint.strip()
         )
-        self._opener = opener or urllib.request.urlopen
+        self._opener = opener or _direct_opener()
         self._clock = clock_fn
         self._sleep = sleep_fn
+        self._should_stop = should_stop
         self._retired_models: set[str] = set()
         self.selected_model: str | None = None
+
+    def _stop_requested(self) -> bool:
+        callback = self._should_stop
+        if not callable(callback):
+            return False
+        try:
+            return bool(callback())
+        except Exception:
+            return True
+
+    def _sleep_briefly(self, seconds: float) -> bool:
+        """Sleep at most ``seconds`` while watching for a stop request."""
+        if self._should_stop is None:
+            if seconds > 0:
+                self._sleep(seconds)
+            return False
+        deadline = self._clock() + max(0.0, seconds)
+        while True:
+            if self._stop_requested():
+                return True
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                return False
+            self._sleep(min(0.05, remaining))
 
     def __repr__(self) -> str:
         return "OpenAICompatibleJudgeClient(model=%r, provider_hint=%r)" % (
@@ -544,13 +759,8 @@ class OpenAICompatibleJudgeClient:
         return all_models
 
     def _model_quirks(self, model: str) -> tuple[bool, dict | None, float, dict | None]:
-        hint = (self.config.provider_hint or "").strip().lower()
-        folded_model = model.lower()
-        magpie_or_deepseek = (
-            hint.startswith("magpie")
-            or hint.startswith("deepseek")
-            or "deepseek" in folded_model
-            or "magpie" in folded_model
+        magpie_or_deepseek, thinking = _provider_family_and_thinking(
+            self.config, model
         )
         if magpie_or_deepseek:
             response_format = (
@@ -574,9 +784,6 @@ class OpenAICompatibleJudgeClient:
                 if self.config.temperature is not None
                 else 0.0
             )
-        thinking = None
-        if hint == "deepseek" or self.config.disable_thinking:
-            thinking = {"type": "disabled"}
         return magpie_or_deepseek, response_format, temperature, thinking
 
     def build_request_body(
@@ -639,6 +846,8 @@ class OpenAICompatibleJudgeClient:
                 response = self._opener(request)
         except Exception as error:  # classified without echoing text
             kind, code = _classify_exception(error)
+            if kind == "redirect_forbidden":
+                raise _AttemptFailure("redirect_forbidden", code) from None
             if kind in ("transient_http", "hard_http", "other_http"):
                 raise _AttemptFailure(kind, code) from None
             if kind == "timeout":
@@ -655,6 +864,8 @@ class OpenAICompatibleJudgeClient:
                     status = response.getcode()
                 except Exception:
                     status = None
+            if isinstance(status, int) and 300 <= status < 400:
+                raise _AttemptFailure("redirect_forbidden", "redirect_forbidden")
             if isinstance(status, int) and status >= 400:
                 if status in _TRANSIENT_HTTP_CODES:
                     raise _AttemptFailure("transient_http", "http_%d" % status)
@@ -688,6 +899,8 @@ class OpenAICompatibleJudgeClient:
             raise _AttemptFailure("invalid_response", "INVALID_JSON") from None
         if not isinstance(payload, dict):
             raise _AttemptFailure("invalid_response", "INVALID_JSON")
+        if payload.get("error"):
+            raise _AttemptFailure("api_error", "api_error")
         content = extract_content_only(payload)
         parsed = parse_judge_json(content)
         if parsed is None:
@@ -734,6 +947,10 @@ class OpenAICompatibleJudgeClient:
             attempts_for_model = 0
             invalid_json_retries = 0
             while attempts_for_model < self.config.max_attempts:
+                if self._stop_requested():
+                    return self._failure_receipt(
+                        "stopped", "STOPPED", total_attempts, tried, errors + ["stopped"]
+                    )
                 remaining = deadline - self._clock()
                 if remaining <= 0:
                     last_failure = last_failure or ("timeout", "TIMEOUT")
@@ -775,6 +992,10 @@ class OpenAICompatibleJudgeClient:
                         if self.selected_model == model:
                             self.selected_model = None
                         break
+                    if kind in ("redirect_forbidden", "api_error"):
+                        last_failure = ("http_error", code)
+                        skip_remaining_models = True
+                        break
                     if kind in ("transient_http", "timeout", "connection"):
                         if kind == "timeout":
                             last_failure = ("timeout", "TIMEOUT")
@@ -792,8 +1013,22 @@ class OpenAICompatibleJudgeClient:
                             0.5 * attempts_for_model,
                             max(0.0, remaining - 0.1),
                         )
-                        if backoff > 0:
-                            self._sleep(backoff)
+                        if backoff > 0 and self._sleep_briefly(backoff):
+                            return self._failure_receipt(
+                                "stopped",
+                                "STOPPED",
+                                total_attempts,
+                                tried,
+                                errors + ["stopped"],
+                            )
+                        if self._stop_requested():
+                            return self._failure_receipt(
+                                "stopped",
+                                "STOPPED",
+                                total_attempts,
+                                tried,
+                                errors + ["stopped"],
+                            )
                         if self._clock() >= deadline:
                             break
                         continue

@@ -14,19 +14,19 @@ def enforce_voice_in_source(claims, text: str) -> list[str]:
     """Return the list of problems; an empty list means the claims pass."""
     source = text if isinstance(text, str) else ""
     problems: list[str] = []
-    for claim in claims or []:
+    for index, claim in enumerate(claims or [], start=1):
         if not isinstance(claim, dict):
-            problems.append("claim_not_an_object")
+            problems.append("claim_not_an_object#%d" % index)
             continue
         basis = claim.get("evidence_basis")
         if basis != "text":
             continue
         quote = claim.get("quote")
         if not isinstance(quote, str) or not quote:
-            problems.append("text_claim_missing_quote: %s" % claim.get("claim_id", "?"))
+            problems.append("text_claim_missing_quote#%d" % index)
             continue
         if quote not in source:
-            problems.append("quote_not_in_source: %s" % claim.get("claim_id", "?"))
+            problems.append("quote_not_in_source#%d" % index)
     return problems
 
 

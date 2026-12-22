@@ -32,14 +32,18 @@ import socketserver
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import rejudge as rejudge_module
 from . import runs as runs_module
+from . import drivers as drivers_module
+from . import query_planner
 from . import sample, stats
+from . import source_runs
+from .env_guard import EnvironmentGuard
 from .delivery import (
     IM_CARD,
     WRITE_TABLE_ONLY,
@@ -74,10 +78,16 @@ from .feedback_profile import (
     build_onboarding_preferences,
     load_feedback_override,
 )
-from .gates import GateError, RiskGuard
+from .gates import EgressGate, GateError, RiskGuard
 from .generic import GenericAdapter
 from .ingest import ingest_batch
 from .judge import judge_batch
+from .llm_judge import (
+    LLMConfigError,
+    LLMJudgeConfig,
+    build_judge_client_from_workspace,
+    probe_connectivity,
+)
 from .models import validate_identifier
 from .packs.base import IndustryPack, PackError, PackNotFound
 from .packs.registry import REPO_PACKS_DIR, PackRegistry, discover_packs
@@ -127,6 +137,7 @@ API_READ_ROUTES = frozenset(
         "/api/v1/runs",
         "/api/v1/rejudge/queue",
         "/api/v1/deliveries",
+        "/api/v1/query-plan",
     )
 )
 API_RUN_ROUTE = "/api/v1/batches/run"
@@ -146,7 +157,11 @@ API_SUGGESTIONS_CONFIRM_ROUTE = re.compile(
     r"^/api/v1/packs/([^/]+)/suggestions/confirm$"
 )
 API_RISK_RESUME_ROUTE = "/api/v1/risk/resume"
+API_SETTINGS_TEST_LLM_ROUTE = "/api/v1/settings/test-llm"
+API_SETTINGS_SOURCES_ROUTE = "/api/v1/settings/sources"
+API_VERIFY_ROUTE = re.compile(r"^/api/v1/leads/([^/]+)/verify$")
 MAX_LIMIT = 500
+REJUDGE_SYNC_BUDGET_S = 45.0
 TOKEN_FILENAME = "instance.token"
 EXPORTS_DIR = "exports"
 BASENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -170,7 +185,29 @@ RUN_PAYLOAD_FIELDS = frozenset(
         "workspace_id",
         "client",
         "client_id",
+        "options",
     }
+)
+SETTINGS_TEST_LLM_FIELDS = frozenset(
+    {"actor", "workspace", "workspace_id", "client", "client_id"}
+)
+SETTINGS_SOURCE_FIELDS = frozenset(
+    {
+        "actor",
+        "confirm",
+        "source",
+        "enabled",
+        "budget",
+        "budget_usd",
+        "budget_cents",
+        "workspace",
+        "workspace_id",
+        "client",
+        "client_id",
+    }
+)
+VERIFY_PAYLOAD_FIELDS = frozenset(
+    {"workspace", "workspace_id", "client", "client_id"}
 )
 DELIVERY_AUTHORIZE_FIELDS = frozenset(
     {
@@ -702,6 +739,33 @@ class InstanceClient:
             payload,
         )
 
+    def v1_query_plan(self, *, pack=None, version=None, task_id=None, goal=None, city=None, max_queries=None) -> dict:
+        return self._v1(
+            "GET",
+            "/api/v1/query-plan"
+            + self._query(
+                pack=pack,
+                version=version,
+                task_id=task_id,
+                goal=goal,
+                city=city,
+                max_queries=max_queries,
+            ),
+        )
+
+    def v1_test_llm(self, payload=None) -> dict:
+        return self._v1("POST", "/api/v1/settings/test-llm", payload or {})
+
+    def v1_configure_source(self, payload: dict) -> dict:
+        return self._v1("POST", "/api/v1/settings/sources", payload)
+
+    def v1_verify_lead(self, lead_ref, payload=None) -> dict:
+        return self._v1(
+            "POST",
+            "/api/v1/leads/%s/verify" % quote(str(lead_ref), safe=""),
+            payload or {},
+        )
+
 
 def probe_identity(host, port: int, *, timeout: float = 5.0) -> dict:
     """Read the public identity of a loopback peer, refusing anything else first."""
@@ -738,6 +802,10 @@ class _Settings:
         *,
         builtin_packs_dir=None,
         run_step_delay: float = 0.18,
+        bsk_exec_fn=None,
+        bsk_ocr_fn=None,
+        tikhub_transport=None,
+        llm_opener=None,
     ) -> None:
         self.replies = dict(replies) if isinstance(replies, dict) else None
         self.sample_input = dict(sample_input) if isinstance(sample_input, dict) else None
@@ -749,6 +817,10 @@ class _Settings:
         except (TypeError, ValueError):
             delay = 0.18
         self.run_step_delay = max(0.0, delay)
+        self.bsk_exec_fn = bsk_exec_fn
+        self.bsk_ocr_fn = bsk_ocr_fn
+        self.tikhub_transport = tikhub_transport
+        self.llm_opener = llm_opener
 
 
 class _State:
@@ -770,7 +842,7 @@ class _State:
         self.api_requests = 0
         # One SQLite connection per request, serialised here: the 1B store is
         # single-threaded by construction and this is the only place 1E opens it.
-        self.db_lock = threading.Lock()
+        self.db_lock = threading.RLock()
         self.stopping = False
         self.run_lock = threading.Lock()
         self.run_events: dict = {}
@@ -990,6 +1062,114 @@ def _task_snapshot(store, task_id: str) -> dict | None:
         return None
     task = snapshot.get("task") if isinstance(snapshot, dict) else None
     return dict(task) if isinstance(task, dict) else None
+
+
+def _frozen_task_binding_store(store, workspace: str, task_id: str) -> tuple:
+    """Return the frozen task document and every pack seen for this task."""
+    rows = store._connection.execute(
+        "SELECT task_json, pack_name, pack_version FROM runs "
+        "WHERE workspace_id = ? AND task_id = ? ORDER BY rowid",
+        (workspace, task_id),
+    ).fetchall()
+    packs: set[tuple[str, str]] = set()
+    latest_doc = None
+    for row in rows:
+        name = row["pack_name"]
+        version = row["pack_version"]
+        if (
+            isinstance(name, str)
+            and name.strip()
+            and isinstance(version, str)
+            and version.strip()
+        ):
+            packs.add((name.strip(), version.strip()))
+        try:
+            document = json.loads(row["task_json"])
+        except (TypeError, ValueError):
+            document = None
+        if isinstance(document, dict):
+            latest_doc = document
+            declared = document.get("pack")
+            if isinstance(declared, dict):
+                name = declared.get("name")
+                version = declared.get("version")
+                if isinstance(name, str) and name.strip() and isinstance(version, str) and version.strip():
+                    packs.add((name.strip(), version.strip()))
+    snapshot = _task_snapshot(store, task_id)
+    if isinstance(snapshot, dict):
+        latest_doc = snapshot
+        name, version = _pack_reference(snapshot, {})
+        if name and version:
+            packs.add((name, version))
+    return (latest_doc if isinstance(latest_doc, dict) else None), packs
+
+
+def _frozen_task_binding(state: _State, task_id: str) -> tuple:
+    with state.db_lock:
+        store = Store.open(state.context)
+        try:
+            return _frozen_task_binding_store(
+                store, state.context.workspace, task_id
+            )
+        finally:
+            store.close()
+
+
+def _task_has_real_run(state: _State, task_id: str) -> bool:
+    with state.db_lock:
+        store = Store.open(state.context)
+        try:
+            row = store._connection.execute(
+                "SELECT 1 FROM runs WHERE workspace_id = ? AND task_id = ? "
+                "AND source != ? LIMIT 1",
+                (state.context.workspace, task_id, runs_module.SAMPLE_SOURCE),
+            ).fetchone()
+            return row is not None
+        finally:
+            store.close()
+
+
+def _check_task_pack_match(
+    requested: tuple[str, str], packs: set[tuple[str, str]]
+) -> None:
+    if not packs:
+        return
+    if packs == {requested}:
+        return
+    names = sorted(packs)
+    first = names[0]
+    raise ApiError(
+        400,
+        "task_pack_mismatch",
+        "%s@%s != %s@%s"
+        % (first[0], first[1], requested[0], requested[1]),
+    )
+
+
+def _task_from_frozen(
+    frozen: dict,
+    pack: IndustryPack,
+    context: WorkspaceContext,
+    *,
+    source_platform: str,
+) -> dict:
+    task = dict(frozen)
+    task["task_id"] = frozen.get("task_id")
+    task["workspace_id"] = context.client
+    task["client_id"] = context.client
+    task["pack"] = {"name": pack.name, "version": pack.version}
+    platforms = task.get("platforms")
+    if not isinstance(platforms, list) or not platforms:
+        task["platforms"] = [source_platform]
+    elif all(
+        isinstance(item, str) and item == runs_module.SAMPLE_PLATFORM
+        for item in platforms
+    ):
+        task["platforms"] = [source_platform]
+    if task.get("time_window_days") is None:
+        task["time_window_days"] = int(pack.time_window_days)
+    task.setdefault("review_required", True)
+    return task
 
 
 def resolve_task_document(state: _State, store, task, payload: dict) -> dict:
@@ -1410,6 +1590,22 @@ def _file_size(path: Path) -> int:
         return 0
 
 
+def _local_timestamp_text(value) -> str:
+    """Render stored UTC/SQLite or aware timestamps with an explicit local offset."""
+    if not isinstance(value, str) or not value.strip():
+        return value if isinstance(value, str) else ""
+    text = value.strip()
+    try:
+        parsed = datetime.fromisoformat(
+            text[:-1] + "+00:00" if text.endswith("Z") else text
+        )
+    except ValueError:
+        return text
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone().isoformat(timespec="seconds")
+
+
 def _lexically_within(child: Path, parent: Path) -> bool:
     """Pure lexical containment check; touches no filesystem metadata."""
     try:
@@ -1477,7 +1673,7 @@ def workspace_payload(state: _State) -> dict:
                 "file_name": file_path.name,
                 "item_count": int(row["item_count"]),
                 "execution_card_delta": int(row["execution_card_delta"]),
-                "exported_at": row["exported_at"],
+                "exported_at": _local_timestamp_text(row["exported_at"]),
                 "exists": file_path.is_file(),
                 "size_bytes": _file_size(file_path),
             }
@@ -1536,28 +1732,66 @@ def readiness_payload(state: _State) -> dict:
     risk = guard.status(_risk_now())
     llm_keys = ("DEEPSALE_LLM_BASE_URL", "DEEPSALE_LLM_API_KEY", "DEEPSALE_LLM_MODEL")
     llm_configured = all(_secret_configured(context, (key,)) for key in llm_keys)
-    tikhub_configured = _secret_configured(
-        context, ("DEEPSALE_TIKHUB_API_KEY", "TIKHUB_API_KEY")
-    )
+    llm_ready = False
+    llm_error = None
+    try:
+        LLMJudgeConfig.from_workspace(context)
+        llm_ready = True
+    except LLMConfigError as error:
+        llm_error = error.reason
+    try:
+        bsk = drivers_module.source_status("bsk", context)
+    except Exception:
+        bsk = {
+            "id": "bsk",
+            "label": "BSK 免费只读线",
+            "available": False,
+            "configured": False,
+            "status": "not_configured",
+            "reason": "status_unavailable",
+            "synthetic": False,
+            "detail": "状态读取失败；不会回退样例抓取。",
+        }
+    try:
+        tikhub = drivers_module.source_status("tikhub", context)
+    except Exception:
+        tikhub = {
+            "id": "tikhub",
+            "label": "TikHub 付费线",
+            "available": False,
+            "configured": False,
+            "enabled": False,
+            "status": "disabled",
+            "reason": "status_unavailable",
+            "synthetic": False,
+            "detail": "状态读取失败；默认不发起任何请求。",
+        }
     wecom_configured = _secret_configured(
         context, ("DEEPSALE_WECOM_WEBHOOK", "WECOM_WEBHOOK")
     )
     feishu_configured = _secret_configured(
         context, ("DEEPSALE_FEISHU_WEBHOOK", "FEISHU_WEBHOOK")
     )
+    real_ready = bool(llm_ready or bsk.get("available") or tikhub.get("available"))
     return {
         "ok": True,
-        "mode": "offline_sample",
-        "sample_mode": True,
-        "synthetic_only": True,
-        "real_integrations_ready": False,
+        "mode": "offline_sample" if not real_ready else "real_capabilities_configured",
+        "sample_mode": not real_ready,
+        "synthetic_only": not real_ready,
+        "real_integrations_ready": real_ready,
         "judge": {
-            "mode": "offline_sample",
-            "status": "sample_only",
+            "mode": "real_model_configured" if llm_ready else "offline_sample",
+            "status": "configured" if llm_ready else "sample_only",
             "available": True,
-            "synthetic": True,
+            "synthetic": not llm_ready,
             "real_model_configured": llm_configured,
-            "detail": "2A 仅使用离线样例判官；真实模型调用在 2B 接入。",
+            "real_model_ready": llm_ready,
+            "error_code": llm_error,
+            "detail": (
+                "已检测到本工作区真实模型配置；请在设置页测试连通性，真实来源不会回退样例判定。"
+                if llm_ready
+                else "未检测到可用的真实模型配置；样例源继续使用离线样例判官，真实来源不会回退样例判定。"
+            ),
             "boundary": "离线回放仅验证真实提示词/规则指纹/判定入口与可控合成对照，不调用真实模型，不代表生产模型判定效果。",
         },
         "sources": [
@@ -1570,25 +1804,8 @@ def readiness_payload(state: _State) -> dict:
                 "synthetic": True,
                 "detail": runs_module.RUN_NOTICE,
             },
-            {
-                "id": "bsk",
-                "label": "BSK 免费只读线",
-                "available": False,
-                "configured": False,
-                "status": "not_implemented",
-                "synthetic": False,
-                "detail": "2B 接入，当前版本不可用，不会伪装成真实抓取。",
-            },
-            {
-                "id": "tikhub",
-                "label": "TikHub 付费线",
-                "available": False,
-                "configured": tikhub_configured,
-                "enabled": False,
-                "status": "disabled",
-                "synthetic": False,
-                "detail": "默认锁闭；2B 接入，当前版本不发起任何外部请求。",
-            },
+            bsk,
+            tikhub,
         ],
         "sinks": [
             {
@@ -1618,7 +1835,7 @@ def readiness_payload(state: _State) -> dict:
             },
         ],
         "risk": risk,
-        "notice": "当前仅离线样例源、离线样例判官与本地模拟出口可用；未配置或未接入的真实能力均如实标注。",
+        "notice": "离线样例源与本地模拟出口可用；真实来源未配置、未开闸或未就绪时如实标注且不会回退样例判定；付费源默认零请求。",
     }
 
 
@@ -1633,11 +1850,284 @@ def risk_resume_payload(state: _State, payload: dict) -> dict:
         if "risk_state_abnormal" in message:
             raise ApiError(409, "risk_state_abnormal") from None
         raise ApiError(409, getattr(error, "code", "gate_error"), message) from None
+    if result.get("changed"):
+        EnvironmentGuard(state.context).reset()
     return {
         "ok": True,
         "changed": bool(result.get("changed")),
         "risk": result["risk"],
-        "notice": "人工解除熔断仅清除熔断墙；已有额度、冷却、当日计数与累计命中次数保持不变。",
+        "notice": "人工解除熔断清除熔断墙并重置环境失败计数/冷却；已用额度、当日计数、累计命中与加载计数保持不变。",
+    }
+
+
+def test_llm_payload(state: _State, payload: dict) -> dict:
+    unknown = sorted(
+        key
+        for key in payload
+        if key not in SETTINGS_TEST_LLM_FIELDS
+    )
+    if unknown:
+        raise ApiError(400, "field_not_allowed", ",".join(unknown[:6]))
+    if "actor" in payload and payload.get("actor") != "human":
+        raise ApiError(403, "unauthorized_actor")
+    try:
+        config = LLMJudgeConfig.from_workspace(state.context)
+    except LLMConfigError as error:
+        raise ApiError(400, "llm_not_configured", error.reason) from None
+    try:
+        result = probe_connectivity(
+            config, opener=getattr(state.settings, "llm_opener", None)
+        )
+    except LLMConfigError as error:
+        raise ApiError(400, "llm_not_configured", error.reason) from None
+    except Exception:
+        result = {
+            "ok": False,
+            "configured": True,
+            "reachable": False,
+            "error_code": "PROBE_FAILED",
+            "latency_ms": 0,
+        }
+    return {
+        "ok": bool(result.get("ok")),
+        "configured": True,
+        "reachable": bool(result.get("reachable")),
+        "error": result.get("error_code"),
+        "error_code": result.get("error_code"),
+        "latency_ms": int(result.get("latency_ms") or 0),
+        "notice": "连通检测仅验证本工作区 secrets.env 中配置的模型端点；不返回密钥、地址或响应原文。",
+    }
+
+
+def _parse_budget_payload(payload: dict) -> tuple[bool, int | None]:
+    from decimal import Decimal, InvalidOperation
+
+    provided: list[int] = []
+    for name in ("budget", "budget_cents"):
+        if name in payload and payload.get(name) is not None:
+            value = payload.get(name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ApiError(400, "invalid_budget")
+            provided.append(int(value))
+    if "budget_usd" in payload and payload.get("budget_usd") not in (None, ""):
+        raw = payload.get("budget_usd")
+        if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+            raise ApiError(400, "invalid_budget_usd")
+        try:
+            amount = Decimal(str(raw).strip())
+        except (InvalidOperation, ValueError):
+            raise ApiError(400, "invalid_budget_usd") from None
+        if not amount.is_finite() or amount < 0:
+            raise ApiError(400, "invalid_budget_usd")
+        cents = amount * 100
+        if cents != cents.to_integral_value():
+            raise ApiError(400, "budget_precision_invalid")
+        value = int(cents)
+        if value > 100000000:
+            raise ApiError(400, "invalid_budget_usd")
+        provided.append(value)
+    if not provided:
+        return False, None
+    if len(set(provided)) > 1:
+        raise ApiError(400, "budget_conflict")
+    return True, provided[0]
+
+
+def configure_source_payload(state: _State, payload: dict) -> dict:
+    unknown = sorted(key for key in payload if key not in SETTINGS_SOURCE_FIELDS)
+    if unknown:
+        raise ApiError(400, "field_not_allowed", ",".join(unknown[:6]))
+    if payload.get("actor") != "human":
+        raise ApiError(403, "unauthorized_actor")
+    if payload.get("confirm") is not True:
+        raise ApiError(403, "confirmation_required")
+    source = payload.get("source")
+    if source != "tikhub":
+        raise ApiError(400, "source_not_configurable")
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        raise ApiError(400, "enabled_must_be_boolean")
+    provided_budget, cents = _parse_budget_payload(payload)
+    gate = EgressGate(state.context)
+    try:
+        gate.outbound_count()
+    except GateError:
+        raise ApiError(409, "egress_state_abnormal", "egress_state_abnormal") from None
+    before = gate.budget.snapshot()
+    if before.get("abnormal"):
+        raise ApiError(409, "budget_state_abnormal", "budget_state_abnormal")
+    try:
+        trial = drivers_module.read_trial_setting("tikhub", state.context)
+    except drivers_module.TrialSettingError:
+        raise ApiError(409, "trial_state_abnormal", "trial_state_abnormal") from None
+    if (
+        trial is not None
+        and provided_budget
+        and int(cents) > int(trial["budget_cents"])
+    ):
+        raise ApiError(400, "trial_budget_exceeded", "trial_budget_exceeded")
+    resulting_budget = cents if provided_budget else int(before["budget"])
+    if enabled and resulting_budget <= 0:
+        raise ApiError(400, "budget_required")
+    if provided_budget:
+        try:
+            gate.budget.set_budget(int(cents))
+        except GateError as error:
+            code = getattr(error, "code", None) or "budget_state_abnormal"
+            detail = str(error) if "abnormal" in str(error) else "budget_state_abnormal"
+            raise ApiError(409, "budget_state_abnormal", detail) from None
+    if enabled:
+        try:
+            gate.open()
+        except GateError:
+            raise ApiError(409, "egress_state_abnormal", "egress_state_abnormal") from None
+    else:
+        try:
+            gate.close()
+        except GateError:
+            raise ApiError(409, "egress_state_abnormal", "egress_state_abnormal") from None
+    gate.ledger.update(
+        lambda data: {
+            **data,
+            "updated_by": "human",
+            "updated_at": runs_module.now_iso(),
+        }
+    )
+    status = drivers_module.source_status("tikhub", state.context)
+    return {
+        "ok": True,
+        "source": "tikhub",
+        "enabled": bool(enabled),
+        "budget": status.get("budget"),
+        "cost_cents": status.get("cost_cents"),
+        "configured": bool(status.get("configured")),
+        "available": bool(status.get("available")),
+        "status": status.get("status"),
+        "reason": status.get("reason"),
+        "trial": status.get("trial"),
+        "notice": "付费来源仅在本工作区设置开关与预算；本次操作不发起任何外部请求。",
+    }
+
+
+def query_plan_payload(state: _State, fields: dict) -> dict:
+    allowed = {"pack", "version", "task_id", "goal", "city", "max_queries"}
+    ignored = {"workspace", "workspace_id", "client", "client_id"}
+    unknown = sorted(
+        key for key in fields if key not in allowed and key not in ignored
+    )
+    if unknown:
+        raise ApiError(400, "field_not_allowed", ",".join(unknown[:6]))
+    pack_name = _text_field(fields.get("pack"), "pack", limit=64)
+    if not pack_name or not PACK_SEGMENT.match(pack_name):
+        raise ApiError(400, "pack_required")
+    version = _text_field(fields.get("version"), "version", limit=64)
+    task_id = _text_field(fields.get("task_id"), "task_id", limit=80)
+    goal = _text_field(fields.get("goal"), "goal", limit=500)
+    city = _text_field(fields.get("city"), "city", limit=64)
+    raw_max = fields.get("max_queries")
+    options = None
+    if raw_max not in (None, ""):
+        if not str(raw_max).isdigit():
+            raise ApiError(400, "invalid_max_queries")
+        max_queries = int(raw_max)
+        if not (1 <= max_queries <= 10):
+            raise ApiError(400, "invalid_max_queries")
+        options = {"max_queries": max_queries}
+    pack = _load_pack(state, pack_name, version)
+    task = None
+    if task_id is not None:
+        with state.db_lock:
+            store = Store.open(state.context)
+            try:
+                snapshot = _task_snapshot(store, task_id)
+                frozen_doc, frozen_packs = _frozen_task_binding_store(
+                    store, state.context.workspace, task_id
+                )
+            finally:
+                store.close()
+        if snapshot is None and isinstance(frozen_doc, dict):
+            snapshot = frozen_doc
+        if snapshot is None:
+            raise ApiError(404, "task_not_found", task_id)
+        task = snapshot
+        snap_pack = task.get("pack") if isinstance(task, dict) else None
+        snap_name = None
+        snap_version = None
+        if isinstance(snap_pack, dict):
+            snap_name = snap_pack.get("name")
+            snap_version = snap_pack.get("version")
+        elif isinstance(snap_pack, str) and "@" in snap_pack:
+            snap_name, _, snap_version = snap_pack.partition("@")
+        if isinstance(snap_name, str) and snap_name.strip():
+            if (
+                snap_name.strip() != pack.name
+                or (
+                    isinstance(snap_version, str)
+                    and snap_version.strip()
+                    and snap_version.strip() != pack.version
+                )
+            ):
+                raise ApiError(
+                    400,
+                    "task_pack_mismatch",
+                    "%s@%s != %s@%s"
+                    % (snap_name.strip(), snap_version, pack.name, pack.version),
+                )
+        elif frozen_packs:
+            _check_task_pack_match((pack.name, pack.version), frozen_packs)
+    else:
+        task = {
+            "goal": goal,
+            "city": city,
+            "task_id": None,
+            "state_task_id": "query-plan-preview",
+        }
+    with state.db_lock:
+        store = Store.open(state.context)
+        try:
+            body = query_planner.plan_payload(
+                state.context, pack, task, store=store, options=options
+            )
+        finally:
+            store.close()
+    return body
+
+
+def verify_lead_payload(state: _State, raw_ref: str, payload: dict) -> dict:
+    unknown = sorted(key for key in payload if key not in VERIFY_PAYLOAD_FIELDS)
+    if unknown:
+        raise ApiError(400, "field_not_allowed", ",".join(unknown[:6]))
+    policy = {"time_window_days": None}
+    with state.db_lock:
+        store = Store.open(state.context)
+        try:
+            lead = _resolve_lead_reference(store, raw_ref, None)
+            task_id = lead.get("task_id")
+            if isinstance(task_id, str) and task_id:
+                snapshot_task = _task_snapshot(store, task_id)
+                if isinstance(snapshot_task, dict):
+                    twd = snapshot_task.get("time_window_days")
+                    if (
+                        isinstance(twd, int)
+                        and not isinstance(twd, bool)
+                        and twd > 0
+                    ):
+                        policy["time_window_days"] = twd
+                    else:
+                        name, version = _pack_reference(snapshot_task, {})
+                        pack = _try_load_pack(state, name, version)
+                        if pack is not None:
+                            policy["time_window_days"] = int(pack.time_window_days)
+        finally:
+            store.close()
+    verification = source_runs.verify_lead(state, lead, policy=policy)
+    return {
+        "ok": True,
+        "lead_code": lead.get("code"),
+        "task_id": lead.get("task_id"),
+        "allowed": bool(verification.get("ok")),
+        "verification": verification,
+        "notice": "原帖验活仅通过只读免费线复核；删除、过期、变化或无法确认一律不放行，不回退付费源。",
     }
 
 
@@ -1655,6 +2145,10 @@ def _recover_runs_on_startup(context: WorkspaceContext) -> None:
     Read endpoints never mutate run state: an in-flight start request that has
     not yet registered its thread is an active task owned by this process.
     """
+    try:
+        drivers_module.reconcile_source_state(context)
+    except Exception:
+        pass
     if not context.db_path.exists():
         return
     store = Store.open(context)
@@ -1669,7 +2163,9 @@ def list_runs_payload(state: _State) -> dict:
     with state.db_lock:
         store = Store.open(state.context)
         try:
-            items = runs_module.list_runs(store, workspace)
+            items = runs_module.list_runs(
+                store, workspace, client=state.context.client
+            )
         finally:
             store.close()
     return {"ok": True, "runs": items, "notice": runs_module.RUN_NOTICE}
@@ -1765,6 +2261,19 @@ def _safe_error(error) -> str:
 def _run_worker(state: _State, run_id: str, event) -> None:
     context = state.context
     workspace = context.workspace
+    with state.db_lock:
+        store = Store.open(context)
+        try:
+            row = runs_module.get_run_row(store, run_id, workspace)
+            source = row["source"] if row is not None else None
+        finally:
+            store.close()
+    if source is not None and source != runs_module.SAMPLE_SOURCE:
+        try:
+            source_runs.run_real_worker(state, run_id, event)
+        finally:
+            state.release_run(run_id)
+        return
     delay = float(state.settings.run_step_delay)
     counts = runs_module.initial_counts()
 
@@ -1924,8 +2433,14 @@ def start_run(state: _State, payload: dict) -> dict:
     if unknown:
         raise ApiError(400, "field_not_allowed", ",".join(sorted(unknown)[:6]))
     source = payload.get("source", "sample")
-    if not isinstance(source, str) or source != "sample":
-        raise ApiError(400, "source_not_available", "仅支持离线样例源 sample；真实抓取尚未接入")
+    if not isinstance(source, str):
+        raise ApiError(400, "source_not_available", "invalid_source")
+    if source != "sample":
+        if source not in drivers_module.REAL_SOURCES:
+            raise ApiError(400, "source_not_available", "unknown_source")
+        return _start_real_run(state, payload, source)
+    if payload.get("options") is not None:
+        raise ApiError(400, "field_not_allowed", "options")
     pack_name, pack_version = _parse_run_pack(payload)
     marker = _text_field(payload.get("marker"), "marker", limit=120)
     goal = _text_field(payload.get("goal"), "goal", limit=500)
@@ -1943,6 +2458,12 @@ def start_run(state: _State, payload: dict) -> dict:
         raise ApiError(409, "risk_blocked", detail)
     pack = _load_pack(state, pack_name, pack_version)
     task_id = _run_task_id(payload, pack)
+    frozen_task, frozen_packs = _frozen_task_binding(state, task_id)
+    requested_pack = {(pack.name, pack.version)}
+    if frozen_packs and frozen_packs != requested_pack and _task_has_real_run(state, task_id):
+        _check_task_pack_match((pack.name, pack.version), frozen_packs)
+    # Synthetic sample keeps its 2A behavior of running a second pack under the
+    # same task id for original-batch rejudge tests; real source runs are frozen.
     task = runs_module.sample_task_document(
         pack, task_id=task_id, client=state.context.client, goal=goal, city=city
     )
@@ -2022,6 +2543,154 @@ def start_run(state: _State, payload: dict) -> dict:
         "synthetic": True,
         "source": "sample",
         "notice": runs_module.RUN_NOTICE,
+    }
+
+
+def _start_real_run(state: _State, payload: dict, source: str) -> dict:
+    try:
+        options = source_runs.parse_options(payload.get("options"), source)
+    except source_runs.OptionsError as error:
+        raise ApiError(400, "invalid_options", str(error)) from None
+    now = datetime.now().astimezone()
+    guard = RiskGuard(state.context)
+    risk = guard.status(now)
+    if not risk.get("can_start_round"):
+        blocked = risk.get("blocked_reason") or "risk_blocked"
+        detail = blocked
+        if blocked == "wall":
+            wall_reason = risk.get("wall_reason")
+            if wall_reason:
+                detail = "wall: %s" % str(wall_reason)[:200]
+        raise ApiError(409, "risk_blocked", detail)
+    ready, reason = drivers_module.source_ready(source, state.context)
+    if not ready:
+        raise ApiError(400, "source_not_available", reason or "source_not_ready")
+    if source == "tikhub" and isinstance(options, dict) and options.get("small_trial") is True:
+        try:
+            source_runs.validate_small_trial_cost(state.context, options)
+        except source_runs.OptionsError as error:
+            raise ApiError(400, "invalid_options", str(error)) from None
+    try:
+        LLMJudgeConfig.from_workspace(state.context)
+    except LLMConfigError as error:
+        raise ApiError(409, "judge_not_configured", error.reason) from None
+    pack_name, pack_version = _parse_run_pack(payload)
+    goal = _text_field(payload.get("goal"), "goal", limit=500)
+    city = _text_field(payload.get("city"), "city", limit=64)
+    pack = _load_pack(state, pack_name, pack_version)
+    task_id = _run_task_id(payload, pack)
+    frozen_task, frozen_packs = _frozen_task_binding(state, task_id)
+    _check_task_pack_match((pack.name, pack.version), frozen_packs)
+    if isinstance(frozen_task, dict):
+        for field, provided in (("goal", goal), ("city", city)):
+            if provided is not None and provided != frozen_task.get(field):
+                raise ApiError(400, "task_context_mismatch", field)
+        task = _task_from_frozen(
+            frozen_task,
+            pack,
+            state.context,
+            source_platform=drivers_module.source_platform(source),
+        )
+        task["task_id"] = task_id
+    else:
+        try:
+            task = source_runs.build_real_task(
+                pack,
+                task_id=task_id,
+                client=state.context.client,
+                source=source,
+                goal=goal,
+                city=city,
+            )
+        except drivers_module.DriverBuildError as error:
+            raise ApiError(400, "source_not_available", error.reason) from None
+    try:
+        install_pack(state.context, runs_module.pack_snapshot(pack))
+    except Exception as error:
+        raise ApiError(
+            400, "pack_install_failed", getattr(error, "code", type(error).__name__)
+        ) from None
+    run_id = runs_module.new_run_id()
+    event = threading.Event()
+    workspace = state.context.workspace
+    counts = runs_module.initial_counts()
+    with state.db_lock:
+        store = Store.open(state.context)
+        try:
+            existing = runs_module.active_run_id(store, workspace)
+            if existing is not None:
+                raise ApiError(409, "run_in_progress", existing)
+            store.bind_task(task_id, task["workspace_id"])
+            plan = query_planner.build_plan(
+                state.context, pack, task, store=store, options=options
+            )
+            counts["queries_planned"] = len(plan.get("queries") or [])
+            document = runs_module.create_run(
+                store,
+                run_id=run_id,
+                workspace=workspace,
+                client=state.context.client,
+                task=task,
+                batch={},
+                pack_document=runs_module.pack_snapshot(pack),
+                replies={},
+                recovery_replies={},
+                marker=None,
+                source=source,
+                config={"options": options, "plan": plan},
+                counts=counts,
+            )
+        finally:
+            store.close()
+    try:
+        guard.record_round(now)
+    except Exception:
+        state.release_run(run_id)
+        try:
+            _run_finished_update(
+                state,
+                run_id,
+                status="failed",
+                stage="failed",
+                error="risk_record_failed",
+                counts=counts,
+            )
+        except Exception:
+            pass
+        raise ApiError(500, "risk_record_failed") from None
+    started = False
+    try:
+        thread = threading.Thread(
+            target=_run_worker,
+            args=(state, run_id, event),
+            name="deepsale-run-%s" % run_id,
+            daemon=True,
+        )
+        state.register_run(run_id, event, thread)
+        thread.start()
+        started = True
+    except Exception:
+        if not started:
+            state.release_run(run_id)
+            try:
+                _run_finished_update(
+                    state,
+                    run_id,
+                    status="failed",
+                    stage="failed",
+                    error="run_start_failed",
+                    counts=counts,
+                )
+            except Exception:
+                pass
+        raise ApiError(500, "run_start_failed") from None
+    return {
+        "ok": True,
+        "run_id": run_id,
+        "run": document,
+        "synthetic": False,
+        "source": source,
+        "notice": runs_module.run_notice(source),
     }
 
 
@@ -2123,6 +2792,9 @@ def _rejudge_queue_items(store, state: _State) -> list:
                 "failure_reason": item.get("failure_reason"),
                 "rules_fingerprint": item.get("rules_fingerprint"),
                 "judge_version": item.get("judge_version"),
+                "failure_count": int(item.get("failure_count") or 0),
+                "last_failure_at": item.get("last_failure_at"),
+                "next_retry_at": item.get("next_retry_at"),
                 "pack": (
                     {"name": pack_name, "version": pack_version}
                     if pack_name and pack_version
@@ -2180,6 +2852,34 @@ def _resolve_rejudge_spec(state: _State, store, item: dict, now: datetime) -> tu
     return fallback_spec, fallback_task
 
 
+def _rejudge_apply_claimed(store, item: dict, spec, judge_client) -> dict:
+    judgment_id = int(item["judgment_id"])
+    claim_id = "rejudge-%s" % secrets.token_hex(8)
+    moment = datetime.now().astimezone()
+    claimed = store.claim_rejudge_item(
+        judgment_id,
+        claim_id,
+        moment.isoformat(timespec="seconds"),
+        (moment - timedelta(minutes=5)).isoformat(timespec="seconds"),
+    )
+    if not claimed:
+        return {
+            "judgment_id": judgment_id,
+            "status": "skipped",
+            "model_calls": 0,
+            "reason": "rejudge_in_progress",
+        }
+    try:
+        return rejudge_module.apply(
+            store, item, spec, judge_client, claim_id=claim_id
+        )
+    finally:
+        try:
+            store.release_rejudge_claim(judgment_id, claim_id)
+        except Exception:
+            pass
+
+
 def rejudge_run_payload(state: _State, payload: dict) -> dict:
     extra = [key for key in payload if key not in REJUDGE_PAYLOAD_FIELDS and key != "task_id"]
     if extra:
@@ -2198,6 +2898,7 @@ def rejudge_run_payload(state: _State, payload: dict) -> dict:
         raise ApiError(400, "replies_must_be_an_object")
     workspace = state.context.workspace
     now = datetime.now().astimezone()
+    started = time.monotonic()
     results = []
     total_calls = 0
     with state.db_lock:
@@ -2226,7 +2927,32 @@ def rejudge_run_payload(state: _State, payload: dict) -> dict:
                 ]
             else:
                 items = queue_items
+            real_items = [
+                item
+                for item in items
+                if isinstance(item.get("judge_version"), str)
+                and item.get("judge_version", "").startswith("llm:")
+            ]
+            if override is not None and real_items:
+                raise ApiError(400, "replies_not_allowed_for_real_judge")
+            real_client = None
+            if real_items:
+                try:
+                    real_client = build_judge_client_from_workspace(
+                        state.context,
+                        opener=getattr(state.settings, "llm_opener", None),
+                    )
+                    real_client = source_runs._ReleasingJudgeClient(
+                        real_client, state.db_lock
+                    )
+                except LLMConfigError:
+                    real_client = None
             for item in items:
+                if results and time.monotonic() - started >= REJUDGE_SYNC_BUDGET_S:
+                    # Keep one synchronous rejudge request bounded well below
+                    # the sidebar proxy timeout; the rest stay queued for the
+                    # next explicit human request.
+                    break
                 lead_row = store._connection.execute(
                     "SELECT code, task_id FROM leads WHERE lead_id = ?",
                     (item["lead_id"],),
@@ -2239,6 +2965,20 @@ def rejudge_run_payload(state: _State, payload: dict) -> dict:
                         "model_calls": 0,
                         "reason": "pack_version_unavailable",
                     }
+                elif isinstance(item.get("judge_version"), str) and item.get(
+                    "judge_version", ""
+                ).startswith("llm:"):
+                    if real_client is None:
+                        outcome = {
+                            "judgment_id": int(item["judgment_id"]),
+                            "status": "skipped",
+                            "model_calls": 0,
+                            "reason": "judge_not_configured",
+                        }
+                    else:
+                        outcome = _rejudge_apply_claimed(
+                            store, item, spec, real_client
+                        )
                 else:
                     if override is not None:
                         replies = override
@@ -2263,7 +3003,9 @@ def rejudge_run_payload(state: _State, payload: dict) -> dict:
                         else:
                             replies = sample.sample_replies()
                     judge_client = sample.ReplayJudge(replies)
-                    outcome = rejudge_module.apply(store, item, spec, judge_client)
+                    outcome = _rejudge_apply_claimed(
+                        store, item, spec, judge_client
+                    )
                 total_calls += int(outcome.get("model_calls", 0) or 0)
                 enriched = dict(outcome)
                 enriched["lead_code"] = lead_row["code"] if lead_row is not None else None
@@ -2375,6 +3117,12 @@ def _delivery_records(store) -> list:
 
 
 def _delivery_items(store) -> list:
+    withdrawn = {
+        (int(row["lead_id"]), int(row["content_id"]))
+        for row in store._connection.execute(
+            "SELECT lead_id, content_id FROM delivery_withdrawals"
+        ).fetchall()
+    }
     rows = store._connection.execute(
         "SELECT l.lead_id, l.content_id, d.batch_id AS decision_batch_id, "
         "d.scope AS decision_scope, d.reason_code, d.reason_text "
@@ -2386,6 +3134,8 @@ def _delivery_items(store) -> list:
     for row in rows:
         lead_id = int(row["lead_id"])
         content_id = int(row["content_id"])
+        if (lead_id, content_id) in withdrawn:
+            continue
         lead = store.lead_context(lead_id)
         if lead is None:
             continue
@@ -2478,7 +3228,12 @@ def _delivery_items(store) -> list:
             "feedback": feedback,
             "can_authorize": status == "awaiting_authorize",
             "can_execute": status in ("pending_execute", "failed") and simulated_target,
-            "can_cancel": status in ("pending_execute", "failed", "needs_reconcile"),
+            "can_cancel": status in (
+                "awaiting_authorize",
+                "pending_execute",
+                "failed",
+                "needs_reconcile",
+            ),
             "can_feedback": status == "delivered" and (
                 chosen_delivery is not None
                 and chosen_delivery["target"] in SIMULATED_TARGET_IDS
@@ -2645,6 +3400,12 @@ def authorize_delivery_payload(state: _State, payload: dict) -> dict:
             decision = store.decision_row(lead_id, content_id)
             if not decision or decision.get("decision") != "pass" or decision.get("actor") != "human":
                 raise ApiError(409, "human_approval_required", "需先人工审核通过（普通通过仅进入待推送）")
+            if store.delivery_withdrawn(lead_id, content_id):
+                raise ApiError(
+                    409,
+                    "delivery_withdrawn",
+                    "该待推送已由人工撤出；如需再次推送请重新人工审核通过",
+                )
             try:
                 effective_batch = _resolved_delivery_batch(
                     store, lead_id, content_id, decision
@@ -2935,6 +3696,107 @@ def cancel_delivery_payload(state: _State, raw_id: str, payload: dict) -> dict:
     with state.db_lock:
         store = Store.open(state.context)
         try:
+            if (
+                isinstance(raw_id, str)
+                and not raw_id.startswith(("task-", "auth-"))
+            ):
+                lead = store.lead_by_code(raw_id)
+                if lead is not None:
+                    if lead.get("client_id") != state.context.client:
+                        raise ApiError(403, "client_mismatch")
+                    lead_id = int(lead["lead_id"])
+                    content_id = int(lead["content_id"])
+                    decision = store.decision_row(lead_id, content_id)
+                    if (
+                        not decision
+                        or decision.get("decision") != "pass"
+                        or decision.get("actor") != "human"
+                    ):
+                        raise ApiError(
+                            409,
+                            "delivery_not_awaiting_authorize",
+                            "只有人工通过且尚未授权的待推送可撤出",
+                        )
+                    authorization_count = int(
+                        store._connection.execute(
+                            "SELECT COUNT(*) FROM authorizations "
+                            "WHERE lead_id = ? AND content_id = ?",
+                            (lead_id, content_id),
+                        ).fetchone()[0]
+                    )
+                    task_count = int(
+                        store._connection.execute(
+                            "SELECT COUNT(*) FROM delivery_tasks "
+                            "WHERE lead_id = ? AND content_id = ?",
+                            (lead_id, content_id),
+                        ).fetchone()[0]
+                    )
+                    delivery_rows = store.delivery_rows(lead_id, content_id)
+                    if authorization_count or task_count or delivery_rows:
+                        raise ApiError(
+                            409,
+                            "delivery_not_awaiting_authorize",
+                            "已授权、已建任务或已交付的条目不可按待推送撤出",
+                        )
+                    if store.delivery_withdrawn(lead_id, content_id):
+                        existing = store._connection.execute(
+                            "SELECT withdrawn_at FROM delivery_withdrawals "
+                            "WHERE lead_id = ? AND content_id = ?",
+                            (lead_id, content_id),
+                        ).fetchone()
+                        return {
+                            "ok": True,
+                            "cancelled": False,
+                            "already_withdrawn": True,
+                            "status": "withdrawn",
+                            "lead_code": lead["code"],
+                            "authorization_id": None,
+                            "task_ref": None,
+                            "withdrawn_at": (
+                                existing["withdrawn_at"] if existing else None
+                            ),
+                            "feedback_changed": False,
+                            "deliveries_kept": True,
+                            "simulated": True,
+                            "real_outbound": False,
+                            "simulated_only": True,
+                            "notice": SIMULATED_NOTICE,
+                        }
+                    withdrawn_at = datetime.now().astimezone().isoformat(
+                        timespec="seconds"
+                    )
+                    with store._transaction() as connection:
+                        connection.execute(
+                            "INSERT INTO delivery_withdrawals("
+                            "workspace_id, client_id, lead_id, content_id, "
+                            "lead_code, actor, reason, withdrawn_at) "
+                            "VALUES (?, ?, ?, ?, ?, 'human', ?, ?)",
+                            (
+                                state.context.workspace,
+                                state.context.client,
+                                lead_id,
+                                content_id,
+                                lead["code"],
+                                reason,
+                                withdrawn_at,
+                            ),
+                        )
+                    return {
+                        "ok": True,
+                        "cancelled": True,
+                        "already_withdrawn": False,
+                        "status": "withdrawn",
+                        "lead_code": lead["code"],
+                        "authorization_id": None,
+                        "task_ref": None,
+                        "withdrawn_at": withdrawn_at,
+                        "feedback_changed": False,
+                        "deliveries_kept": True,
+                        "simulated": True,
+                        "real_outbound": False,
+                        "simulated_only": True,
+                        "notice": SIMULATED_NOTICE,
+                    }
             resolved = _resolve_delivery_action(store, raw_id)
             task = resolved.get("task")
             authorization = resolved.get("authorization")
@@ -3561,6 +4423,8 @@ class _Handler(BaseHTTPRequestHandler):
                 body = workspace_payload(self._state)
             elif path == "/api/v1/readiness":
                 body = readiness_payload(self._state)
+            elif path == "/api/v1/query-plan":
+                body = query_plan_payload(self._state, fields)
             elif path == "/api/v1/runs":
                 body = list_runs_payload(self._state)
             elif path == "/api/v1/rejudge/queue":
@@ -3666,10 +4530,21 @@ class _Handler(BaseHTTPRequestHandler):
                 body = authorize_delivery_payload(self._state, payload)
             elif path == API_RISK_RESUME_ROUTE:
                 body = risk_resume_payload(self._state, payload)
+            elif path == API_SETTINGS_TEST_LLM_ROUTE:
+                body = test_llm_payload(self._state, payload)
+            elif path == API_SETTINGS_SOURCES_ROUTE:
+                body = configure_source_payload(self._state, payload)
             else:
                 matched = API_REVIEW_ROUTE.match(path)
                 if matched is not None:
                     body = review_lead(self._state, unquote(matched.group(1)), payload)
+                    self._api_send(200, body)
+                    return
+                matched = API_VERIFY_ROUTE.match(path)
+                if matched is not None:
+                    body = verify_lead_payload(
+                        self._state, unquote(matched.group(1)), payload
+                    )
                     self._api_send(200, body)
                     return
                 matched = API_RUN_STOP_ROUTE.match(path)
