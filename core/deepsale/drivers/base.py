@@ -46,6 +46,7 @@ class SourceItem:
     text: str
     extended: dict = field(default_factory=dict)
     collected_at: str = ""
+    source_url: str = ""
 
     @classmethod
     def from_record(cls, driver_id: str, record: dict) -> "SourceItem":
@@ -80,6 +81,20 @@ class SourceItem:
         extended = fetch.get("extended") or {}
         if not isinstance(extended, dict):
             raise UntrustedField("extended must be an object")
+        source_url = fetch.get("source_url")
+        if source_url is None or source_url == "":
+            source_url = ""
+        else:
+            source_url = _text(source_url, "source_url").strip()
+            if len(source_url) > 4096:
+                raise UntrustedField("source_url is too long")
+            if any(ord(character) < 32 for character in source_url):
+                raise UntrustedField("source_url must not contain control characters")
+            folded = source_url.casefold()
+            if not (
+                folded.startswith("https://") or folded.startswith("http://")
+            ):
+                raise UntrustedField("source_url must be an http(s) URL")
         return cls(
             observation_id=observation_id,
             driver_id=_identifier(driver_id, "driver_id"),
@@ -95,6 +110,7 @@ class SourceItem:
             text=_text(fetch.get("text"), "text"),
             extended=dict(extended),
             collected_at=collected_at,
+            source_url=source_url,
         )
 
 

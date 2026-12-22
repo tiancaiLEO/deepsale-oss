@@ -14,7 +14,7 @@ import json
 import re
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from ..drivers.base import SourceItem
 from ..models import LeadSignal
@@ -25,6 +25,7 @@ OFFICIAL_HOSTS = frozenset({"www.xiaohongshu.com", "xiaohongshu.com"})
 _NOTE_ID = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
 _AUTHOR_BAD = re.compile(r"[|\x00-\x1f\x7f]+")
 _XHS_TZ = timezone(timedelta(hours=8))
+_XSEC_TOKEN_RE = re.compile(r"^[A-Za-z0-9_=-]{1,512}$")
 
 
 def validate_note_id(value) -> str:
@@ -51,6 +52,87 @@ def is_official_url(url: str) -> bool:
 
 def canonical_note_url(note_id: str) -> str:
     return "https://www.xiaohongshu.com/explore/%s" % validate_note_id(note_id)
+
+
+def valid_xsec_token(value) -> str | None:
+    """Return a safe search-result xsec token, or None when invalid."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or len(text) > 512:
+        return None
+    if any(ord(character) < 32 or ord(character) == 127 for character in text):
+        return None
+    if _XSEC_TOKEN_RE.fullmatch(text) is None:
+        return None
+    return text
+
+
+def note_deliverable_url(note_id: str, xsec_token=None) -> str:
+    """Build the openable note URL in the historical working format.
+
+    A bare /explore/<id> link redirects to Xiaohongshu's unavailable page for
+    search-sourced notes. Search results carry an xsec_token that must be kept
+    with xsec_source=pc_search for manual review.
+    """
+    base = canonical_note_url(note_id)
+    xsec = valid_xsec_token(xsec_token)
+    if xsec is None:
+        return base
+    return "%s?xsec_token=%s&xsec_source=pc_search" % (base, xsec)
+
+
+def _note_token_from_url(value) -> tuple[str | None, str | bool | None]:
+    """Parse a note URL and return (note_id, token or invalid marker)."""
+    if not isinstance(value, str):
+        return None, False
+    text = value.strip()
+    if (
+        not text
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+        or "\\" in text
+    ):
+        return None, False
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return None, True
+    if parts.scheme.casefold() != "https":
+        return None, False
+    if (parts.hostname or "").casefold() not in OFFICIAL_HOSTS:
+        return None, False
+    if parts.username is not None or parts.password is not None or parts.port is not None:
+        return None, False
+    path_id, _shaped = _note_path_segment(parts.path)
+    if path_id is None:
+        return None, False
+    values = parse_qs(parts.query, keep_blank_values=True).get("xsec_token")
+    if values is None:
+        return path_id, None
+    if len(values) != 1:
+        return path_id, "__invalid__"
+    xsec = valid_xsec_token(values[0])
+    if xsec is None:
+        return path_id, "__invalid__"
+    return path_id, xsec
+
+
+def safe_note_source_url(note_id: str, raw_url=None) -> str:
+    """Return a deliverable URL only for the same official note identity.
+
+    Foreign hosts, other note ids and malformed tokens fail closed to the clean
+    canonical URL so no foreign token can be exposed or stored.
+    """
+    expected = validate_note_id(note_id)
+    raw = raw_url.strip() if isinstance(raw_url, str) else ""
+    if not raw:
+        return canonical_note_url(expected)
+    path_id, xsec = _note_token_from_url(raw)
+    if path_id != expected or not isinstance(xsec, str) or xsec == "__invalid__":
+        return canonical_note_url(expected)
+    if xsec is None:
+        return canonical_note_url(expected)
+    return note_deliverable_url(expected, xsec)
 
 
 def canonical_search_url(keyword: str) -> str:
@@ -169,8 +251,10 @@ def build_post_record(
     *,
     collected_at=None,
     observation_prefix: str = "post",
+    source_url=None,
 ) -> dict:
     note_id = validate_note_id(note.get("note_id"))
+    deliverable_url = safe_note_source_url(note_id, source_url)
     author_id, author_display = normalize_author(
         {
             "user_id": note.get("author_id"),
@@ -192,6 +276,7 @@ def build_post_record(
             "stable_source_id": note_id,
             "parent_stable_source_id": None,
             "canonical_url": canonical_note_url(note_id),
+            "source_url": deliverable_url,
             "author_handle": author_id,
             "author_display": author_display,
             "published_at": published_at,
@@ -260,8 +345,10 @@ def build_comment_records(
     note_author_id: str | None = None,
     collected_at=None,
     limit: int = 20,
+    source_url=None,
 ) -> list[dict]:
     note_id = validate_note_id(note_id)
+    deliverable_url = safe_note_source_url(note_id, source_url)
     records: list[dict] = []
     seen: set[str] = set()
     if not isinstance(comments, (list, tuple)):
@@ -294,6 +381,7 @@ def build_comment_records(
                     "stable_source_id": stable_id,
                     "parent_stable_source_id": note_id,
                     "canonical_url": canonical_note_url(note_id),
+                    "source_url": deliverable_url,
                     "author_handle": normalized["author_id"],
                     "author_display": normalized["author_display"],
                     "published_at": normalized["published_at"],
@@ -1811,7 +1899,21 @@ def detect_note_unavailable(text: str) -> str | None:
 class XiaohongshuAdapter(GenericAdapter):
     def to_signal(self, item: SourceItem) -> LeadSignal:
         signal = super().to_signal(item)
-        return replace(signal, canonical_url=canonical_url(signal.canonical_url))
+        cleaned = canonical_url(signal.canonical_url)
+        note_id = None
+        try:
+            parts = urlsplit(cleaned)
+            note_id, _shaped = _note_path_segment(parts.path)
+        except ValueError:
+            note_id = None
+        source_url = (
+            safe_note_source_url(note_id, item.source_url)
+            if note_id is not None
+            else (item.source_url.strip() or cleaned)
+        )
+        return replace(
+            signal, canonical_url=cleaned, source_url=source_url
+        )
 
 
 def canonical_url(url: str) -> str:

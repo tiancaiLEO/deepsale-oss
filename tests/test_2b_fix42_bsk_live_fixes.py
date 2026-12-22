@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -216,7 +217,7 @@ def test_fix42_batch_cards_harvest_and_direct_in_memory_navigation(tmp_path) -> 
         candidate = driver._search_candidates[note_id]
         assert candidate["ref"] is None
         assert candidate["in_memory_url"] == (
-            "https://www.xiaohongshu.com/explore/%s?xsec_token=%s"
+            "https://www.xiaohongshu.com/explore/%s?xsec_token=%s&xsec_source=pc_search"
             % (note_id, CANARY)
         )
 
@@ -233,6 +234,7 @@ def test_fix42_batch_cards_harvest_and_direct_in_memory_navigation(tmp_path) -> 
     assert len(navigate_urls) == 3
     assert all("/explore/" in url and "/search_result/" not in url for url in navigate_urls)
     assert all("xsec_token=" + CANARY in url for url in navigate_urls)
+    assert all("xsec_source=pc_search" in url for url in navigate_urls)
 
     for index, item in enumerate(fetched, 1):
         assert CANARY not in json.dumps(item, ensure_ascii=False)
@@ -241,9 +243,12 @@ def test_fix42_batch_cards_harvest_and_direct_in_memory_navigation(tmp_path) -> 
             item["comments"],
             include_comments=False,
         )
-        record_text = json.dumps(records, ensure_ascii=False)
-        assert CANARY not in record_text and "xsec_token" not in record_text
-        assert canonical_note_url(ids[index - 1]) in record_text
+        expected_url = (
+            "https://www.xiaohongshu.com/explore/%s?xsec_token=%s&xsec_source=pc_search"
+            % (ids[index - 1], CANARY)
+        )
+        assert records[0]["fetch"]["canonical_url"] == canonical_note_url(ids[index - 1])
+        assert records[0]["fetch"]["source_url"] == expected_url
 
     fake.navigate_reached = "failed"
     with pytest.raises(bsk.BskEnvironmentError) as caught:
@@ -347,17 +352,51 @@ def test_fix42_batch_cards_service_db_and_response_no_token_leak(tmp_path) -> No
         assert run["status"] == "completed", run
         assert run["counts"]["posts_fetched"] == 2
         assert run["counts"]["loads_used"] == 3
-        response_text = json.dumps(
-            [client.v1_run(started["run_id"]), client.v1_leads()],
-            ensure_ascii=False,
-        )
-        assert CANARY not in response_text and "xsec_token" not in response_text
+        run_text = json.dumps(client.v1_run(started["run_id"]), ensure_ascii=False)
+        assert CANARY not in run_text
+        leads_response = client.v1_leads()
+        leads_text = json.dumps(leads_response, ensure_ascii=False)
+        assert CANARY in leads_text and "xsec_source=pc_search" in leads_text
+        for lead in leads_response["leads"]:
+            note_id = lead["object_key"].rsplit("|", 1)[-1]
+            expected_url = (
+                "https://www.xiaohongshu.com/explore/%s?xsec_token=%s&xsec_source=pc_search"
+                % (note_id, CANARY)
+            )
+            assert lead["source_url"] == expected_url
+        connection = sqlite3.connect(str(handle.context.db_path))
+        try:
+            source_rows = connection.execute(
+                "SELECT canonical_url, source_url FROM sources"
+            ).fetchall()
+            assert source_rows
+            for canonical_url, source_url in source_rows:
+                note_id = canonical_url.rsplit("/", 1)[-1]
+                assert canonical_url == canonical_note_url(note_id)
+                assert source_url == (
+                    "https://www.xiaohongshu.com/explore/%s?xsec_token=%s&xsec_source=pc_search"
+                    % (note_id, CANARY)
+                )
+            evidence_rows = connection.execute(
+                "SELECT evidence_json FROM observations"
+            ).fetchall()
+            manifest_rows = connection.execute("SELECT manifest FROM batches").fetchall()
+            extended_rows = connection.execute(
+                "SELECT extended_json FROM contents"
+            ).fetchall()
+            assert CANARY not in "".join(row[0] for row in evidence_rows)
+            assert CANARY not in "".join(row[0] for row in manifest_rows)
+            assert CANARY not in "".join(row[0] for row in extended_rows)
+        finally:
+            connection.close()
         files = [
             path
             for path in handle.context.base_dir.rglob("*")
             if path.is_file()
         ] + [Path(handle.context.db_path)]
         for path in files:
+            if path.suffix.lower() in (".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3"):
+                continue
             assert CANARY not in path.read_bytes().decode(
                 "utf-8", errors="ignore"
             ), path
@@ -371,7 +410,7 @@ def test_fix42_batch_cards_reject_malicious_hrefs_and_validate_page(tmp_path) ->
         "/search_result/%s?xsec_token=%s" % (good_id, CANARY)
     ) == (
         good_id,
-        "https://www.xiaohongshu.com/explore/%s?xsec_token=%s"
+        "https://www.xiaohongshu.com/explore/%s?xsec_token=%s&xsec_source=pc_search"
         % (good_id, CANARY),
     )
     for raw in (

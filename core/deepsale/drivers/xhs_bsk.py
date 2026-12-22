@@ -58,7 +58,10 @@ from ..adapters.xiaohongshu import (
     canonical_search_url,
     detect_note_unavailable,
     is_official_url,
+    note_deliverable_url,
     normalize_timestamp,
+    safe_note_source_url,
+    valid_xsec_token,
     validate_note_id,
 )
 from ..env_guard import EnvironmentGuard
@@ -2414,7 +2417,13 @@ def _is_navigation_reached(value) -> bool:
 
 
 def _normalize_note_href(raw_href) -> tuple[str, str] | None:
-    """Validate one note href and normalize its path to /explore/<note_id>."""
+    """Validate one note href and normalize its path to /explore/<note_id>.
+
+    A search-result xsec_token is preserved in the deliverable format
+    ``/explore/<id>?xsec_token=<token>&xsec_source=pc_search`` so navigation
+    and later manual review links open the note instead of Xiaohongshu's
+    unavailable page. Malformed token parameters reject the whole href.
+    """
     if not isinstance(raw_href, str):
         return None
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_href):
@@ -2441,9 +2450,20 @@ def _normalize_note_href(raw_href) -> tuple[str, str] | None:
             return None
         if parts.username is not None or parts.password is not None:
             return None
+    token_values = parse_qs(parts.query, keep_blank_values=True).get("xsec_token")
+    if token_values is not None:
+        if len(token_values) != 1:
+            return None
+        xsec = valid_xsec_token(token_values[0])
+        if xsec is None:
+            return None
+        deliverable = note_deliverable_url(note_id, xsec)
+        if not is_official_url(deliverable):
+            return None
+        return note_id, deliverable
     scheme = parts.scheme or "https"
     netloc = parts.netloc or "www.xiaohongshu.com"
-    target_path = "/explore/" + note_id if path.startswith("/search_result/") else parts.path
+    target_path = "/explore/" + note_id
     in_memory_url = urlunsplit(
         (scheme, netloc, target_path, parts.query, parts.fragment)
     )
@@ -3775,11 +3795,19 @@ class BskDriver:
             values = item.get("values") if isinstance(item, dict) else None
             if not isinstance(values, dict):
                 continue
-            normalized = None
+            normalized_options = []
             for key in ("title_href", "cover_href"):
-                normalized = _normalize_note_href(values.get(key))
-                if normalized is not None:
-                    break
+                candidate = _normalize_note_href(values.get(key))
+                if candidate is not None:
+                    normalized_options.append(candidate)
+            normalized = next(
+                (
+                    option
+                    for option in normalized_options
+                    if "xsec_token=" in option[1]
+                ),
+                normalized_options[0] if normalized_options else None,
+            )
             if normalized is None:
                 continue
             note_id, in_memory_url = normalized
@@ -3829,6 +3857,9 @@ class BskDriver:
         )
         batch_notes = self._harvest_search_cards_batch(batch_limit)
         if batch_notes:
+            self._enrich_batch_candidate_tokens(
+                payload, batch_notes, max_reads=batch_limit
+            )
             return batch_notes
         text = _vom_text(payload)
         raw_refs = _link_refs_from_text(text)
@@ -3893,6 +3924,65 @@ class BskDriver:
                 }
             )
         return notes
+
+    def _candidate_has_deliverable_token(self, note_id: str) -> bool:
+        candidate = self._search_candidates.get(note_id)
+        if not isinstance(candidate, dict):
+            return False
+        raw = candidate.get("in_memory_url")
+        if not isinstance(raw, str) or not raw:
+            return False
+        return safe_note_source_url(note_id, raw) != canonical_note_url(note_id)
+
+    def _enrich_batch_candidate_tokens(
+        self, payload: dict, notes: list[dict], *, max_reads: int | None = None
+    ) -> None:
+        """Fill missing xsec tokens from any card anchor exposed by page links.
+
+        Batch card fields only cover the known title and cover anchors. Some
+        live cards put the tokenized link on another anchor; reading the VOM
+        link refs in the same bounded/quota-checked way covers that shape
+        without changing the batch selector contract.
+        """
+        missing = {
+            note["note_id"]
+            for note in notes
+            if isinstance(note, dict)
+            and isinstance(note.get("note_id"), str)
+            and not self._candidate_has_deliverable_token(note["note_id"])
+        }
+        if not missing:
+            return
+        text = _vom_text(payload)
+        refs = _ordered_search_refs(_link_refs_from_text(text))
+        reads = 0
+        for ref, _label in refs:
+            if not missing:
+                break
+            if callable(self.should_stop) and self.should_stop():
+                raise BskBlocked("stopped")
+            if ref in self._search_refs_seen:
+                continue
+            if max_reads is not None and reads >= max_reads:
+                break
+            if self._search_link_reads_left <= 0:
+                break
+            reads += 1
+            self._search_link_reads_left -= 1
+            self._search_refs_seen.add(ref)
+            href = self._read_href(ref)
+            if callable(self.should_stop) and self.should_stop():
+                raise BskBlocked("stopped")
+            if not href:
+                continue
+            note_id = _note_id_from_path(href, allow_relative=True)
+            if not note_id or note_id not in missing:
+                continue
+            candidate = self._search_candidates.get(note_id)
+            if isinstance(candidate, dict):
+                candidate["in_memory_url"] = href
+            if self._candidate_has_deliverable_token(note_id):
+                missing.discard(note_id)
 
     def search_notes(self, keyword: str, *, page: int = 1) -> list[dict]:
         return self._with_human_wall(
@@ -4344,11 +4434,20 @@ class BskDriver:
         include_comments: bool = True,
         comment_limit: int = 20,
     ) -> list[dict]:
+        note_id = note.get("note_id") if isinstance(note, dict) else None
+        deliverable_url = None
+        if isinstance(note_id, str):
+            candidate = self._search_candidates.get(note_id)
+            if isinstance(candidate, dict):
+                raw = candidate.get("in_memory_url")
+                if isinstance(raw, str) and raw:
+                    deliverable_url = safe_note_source_url(note_id, raw)
         record = build_post_record(
             self.driver_id,
             note,
             collected_at=collected_at,
             observation_prefix="bsk",
+            source_url=deliverable_url,
         )
         records = [record]
         if include_comments:
@@ -4365,11 +4464,14 @@ class BskDriver:
                         max(0, int(comment_limit)),
                         self.max_comments,
                     ),
+                    source_url=deliverable_url,
                 )
             )
         return records
 
-    def verify_note(self, note_id: str, expected: dict) -> dict:
+    def verify_note(
+        self, note_id: str, expected: dict, *, open_url: str | None = None
+    ) -> dict:
         """Re-verify one original note before any later delivery step.
 
         Deleted, expired, changed or unverifiable notes never pass; there is no
@@ -4419,8 +4521,13 @@ class BskDriver:
             # Re-verification reuses the current read budget instead of
             # starting a new collection batch clock.
             self._batch_started = True
+            target_url = (
+                safe_note_source_url(note_id, open_url)
+                if isinstance(open_url, str) and open_url.strip()
+                else canonical_note_url(note_id)
+            )
             payload = self._open_url(
-                canonical_note_url(note_id), kind="detail", expected_note_id=note_id
+                target_url, kind="detail", expected_note_id=note_id
             )
             signal = _payload_human_signal(payload)
             if signal:
@@ -4555,7 +4662,15 @@ class BskDriver:
         return False
 
 
-def verify_note_live(context, note_id: str, expected: dict, *, exec_fn=None, config=None) -> dict:
+def verify_note_live(
+    context,
+    note_id: str,
+    expected: dict,
+    *,
+    exec_fn=None,
+    config=None,
+    open_url: str | None = None,
+) -> dict:
     try:
         cfg = config or BskConfig.from_workspace(context)
         driver = BskDriver(context, cfg, exec_fn=exec_fn)
@@ -4567,7 +4682,7 @@ def verify_note_live(context, note_id: str, expected: dict, *, exec_fn=None, con
             "checked_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
     try:
-        return driver.verify_note(note_id, expected)
+        return driver.verify_note(note_id, expected, open_url=open_url)
     finally:
         driver.close_session()
 
@@ -4615,8 +4730,12 @@ def build_source(
     )
 
 
-def verify_source(context, source_id: str, expected: dict, *, exec_fn=None) -> dict:
-    return verify_note_live(context, source_id, expected, exec_fn=exec_fn)
+def verify_source(
+    context, source_id: str, expected: dict, *, exec_fn=None, open_url=None
+) -> dict:
+    return verify_note_live(
+        context, source_id, expected, exec_fn=exec_fn, open_url=open_url
+    )
 
 
 def reconcile_startup(context) -> int:

@@ -66,7 +66,7 @@ def _safe_url(value) -> str:
 def _items(store, *, task_id=None, object_keys=None) -> list[dict]:
     query = (
         "SELECT l.lead_id, l.code, l.task_id, l.first_batch_id, l.content_id, "
-        "s.platform, s.object_type, s.stable_source_id, s.canonical_url, "
+        "s.platform, s.object_type, s.stable_source_id, s.canonical_url, s.source_url, "
         "c.revision, c.content_hash, c.text, c.city, c.extended_json, "
         "d.decision, d.scope, d.actor, d.batch_id AS decision_batch, "
         "d.reason_code, d.reason_text "
@@ -106,7 +106,7 @@ def _items(store, *, task_id=None, object_keys=None) -> list[dict]:
                 "object_type": row["object_type"],
                 "platform": row["platform"],
                 "quote": row["text"],
-                "source_url": row["canonical_url"],
+                "source_url": row["source_url"] or row["canonical_url"],
                 "city": row["city"],
                 "extended": extended,
                 "content_revision": "rev-%d" % int(row["revision"]),

@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS sources(
     object_type TEXT NOT NULL,
     stable_source_id TEXT NOT NULL,
     canonical_url TEXT NOT NULL,
+    source_url TEXT NOT NULL DEFAULT '',
     parent_stable_source_id TEXT,
     author_id TEXT NOT NULL,
     author_display TEXT NOT NULL,
@@ -343,6 +344,7 @@ _ADDED_COLUMNS = (
     ("judgments", "next_retry_at", "TEXT"),
     ("judgments", "rejudge_claim_id", "TEXT"),
     ("judgments", "rejudge_claimed_at", "TEXT"),
+    ("sources", "source_url", "TEXT"),
 )
 
 # Indexes that reference an added column must run after the ALTER statements, so
@@ -813,19 +815,33 @@ class Store:
     def _source(self, connection, signal) -> int:
         locator = signal.locator
         row = connection.execute(
-            "SELECT source_id FROM sources WHERE platform = ? AND object_type = ? AND stable_source_id = ?",
+            "SELECT source_id, source_url FROM sources WHERE platform = ? AND object_type = ? AND stable_source_id = ?",
             (locator.platform, locator.object_type, locator.stable_source_id),
         ).fetchone()
+        incoming_url = getattr(signal, "source_url", "") or signal.canonical_url
         if row is not None:
+            current_url = row["source_url"] or ""
+            if incoming_url and incoming_url != signal.canonical_url:
+                if current_url != incoming_url:
+                    connection.execute(
+                        "UPDATE sources SET source_url = ? WHERE source_id = ?",
+                        (incoming_url, int(row["source_id"])),
+                    )
+            elif not current_url and incoming_url:
+                connection.execute(
+                    "UPDATE sources SET source_url = ? WHERE source_id = ?",
+                    (incoming_url, int(row["source_id"])),
+                )
             return int(row["source_id"])
         cursor = connection.execute(
-            "INSERT INTO sources(platform, object_type, stable_source_id, canonical_url, parent_stable_source_id, "
-            "author_id, author_display, first_observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO sources(platform, object_type, stable_source_id, canonical_url, source_url, parent_stable_source_id, "
+            "author_id, author_display, first_observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 locator.platform,
                 locator.object_type,
                 locator.stable_source_id,
                 signal.canonical_url,
+                incoming_url,
                 signal.parent_stable_source_id,
                 signal.author_id,
                 signal.author_display,
@@ -887,7 +903,7 @@ class Store:
     def trace(self, code: str) -> dict:
         row = self._connection.execute(
             "SELECT l.lead_id, l.code, l.task_id, l.client, l.first_batch_id, l.content_id, "
-            "s.source_id, s.platform, s.object_type, s.stable_source_id, s.canonical_url, "
+            "s.source_id, s.platform, s.object_type, s.stable_source_id, s.canonical_url, s.source_url, "
             "s.parent_stable_source_id, s.author_id, s.author_display, s.first_observed_at, "
             "c.revision, c.content_hash, c.text, c.city, c.published_at, c.observed_at, c.extended_json "
             "FROM leads l JOIN sources s USING(source_id) JOIN contents c ON c.content_id = l.content_id "
@@ -926,6 +942,7 @@ class Store:
                 "object_type": row["object_type"],
                 "stable_source_id": row["stable_source_id"],
                 "canonical_url": row["canonical_url"],
+                "source_url": row["source_url"] or row["canonical_url"],
                 "parent_stable_source_id": row["parent_stable_source_id"],
                 "author_id": row["author_id"],
                 "author_display": row["author_display"],
@@ -955,7 +972,7 @@ class Store:
                 for observation in observations
             ],
             "decision": decision["decision"] if decision is not None else None,
-            "evidence_url": row["canonical_url"],
+            "evidence_url": row["source_url"] or row["canonical_url"],
         }
         trace["workspace_id"] = workspace["workspace_id"] if workspace is not None else None
         return trace
@@ -1296,7 +1313,7 @@ class Store:
         """Reconstruct the normalised signal for a stored lead and content."""
         row = self._connection.execute(
             "SELECT s.platform, s.object_type, s.stable_source_id, s.parent_stable_source_id, "
-            "s.canonical_url, s.author_id, s.author_display, c.text, c.city, c.published_at, "
+            "s.canonical_url, s.source_url, s.author_id, s.author_display, c.text, c.city, c.published_at, "
             "c.observed_at, c.extended_json "
             "FROM leads l JOIN sources s USING(source_id) "
             "JOIN contents c ON c.content_id = ? AND c.source_id = l.source_id "
@@ -1323,6 +1340,7 @@ class Store:
             extended=json.loads(row["extended_json"]),
             driver_id=observation["driver_id"],
             observation_id=observation["observation_id"],
+            source_url=row["source_url"] or row["canonical_url"],
         )
 
     # --- 1D: review, authorization, delivery, outbox and export lookups -------
@@ -1330,7 +1348,7 @@ class Store:
     _LEAD_SELECT = (
         "SELECT l.lead_id, l.code, l.task_id, l.client, l.source_id, l.content_id, "
         "l.first_batch_id, t.workspace_id, "
-        "s.platform, s.object_type, s.stable_source_id, s.canonical_url, "
+        "s.platform, s.object_type, s.stable_source_id, s.canonical_url, s.source_url, "
         "s.parent_stable_source_id, s.author_id, s.author_display, "
         "c.revision, c.content_hash, c.text, c.city, c.published_at, c.observed_at, c.extended_json "
         "FROM leads l "
@@ -1365,7 +1383,9 @@ class Store:
             "platform": row["platform"],
             "object_type": row["object_type"],
             "stable_source_id": row["stable_source_id"],
-            "source_url": row["canonical_url"],
+            "source_url": (
+                row["source_url"] if "source_url" in row.keys() and row["source_url"] else row["canonical_url"]
+            ),
             "canonical_url": row["canonical_url"],
             "parent_stable_source_id": row["parent_stable_source_id"],
             "author_id": row["author_id"],

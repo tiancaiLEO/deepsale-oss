@@ -225,6 +225,7 @@ def verify_lead_live(context, lead: dict, *, settings=None, policy=None) -> dict
         source_id,
         expected,
         exec_fn=getattr(settings, "bsk_exec_fn", None),
+        open_url=lead.get("source_url"),
     )
 
 

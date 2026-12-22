@@ -133,7 +133,7 @@ def test_fix45_observation_changed_navigate_closes_reopens_with_fresh_ids(
     assert navigate_index < close_index < open_indices[-1]
     recovery_open = fake.calls[open_indices[-1]]["argv"]
     assert recovery_open[1] == (
-        "https://www.xiaohongshu.com/explore/%s?xsec_token=%s"
+        "https://www.xiaohongshu.com/explore/%s?xsec_token=%s&xsec_source=pc_search"
         % (NOTE_A, TOKEN_MARK)
     )
 
@@ -251,7 +251,7 @@ def test_fix45_navigate_failure_and_recovery_throttle_ordering(tmp_path) -> None
     )
     assert events[recovery_open_index]["argv"] == [
         "open",
-        "https://www.xiaohongshu.com/explore/%s?xsec_token=%s"
+        "https://www.xiaohongshu.com/explore/%s?xsec_token=%s&xsec_source=pc_search"
         % (NOTE_A, TOKEN_MARK),
         "--browser",
         "b-1",

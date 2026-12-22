@@ -21,9 +21,10 @@ class GenericAdapter:
     """Pass-through adapter for a plain feed: keeps the URL as published."""
 
     def to_signal(self, item) -> LeadSignal:
+        canonical_url = item.canonical_url.strip()
         return LeadSignal(
             locator=SourceLocator(item.platform, item.object_type, item.stable_source_id),
-            canonical_url=item.canonical_url.strip(),
+            canonical_url=canonical_url,
             text=item.text,
             author_id=item.author_handle,
             author_display=item.author_display,
@@ -34,6 +35,7 @@ class GenericAdapter:
             extended=dict(item.extended),
             driver_id=item.driver_id,
             observation_id=item.observation_id,
+            source_url=item.source_url.strip() or canonical_url,
         )
 
 

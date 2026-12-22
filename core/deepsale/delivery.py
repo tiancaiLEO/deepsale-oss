@@ -607,7 +607,7 @@ def _claim_and_validate(
                 "object_type": lead["object_type"],
                 "platform": lead["platform"],
                 "quote": content["text"],
-                "source_url": lead["canonical_url"],
+                "source_url": store._lead_document(lead)["source_url"],
                 "content_revision": task["content_revision"],
                 "payload_hash": task["payload_hash"],
                 "target": task["target"],

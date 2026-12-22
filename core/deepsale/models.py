@@ -67,12 +67,19 @@ class LeadSignal:
     extended: dict
     driver_id: str
     observation_id: str
+    # Deliverable/open URL. It may carry a source-scoped search token while
+    # canonical_url stays query-free for identity and dedup.
+    source_url: str = ""
 
     def __post_init__(self) -> None:
         validate_identifier(self.observation_id, "observation_id")
         validate_identifier(self.driver_id, "driver_id")
         if not isinstance(self.extended, dict):
             raise TypeError("extended must be a dict")
+        if not isinstance(self.source_url, str):
+            raise TypeError("source_url must be a string")
+        if any(ord(character) < 32 for character in self.source_url):
+            raise ValueError("source_url must not contain control characters")
 
     @property
     def object_key(self) -> str:

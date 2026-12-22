@@ -144,7 +144,7 @@ def pending_entries(store, *, task_id: str | None = None, batch_id: str | None =
     query = (
         "SELECT l.lead_id, l.content_id, l.code, l.task_id, l.client, l.source_id, "
         "l.first_batch_id, t.workspace_id, "
-        "s.platform, s.object_type, s.stable_source_id, s.canonical_url, "
+        "s.platform, s.object_type, s.stable_source_id, s.canonical_url, s.source_url, "
         "s.parent_stable_source_id, s.author_id, s.author_display, "
         "c.revision, c.content_hash, c.text, c.city, c.published_at, c.observed_at, "
         "c.extended_json "
