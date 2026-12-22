@@ -806,6 +806,7 @@ class _Settings:
         bsk_ocr_fn=None,
         tikhub_transport=None,
         llm_opener=None,
+        query_llm_opener=None,
     ) -> None:
         self.replies = dict(replies) if isinstance(replies, dict) else None
         self.sample_input = dict(sample_input) if isinstance(sample_input, dict) else None
@@ -821,6 +822,7 @@ class _Settings:
         self.bsk_ocr_fn = bsk_ocr_fn
         self.tikhub_transport = tikhub_transport
         self.llm_opener = llm_opener
+        self.query_llm_opener = query_llm_opener
 
 
 class _State:
@@ -2009,6 +2011,99 @@ def configure_source_payload(state: _State, payload: dict) -> dict:
     }
 
 
+def _query_planner_llm_context(state: _State, *, llm_config=None):
+    query_opener = getattr(state.settings, "query_llm_opener", None)
+    use_llm_planner = (query_opener is not None) or (
+        getattr(state.settings, "llm_opener", None) is None
+    )
+    if not use_llm_planner:
+        return False, None, None
+    if isinstance(llm_config, LLMJudgeConfig):
+        return True, llm_config, query_opener
+    try:
+        llm_config = LLMJudgeConfig.from_workspace(state.context)
+    except LLMConfigError:
+        return False, None, None
+    return True, llm_config, query_opener
+
+
+def _digest_plan_update(
+    state: _State,
+    pack,
+    task: dict,
+    *,
+    options: dict | None,
+    histogram: dict | None,
+    use_llm_planner: bool,
+    llm_config,
+    opener,
+) -> dict:
+    default = {
+        "digested_queries": [],
+        "planner_mode": "rule_only",
+        "intent_summary": None,
+        "llm_fallback_reason": None,
+    }
+    if not use_llm_planner or llm_config is None:
+        return default
+    goal = task.get("goal") if isinstance(task, dict) else None
+    if not isinstance(goal, str) or not goal.strip():
+        return default
+    try:
+        max_queries = int(
+            (options or {}).get("max_queries") or query_planner.DEFAULT_MAX_QUERIES
+        )
+    except (TypeError, ValueError):
+        max_queries = query_planner.DEFAULT_MAX_QUERIES
+    try:
+        result = query_planner.digest_goal_with_llm(
+            pack,
+            task,
+            llm_config=llm_config,
+            max_queries=max_queries,
+            histogram=histogram,
+            opener=opener,
+            timeout_s=12.0,
+        )
+    except Exception:
+        result = {
+            "mode": "rule_fallback",
+            "queries": [],
+            "intent_summary": None,
+            "fallback_reason": "digest_error",
+        }
+    if not isinstance(result, dict):
+        result = {
+            "mode": "rule_fallback",
+            "queries": [],
+            "intent_summary": None,
+            "fallback_reason": "digest_error",
+        }
+    queries = result.get("queries")
+    if not isinstance(queries, list):
+        queries = []
+    return {
+        "digested_queries": [
+            item for item in queries if isinstance(item, str) and item.strip()
+        ],
+        "planner_mode": (
+            result.get("mode")
+            if result.get("mode") in ("llm_digested", "rule_fallback", "rule_only")
+            else "rule_fallback"
+        ),
+        "intent_summary": (
+            result.get("intent_summary")
+            if isinstance(result.get("intent_summary"), str)
+            else None
+        ),
+        "llm_fallback_reason": (
+            result.get("fallback_reason")
+            if isinstance(result.get("fallback_reason"), str)
+            else None
+        ),
+    }
+
+
 def query_plan_payload(state: _State, fields: dict) -> dict:
     allowed = {"pack", "version", "task_id", "goal", "city", "max_queries"}
     ignored = {"workspace", "workspace_id", "client", "client_id"}
@@ -2085,8 +2180,38 @@ def query_plan_payload(state: _State, fields: dict) -> dict:
     with state.db_lock:
         store = Store.open(state.context)
         try:
+            histogram = query_planner.reject_histogram(
+                store,
+                pack,
+                task_id=task.get("task_id") if isinstance(task, dict) else None,
+            )
+        finally:
+            store.close()
+    use_llm_planner, llm_config, query_opener = _query_planner_llm_context(state)
+    plan_extra = _digest_plan_update(
+        state,
+        pack,
+        task,
+        options=options,
+        histogram=histogram,
+        use_llm_planner=use_llm_planner,
+        llm_config=llm_config,
+        opener=query_opener,
+    )
+    with state.db_lock:
+        store = Store.open(state.context)
+        try:
             body = query_planner.plan_payload(
-                state.context, pack, task, store=store, options=options
+                state.context,
+                pack,
+                task,
+                store=store,
+                options=options,
+                histogram=histogram,
+                digested_queries=plan_extra["digested_queries"],
+                planner_mode=plan_extra["planner_mode"],
+                intent_summary=plan_extra["intent_summary"],
+                llm_fallback_reason=plan_extra["llm_fallback_reason"],
             )
         finally:
             store.close()
@@ -2571,7 +2696,7 @@ def _start_real_run(state: _State, payload: dict, source: str) -> dict:
         except source_runs.OptionsError as error:
             raise ApiError(400, "invalid_options", str(error)) from None
     try:
-        LLMJudgeConfig.from_workspace(state.context)
+        llm_cfg = LLMJudgeConfig.from_workspace(state.context)
     except LLMConfigError as error:
         raise ApiError(409, "judge_not_configured", error.reason) from None
     pack_name, pack_version = _parse_run_pack(payload)
@@ -2610,9 +2735,46 @@ def _start_real_run(state: _State, payload: dict, source: str) -> dict:
         raise ApiError(
             400, "pack_install_failed", getattr(error, "code", type(error).__name__)
         ) from None
+    workspace = state.context.workspace
+    plan_hist = None
+    plan_extra = None
+    if source == "bsk":
+        use_llm_planner, llm_config, query_opener = _query_planner_llm_context(
+            state, llm_config=llm_cfg
+        )
+        task_goal = task.get("goal") if isinstance(task, dict) else None
+        if (
+            use_llm_planner
+            and isinstance(task_goal, str)
+            and task_goal.strip()
+        ):
+            with state.db_lock:
+                store = Store.open(state.context)
+                try:
+                    existing = runs_module.active_run_id(store, workspace)
+                    if existing is not None:
+                        raise ApiError(409, "run_in_progress", existing)
+                    plan_hist = query_planner.reject_histogram(
+                        store,
+                        pack,
+                        task_id=(
+                            task.get("task_id") if isinstance(task, dict) else None
+                        ),
+                    )
+                finally:
+                    store.close()
+            plan_extra = _digest_plan_update(
+                state,
+                pack,
+                task,
+                options=options,
+                histogram=plan_hist,
+                use_llm_planner=use_llm_planner,
+                llm_config=llm_config,
+                opener=query_opener,
+            )
     run_id = runs_module.new_run_id()
     event = threading.Event()
-    workspace = state.context.workspace
     counts = runs_module.initial_counts()
     with state.db_lock:
         store = Store.open(state.context)
@@ -2621,13 +2783,25 @@ def _start_real_run(state: _State, payload: dict, source: str) -> dict:
             if existing is not None:
                 raise ApiError(409, "run_in_progress", existing)
             store.bind_task(task_id, task["workspace_id"])
+            plan_kwargs = {
+                "store": store,
+                "options": options,
+                "rotate_untried": (source == "bsk"),
+            }
+            if plan_hist is not None:
+                plan_kwargs["histogram"] = plan_hist
+            if plan_extra is not None:
+                plan_kwargs.update(
+                    digested_queries=plan_extra["digested_queries"],
+                    planner_mode=plan_extra["planner_mode"],
+                    intent_summary=plan_extra["intent_summary"],
+                    llm_fallback_reason=plan_extra["llm_fallback_reason"],
+                )
             plan = query_planner.build_plan(
                 state.context,
                 pack,
                 task,
-                store=store,
-                options=options,
-                rotate_untried=(source == "bsk"),
+                **plan_kwargs,
             )
             counts["queries_planned"] = len(plan.get("queries") or [])
             document = runs_module.create_run(
@@ -4529,6 +4703,8 @@ class _Handler(BaseHTTPRequestHandler):
                 body = export_report(self._state, payload)
             elif path == API_RUN_START_ROUTE:
                 body = start_run(self._state, payload)
+            elif path == "/api/v1/query-plan":
+                body = query_plan_payload(self._state, payload)
             elif path == API_REJUDGE_RUN_ROUTE:
                 body = rejudge_run_payload(self._state, payload)
             elif path == API_DELIVERY_AUTHORIZE_ROUTE:

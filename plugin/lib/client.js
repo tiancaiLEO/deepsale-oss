@@ -1038,7 +1038,7 @@ function TasksView(props) {
             h(
               'div',
               { className: 'ds-muted', 'data-testid': 'goal-split-hint' },
-              '提示：目标中的逗号、顿号或斜杠（/）会拆分为多个独立查询词。',
+              '提示：直接用自然语言描述目标客户与诉求；真实跑批前会自动结合当前行业包与目标城市消化生成小红书买家检索词（可用「词」锁定精确词）。',
             ),
             h(
               'div',
@@ -1179,6 +1179,18 @@ function TasksView(props) {
                   run.batch_id ? h('span', null, '批次 ' + run.batch_id) : null,
                   run.marker ? h('span', null, '标记 ' + run.marker) : null,
                 ),
+                run.plan && Array.isArray(run.plan.queries) && run.plan.queries.length
+                  ? h(
+                      'div',
+                      {
+                        className: 'ds-muted',
+                        'data-testid': 'run-queries-' + run.run_id,
+                      },
+                      (run.plan.planner_mode === 'llm_digested' ? 'AI 消化检索词：' : '规则检索词：') +
+                        run.plan.queries.join(' · ') +
+                        (run.plan.intent_summary ? '（诉求：' + run.plan.intent_summary + '）' : ''),
+                    )
+                  : null,
                 h(
                   'div',
                   { className: 'ds-grid' },
@@ -2365,7 +2377,7 @@ function QueryPlanPanel(props) {
     h(
       'div',
       { className: 'ds-muted', 'data-testid': 'query-plan-split-hint' },
-      '提示：目标中的逗号、顿号或斜杠（/）会拆分为多个独立查询词。',
+      '提示：直接用自然语言描述目标客户与诉求；真实跑批前会自动结合当前行业包与目标城市消化生成小红书买家检索词（可用「词」锁定精确词）。',
     ),
     error ? h('div', { className: 'ds-error' }, '调词计划失败：' + error) : null,
     visiblePlan

@@ -365,10 +365,63 @@ check('D6 panelPackKey rejects stale/foreign selection and keeps exact controlle
     exports.panelPackKey(d6Packs, 'foreign@9.9.9', 'design@1.0.0') === 'design@1.0.0' &&
     exports.packKeyOf({ name: 'travel', version: '2.0.0' }) === 'travel@2.0.0')
 
-// D7: target split hint in both target inputs.
-const splitHint = '提示：目标中的逗号、顿号或斜杠（/）会拆分为多个独立查询词。'
+// D7: natural-language hint in both target inputs.
+const splitHint = '提示：直接用自然语言描述目标客户与诉求；真实跑批前会自动结合当前行业包与目标城市消化生成小红书买家检索词（可用「词」锁定精确词）。'
 check('D7 TasksView target split hint visible', textOf(tasksTree).includes(splitHint))
 check('D7 QueryPlanPanel target split hint visible', textOf(plansTree).includes(splitHint))
+const plannedRunsTree = render(exports.TasksView, {
+  data: {
+    packs,
+    runs: [
+      {
+        run_id: 'run-plan-ai',
+        task_id: 'task-plan-ai',
+        pack: { name: 'design', version: '1.0.0' },
+        source: 'bsk',
+        status: 'completed',
+        stage: 'completed',
+        created_at: '2026-01-01T00:00:00+08:00',
+        counts: {},
+        plan: {
+          planner_mode: 'llm_digested',
+          intent_summary: '想找本地靠谱团队',
+          queries: ['求推荐 本地团队', '避坑 报价对比'],
+        },
+      },
+      {
+        run_id: 'run-plan-rule',
+        task_id: 'task-plan-rule',
+        pack: { name: 'design', version: '1.0.0' },
+        source: 'bsk',
+        status: 'completed',
+        stage: 'completed',
+        created_at: '2026-01-01T00:00:00+08:00',
+        counts: {},
+        plan: { planner_mode: 'rule_only', queries: ['规则词一', '规则词二'] },
+      },
+    ],
+    readiness: { sources: [], risk: {} },
+  },
+  busy: false,
+  act: () => Promise.resolve(),
+  loading: false,
+  nonce: 0,
+  setNotice: () => {},
+  selectedPackKey: 'design@1.0.0',
+  onSelectPackKey: () => {},
+})
+const aiQueriesText = textOf(findByTestId(plannedRunsTree, 'run-queries-run-plan-ai')[0])
+const ruleQueriesText = textOf(findByTestId(plannedRunsTree, 'run-queries-run-plan-rule')[0])
+check(
+  'planned run card shows AI digested queries and intent summary',
+  aiQueriesText === 'AI 消化检索词：求推荐 本地团队 · 避坑 报价对比（诉求：想找本地靠谱团队）',
+  aiQueriesText,
+)
+check(
+  'planned run card shows rule queries without AI label',
+  ruleQueriesText === '规则检索词：规则词一 · 规则词二',
+  ruleQueriesText,
+)
 
 // D8: UI formatting keeps explicit timezone offsets.
 check('D8 formatAge preserves timezone offset', exports.formatAge('2026-01-01T00:00:00+08:00') === '2026-01-01 00:00:00+08:00')
