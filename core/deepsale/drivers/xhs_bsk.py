@@ -45,7 +45,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from ..adapters.xiaohongshu import (
     PLATFORM,
@@ -67,6 +67,16 @@ from ..workspace import WorkspaceError
 DRIVER_ID = "bsk-readonly"
 SOURCE_ID = "bsk"
 _ALLOWED_SUBCOMMANDS = frozenset({"status", "open", "sync", "navigate", "read", "click"})
+_THROTTLED_SUBCOMMANDS = frozenset({"open", "navigate", "click"})
+_REACHED_OK_VALUES = frozenset({"load", "domcontentloaded", "networkidle", "commit"})
+_ALLOWED_READ_SELECTORS = frozenset(
+    {
+        "body",
+        ".author-container a",
+        ".comments-container .comment-item",
+        "section.note-item",
+    }
+)
 _FORBIDDEN_FLAGS = frozenset(
     {
         "--focus",
@@ -1681,7 +1691,7 @@ class BskCliRunner:
         self._clock = clock or time.monotonic
         self._sleep = sleep_fn or time.sleep
         self._allow_jitter = clock is None and sleep_fn is None
-        self._last_call: float | None = None
+        self._last_call: float | None = self._clock()
         self.before_exec = None
         bsk_bin = config.bsk_bin
         if os.path.sep not in bsk_bin and not (
@@ -1787,11 +1797,7 @@ class BskCliRunner:
             raise BskCliError("bsk_read_target_invalid")
         if has_ref and not _REF_RE.match(options["--ref"] or ""):
             raise BskCliError("bsk_read_ref_invalid")
-        if has_selector and options["--selector"] not in (
-            "body",
-            ".author-container a",
-            ".comments-container .comment-item",
-        ):
+        if has_selector and options["--selector"] not in _ALLOWED_READ_SELECTORS:
             raise BskCliError("bsk_read_selector_forbidden")
         if "--max-nodes" in options:
             raw = options["--max-nodes"] or ""
@@ -1813,11 +1819,13 @@ class BskCliRunner:
 
     def invoke(self, argv: list[str]) -> dict:
         self._validate(argv)
-        self._throttle()
-        if callable(self.before_exec):
-            self.before_exec()
-        env = build_child_env(self.context, self.config)
+        throttled = argv[0] in _THROTTLED_SUBCOMMANDS
+        if throttled:
+            self._throttle()
         try:
+            if callable(self.before_exec):
+                self.before_exec()
+            env = build_child_env(self.context, self.config)
             completed = self._exec(
                 [self._binary, *argv],
                 env,
@@ -1826,7 +1834,8 @@ class BskCliRunner:
                 self.context.base_dir / "tmp",
             )
         finally:
-            self._last_call = self._clock()
+            if throttled:
+                self._last_call = self._clock()
         returncode = getattr(completed, "returncode", 1)
         stdout = getattr(completed, "stdout", "") or ""
         stderr = getattr(completed, "stderr", "") or ""
@@ -1994,11 +2003,7 @@ class BskCliRunner:
             raise BskCliError("bsk_read_target_invalid")
         if ref is not None and not _REF_RE.match(str(ref)):
             raise BskCliError("bsk_read_ref_invalid")
-        if selector is not None and selector not in (
-            "body",
-            ".author-container a",
-            ".comments-container .comment-item",
-        ):
+        if selector is not None and selector not in _ALLOWED_READ_SELECTORS:
             raise BskCliError("bsk_read_selector_forbidden")
         if not _SAFE_ID.match(str(context_id)):
             raise BskCliError("bsk_session_invalid")
@@ -2317,6 +2322,66 @@ def _note_id_from_path(value, *, allow_relative: bool = True) -> str | None:
         return None
     match = _NOTE_PATH_RE.match(path)
     return match.group(1) if match else None
+
+
+def _is_navigation_reached(value) -> bool:
+    if value is True:
+        return True
+    if isinstance(value, str):
+        return value.strip().casefold() in _REACHED_OK_VALUES
+    return False
+
+
+def _normalize_note_href(raw_href) -> tuple[str, str] | None:
+    """Validate one note href and normalize its path to /explore/<note_id>."""
+    if not isinstance(raw_href, str):
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_href):
+        return None
+    text = raw_href.strip()
+    if not text:
+        return None
+    path = _safe_official_path(text, allow_relative=True)
+    if path is None:
+        return None
+    match = _NOTE_PATH_RE.match(path)
+    if match is None:
+        return None
+    note_id = match.group(1)
+    if text.startswith("http://") or text.startswith("https://"):
+        if not is_official_url(text):
+            return None
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return None
+    if parts.scheme or parts.netloc:
+        if not is_official_url(text):
+            return None
+        if parts.username is not None or parts.password is not None:
+            return None
+    scheme = parts.scheme or "https"
+    netloc = parts.netloc or "www.xiaohongshu.com"
+    target_path = "/explore/" + note_id if path.startswith("/search_result/") else parts.path
+    in_memory_url = urlunsplit(
+        (scheme, netloc, target_path, parts.query, parts.fragment)
+    )
+    if not is_official_url(in_memory_url):
+        return None
+    return note_id, in_memory_url
+
+
+def _clean_card_text(value, limit: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    chars = []
+    for ch in value.replace("\x00", ""):
+        if ord(ch) < 32 or ord(ch) == 127:
+            chars.append(" ")
+        else:
+            chars.append(ch)
+    text = " ".join("".join(chars).split()).strip()
+    return text[:limit].strip()
 
 
 def _used_ref_matches(used_ref, ref) -> bool:
@@ -3009,14 +3074,12 @@ class BskDriver:
             if _looks_like_missing_session(error_text) or _payload_missing_session(payload):
                 raise BskCliError("bsk_cli_exit", session_missing=True)
             raise BskEnvironmentError("bsk_page_error")
-        if payload.get("reached") is False:
+        if "reached" in payload and not _is_navigation_reached(payload.get("reached")):
             raise BskEnvironmentError("navigation_not_reached")
 
     def _validate_final_url(self, payload: dict, kind: str, expected_note_id: str | None = None) -> None:
         final_url = payload.get("final_url")
-        if "reached" in payload and payload.get("reached") is not True:
-            raise BskEnvironmentError("navigation_not_reached")
-        if payload.get("reached") is not True:
+        if not _is_navigation_reached(payload.get("reached")):
             raise BskEnvironmentError("navigation_not_reached")
         if not isinstance(final_url, str) or not final_url.strip():
             raise BskEnvironmentError("navigation_unconfirmed")
@@ -3448,17 +3511,115 @@ class BskDriver:
         href = values.get("href")
         if not isinstance(href, str) or not href.strip():
             return None
-        text = href.strip()
-        if any(ord(ch) < 32 for ch in text):
-            return None
-        path = _safe_official_path(text, allow_relative=True)
-        if path is None or _NOTE_PATH_RE.match(path) is None:
-            return None
-        if text.startswith("/") and not text.startswith("//"):
-            text = "https://www.xiaohongshu.com" + text
-        elif not is_official_url(text):
-            return None
-        return text
+        normalized = _normalize_note_href(href)
+        return normalized[1] if normalized else None
+
+    def _harvest_search_cards_batch(self, max_items: int) -> list[dict]:
+        card_limit = min(_MAX_SEARCH_CANDIDATES, max(1, int(max_items)))
+        payload = self._invoke(
+            lambda: self.runner.read(
+                context_id=self._context_id,
+                selector="section.note-item",
+                max_nodes=card_limit,
+                fields=[
+                    {
+                        "key": "title_href",
+                        "selector": "a.title",
+                        "read": "attribute",
+                        "attribute": "href",
+                    },
+                    {
+                        "key": "cover_href",
+                        "selector": "a.cover",
+                        "read": "attribute",
+                        "attribute": "href",
+                    },
+                    {
+                        "key": "any_href",
+                        "selector": "a[href*='/search_result/'], a[href*='/explore/']",
+                        "read": "attribute",
+                        "attribute": "href",
+                    },
+                    {
+                        "key": "title",
+                        "selector": "a.title, .title",
+                        "read": "text",
+                    },
+                    {
+                        "key": "author",
+                        "selector": ".author-wrapper .name, .name",
+                        "read": "text",
+                    },
+                ],
+            )
+        )
+        if isinstance(payload, dict) and not payload:
+            return []
+        self._precheck_read(payload)
+        error_text = _payload_error_text(payload)
+        if error_text:
+            signal = _detect_human_required(error_text)
+            if signal:
+                raise BskHumanRequired(signal)
+            return []
+        page_url = payload.get("page_url")
+        if not isinstance(page_url, str) or not page_url.strip():
+            raise BskHumanRequired("page_identity_changed")
+        path = _safe_official_path(page_url, allow_relative=True)
+        if path is None:
+            raise BskEnvironmentError("unexpected_host")
+        marker = _url_human_signal(page_url)
+        if marker:
+            raise BskHumanRequired(marker)
+        if path != "/search_result":
+            raise BskHumanRequired("page_identity_changed")
+        if self._search_keyword and not _search_url_matches_keyword(
+            page_url, self._search_keyword
+        ):
+            raise BskHumanRequired("page_identity_changed")
+        if callable(self.should_stop) and self.should_stop():
+            raise BskBlocked("stopped")
+        items = payload.get("items")
+        if not isinstance(items, list) or not items:
+            return []
+        notes: list[dict] = []
+        seen_ids: set[str] = set()
+        for item in items[:card_limit]:
+            values = item.get("values") if isinstance(item, dict) else None
+            if not isinstance(values, dict):
+                continue
+            normalized = None
+            for key in ("title_href", "cover_href", "any_href"):
+                normalized = _normalize_note_href(values.get(key))
+                if normalized is not None:
+                    break
+            if normalized is None:
+                continue
+            note_id, in_memory_url = normalized
+            if note_id in seen_ids:
+                continue
+            seen_ids.add(note_id)
+            self._search_candidates[note_id] = {
+                "ref": None,
+                "context_id": self._context_id,
+                "observation_id": self._observation_id,
+                "in_memory_url": in_memory_url,
+            }
+            notes.append(
+                {
+                    "note_id": note_id,
+                    "title": _clean_card_text(values.get("title"), 300),
+                    "body": "",
+                    "cover_text": "",
+                    "author_id": "",
+                    "author_display": _clean_card_text(values.get("author"), 100),
+                    "published_at": None,
+                    "comments": [],
+                }
+            )
+            if len(notes) >= card_limit:
+                break
+        return notes
 
     def _reload_search_page(self, keyword: str) -> None:
         url = canonical_search_url(keyword)
@@ -3474,6 +3635,14 @@ class BskDriver:
     def _harvest_search_links(
         self, payload: dict, *, max_reads: int | None = None
     ) -> list[dict]:
+        batch_limit = (
+            _MAX_SEARCH_CANDIDATES
+            if max_reads is None
+            else min(_MAX_SEARCH_CANDIDATES, max_reads)
+        )
+        batch_notes = self._harvest_search_cards_batch(batch_limit)
+        if batch_notes:
+            return batch_notes
         text = _vom_text(payload)
         raw_refs = _link_refs_from_text(text)
         ref_positions = {}
@@ -3927,14 +4096,17 @@ class BskDriver:
         self._ensure_browser_lease()
         self._check_batch_gate()
         candidate = self._search_candidates.get(note_id)
-        if candidate is not None and self._page_kind == "search" and self._search_keyword:
+        if (
+            candidate is not None
+            and self._page_kind == "search"
+            and candidate.get("ref")
+        ):
             self._ensure_batch_started()
             result = self._click_detail(
                 note_id, candidate, include_comments, effective_limit
             )
         elif (
             candidate is not None
-            and self._page_kind != "search"
             and isinstance(candidate.get("in_memory_url"), str)
             and candidate.get("in_memory_url")
         ):
