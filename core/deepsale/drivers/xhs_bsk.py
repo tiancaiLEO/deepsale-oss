@@ -526,8 +526,13 @@ class BskHumanRequired(RuntimeError):
 
     code = "bsk_human_required"
 
-    def __init__(self, reason: str) -> None:
+    def __init__(
+        self, reason: str, *, error_payload: dict | None = None
+    ) -> None:
         self.reason = reason
+        self.error_payload = (
+            error_payload if isinstance(error_payload, dict) else None
+        )
         super().__init__(reason)
 
 
@@ -1897,7 +1902,16 @@ class BskCliRunner:
         combined = "%s\n%s" % (stdout, stderr)
         signal = _detect_human_required(combined)
         if signal:
-            raise BskHumanRequired(signal)
+            error_payload = None
+            for text in (stdout, combined):
+                try:
+                    parsed = _parse_json_output(text)
+                except BskCliError:
+                    continue
+                if isinstance(parsed, dict):
+                    error_payload = parsed
+                    break
+            raise BskHumanRequired(signal, error_payload=error_payload)
         if returncode != 0:
             cli_command = (
                 argv[0]
@@ -1999,7 +2013,7 @@ class BskCliRunner:
             payload = _parse_json_output(combined)
         signal = _payload_human_signal(payload)
         if signal:
-            raise BskHumanRequired(signal)
+            raise BskHumanRequired(signal, error_payload=payload)
         return payload
 
     def status(self) -> dict:
@@ -3447,6 +3461,44 @@ class BskDriver:
         self.usage.begin_batch(self.config, self._now())
         self._batch_started = True
 
+    def _persist_open_identity(self, payload) -> None:
+        """Best-effort store a valid open identity before page validation.
+
+        A reopened page can fail validation after BSK already rotated the
+        session. Persist its own-scope identity first so a later probe compares
+        against the live session rather than the stale one. Never mask the
+        original validation error and never clear a stored record.
+        """
+        if not isinstance(payload, dict):
+            return
+        try:
+            ctx_value = _normalize_id_field(
+                payload.get("context_id"), required=True
+            )
+            obs_value = _normalize_id_field(
+                payload.get("observation_id"), required=True
+            )
+            sid_value = _normalize_session_field(
+                payload.get("session_id"), required=True
+            )
+            tid_value = _normalize_tab_field(payload.get("tab_id"), required=True)
+        except Exception:
+            return
+        if sid_value is None or tid_value is None:
+            return
+        if self._session_id is not None and sid_value != self._session_id:
+            return
+        if self._tab_id is not None and tid_value != self._tab_id:
+            return
+        self._context_id = ctx_value
+        self._observation_id = obs_value
+        self._session_id = sid_value
+        self._tab_id = tid_value
+        try:
+            self._record_open_session()
+        except Exception:
+            pass
+
     def _accept_open_payload(
         self,
         payload: dict,
@@ -3454,6 +3506,7 @@ class BskDriver:
         kind: str,
         expected_note_id: str | None = None,
     ) -> dict:
+        self._persist_open_identity(payload)
         signal = _payload_human_signal(payload)
         if not signal:
             signal = _signed_out_signal(payload)
@@ -3491,7 +3544,11 @@ class BskDriver:
         self._tab_id = None
         self._context_id = None
         self._observation_id = None
-        payload = self._invoke(lambda: self.runner.open(url))
+        try:
+            payload = self._invoke(lambda: self.runner.open(url))
+        except BskHumanRequired as error:
+            self._persist_open_identity(error.error_payload)
+            raise
         return self._accept_open_payload(
             payload, kind=kind, expected_note_id=expected_note_id
         )
@@ -3597,9 +3654,13 @@ class BskDriver:
         self._check_before_call()
         self._ensure_batch_started()
         self._consume_load(kind)
-        payload = self._invoke(
-            lambda: self.runner.open(url, already_throttled=True)
-        )
+        try:
+            payload = self._invoke(
+                lambda: self.runner.open(url, already_throttled=True)
+            )
+        except BskHumanRequired as error:
+            self._persist_open_identity(error.error_payload)
+            raise
         return self._accept_open_payload(
             payload, kind=kind, expected_note_id=expected_note_id
         )
