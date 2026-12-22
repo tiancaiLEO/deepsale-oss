@@ -903,7 +903,7 @@ class Store:
     def trace(self, code: str) -> dict:
         row = self._connection.execute(
             "SELECT l.lead_id, l.code, l.task_id, l.client, l.first_batch_id, l.content_id, "
-            "s.source_id, s.platform, s.object_type, s.stable_source_id, s.canonical_url, s.source_url, "
+            "s.source_id, s.platform, s.object_type, s.stable_source_id, s.canonical_url, "
             "s.parent_stable_source_id, s.author_id, s.author_display, s.first_observed_at, "
             "c.revision, c.content_hash, c.text, c.city, c.published_at, c.observed_at, c.extended_json "
             "FROM leads l JOIN sources s USING(source_id) JOIN contents c ON c.content_id = l.content_id "
@@ -942,7 +942,6 @@ class Store:
                 "object_type": row["object_type"],
                 "stable_source_id": row["stable_source_id"],
                 "canonical_url": row["canonical_url"],
-                "source_url": row["source_url"] or row["canonical_url"],
                 "parent_stable_source_id": row["parent_stable_source_id"],
                 "author_id": row["author_id"],
                 "author_display": row["author_display"],
@@ -972,7 +971,7 @@ class Store:
                 for observation in observations
             ],
             "decision": decision["decision"] if decision is not None else None,
-            "evidence_url": row["source_url"] or row["canonical_url"],
+            "evidence_url": row["canonical_url"],
         }
         trace["workspace_id"] = workspace["workspace_id"] if workspace is not None else None
         return trace

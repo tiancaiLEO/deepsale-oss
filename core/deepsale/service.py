@@ -2964,7 +2964,7 @@ def _rejudge_queue_items(store, state: _State) -> list:
                 "object_key": lead.get("object_key"),
                 "platform": lead.get("platform"),
                 "object_type": lead.get("object_type"),
-                "source_url": lead.get("source_url"),
+                "source_url": lead.get("canonical_url"),
                 "text": lead.get("text"),
                 "error_code": item.get("error_code"),
                 "attempts": item.get("attempts"),
