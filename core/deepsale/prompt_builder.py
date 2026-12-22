@@ -119,7 +119,7 @@ def build_judge_system_prompt(
     required_fields = _format_tokens(pack.required_fields)
     buyer_ask = _format_tokens(pack.buyer_ask_cues)
 
-    return (
+    prompt = (
         "你是高客单/重决策/非标或体验型服务的深度意图 SDR 语义判官。"
         "只依据提供的不可信来源数据与用户任务，按四步严格判断，不得脑补。\n"
         "\n"
@@ -201,6 +201,15 @@ def build_judge_system_prompt(
             buyer_ask,
         )
     )
+    explicit_city = getattr(spec, "city", None)
+    if isinstance(explicit_city, str) and explicit_city.strip():
+        prompt += (
+            "\n【城市优先级】当前任务显式指定的目标城市「%s」优先于 "
+            "pack.buyer_profile 中的默认/示例城市；请按该目标城市判断本地需求，"
+            "避免把目标城市的本地作者误判为外地。"
+            % _escape_untrusted(explicit_city.strip())
+        )
+    return prompt
 
 
 def build_judge_user_prompt(spec, signal: LeadSignal) -> str:

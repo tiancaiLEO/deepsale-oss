@@ -109,7 +109,7 @@ const SOURCE_STATUS_LABELS = {
   risk_wall: '风控熔断（需人工恢复）',
   cooldown: '失败冷却中',
   load_cap_reached: '已达加载总上限',
-  batch_cooldown: '批间冷却中（≥40 分钟）',
+  batch_cooldown: '批间冷却中',
   state_abnormal: '状态异常（不放行）',
 }
 
@@ -118,6 +118,68 @@ function sourceStatusLabel(source, riskWalled) {
   if (!source) return '未知'
   if (source.available) return '可用'
   return SOURCE_STATUS_LABELS[source.status] || String(source.status || '不可用')
+}
+
+function bskLimitsHint(limits) {
+  if (!limits || typeof limits !== 'object') {
+    return '；只读公开搜索、详情与首屏评论，不翻页不重试。'
+  }
+  const parts = []
+  if (limits.max_searches_per_round !== undefined) {
+    parts.push('每轮至多 ' + String(limits.max_searches_per_round) + ' 次搜索')
+  }
+  if (limits.max_details_per_round !== undefined) {
+    parts.push(String(limits.max_details_per_round) + ' 篇详情')
+  }
+  if (limits.max_comments !== undefined) {
+    parts.push(String(limits.max_comments) + ' 条首屏评论')
+  }
+  if (limits.min_batch_interval_s !== undefined) {
+    parts.push('批间间隔 ' + String(limits.min_batch_interval_s) + 's')
+  }
+  if (limits.explicit_total_cap) {
+    parts.push('累计上限 ' + String(limits.max_total_loads) + ' 次加载')
+  } else if (limits.max_daily_loads !== undefined) {
+    parts.push('每日上限 ' + String(limits.max_daily_loads) + ' 次加载')
+  }
+  if (limits.max_round_loads !== undefined) {
+    parts.push('单轮上限 ' + String(limits.max_round_loads) + ' 次加载')
+  }
+  return (
+    '；' +
+    (parts.length ? parts.join(' / ') : '只读公开搜索、详情与首屏评论') +
+    '，不翻页不重试。'
+  )
+}
+
+function bskLimitsSummary(limits) {
+  if (!limits || typeof limits !== 'object') return ''
+  const usageLimit = limits.explicit_total_cap
+    ? '累计上限 ' + String(limits.max_total_loads)
+    : '每日上限 ' + String(limits.max_daily_loads)
+  return (
+    '限额：每轮至多 ' +
+    String(limits.max_searches_per_round) +
+    ' 次搜索 / ' +
+    String(limits.max_details_per_round) +
+    ' 篇详情 / ' +
+    String(limits.max_comments) +
+    ' 条首屏评论；批间间隔 ' +
+    String(limits.min_batch_interval_s) +
+    's；' +
+    usageLimit +
+    '；已加载 ' +
+    String(limits.loads_used) +
+    '/' +
+    String(limits.max_total_loads) +
+    (limits.loads_today !== undefined ? '（今日 ' + String(limits.loads_today) + '）' : '') +
+    (limits.batch_cooldown_remaining_s
+      ? '；批间剩余 ' + String(limits.batch_cooldown_remaining_s) + 's'
+      : '') +
+    (limits.failure_streak !== undefined
+      ? '；环境失败 ' + String(limits.failure_streak) + '/' + String(limits.failure_threshold)
+      : '')
+  )
 }
 
 function riskWallActive(risk) {
@@ -1038,7 +1100,7 @@ function TasksView(props) {
                           ? '（' + sourceInfo.reason + '）'
                           : '') +
                       (source === 'bsk'
-                        ? '；每轮仅 1 次搜索、1 篇详情、最多 4 条首屏评论，不翻页不重试，批间至少 40 分钟，加载总上限持久化。'
+                        ? bskLimitsHint(sourceInfo && sourceInfo.limits)
                         : '；逐请求原子预留并扣减预算，单次调用有明确上界；仅 App V2 只读搜索/图文详情/评论三个只读 GET；分页/重试由批选项控制，默认不翻页不重试。') +
                       (sourceInfo && sourceInfo.detail ? ' ' + sourceInfo.detail : ''),
                   )
@@ -2676,24 +2738,7 @@ function InsightsView(props) {
               ? h(
                   'div',
                   { className: 'ds-muted' },
-                  '限额：每轮搜索 ' +
-                    String(source.limits.max_searches_per_round) +
-                    ' / 详情 ' +
-                    String(source.limits.max_details_per_round) +
-                    ' / 首屏评论 ' +
-                    String(source.limits.max_comments) +
-                    '；批间隔≥' +
-                    String(source.limits.min_batch_interval_s) +
-                    's；已加载 ' +
-                    String(source.limits.loads_used) +
-                    '/' +
-                    String(source.limits.max_total_loads) +
-                    (source.limits.batch_cooldown_remaining_s
-                      ? '；批间剩余 ' + String(source.limits.batch_cooldown_remaining_s) + 's'
-                      : '') +
-                    (source.limits.failure_streak !== undefined
-                      ? '；环境失败 ' + String(source.limits.failure_streak) + '/' + String(source.limits.failure_threshold)
-                      : ''),
+                  bskLimitsSummary(source.limits),
                 )
               : null,
             source.id === 'tikhub' && source.budget

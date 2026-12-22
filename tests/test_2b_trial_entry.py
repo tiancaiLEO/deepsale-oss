@@ -149,7 +149,7 @@ def test_trial_status_only_redacts_and_reports_data_paths(tmp_path) -> None:
     assert summary["readiness"]["judge"]["real_model_ready"] is True
     bsk = next(item for item in summary["readiness"]["sources"] if item["id"] == "bsk")
     assert bsk["available"] is True and bsk["configured"] is True
-    assert "limits" in bsk and bsk["limits"]["max_comments"] == 4
+    assert "limits" in bsk and bsk["limits"]["max_comments"] == 10
     assert summary["workspace"]["storage"]["db_path"].endswith("deepsale.db")
     assert Path(summary["data_check"]["db_file"]).name == "deepsale.db"
     assert Path(summary["data_check"]["exports_dir"]).name == "exports"

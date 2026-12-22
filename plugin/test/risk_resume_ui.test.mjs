@@ -296,7 +296,20 @@ function readinessDocs(walled) {
         available: !walled,
         configured: true,
         status: walled ? 'risk_wall' : 'ready',
-        limits: { max_searches_per_round: 1, max_details_per_round: 1, max_comments: 4, min_batch_interval_s: 2400, max_total_loads: 2, loads_used: 0 },
+        limits: {
+          max_searches_per_round: 3,
+          max_details_per_round: 15,
+          max_comments: 10,
+          min_batch_interval_s: 45,
+          max_daily_loads: 120,
+          loads_today: 0,
+          max_round_loads: 25,
+          explicit_total_cap: false,
+          max_total_loads: 120,
+          loads_used: 0,
+          loads_remaining: 120,
+          batch_cooldown_remaining_s: 0,
+        },
       },
       {
         id: 'tikhub',
@@ -950,4 +963,31 @@ test('configureTikhub does not report available status while risk wall is active
   const message = actCalls[0].message(doc)
   assert.match(message, /当前状态 风控熔断（需人工恢复）/)
   assert.doesNotMatch(message, /当前状态 可用/)
+})
+
+test('BSK source hint renders dynamic limits instead of toy 40-minute copy', () => {
+  const harness = createHookHarness()
+  const client = loadClient(noopFetch, harness.react)
+  const packs = [{ name: 'design', version: '1.0.0', display_name: '设计', source: 'builtin' }]
+  harness.mount(client.TasksView, {
+    data: { packs, runs: [], readiness: readinessDocs(false) },
+    busy: false,
+    act: (operation) => Promise.resolve(operation()),
+    loading: false,
+    nonce: 0,
+    setNotice: () => {},
+    selectedPackKey: 'design@1.0.0',
+    onSelectPackKey: () => {},
+  })
+  findByTestId(harness.tree, 'source-select')[0].props.onChange({ target: { value: 'bsk' } })
+  harness.rerender()
+  const hint = textOf(findByTestId(harness.tree, 'source-hint')[0])
+  assert.match(hint, /每轮至多 3 次搜索/)
+  assert.match(hint, /15 篇详情/)
+  assert.match(hint, /10 条首屏评论/)
+  assert.match(hint, /批间间隔 45s/)
+  assert.match(hint, /每日上限 120 次加载/)
+  assert.doesNotMatch(hint, /40 分钟/)
+  assert.doesNotMatch(sourceCode, /批间冷却中（≥40 分钟）/)
+  assert.doesNotMatch(sourceCode, /每轮仅 1 次搜索/)
 })

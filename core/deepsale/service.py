@@ -2622,7 +2622,12 @@ def _start_real_run(state: _State, payload: dict, source: str) -> dict:
                 raise ApiError(409, "run_in_progress", existing)
             store.bind_task(task_id, task["workspace_id"])
             plan = query_planner.build_plan(
-                state.context, pack, task, store=store, options=options
+                state.context,
+                pack,
+                task,
+                store=store,
+                options=options,
+                rotate_untried=(source == "bsk"),
             )
             counts["queries_planned"] = len(plan.get("queries") or [])
             document = runs_module.create_run(

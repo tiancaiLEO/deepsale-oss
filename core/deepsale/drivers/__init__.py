@@ -133,6 +133,14 @@ def build_driver(
 ):
     options = options if isinstance(options, dict) else {}
     module = _module(source)
+    extra_kwargs = {}
+    if source == "bsk":
+        if options.get("max_queries") is not None:
+            extra_kwargs["max_searches"] = options.get("max_queries")
+        if options.get("max_notes") is not None:
+            extra_kwargs["max_details"] = options.get("max_notes")
+        if options.get("max_comments") is not None:
+            extra_kwargs["max_comments"] = options.get("max_comments")
     try:
         return module.build_source(
             context,
@@ -146,6 +154,7 @@ def build_driver(
                 0.0 if getattr(settings, "tikhub_transport", None) else 0.2
             ),
             refresh=bool(options.get("refresh", False)),
+            **extra_kwargs,
         )
     except module.CONFIG_ERROR as error:
         raise DriverBuildError(error.reason) from None

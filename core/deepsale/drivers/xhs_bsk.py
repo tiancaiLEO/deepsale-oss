@@ -19,10 +19,11 @@ Quotas and safety state are persisted per workspace under ``run/bsk_usage.json``
 and ``run/env_guard.json`` so a restart or a different industry pack never
 resets them:
 
-* one search and one note detail per round, at most four above-fold comments,
-  no pagination, no retry;
-* at least 40 minutes between collection batches (never lowerable by request);
-* a configurable lifetime page-load cap, atomically consumed before each load;
+* bounded per-round search/detail/comment limits, no pagination, no retry;
+* a configurable minimum between collection batches (default 45s);
+* a daily page-load quota (default 120/day) with an optional explicit lifetime
+  cap preserved for backwards compatibility, atomically consumed before each
+  load;
 * already-read notes are skipped, failures cool down, zero-output searches stop;
 * login/verification/rate-limit/risk/takeover signals stop on the first hit and
   wall the workspace for human resume; ordinary environment errors need two
@@ -35,13 +36,14 @@ import json
 import hashlib
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -255,6 +257,13 @@ _HUMAN_MARKERS = (
             "unusual activity",
         ),
     ),
+    (
+        "access_restricted",
+        (
+            "300013",
+            "异常访问",
+        ),
+    ),
 )
 _ERROR_PAGE_MARKERS = (
     "页面不存在",
@@ -299,9 +308,23 @@ _CLI_DETAIL_MARKERS = (
         ("unrecognized", "unexpected argument"),
     ),
 )
-_MAX_LINK_READS_DEFAULT = 12
-_MAX_LINK_READS_BOUNDS = (1, 40)
-_MIN_BATCH_INTERVAL_S = 2400
+_MAX_SEARCHES_DEFAULT = 3
+_MAX_SEARCHES_BOUNDS = (1, 6)
+_MAX_DETAILS_DEFAULT = 15
+_MAX_DETAILS_BOUNDS = (1, 25)
+_MAX_COMMENTS_DEFAULT = 10
+_MAX_COMMENTS_BOUNDS = (0, 20)
+_MAX_LINK_READS_DEFAULT = 30
+_MAX_LINK_READS_BOUNDS = (1, 60)
+_DEFAULT_BATCH_INTERVAL_S = 45
+_MIN_BATCH_INTERVAL_S = _DEFAULT_BATCH_INTERVAL_S
+_DEFAULT_MIN_INTERVAL_S = 3.0
+_MAX_DAILY_LOADS_DEFAULT = 120
+_MAX_DAILY_LOADS_BOUNDS = (1, 800)
+_MAX_ROUND_LOADS_DEFAULT = 25
+_MAX_ROUND_LOADS_BOUNDS = (1, 30)
+_MAX_SEARCH_CANDIDATES = 20
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _MAX_TRACKED_READS = 500
 _USAGE_FILENAME = "bsk_usage.json"
 _OWNER_FILENAME = ".deepsale-owner.json"
@@ -524,10 +547,13 @@ class BskConfig:
     scope: str = field(repr=False)
     bsk_bin: str = field(repr=False)
     timeout_s: float = 20.0
-    min_interval_s: float = 0.8
+    min_interval_s: float = _DEFAULT_MIN_INTERVAL_S
     cooldown_s: int = 60
     ocr: bool = False
-    max_total_loads: int = 2
+    max_total_loads: int = _MAX_DAILY_LOADS_DEFAULT
+    explicit_total_cap: bool = False
+    max_daily_loads: int = _MAX_DAILY_LOADS_DEFAULT
+    max_round_loads: int = _MAX_ROUND_LOADS_DEFAULT
     min_batch_interval_s: int = _MIN_BATCH_INTERVAL_S
     max_link_reads: int = _MAX_LINK_READS_DEFAULT
     max_settle_steps: int = _MAX_SETTLE_STEPS_DEFAULT
@@ -596,7 +622,7 @@ class BskConfig:
                 raise BskConfigError("invalid_timeout") from None
         if not (0 < timeout_s <= 120):
             raise BskConfigError("invalid_timeout")
-        min_interval_s = 0.8
+        min_interval_s = _DEFAULT_MIN_INTERVAL_S
         raw_interval = read("DEEPSALE_BSK_MIN_INTERVAL_S")
         if raw_interval is not None:
             try:
@@ -615,8 +641,28 @@ class BskConfig:
         if not (0 <= cooldown_s <= 86400):
             raise BskConfigError("invalid_cooldown")
         ocr = (read("DEEPSALE_BSK_OCR") or "").strip().casefold() in ("1", "true", "yes", "on")
-        max_total_loads = 2
+        max_daily_loads = _MAX_DAILY_LOADS_DEFAULT
+        raw_daily = read("DEEPSALE_BSK_MAX_DAILY_LOADS")
+        if raw_daily is not None:
+            try:
+                max_daily_loads = int(raw_daily)
+            except ValueError:
+                raise BskConfigError("invalid_max_daily_loads") from None
+            low, high = _MAX_DAILY_LOADS_BOUNDS
+            if not (low <= max_daily_loads <= high):
+                raise BskConfigError("invalid_max_daily_loads")
+        max_round_loads = _MAX_ROUND_LOADS_DEFAULT
+        raw_round = read("DEEPSALE_BSK_MAX_ROUND_LOADS")
+        if raw_round is not None:
+            try:
+                max_round_loads = int(raw_round)
+            except ValueError:
+                raise BskConfigError("invalid_max_round_loads") from None
+            low, high = _MAX_ROUND_LOADS_BOUNDS
+            if not (low <= max_round_loads <= high):
+                raise BskConfigError("invalid_max_round_loads")
         raw_cap = read("DEEPSALE_BSK_MAX_TOTAL_LOADS")
+        explicit_total_cap = raw_cap is not None
         if raw_cap is not None:
             try:
                 max_total_loads = int(raw_cap)
@@ -624,6 +670,8 @@ class BskConfig:
                 raise BskConfigError("invalid_max_total_loads") from None
             if not (0 <= max_total_loads <= 100000):
                 raise BskConfigError("invalid_max_total_loads")
+        else:
+            max_total_loads = max_daily_loads
         min_batch_interval_s = _MIN_BATCH_INTERVAL_S
         raw_batch = read("DEEPSALE_BSK_MIN_BATCH_INTERVAL_S")
         if raw_batch is not None:
@@ -631,7 +679,7 @@ class BskConfig:
                 min_batch_interval_s = int(raw_batch)
             except ValueError:
                 raise BskConfigError("invalid_batch_interval") from None
-            if not (_MIN_BATCH_INTERVAL_S <= min_batch_interval_s <= 7 * 86400):
+            if not (0 <= min_batch_interval_s <= 7 * 86400):
                 raise BskConfigError("invalid_batch_interval")
         max_link_reads = _MAX_LINK_READS_DEFAULT
         raw_links = read("DEEPSALE_BSK_MAX_LINK_READS")
@@ -672,6 +720,9 @@ class BskConfig:
             cooldown_s=cooldown_s,
             ocr=ocr,
             max_total_loads=max_total_loads,
+            explicit_total_cap=explicit_total_cap,
+            max_daily_loads=max_daily_loads,
+            max_round_loads=max_round_loads,
             min_batch_interval_s=min_batch_interval_s,
             max_link_reads=max_link_reads,
             max_settle_steps=max_settle_steps,
@@ -687,6 +738,10 @@ def _now_local(now=None) -> datetime:
     if value.tzinfo is None:
         value = value.replace(tzinfo=datetime.now().astimezone().tzinfo)
     return value
+
+
+def _today_key(now=None) -> str:
+    return _now_local(now).date().isoformat()
 
 
 def _scope_fingerprint(config: BskConfig) -> str:
@@ -833,6 +888,26 @@ class BskUsage:
         loads = raw.get("loads", 0)
         if isinstance(loads, bool) or not isinstance(loads, int) or loads < 0:
             raise ValueError("usage_loads_invalid")
+        raw_day = raw.get("day")
+        if raw_day is None:
+            day = None
+        else:
+            if not isinstance(raw_day, str) or not _DAY_RE.match(raw_day):
+                raise ValueError("usage_day_invalid")
+            try:
+                date.fromisoformat(raw_day)
+            except ValueError:
+                raise ValueError("usage_day_invalid")
+            day = raw_day
+        loads_today = raw.get("loads_today", 0)
+        if (
+            isinstance(loads_today, bool)
+            or not isinstance(loads_today, int)
+            or loads_today < 0
+        ):
+            raise ValueError("usage_loads_today_invalid")
+        if day is None:
+            loads_today = 0
         last_batch_at = raw.get("last_batch_at")
         if last_batch_at is not None:
             if not isinstance(last_batch_at, str) or not last_batch_at.strip():
@@ -881,6 +956,8 @@ class BskUsage:
             raise ValueError("usage_login_status_invalid")
         return {
             "loads": loads,
+            "day": day,
+            "loads_today": loads_today,
             "last_batch_at": last_batch_at,
             "read_notes": cleaned,
             "session": session,
@@ -920,6 +997,8 @@ class BskUsage:
         data = self._data()
         return {
             "loads": data["loads"],
+            "day": data["day"],
+            "loads_today": data["loads_today"],
             "last_batch_at": data["last_batch_at"],
             "read_count": len(data["read_notes"]),
             "login_status": data["login_status"],
@@ -928,8 +1007,17 @@ class BskUsage:
     def loads(self) -> int:
         return int(self._data()["loads"])
 
+    def loads_today(self, now=None) -> int:
+        data = self._data()
+        if data.get("day") != _today_key(now):
+            return 0
+        return int(data.get("loads_today", 0))
+
     def remaining(self, max_total_loads: int) -> int:
         return max(0, int(max_total_loads) - self.loads())
+
+    def remaining_daily(self, max_daily_loads: int, now=None) -> int:
+        return max(0, int(max_daily_loads) - self.loads_today(now))
 
     def seen(self, note_id: str) -> bool:
         return isinstance(note_id, str) and note_id in self._data()["read_notes"]
@@ -981,16 +1069,34 @@ class BskUsage:
 
         self._update(mutate)
 
-    def consume_load(self, max_total_loads: int, kind: str = "search") -> int:
+    def consume_load(
+        self,
+        config: "BskConfig",
+        kind: str = "search",
+        *,
+        round_loads: int = 0,
+        now=None,
+    ) -> int:
         del kind
+        today = _today_key(now)
         consumed = {"loads": 0}
 
         def mutate(data: dict) -> dict:
-            loads = data["loads"]
-            if loads >= int(max_total_loads):
+            if int(round_loads) >= int(config.max_round_loads):
                 raise BskBlocked("load_limit_reached")
+            loads = data["loads"]
+            if data.get("day") != today:
+                data["day"] = today
+                data["loads_today"] = 0
+            if config.explicit_total_cap:
+                if loads >= int(config.max_total_loads):
+                    raise BskBlocked("load_limit_reached")
+            else:
+                if int(data["loads_today"]) >= int(config.max_daily_loads):
+                    raise BskBlocked("load_limit_reached")
             loads += 1
             data["loads"] = loads
+            data["loads_today"] = int(data["loads_today"]) + 1
             consumed["loads"] = loads
             return data
 
@@ -1008,12 +1114,20 @@ class BskUsage:
 
     def begin_batch(self, config: BskConfig, now=None) -> dict:
         stamp = _now_local(now)
+        today = stamp.date().isoformat()
         outcome = {"started": False}
 
         def mutate(data: dict) -> dict:
             loads = data["loads"]
-            if loads >= int(config.max_total_loads):
-                raise BskBlocked("load_limit_reached")
+            if data.get("day") != today:
+                data["day"] = today
+                data["loads_today"] = 0
+            if config.explicit_total_cap:
+                if loads >= int(config.max_total_loads):
+                    raise BskBlocked("load_limit_reached")
+            else:
+                if int(data["loads_today"]) >= int(config.max_daily_loads):
+                    raise BskBlocked("load_limit_reached")
             last = _parse_time(data.get("last_batch_at"))
             if last is not None:
                 elapsed = (stamp - last).total_seconds()
@@ -1029,8 +1143,17 @@ class BskUsage:
     def check_batch_gate(self, config: BskConfig, now=None) -> None:
         """Read-only mirror of the batch gates; never advances the clock."""
         data = self._data()
-        if int(data["loads"]) >= int(config.max_total_loads):
-            raise BskBlocked("load_limit_reached")
+        if config.explicit_total_cap:
+            if int(data["loads"]) >= int(config.max_total_loads):
+                raise BskBlocked("load_limit_reached")
+        else:
+            effective_today = (
+                int(data.get("loads_today", 0))
+                if data.get("day") == _today_key(now)
+                else 0
+            )
+            if effective_today >= int(config.max_daily_loads):
+                raise BskBlocked("load_limit_reached")
         last = _parse_time(data.get("last_batch_at"))
         if last is not None:
             elapsed = (_now_local(now) - last).total_seconds()
@@ -1070,15 +1193,26 @@ def bsk_status(context) -> dict:
     usage = BskUsage(context)
     usage_abnormal = False
     login_status = "not_checked"
+    total_loads = 0
+    loads_today = 0
     try:
-        used = usage.loads()
+        total_loads = usage.loads()
+        loads_today = usage.loads_today(now)
         batch_remaining = usage.batch_cooldown_remaining(config.min_batch_interval_s, now)
         login_status = usage.snapshot().get("login_status") or "not_checked"
     except BskBlocked:
-        used = 0
+        total_loads = 0
+        loads_today = 0
         batch_remaining = 0
         usage_abnormal = True
-    remaining_loads = max(0, int(config.max_total_loads) - used)
+    if config.explicit_total_cap:
+        used = total_loads
+        max_total_for_view = int(config.max_total_loads)
+        remaining_loads = max(0, max_total_for_view - used)
+    else:
+        used = loads_today
+        max_total_for_view = int(config.max_daily_loads)
+        remaining_loads = max(0, max_total_for_view - used)
     cooldown_remaining = env_status.get("cooldown_remaining_s", 0)
     status = "ready"
     reason = None
@@ -1105,8 +1239,13 @@ def bsk_status(context) -> dict:
         "ready": "已显式配置隔离 BSK_HOME、专属浏览器与作用域；仅只读公开搜索、详情与首屏评论。",
         "risk_wall": "风控/人工处置墙已触发，需在设置页人工解除后方可恢复。",
         "cooldown": "环境错误后的冷却尚未结束；冷却期内不会发起任何请求。",
-        "load_cap_reached": "已达到工作区持久化加载总上限；需在隔离配置中提高上限后才会继续。",
-        "batch_cooldown": "距上一批不足 40 分钟；批间冷却期内不会发起任何请求。",
+        "load_cap_reached": (
+            "已达到工作区持久化加载总上限；需在隔离配置中提高上限后才会继续。"
+            if config.explicit_total_cap
+            else "已达到当日加载上限；次日自动重置当日计数后才会继续。"
+        ),
+        "batch_cooldown": "距上一批不足设定批间间隔（当前 %d 秒）；批间冷却期内不会发起任何请求。"
+        % int(config.min_batch_interval_s),
         "state_abnormal": "工作区 BSK 配额状态异常；按不放行处理，需人工检查隔离工作区文件。",
     }
     return {
@@ -1126,13 +1265,17 @@ def bsk_status(context) -> dict:
         "ocr": {"configured": config.ocr, "degradable": True},
         "cli_contract": "bsk 0.6.0 / status, sync, open, navigate, read, click(仅已核验 @ref)",
         "limits": {
-            "max_searches_per_round": 1,
-            "max_details_per_round": 1,
-            "max_comments": 4,
+            "max_searches_per_round": _MAX_SEARCHES_DEFAULT,
+            "max_details_per_round": _MAX_DETAILS_DEFAULT,
+            "max_comments": _MAX_COMMENTS_DEFAULT,
             "pagination": False,
             "retry": False,
             "min_batch_interval_s": config.min_batch_interval_s,
-            "max_total_loads": config.max_total_loads,
+            "max_daily_loads": config.max_daily_loads,
+            "loads_today": loads_today,
+            "max_round_loads": config.max_round_loads,
+            "explicit_total_cap": config.explicit_total_cap,
+            "max_total_loads": max_total_for_view,
             "loads_used": used,
             "loads_remaining": remaining_loads,
             "batch_cooldown_remaining_s": batch_remaining,
@@ -1368,9 +1511,19 @@ def _payload_human_signal(payload) -> str | None:
         return signal
     for key in ("error", "error_code", "code"):
         value = payload.get(key)
-        if isinstance(value, str):
-            folded = value.casefold()
-            if folded in ("user_aborted", "rate_limited", "too_many_requests", "captcha_required", "login_required", "risk_limited"):
+        if isinstance(value, (str, int)) and not isinstance(value, bool):
+            folded = str(value).casefold()
+            if "300013" in folded:
+                return "access_restricted"
+            if folded in (
+                "user_aborted",
+                "rate_limited",
+                "too_many_requests",
+                "captcha_required",
+                "login_required",
+                "risk_limited",
+                "access_restricted",
+            ):
                 return folded
     return None
 
@@ -1527,6 +1680,7 @@ class BskCliRunner:
         self._exec = exec_fn or _default_exec
         self._clock = clock or time.monotonic
         self._sleep = sleep_fn or time.sleep
+        self._allow_jitter = clock is None and sleep_fn is None
         self._last_call: float | None = None
         self.before_exec = None
         bsk_bin = config.bsk_bin
@@ -1542,6 +1696,8 @@ class BskCliRunner:
         interval = self.config.min_interval_s
         if interval <= 0 or self._last_call is None:
             return
+        if self._allow_jitter:
+            interval = random.uniform(max(0.5, interval - 0.5), interval + 1.5)
         remaining = interval - (self._clock() - self._last_call)
         if remaining > 0:
             self._sleep(min(remaining, interval))
@@ -2233,9 +2389,9 @@ class BskDriver:
         ocr_fn=None,
         should_stop=None,
         max_requests: int | None = None,
-        max_searches: int = 1,
-        max_details: int = 1,
-        max_comments: int = 4,
+        max_searches: int = _MAX_SEARCHES_DEFAULT,
+        max_details: int = _MAX_DETAILS_DEFAULT,
+        max_comments: int = _MAX_COMMENTS_DEFAULT,
     ) -> None:
         self.context = context
         self.config = config or BskConfig.from_workspace(context)
@@ -2255,13 +2411,20 @@ class BskDriver:
         self.ocr_status = "not_requested"
         self.should_stop = should_stop
         self.max_requests = max_requests
-        self.max_searches = max(1, int(max_searches))
-        self.max_details = max(1, int(max_details))
-        self.max_comments = max(0, min(4, int(max_comments)))
+        self.max_searches = max(
+            _MAX_SEARCHES_BOUNDS[0], min(_MAX_SEARCHES_BOUNDS[1], int(max_searches))
+        )
+        self.max_details = max(
+            _MAX_DETAILS_BOUNDS[0], min(_MAX_DETAILS_BOUNDS[1], int(max_details))
+        )
+        self.max_comments = max(
+            _MAX_COMMENTS_BOUNDS[0], min(_MAX_COMMENTS_BOUNDS[1], int(max_comments))
+        )
         self._now_fn = now_fn
         self.requests_made = 0
         self.searches_made = 0
         self.details_made = 0
+        self._round_loads = 0
         self.loads_used = 0
         self.page_loads = 0
         self._preflight_ok = False
@@ -2301,9 +2464,18 @@ class BskDriver:
         if should_stop is not None:
             self.should_stop = should_stop
         if max_comments is not None:
-            self.max_comments = max(0, min(4, int(max_comments)))
+            self.max_comments = max(
+                _MAX_COMMENTS_BOUNDS[0],
+                min(_MAX_COMMENTS_BOUNDS[1], int(max_comments)),
+            )
 
     def stats(self) -> dict:
+        if self.config.explicit_total_cap:
+            remaining = self.usage.remaining(self.config.max_total_loads)
+        else:
+            remaining = self.usage.remaining_daily(
+                self.config.max_daily_loads, self._now()
+            )
         return {
             "requests_made": self.requests_made,
             "billable_requests": 0,
@@ -2311,8 +2483,9 @@ class BskDriver:
             "searches_made": self.searches_made,
             "details_made": self.details_made,
             "loads_used": self.usage.loads(),
+            "loads_today": self.usage.loads_today(self._now()),
             "page_loads": self.page_loads,
-            "loads_remaining": self.usage.remaining(self.config.max_total_loads),
+            "loads_remaining": remaining,
         }
 
     def candidate_id(self, note) -> str | None:
@@ -2347,7 +2520,15 @@ class BskDriver:
             raise BskBlocked("request_limit_reached")
 
     def _consume_load(self, kind: str) -> None:
-        used = self.usage.consume_load(self.config.max_total_loads, kind)
+        if self._round_loads >= int(self.config.max_round_loads):
+            raise BskBlocked("load_limit_reached")
+        used = self.usage.consume_load(
+            self.config,
+            kind,
+            round_loads=self._round_loads,
+            now=self._now(),
+        )
+        self._round_loads += 1
         self.loads_used = used
         self.page_loads += 1
 
@@ -3138,6 +3319,8 @@ class BskDriver:
 
     def _check_batch_gate(self) -> None:
         self._check_before_call()
+        if self._round_loads >= int(self.config.max_round_loads):
+            raise BskBlocked("load_limit_reached")
         if self._batch_started:
             return
         self.usage.check_batch_gate(self.config, self._now())
@@ -3150,6 +3333,8 @@ class BskDriver:
         expected_note_id: str | None = None,
         allow_idle_timeout: bool = False,
     ) -> dict:
+        if self._round_loads >= int(self.config.max_round_loads):
+            raise BskBlocked("load_limit_reached")
         if not is_official_url(url):
             raise BskEnvironmentError("unexpected_host")
         path = _safe_official_path(url, allow_relative=False)
@@ -3261,7 +3446,19 @@ class BskDriver:
         if not isinstance(values, dict):
             return None
         href = values.get("href")
-        return href if isinstance(href, str) and href.strip() else None
+        if not isinstance(href, str) or not href.strip():
+            return None
+        text = href.strip()
+        if any(ord(ch) < 32 for ch in text):
+            return None
+        path = _safe_official_path(text, allow_relative=True)
+        if path is None or _NOTE_PATH_RE.match(path) is None:
+            return None
+        if text.startswith("/") and not text.startswith("//"):
+            text = "https://www.xiaohongshu.com" + text
+        elif not is_official_url(text):
+            return None
+        return text
 
     def _reload_search_page(self, keyword: str) -> None:
         url = canonical_search_url(keyword)
@@ -3282,18 +3479,13 @@ class BskDriver:
         ref_positions = {}
         for index, (ref, _label) in enumerate(raw_refs):
             ref_positions.setdefault(ref, index)
-        preferred_refs: set[str] = set()
-        for index, (ref, label) in enumerate(raw_refs):
-            if label.strip():
-                continue
-            for neighbor in (index - 1, index, index + 1):
-                if 0 <= neighbor < len(raw_refs):
-                    preferred_refs.add(raw_refs[neighbor][0])
         refs = _ordered_search_refs(raw_refs)
         notes: list[dict] = []
         seen_ids: set[str] = set()
         reads = 0
         for ref, label in refs:
+            if len(notes) >= _MAX_SEARCH_CANDIDATES:
+                break
             if label.strip() and _is_generic_link_label(label):
                 continue
             if ref in self._search_refs_seen:
@@ -3320,6 +3512,7 @@ class BskDriver:
                 "ref": ref,
                 "context_id": self._context_id,
                 "observation_id": self._observation_id,
+                "in_memory_url": href,
             }
             title_hint = label
             if not title_hint.strip():
@@ -3343,8 +3536,6 @@ class BskDriver:
                     "comments": [],
                 }
             )
-            if ref in preferred_refs:
-                break
         return notes
 
     def search_notes(self, keyword: str, *, page: int = 1) -> list[dict]:
@@ -3377,16 +3568,9 @@ class BskDriver:
             kind="search",
             allow_idle_timeout=new_batch_preflight,
         )
-        per_pass = (
-            max(
-                1,
-                self.config.max_link_reads
-                // (1 + self.config.max_settle_steps),
-            )
-            if self.config.max_settle_steps
-            else self.config.max_link_reads
+        notes = self._harvest_search_links(
+            payload, max_reads=self._search_link_reads_left
         )
-        notes = self._harvest_search_links(payload, max_reads=per_pass)
         steps = 0
         while (
             not notes
@@ -3397,7 +3581,9 @@ class BskDriver:
             payload = self._sync_existing()
             self._search_candidates = {}
             steps += 1
-            notes = self._harvest_search_links(payload, max_reads=per_pass)
+            notes = self._harvest_search_links(
+                payload, max_reads=self._search_link_reads_left
+            )
         return notes
 
     def _detail_read_body(self, note_id: str) -> dict:
@@ -3517,14 +3703,16 @@ class BskDriver:
         return "", ""
 
     def _detail_read_comments(self, note_id: str, limit: int) -> list[dict]:
-        max_items = max(0, min(4, int(limit)))
+        max_items = max(
+            _MAX_COMMENTS_BOUNDS[0], min(_MAX_COMMENTS_BOUNDS[1], int(limit))
+        )
         if max_items <= 0:
             return []
         payload = self._invoke(
             lambda: self.runner.read(
                 context_id=self._context_id,
                 selector=".comments-container .comment-item",
-                max_nodes=4,
+                max_nodes=max_items,
                 fields=[
                     {"key": "id", "read": "attribute", "attribute": "id"},
                     {"key": "content", "selector": ".content", "read": "text"},
@@ -3548,7 +3736,7 @@ class BskDriver:
             return []
         comments: list[dict] = []
         seen: set[str] = set()
-        for item in items[:4]:
+        for item in items[:max_items]:
             if len(comments) >= max_items:
                 break
             if not isinstance(item, dict):
@@ -3731,7 +3919,9 @@ class BskDriver:
         note_id = validate_note_id(note_id)
         if self.usage.seen(note_id):
             return {"note": None, "comments": [], "skipped": "already_read"}
-        effective_limit = min(4, max(0, int(comment_limit)), self.max_comments)
+        effective_limit = min(
+            _MAX_COMMENTS_BOUNDS[1], max(0, int(comment_limit)), self.max_comments
+        )
         if self.details_made >= self.max_details:
             raise BskBlocked("detail_limit_reached")
         self._ensure_browser_lease()
@@ -3741,6 +3931,27 @@ class BskDriver:
             self._ensure_batch_started()
             result = self._click_detail(
                 note_id, candidate, include_comments, effective_limit
+            )
+        elif (
+            candidate is not None
+            and self._page_kind != "search"
+            and isinstance(candidate.get("in_memory_url"), str)
+            and candidate.get("in_memory_url")
+        ):
+            self._ensure_batch_started()
+            self.details_made += 1
+            payload = self._open_url(
+                candidate["in_memory_url"],
+                kind="detail",
+                expected_note_id=note_id,
+            )
+            signal = _payload_human_signal(payload)
+            if signal:
+                raise BskHumanRequired(signal)
+            result = self._read_detail(
+                note_id,
+                include_comments=include_comments,
+                comment_limit=effective_limit,
             )
         elif candidate is not None and self._search_keyword:
             self._ensure_batch_started()
@@ -3790,7 +4001,11 @@ class BskDriver:
                     comments or [],
                     note_author_id=author_id,
                     collected_at=collected_at,
-                    limit=min(4, max(0, int(comment_limit)), self.max_comments),
+                    limit=min(
+                        _MAX_COMMENTS_BOUNDS[1],
+                        max(0, int(comment_limit)),
+                        self.max_comments,
+                    ),
                 )
             )
         return records
@@ -4013,6 +4228,9 @@ def build_source(
     ocr_fn=None,
     should_stop=None,
     max_requests=None,
+    max_searches=None,
+    max_details=None,
+    max_comments=None,
     transport=None,
     max_retries=0,
     retry_backoff_s=0.0,
@@ -4020,6 +4238,13 @@ def build_source(
 ):
     del transport, max_retries, retry_backoff_s, refresh
     config = BskConfig.from_workspace(context)
+    kwargs = {}
+    if max_searches is not None:
+        kwargs["max_searches"] = max_searches
+    if max_details is not None:
+        kwargs["max_details"] = max_details
+    if max_comments is not None:
+        kwargs["max_comments"] = max_comments
     return BskDriver(
         context,
         config,
@@ -4027,6 +4252,7 @@ def build_source(
         ocr_fn=ocr_fn,
         should_stop=should_stop,
         max_requests=max_requests,
+        **kwargs,
     )
 
 

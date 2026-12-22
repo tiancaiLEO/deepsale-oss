@@ -38,13 +38,14 @@ DEFAULTS = {
 }
 SOURCE_DEFAULTS = {
     "bsk": {
-        "max_queries": 1,
-        "max_notes": 1,
+        "max_queries": 3,
+        "max_notes": 15,
         "max_pages": 1,
         "include_comments": True,
-        "max_comments": 4,
-        "max_requests": 40,
+        "max_comments": 10,
+        "max_requests": 200,
         "max_retries": 0,
+        "max_duration_s": 600,
         "refresh": False,
     },
     "tikhub": {
@@ -70,12 +71,13 @@ _INT_BOUNDS = {
 }
 SOURCE_BOUNDS = {
     "bsk": {
-        "max_queries": (1, 1),
-        "max_notes": (1, 1),
+        "max_queries": (1, 6),
+        "max_notes": (1, 25),
         "max_pages": (1, 1),
-        "max_comments": (0, 4),
-        "max_requests": (1, 60),
+        "max_comments": (0, 20),
+        "max_requests": (1, 300),
         "max_retries": (0, 0),
+        "max_duration_s": (30, 1200),
     },
     "tikhub": {
         "max_queries": (1, 2),
@@ -332,6 +334,56 @@ _BSK_CLI_COMMANDS = frozenset({"status", "open", "sync", "navigate", "read", "cl
 _BSK_CLI_DETAIL_CODES = frozenset(
     {"daemon_not_running", "browser_offline", "cli_argument_error"}
 )
+_SUPPLY_TITLE_CUE_KEYS = (
+    "price_table",
+    "guide_or_recap",
+    "seller_voice",
+    "middleman",
+)
+
+
+def _as_text_tuple(values) -> tuple[str, ...]:
+    if isinstance(values, str):
+        values = (values,)
+    if not isinstance(values, (list, tuple, set, frozenset)):
+        return ()
+    return tuple(
+        item.strip()
+        for item in values
+        if isinstance(item, str) and item.strip()
+    )
+
+
+def _title_hits_cues(title, cues) -> bool:
+    if not isinstance(title, str) or not title.strip():
+        return False
+    folded = title.casefold()
+    return any(cue.casefold() in folded for cue in _as_text_tuple(cues))
+
+
+def _bsk_title_prefiltered(pack, title) -> bool:
+    """Skip obvious supply/guide/price/middleman titles unless buyer cues hit."""
+    buyer_cues = _as_text_tuple(getattr(pack, "buyer_ask_cues", ()) or ())
+    if _title_hits_cues(title, buyer_cues):
+        return False
+    supply = getattr(pack, "supply_and_middleman_cues", None)
+    if supply is None:
+        return False
+    supply_cues: list[str] = []
+    for key in _SUPPLY_TITLE_CUE_KEYS:
+        try:
+            values = supply.get(key, ())
+        except AttributeError:
+            values = getattr(supply, key, ())
+        supply_cues.extend(_as_text_tuple(values))
+    return _title_hits_cues(title, supply_cues)
+
+
+def _bsk_title_priority(pack, title) -> int:
+    cues = _as_text_tuple(getattr(pack, "buyer_ask_cues", ()) or ()) + _as_text_tuple(
+        getattr(pack, "direct_demand", ()) or ()
+    )
+    return 0 if _title_hits_cues(title, cues) else 1
 
 
 def _tikhub_auth_kind(error) -> str:
@@ -659,6 +711,13 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
         max_pages = int(options.get("max_pages", DEFAULTS["max_pages"]))
         max_comments = int(options.get("max_comments", DEFAULTS["max_comments"]))
         include_comments = bool(options.get("include_comments", True))
+        max_duration_s = int(
+            options.get(
+                "max_duration_s",
+                SOURCE_DEFAULTS.get(source, {}).get("max_duration_s", 600),
+            )
+            or 0
+        )
         per_query = {
             query: {"discovered": 0, "fetched": 0, "kept": 0, "rejected": 0}
             for query in queries
@@ -677,6 +736,14 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
         retryable_400_skips = 0
         skipped_retryable_400 = False
         last_skippable_reason = ""
+        fetch_started_monotonic = time.monotonic()
+        time_budget_hit = False
+
+        def time_budget_exceeded() -> bool:
+            return (
+                max_duration_s > 0
+                and time.monotonic() - fetch_started_monotonic >= max_duration_s
+            )
 
         _update_run(
             state,
@@ -751,6 +818,10 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                     counts[key] = int(stats.get(key) or 0)
 
         for query in queries:
+            if time_budget_exceeded():
+                counts["early_stopped"] = True
+                time_budget_hit = True
+                break
             if checkpoint():
                 stopped_reason = "stopped"
                 break
@@ -837,8 +908,18 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                     break
                 continue
             duplicate_streak = 0
+            if source == "bsk":
+                fresh.sort(
+                    key=lambda item: _bsk_title_priority(
+                        pack, item.get("title") if isinstance(item, dict) else ""
+                    )
+                )
             for note in fresh:
                 if fetched_notes >= max_notes:
+                    break
+                if time_budget_exceeded():
+                    counts["early_stopped"] = True
+                    time_budget_hit = True
                     break
                 if checkpoint():
                     stopped_reason = "stopped"
@@ -846,6 +927,16 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                 source_id = drivers_module.candidate_id(driver, note)
                 if source_id is None:
                     counts["technical_failures"] += 1
+                    continue
+                if source == "bsk" and _bsk_title_prefiltered(
+                    pack, note.get("title") if isinstance(note, dict) else ""
+                ):
+                    counts["prefilter_rejects"] = (
+                        int(counts.get("prefilter_rejects", 0) or 0) + 1
+                    )
+                    counts["filtered_total"] = (
+                        int(counts.get("filtered_total", 0) or 0) + 1
+                    )
                     continue
                 skip_fn = getattr(driver, "skip_reason", None)
                 if callable(skip_fn):
@@ -1023,6 +1114,8 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                     last_skippable_reason or "error"
                 )
             if stopped_reason or circuit_reason or error_text:
+                break
+            if time_budget_hit:
                 break
             if fetched_notes >= max_notes:
                 break

@@ -25,18 +25,31 @@ _QUANTITY_PREFIX_RE = re.compile(
     r"(?:条|个|篇|份|家|批|单|位)\s*"
 )
 _FILLERS = (
+    "高潜消费",
+    "高潜",
     "想找",
     "寻找",
     "求推荐",
     "有没有推荐",
+    "给我",
+    "找到",
     "帮我",
     "请问",
     "需要",
+    "潜客",
+    "潜在",
+    "意向",
+    "精准",
+    "真实",
+    "一下",
+    "几条",
+    "几个",
     "找",
     "求",
     "推荐",
     "靠谱",
     "合作",
+    "消费",
     "需求",
     "线索",
     "客户",
@@ -111,6 +124,7 @@ def split_terms(value: str, *, limit: int = 8) -> list[str]:
     """Split one goal string into compact terms without inventing words."""
     if not isinstance(value, str):
         return []
+    filler_set = {filler.casefold() for filler in _FILLERS}
     terms: list[str] = []
     for chunk in _SPLIT_RE.split(value):
         cleaned = _WS_RE.sub(" ", chunk).strip()
@@ -132,7 +146,11 @@ def split_terms(value: str, *, limit: int = 8) -> list[str]:
             pieces = next_pieces
         for piece in pieces:
             candidate = _clean_text(_QUANTITY_PREFIX_RE.sub("", piece, count=1))
-            if len(candidate) >= 2:
+            if (
+                candidate
+                and candidate.casefold() not in filler_set
+                and len(candidate) >= 2
+            ):
                 terms.append(candidate)
             if len(terms) >= limit:
                 return _dedupe(terms, limit)
@@ -240,12 +258,55 @@ def build_base_queries(pack, task: dict, *, max_queries: int = DEFAULT_MAX_QUERI
         goal_terms = [quoted] if quoted else split_terms(raw_goal)
     else:
         goal_terms = split_terms(raw_goal)
-    goal_terms = _rank_goal_terms(pack, goal_terms)
-    for term in goal_terms:
-        candidates.append(term)
-        if city and city.casefold() not in term.casefold():
-            candidates.append("%s %s" % (city, term))
-    for seed in getattr(pack, "search_seeds", ()) or ():
+    vocabulary = _pack_vocabulary(pack)
+    scored = [
+        (index, term, _pack_relevance(term, vocabulary))
+        for index, term in enumerate(goal_terms)
+    ]
+    matched_terms = [
+        term
+        for _index, term, score in sorted(
+            scored, key=lambda item: (-item[2], item[0])
+        )
+        if score > 0
+    ]
+    unmatched_terms = [
+        term
+        for _index, term, score in sorted(scored, key=lambda item: item[0])
+        if score == 0
+    ]
+    raw_buyer_cues = getattr(pack, "buyer_ask_cues", ()) or ()
+    if isinstance(raw_buyer_cues, str):
+        raw_buyer_cues = (raw_buyer_cues,)
+    buyer_cues = [
+        cue.strip()
+        for cue in raw_buyer_cues
+        if isinstance(cue, str) and cue.strip()
+    ]
+    buyer_ask = buyer_cues[0] if buyer_cues else ""
+
+    def has_buyer_ask(term: str) -> bool:
+        folded = term.casefold()
+        return any(cue.casefold() in folded for cue in buyer_cues)
+
+    for term in matched_terms:
+        term_has_city = bool(explicit_city) and (
+            explicit_city.casefold() in term.casefold()
+        )
+        plain = (
+            "%s %s" % (explicit_city, term)
+            if explicit_city and not term_has_city
+            else term
+        )
+        if buyer_ask and not has_buyer_ask(term):
+            if explicit_city and not term_has_city:
+                candidates.append("%s %s %s" % (explicit_city, term, buyer_ask))
+            else:
+                candidates.append("%s %s" % (term, buyer_ask))
+        candidates.append(plain)
+
+    search_seeds = getattr(pack, "search_seeds", ()) or ()
+    for seed in search_seeds:
         rendered = _render_seed(
             seed,
             explicit_city or city,
@@ -254,13 +315,15 @@ def build_base_queries(pack, task: dict, *, max_queries: int = DEFAULT_MAX_QUERI
         )
         if rendered:
             candidates.append(rendered)
-    if len(candidates) < 2:
-        taxonomy = getattr(pack, "service_taxonomy", {}) or {}
-        for key in list(taxonomy.keys())[:3]:
+    taxonomy = getattr(pack, "service_taxonomy", {}) or {}
+    if len(candidates) < max_queries:
+        for key in list(taxonomy.keys()):
             candidates.append("%s %s" % (city, key) if city else key)
-    if not candidates:
-        for token in getattr(pack, "direct_demand", ()) or ():
-            candidates.append(str(token))
+    if not search_seeds and not taxonomy:
+        for term in unmatched_terms:
+            candidates.append(term)
+            if explicit_city and explicit_city.casefold() not in term.casefold():
+                candidates.append("%s %s" % (explicit_city, term))
     return _dedupe(candidates, max_queries)
 
 
@@ -516,7 +579,11 @@ def _load_plan_state(context, pack, task_id=None, *, strict: bool = False) -> di
 
 
 def _reconcile_queries(
-    queries: list[str], state: dict, max_queries: int
+    queries: list[str],
+    state: dict,
+    max_queries: int,
+    *,
+    rotate_untried: bool = True,
 ) -> tuple[list[str], dict]:
     zero_yield_all = sorted(
         query
@@ -533,15 +600,37 @@ def _reconcile_queries(
             break
         active.remove(query)
         removed.append(query)
+    has_tried = rotate_untried and any(
+        isinstance(stats, dict)
+        and int(stats.get("runs", 0) or 0) > 0
+        for stats in state.values()
+    )
+    if has_tried:
+        indexed = list(enumerate(active))
+        indexed.sort(
+            key=lambda item: (
+                int(
+                    (
+                        state.get(item[1])
+                        if isinstance(state.get(item[1]), dict)
+                        else {}
+                    ).get("runs", 0)
+                    or 0
+                ),
+                item[0],
+            )
+        )
+        active = [query for _index, query in indexed]
+    selected = active[:max_queries]
     audit = {
-        "active": active,
+        "active": selected,
         "seen_before": sorted(state.keys()),
-        "unused": [q for q in state.keys() if q not in active],
+        "unused": [q for q in state.keys() if q not in selected],
         "zero_yield": zero_yield_all,
         "removed": removed,
         "suggested_drops": list(zero_yield_all),
     }
-    return active[:max_queries], audit
+    return selected, audit
 
 
 def build_plan(
@@ -554,12 +643,12 @@ def build_plan(
     histogram: dict | None = None,
     max_queries: int | None = None,
     min_tuning_count: int = DEFAULT_MIN_TUNING_COUNT,
+    rotate_untried: bool = True,
 ) -> dict:
     options = options if isinstance(options, dict) else {}
     chosen_max = max_queries or int(options.get("max_queries") or DEFAULT_MAX_QUERIES)
     chosen_max = max(1, min(chosen_max, 10))
     city = _clean_text((task or {}).get("city") if isinstance(task, dict) else None) or None
-    base = build_base_queries(pack, task if isinstance(task, dict) else {}, max_queries=chosen_max)
     task_id = (
         (task or {}).get("task_id") if isinstance(task, dict) else None
     )
@@ -568,23 +657,32 @@ def build_plan(
         if isinstance(task, dict)
         else None
     )
+    state = _load_plan_state(
+        context, pack, state_task_id if state_task_id is not None else task_id
+    )
+    pool_limit = max(chosen_max, len(state) + chosen_max, 12)
+    base_pool = build_base_queries(
+        pack,
+        task if isinstance(task, dict) else {},
+        max_queries=pool_limit,
+    )
+    base = base_pool[:chosen_max]
     hist = (
         histogram
         if isinstance(histogram, dict)
         else reject_histogram(store, pack, task_id=task_id)
     )
     tuned, tuning = tune_queries(
-        base,
+        base_pool,
         hist,
         pack,
         city=city,
-        max_queries=chosen_max,
+        max_queries=pool_limit,
         min_tuning_count=min_tuning_count,
     )
-    state = _load_plan_state(
-        context, pack, state_task_id if state_task_id is not None else task_id
+    active, audit = _reconcile_queries(
+        tuned, state, chosen_max, rotate_untried=rotate_untried
     )
-    active, audit = _reconcile_queries(tuned, state, chosen_max)
     return {
         "pack": {"name": pack.name, "version": pack.version},
         "goal": (task or {}).get("goal") if isinstance(task, dict) else None,
