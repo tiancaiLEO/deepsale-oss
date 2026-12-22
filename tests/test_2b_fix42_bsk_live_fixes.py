@@ -70,7 +70,6 @@ def _card(
     *,
     title_href=None,
     cover_href=None,
-    any_href=None,
     title: str = "",
     author: str = "",
 ) -> dict:
@@ -79,8 +78,6 @@ def _card(
         values["title_href"] = title_href
     if cover_href is not None:
         values["cover_href"] = cover_href
-    if any_href is not None:
-        values["any_href"] = any_href
     return {"values": values}
 
 
@@ -253,6 +250,45 @@ def test_fix42_batch_cards_harvest_and_direct_in_memory_navigation(tmp_path) -> 
         driver.fetch_note(ids[3], include_comments=False)
     assert caught.value.reason == "navigation_not_reached"
     assert CANARY not in str(caught.value)
+
+
+def test_fix42_batch_read_fields_use_only_live_verified_selectors(tmp_path) -> None:
+    context, _ = _workspace(tmp_path / "fields")
+    note_id = _note_id(99)
+    fake = FakeBsk(
+        search_card_items=[
+            _card(
+                note_id,
+                title_href="/explore/" + note_id,
+                title="标题",
+                author="作者",
+            )
+        ],
+        search_links=[],
+    )
+    driver = _driver(context, fake)
+    assert [note["note_id"] for note in driver.search_notes("设计")] == [note_id]
+    batch = _batch_reads(fake)
+    assert len(batch) == 1
+    argv = batch[0]["argv"]
+    fields = json.loads(argv[argv.index("--fields-json") + 1])
+    by_key = {entry["key"]: entry for entry in fields}
+    assert set(by_key) == {"title_href", "cover_href", "title", "author"}
+    assert all(
+        "a[href*=" not in entry.get("selector", "") for entry in fields
+    )
+    assert by_key["title_href"] == {
+        "key": "title_href",
+        "selector": "a.title",
+        "read": "attribute",
+        "attribute": "href",
+    }
+    assert by_key["cover_href"] == {
+        "key": "cover_href",
+        "selector": "a.cover",
+        "read": "attribute",
+        "attribute": "href",
+    }
 
 
 def test_fix42_batch_cards_service_db_and_response_no_token_leak(tmp_path) -> None:

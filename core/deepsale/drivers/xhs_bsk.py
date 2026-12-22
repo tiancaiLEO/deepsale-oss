@@ -3535,12 +3535,6 @@ class BskDriver:
                         "attribute": "href",
                     },
                     {
-                        "key": "any_href",
-                        "selector": "a[href*='/search_result/'], a[href*='/explore/']",
-                        "read": "attribute",
-                        "attribute": "href",
-                    },
-                    {
                         "key": "title",
                         "selector": "a.title, .title",
                         "read": "text",
@@ -3589,7 +3583,7 @@ class BskDriver:
             if not isinstance(values, dict):
                 continue
             normalized = None
-            for key in ("title_href", "cover_href", "any_href"):
+            for key in ("title_href", "cover_href"):
                 normalized = _normalize_note_href(values.get(key))
                 if normalized is not None:
                     break
