@@ -1817,10 +1817,13 @@ class BskCliRunner:
             if entry.get("read") not in ("text", "attribute", "value", "checked", "exists"):
                 raise BskCliError("bsk_argument_invalid")
 
-    def invoke(self, argv: list[str]) -> dict:
+    def wait_page_interval(self) -> None:
+        self._throttle()
+
+    def invoke(self, argv: list[str], *, already_throttled: bool = False) -> dict:
         self._validate(argv)
         throttled = argv[0] in _THROTTLED_SUBCOMMANDS
-        if throttled:
+        if throttled and not already_throttled:
             self._throttle()
         try:
             if callable(self.before_exec):
@@ -1950,7 +1953,7 @@ class BskCliRunner:
     def status(self) -> dict:
         return self.invoke(["status", "--json"])
 
-    def open(self, url: str) -> dict:
+    def open(self, url: str, *, already_throttled: bool = False) -> dict:
         if not is_official_url(url):
             raise BskEnvironmentError("unexpected_host")
         return self.invoke(
@@ -1963,13 +1966,21 @@ class BskCliRunner:
                 self.config.scope,
                 "--no-focus",
                 "--json",
-            ]
+            ],
+            already_throttled=already_throttled,
         )
 
     def sync(self) -> dict:
         return self.invoke(["sync", "--scope", self.config.scope, "--json"])
 
-    def navigate(self, url: str, context_id: str, observation_id: str) -> dict:
+    def navigate(
+        self,
+        url: str,
+        context_id: str,
+        observation_id: str,
+        *,
+        already_throttled: bool = False,
+    ) -> dict:
         if not is_official_url(url):
             raise BskEnvironmentError("unexpected_host")
         if not _SAFE_ID.match(str(context_id)) or not _SAFE_ID.match(str(observation_id)):
@@ -1985,7 +1996,8 @@ class BskCliRunner:
                 "--observation",
                 observation_id,
                 "--json",
-            ]
+            ],
+            already_throttled=already_throttled,
         )
 
     def read(
@@ -3410,7 +3422,23 @@ class BskDriver:
             if not target_id or (expected_note_id and target_id != expected_note_id):
                 raise BskEnvironmentError("navigation_target_forbidden")
         self.preflight()
-        existing = self._probe_sync(allow_idle_timeout=allow_idle_timeout)
+        recorded_session = False
+        try:
+            record = self.usage.session_record()
+        except BskBlocked:
+            record = None
+        if isinstance(record, dict) and record.get("session_id"):
+            recorded_session = True
+        if recorded_session:
+            self.runner.wait_page_interval()
+            existing = self._probe_sync(allow_idle_timeout=allow_idle_timeout)
+        else:
+            existing = self._probe_sync(allow_idle_timeout=allow_idle_timeout)
+            if existing is not None:
+                self._validate_owned_session(existing)
+            self.runner.wait_page_interval()
+            if existing is not None:
+                existing = self._probe_sync(allow_idle_timeout=allow_idle_timeout)
         if existing is not None:
             self._validate_owned_session(existing)
             self._refresh_session(existing, require_identity=True, check_stored=True)
@@ -3418,7 +3446,12 @@ class BskDriver:
             self._ensure_batch_started()
             self._consume_load(kind)
             payload = self._invoke(
-                lambda: self.runner.navigate(url, self._context_id, self._observation_id)
+                lambda: self.runner.navigate(
+                    url,
+                    self._context_id,
+                    self._observation_id,
+                    already_throttled=True,
+                )
             )
             signal = _payload_human_signal(payload)
             if not signal:
@@ -3451,7 +3484,9 @@ class BskDriver:
         self._check_before_call()
         self._ensure_batch_started()
         self._consume_load(kind)
-        payload = self._invoke(lambda: self.runner.open(url))
+        payload = self._invoke(
+            lambda: self.runner.open(url, already_throttled=True)
+        )
         signal = _payload_human_signal(payload)
         if not signal:
             signal = _signed_out_signal(payload)
