@@ -1026,6 +1026,17 @@ class BskUsage:
         self._update(mutate)
         return outcome
 
+    def check_batch_gate(self, config: BskConfig, now=None) -> None:
+        """Read-only mirror of the batch gates; never advances the clock."""
+        data = self._data()
+        if int(data["loads"]) >= int(config.max_total_loads):
+            raise BskBlocked("load_limit_reached")
+        last = _parse_time(data.get("last_batch_at"))
+        if last is not None:
+            elapsed = (_now_local(now) - last).total_seconds()
+            if elapsed < float(config.min_batch_interval_s):
+                raise BskBlocked("batch_cooldown")
+
 
 def bsk_status(context) -> dict:
     """Secret-free readiness entry: only booleans, counters and reason codes."""
@@ -3125,6 +3136,12 @@ class BskDriver:
         self.usage.begin_batch(self.config, self._now())
         self._batch_started = True
 
+    def _check_batch_gate(self) -> None:
+        self._check_before_call()
+        if self._batch_started:
+            return
+        self.usage.check_batch_gate(self.config, self._now())
+
     def _open_url(
         self,
         url: str,
@@ -3150,6 +3167,7 @@ class BskDriver:
             self._validate_owned_session(existing)
             self._refresh_session(existing, require_identity=True, check_stored=True)
             self._check_before_call()
+            self._ensure_batch_started()
             self._consume_load(kind)
             payload = self._invoke(
                 lambda: self.runner.navigate(url, self._context_id, self._observation_id)
@@ -3183,6 +3201,7 @@ class BskDriver:
             )
             return fresh
         self._check_before_call()
+        self._ensure_batch_started()
         self._consume_load(kind)
         payload = self._invoke(lambda: self.runner.open(url))
         signal = _payload_human_signal(payload)
@@ -3344,7 +3363,7 @@ class BskDriver:
             raise BskBlocked("search_limit_reached")
         new_batch_preflight = not self._batch_started
         self._ensure_browser_lease()
-        self._ensure_batch_started()
+        self._check_batch_gate()
         self.searches_made += 1
         self._search_keyword = keyword
         self._search_url = url
@@ -3716,13 +3735,15 @@ class BskDriver:
         if self.details_made >= self.max_details:
             raise BskBlocked("detail_limit_reached")
         self._ensure_browser_lease()
-        self._ensure_batch_started()
+        self._check_batch_gate()
         candidate = self._search_candidates.get(note_id)
         if candidate is not None and self._page_kind == "search" and self._search_keyword:
+            self._ensure_batch_started()
             result = self._click_detail(
                 note_id, candidate, include_comments, effective_limit
             )
         elif candidate is not None and self._search_keyword:
+            self._ensure_batch_started()
             self._reload_search_page(self._search_keyword)
             fresh_candidate = self._search_candidates.get(note_id)
             if fresh_candidate is None:
@@ -3821,6 +3842,9 @@ class BskDriver:
         try:
             self._ensure_browser_lease()
             self.preflight()
+            # Re-verification reuses the current read budget instead of
+            # starting a new collection batch clock.
+            self._batch_started = True
             payload = self._open_url(
                 canonical_note_url(note_id), kind="detail", expected_note_id=note_id
             )

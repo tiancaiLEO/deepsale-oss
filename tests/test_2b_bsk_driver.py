@@ -1090,6 +1090,142 @@ def test_bsk_limits_and_batch_clock_survive_failure_and_restart(tmp_path) -> Non
     second.close_session()
 
 
+class _StatusCliErrorBsk(FakeBsk):
+    def __init__(self, payload, *, returncode: int = 2, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.status_payload = dict(payload)
+        self.status_returncode = int(returncode)
+
+    def __call__(self, argv, env, timeout, creationflags, cwd):
+        if argv[1] == "status":
+            self.calls.append(
+                {
+                    "argv": list(argv[1:]),
+                    "env": dict(env),
+                    "timeout": timeout,
+                    "creationflags": creationflags,
+                    "cwd": str(cwd),
+                }
+            )
+            return _Completed(
+                self.status_returncode,
+                json.dumps(self.status_payload, ensure_ascii=False),
+                "",
+            )
+        return super().__call__(argv, env, timeout, creationflags, cwd)
+
+
+def test_bsk_preflight_failure_does_not_write_batch_clock_or_lock_cooldown(
+    tmp_path,
+) -> None:
+    daemon_context, _ = _workspace(tmp_path / "daemon")
+    daemon_fake = _StatusCliErrorBsk(
+        {
+            "code": "error",
+            "message": (
+                "ensure daemon is running: automatic daemon startup "
+                "is disabled (BSK_AUTO_START=0)"
+            ),
+        }
+    )
+    daemon_driver = _driver(daemon_context, daemon_fake)
+    with pytest.raises(bsk.BskCliError) as caught:
+        daemon_driver.search_notes("设计")
+    assert caught.value.detail == "daemon_not_running"
+    assert daemon_fake.commands() == ["status"]
+    assert daemon_driver.usage.loads() == 0
+    usage_path = daemon_context.base_dir / "run" / "bsk_usage.json"
+    if usage_path.exists():
+        assert (
+            json.loads(usage_path.read_text(encoding="utf-8")).get("last_batch_at")
+            is None
+        )
+    view = bsk.bsk_status(daemon_context)
+    assert view["available"] is True and view["status"] == "ready"
+    fresh = _driver(daemon_context, FakeBsk())
+    assert [note["note_id"] for note in fresh.search_notes("设计")] == [NOTE_A]
+    assert fresh.usage.loads() == 1
+
+    browser_context, _ = _workspace(tmp_path / "browser")
+    browser_fake = FakeBsk(browsers=[])
+    browser_driver = _driver(browser_context, browser_fake)
+    with pytest.raises(bsk.BskEnvironmentError) as caught_browser:
+        browser_driver.search_notes("设计")
+    assert caught_browser.value.reason == "configured_browser_not_connected"
+    assert browser_fake.commands() == ["status"]
+    saved = json.loads(
+        (browser_context.base_dir / "run" / "bsk_usage.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert saved["loads"] == 0 and saved.get("last_batch_at") is None
+    assert saved.get("login_status") == "browser_unavailable"
+    view_browser = bsk.bsk_status(browser_context)
+    assert view_browser["available"] is True and view_browser["status"] == "ready"
+    fresh_browser = _driver(browser_context, FakeBsk())
+    assert [
+        note["note_id"] for note in fresh_browser.search_notes("设计")
+    ] == [NOTE_A]
+    assert fresh_browser.usage.loads() == 1
+
+
+def test_bsk_navigate_failure_keeps_batch_clock_and_gates_zero_cli(tmp_path) -> None:
+    context, _ = _workspace(tmp_path, max_total_loads=10)
+    first = _driver(context, FakeBsk())
+    assert [note["note_id"] for note in first.search_notes("设计")] == [NOTE_A]
+    first.close_session()
+    rewind_bsk_batch_clock(context)
+    before_clock = json.loads(
+        (context.base_dir / "run" / "bsk_usage.json").read_text(encoding="utf-8")
+    )["last_batch_at"]
+    navigating = FakeBsk(session_exists=True, fail_env_on={"navigate": "boom"})
+    driver = _driver(context, navigating)
+    with pytest.raises(bsk.BskCliError):
+        driver.search_notes("设计")
+    assert "navigate" in navigating.commands()
+    saved = json.loads(
+        (context.base_dir / "run" / "bsk_usage.json").read_text(encoding="utf-8")
+    )
+    assert saved["loads"] == 2
+    assert saved["last_batch_at"] and saved["last_batch_at"] != before_clock
+    blocked_fake = FakeBsk()
+    with pytest.raises(bsk.BskBlocked) as blocked:
+        _driver(context, blocked_fake).search_notes("设计")
+    assert blocked.value.reason == "batch_cooldown"
+    assert blocked_fake.calls == []
+
+
+def test_bsk_existing_batch_gates_fail_with_zero_cli_calls(tmp_path) -> None:
+    context, _ = _workspace(tmp_path / "load", max_total_loads=1)
+    first = _driver(context, FakeBsk())
+    assert [note["note_id"] for note in first.search_notes("设计")] == [NOTE_A]
+    rewind_bsk_batch_clock(context)
+    capped_fake = FakeBsk()
+    with pytest.raises(bsk.BskBlocked) as capped:
+        _driver(context, capped_fake).search_notes("设计")
+    assert capped.value.reason == "load_limit_reached"
+    assert capped_fake.calls == []
+
+    cooldown_context, _ = _workspace(tmp_path / "cooldown", max_total_loads=5)
+    second = _driver(cooldown_context, FakeBsk())
+    assert [note["note_id"] for note in second.search_notes("设计")] == [NOTE_A]
+    cooldown_fake = FakeBsk()
+    with pytest.raises(bsk.BskBlocked) as cooldown:
+        _driver(cooldown_context, cooldown_fake).search_notes("设计")
+    assert cooldown.value.reason == "batch_cooldown"
+    assert cooldown_fake.calls == []
+
+    abnormal_context, _ = _workspace(tmp_path / "abnormal", max_total_loads=5)
+    (abnormal_context.base_dir / "run" / "bsk_usage.json").write_text(
+        "{broken", encoding="utf-8"
+    )
+    abnormal_fake = FakeBsk()
+    with pytest.raises(bsk.BskBlocked) as abnormal:
+        _driver(abnormal_context, abnormal_fake).search_notes("设计")
+    assert abnormal.value.reason == "usage_state_abnormal"
+    assert abnormal_fake.calls == []
+
+
 REAL_NO_ACTIVE_SESSION_PAYLOAD = {
     "code": "not_found",
     "message": (
