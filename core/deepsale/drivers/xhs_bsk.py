@@ -10,10 +10,12 @@ this workspace's ``secrets.env``:
 
 Every child process runs with ``BSK_AUTO_START=0``, a minimal environment and
 paths under this workspace's ``tmp`` directory. Only the documented read-only
-CLI surface is exposed: ``status``, ``open``, ``sync``, ``navigate``, ``read``
-and ``click`` on a verified snapshot link reference. There is no subcommand for
-writing, interacting, scrolling, evaluating scripts, closing sessions or
-starting a daemon, and no arbitrary URL or CSS-selector click is ever issued.
+CLI surface is exposed: ``status``, ``open``, ``sync``, ``navigate``, ``read``,
+``click`` on a verified snapshot link reference, and a self-scoped ``close``
+used only to recover this workspace's own session when a dynamic page changes
+the strict observation. There is no subcommand for writing, interacting,
+scrolling, evaluating scripts or starting a daemon, and no arbitrary URL or
+CSS-selector click is ever issued.
 
 Quotas and safety state are persisted per workspace under ``run/bsk_usage.json``
 and ``run/env_guard.json`` so a restart or a different industry pack never
@@ -66,7 +68,9 @@ from ..workspace import WorkspaceError
 
 DRIVER_ID = "bsk-readonly"
 SOURCE_ID = "bsk"
-_ALLOWED_SUBCOMMANDS = frozenset({"status", "open", "sync", "navigate", "read", "click"})
+_ALLOWED_SUBCOMMANDS = frozenset(
+    {"status", "open", "sync", "navigate", "read", "click", "close"}
+)
 _THROTTLED_SUBCOMMANDS = frozenset({"open", "navigate", "click"})
 _REACHED_OK_VALUES = frozenset({"load", "domcontentloaded", "networkidle", "commit"})
 _ALLOWED_READ_SELECTORS = frozenset(
@@ -1673,6 +1677,51 @@ def _page_error_signal(payload: dict, marker_text: str) -> str | None:
     return None
 
 
+_CLOSE_SESSION_GONE_REASONS = frozenset(
+    {"session_stopped", "no_active_session", "missing"}
+)
+
+
+def _is_observation_changed_error(error) -> bool:
+    """Only the recoverable strict-observation invalidation from navigate."""
+    if not isinstance(error, BskCliError) or error.reason != "bsk_cli_exit":
+        return False
+    payload = error.error_payload
+    if not isinstance(payload, dict) or payload.get("code") != "permission_denied":
+        return False
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return False
+    if data.get("reason") != "observation_changed":
+        return False
+    return data.get("effect_state") == "none"
+
+
+def _is_close_session_gone_error(error, configured_scope) -> bool:
+    """Only an already-ended/missing own-scope session is benign on close."""
+    if not isinstance(error, BskCliError) or error.reason != "bsk_cli_exit":
+        return False
+    if error.session_missing:
+        return True
+    payload = error.error_payload
+    if not isinstance(payload, dict):
+        return False
+    if _payload_scope_mismatch(payload, configured_scope):
+        return False
+    code = payload.get("code")
+    if isinstance(code, str) and code.strip().casefold() == "not_found":
+        return True
+    data = payload.get("data")
+    if isinstance(data, dict):
+        reason = data.get("reason")
+        if (
+            isinstance(reason, str)
+            and reason.strip().casefold() in _CLOSE_SESSION_GONE_REASONS
+        ):
+            return True
+    return False
+
+
 class BskCliRunner:
     """Builds and executes only the allowlisted read-only bsk subcommands."""
 
@@ -1723,6 +1772,9 @@ class BskCliRunner:
         command = argv[0]
         if command == "status":
             if argv != ["status", "--json"]:
+                raise BskCliError("bsk_argument_invalid")
+        elif command == "close":
+            if argv != ["close", "--scope", self.config.scope, "--json"]:
                 raise BskCliError("bsk_argument_invalid")
         elif command == "open":
             if len(argv) != 8:
@@ -1972,6 +2024,9 @@ class BskCliRunner:
 
     def sync(self) -> dict:
         return self.invoke(["sync", "--scope", self.config.scope, "--json"])
+
+    def close(self) -> dict:
+        return self.invoke(["close", "--scope", self.config.scope, "--json"])
 
     def navigate(
         self,
@@ -3392,6 +3447,55 @@ class BskDriver:
         self.usage.begin_batch(self.config, self._now())
         self._batch_started = True
 
+    def _accept_open_payload(
+        self,
+        payload: dict,
+        *,
+        kind: str,
+        expected_note_id: str | None = None,
+    ) -> dict:
+        signal = _payload_human_signal(payload)
+        if not signal:
+            signal = _signed_out_signal(payload)
+        if signal:
+            raise BskHumanRequired(signal)
+        if isinstance(payload, dict):
+            marker = _detect_human_required(_payload_error_text(payload))
+            if marker:
+                raise BskHumanRequired(marker)
+        self._validate_page(payload, kind, expected_note_id)
+        self._refresh_session(payload, require_identity=True, check_stored=False)
+        self._record_open_session()
+        try:
+            self.usage.record_login_status("session_active")
+        except Exception:
+            pass
+        self._page_kind = kind
+        self._page_note_id = expected_note_id
+        return payload
+
+    def _recover_open_after_observation_changed(
+        self,
+        url: str,
+        *,
+        kind: str,
+        expected_note_id: str | None = None,
+    ) -> dict:
+        try:
+            self._invoke(self.runner.close)
+        except BskCliError as error:
+            if not _is_close_session_gone_error(error, self.config.scope):
+                raise
+        self._check_before_call()
+        self._session_id = None
+        self._tab_id = None
+        self._context_id = None
+        self._observation_id = None
+        payload = self._invoke(lambda: self.runner.open(url))
+        return self._accept_open_payload(
+            payload, kind=kind, expected_note_id=expected_note_id
+        )
+
     def _check_batch_gate(self) -> None:
         self._check_before_call()
         if self._round_loads >= int(self.config.max_round_loads):
@@ -3445,14 +3549,23 @@ class BskDriver:
             self._check_before_call()
             self._ensure_batch_started()
             self._consume_load(kind)
-            payload = self._invoke(
-                lambda: self.runner.navigate(
-                    url,
-                    self._context_id,
-                    self._observation_id,
-                    already_throttled=True,
+            try:
+                payload = self._invoke(
+                    lambda: self.runner.navigate(
+                        url,
+                        self._context_id,
+                        self._observation_id,
+                        already_throttled=True,
+                    )
                 )
-            )
+            except BskCliError as error:
+                if not _is_observation_changed_error(error):
+                    raise
+                return self._recover_open_after_observation_changed(
+                    url,
+                    kind=kind,
+                    expected_note_id=expected_note_id,
+                )
             signal = _payload_human_signal(payload)
             if not signal:
                 signal = _signed_out_signal(payload)
@@ -3487,25 +3600,9 @@ class BskDriver:
         payload = self._invoke(
             lambda: self.runner.open(url, already_throttled=True)
         )
-        signal = _payload_human_signal(payload)
-        if not signal:
-            signal = _signed_out_signal(payload)
-        if signal:
-            raise BskHumanRequired(signal)
-        if isinstance(payload, dict):
-            marker = _detect_human_required(_payload_error_text(payload))
-            if marker:
-                raise BskHumanRequired(marker)
-        self._validate_page(payload, kind, expected_note_id)
-        self._refresh_session(payload, require_identity=True, check_stored=False)
-        self._record_open_session()
-        try:
-            self.usage.record_login_status("session_active")
-        except Exception:
-            pass
-        self._page_kind = kind
-        self._page_note_id = expected_note_id
-        return payload
+        return self._accept_open_payload(
+            payload, kind=kind, expected_note_id=expected_note_id
+        )
 
     def _read_href(self, ref: str) -> str | None:
         payload = self._invoke(

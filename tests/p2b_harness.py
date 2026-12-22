@@ -57,6 +57,7 @@ class FakeBsk:
         click_used_ref_override: str | None = None,
         navigate_reached: bool | None = True,
         navigate_final_url_override: str | None = None,
+        navigate_observation_changed: bool = False,
         vom_key: str = "vom",
         detail_author_ids: list | None = None,
         fail_env_on: dict | None = None,
@@ -117,6 +118,10 @@ class FakeBsk:
         self.click_used_ref_override = click_used_ref_override
         self.navigate_reached = navigate_reached
         self.navigate_final_url_override = navigate_final_url_override
+        self.navigate_observation_changed = bool(navigate_observation_changed)
+        self._pending_observation_changed = (
+            1 if self.navigate_observation_changed else 0
+        )
         self.vom_key = vom_key
         self.detail_author_ids = detail_author_ids
         self.fail_env_on = dict(fail_env_on or {})
@@ -140,13 +145,16 @@ class FakeBsk:
         )
         self._pending_detail_syncs = 0
         self._pending_detail_reads = 0
+        self._fresh_after_close = False
         self.calls: list[dict] = []
         self.session_opened = False
         self.session_opened = bool(session_exists)
         self.context_id = "ctx-1"
         self._context_seq = 1
         self.session_id = "sess-1"
+        self._session_seq = 1
         self.tab_id = 1
+        self._tab_seq = 1
         self.captured_at = "2026-12-16T00:00:00+08:00"
         self._obs = 0
         self.observation_id = "obs-0"
@@ -312,6 +320,14 @@ class FakeBsk:
             return self._ok(payload)
         if command == "open":
             url = argv[2]
+            if self._fresh_after_close:
+                self._session_seq += 1
+                self.session_id = "sess-%d" % self._session_seq
+                self._tab_seq += 1
+                self.tab_id = self._tab_seq
+                self._context_seq += 1
+                self.context_id = "ctx-%d" % self._context_seq
+                self._fresh_after_close = False
             self.session_opened = True
             self._next_observation()
             self.page_url = url
@@ -343,7 +359,43 @@ class FakeBsk:
                     "text": self._vom_text_for(self.open_search_links)
                 }
             return self._ok(payload)
+        if command == "close":
+            self._fresh_after_close = True
+            if not self.session_opened:
+                payload = {
+                    "code": "not_found",
+                    "message": "no active session in scope %s" % self.scope,
+                    "exit_code": 1,
+                    "data": {"reason": "session_stopped"},
+                }
+                return FakeCompleted(
+                    1, json.dumps(payload, ensure_ascii=False), ""
+                )
+            self.session_opened = False
+            return self._ok(
+                {
+                    "closed": True,
+                    "returned_tab_ids": [],
+                    "session_id": self.session_id,
+                    "stopped": [self.session_id],
+                }
+            )
         if command == "navigate":
+            if self._pending_observation_changed > 0:
+                self._pending_observation_changed -= 1
+                payload = {
+                    "code": "permission_denied",
+                    "message": "The strict observation changed before this action",
+                    "exit_code": 1,
+                    "data": {
+                        "effect_state": "none",
+                        "phase": "observation",
+                        "reason": "observation_changed",
+                    },
+                }
+                return FakeCompleted(
+                    1, json.dumps(payload, ensure_ascii=False), ""
+                )
             url = argv[2]
             self.page_url = url
             self._next_observation()
