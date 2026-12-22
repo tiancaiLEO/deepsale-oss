@@ -330,7 +330,9 @@ def _safe_error(error) -> str:
 
 
 _TIKHUB_STAGES = ("search", "detail", "comments")
-_BSK_CLI_COMMANDS = frozenset({"status", "open", "sync", "navigate", "read", "click"})
+_BSK_CLI_COMMANDS = frozenset(
+    {"status", "open", "sync", "navigate", "read", "click", "close"}
+)
 _BSK_CLI_DETAIL_CODES = frozenset(
     {"daemon_not_running", "browser_offline", "cli_argument_error"}
 )
