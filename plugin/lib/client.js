@@ -203,9 +203,12 @@ function riskResumable(risk) {
   return Boolean(!risk.abnormal && risk.can_resume === true)
 }
 
+// The host main panel is a height-constrained flex column under an overflow-hidden
+// ancestor, so the plugin root itself owns the bounded vertical scroll container.
 const STYLE = `
-#deepsale-oss-root { display: flex; flex-direction: column; gap: 10px; padding: 10px; font-size: 12px; color: var(--dsw-alias-text-primary, #1f2933); box-sizing: border-box; width: 100%; max-width: 100%; overflow-wrap: anywhere; }
+#deepsale-oss-root { display: flex; flex-direction: column; flex: 1 1 auto; height: 100%; max-height: 100%; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; gap: 10px; padding: 10px; font-size: 12px; color: var(--dsw-alias-text-primary, #1f2933); box-sizing: border-box; width: 100%; max-width: 100%; overflow-wrap: anywhere; }
 #deepsale-oss-root *, #deepsale-oss-root *::before, #deepsale-oss-root *::after { box-sizing: border-box; }
+#deepsale-oss-root > * { flex-shrink: 0; }
 #deepsale-oss-root .ds-card { border: 1px solid rgba(127, 127, 127, 0.28); border-radius: 8px; padding: 10px 12px; background: var(--dsw-alias-bg-secondary, transparent); display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 #deepsale-oss-root .ds-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; min-width: 0; }
 #deepsale-oss-root .ds-col { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
