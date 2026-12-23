@@ -1650,6 +1650,94 @@ function leadStateLabel(value) {
   return LEAD_STATE_LABELS[key] || '状态未知'
 }
 
+const CLASSIFICATION_LABELS = {
+  buyer_active: '买家主动需求',
+  seller_ad: '商家/同行广告',
+  past_recap: '过往复盘/已结束',
+  guide_share: '攻略分享/非买家',
+  peer_or_job_seeker: '同行/求职者',
+  noise: '非买家需求（噪声）',
+}
+
+const WINDOW_LABELS = {
+  open: '需求时间有效',
+  closed: '需求时间未开放',
+  expired: '需求已过期',
+  unknown: '需求时间不明确',
+}
+
+const REJECT_CODE_LABELS = {
+  expired: '已超出任务时间范围',
+  event_date_expired: '活动时间已过期',
+  author_comment_closed: '作者已在评论区说明结束',
+  feedback_excluded: '命中客户反馈排除词',
+  guide_in_title: '标题为攻略/复盘，无买家诉求',
+  task_mismatch: '与任务需求不匹配',
+  not_worth_following: '跟进价值不足',
+  no_verified_demand_evidence: '缺少可核实的购买需求证据',
+  no_demand: '未发现明确购买需求',
+  human_reject: '人工拒绝',
+  excluded: '命中行业包排除条件',
+  stale_in_list: '列表信息已过期',
+  closed_in_title: '标题显示已结束',
+  price_in_title: '标题为价格/报价类内容',
+  seller_voice_in_title: '标题为商家/同行口吻',
+  middleman_in_title: '标题为中介/渠道口吻',
+  fulltime_onsite_position: '全职坐班岗位，非外包需求',
+  seller_self_promotion: '商家自我推广',
+}
+
+// Map backend reject codes to short human labels; raw codes and English
+// backend reason templates never reach the default visible UI.
+function rejectCodeLabel(code) {
+  const raw = code === undefined || code === null ? '' : String(code).trim()
+  if (!raw) return ''
+  if (REJECT_CODE_LABELS[raw]) return REJECT_CODE_LABELS[raw]
+  if (raw.indexOf('semantic_classification:') === 0) {
+    const key = raw.slice('semantic_classification:'.length)
+    return CLASSIFICATION_LABELS[key] || '非买家需求（其他）'
+  }
+  if (raw.indexOf('semantic_window:') === 0) {
+    const key = raw.slice('semantic_window:'.length)
+    return WINDOW_LABELS[key] || '需求时间不符'
+  }
+  if (raw.indexOf('excluded_side:') === 0) return '不属于目标需求方'
+  return '其他原因'
+}
+
+function rejectReasonLabel(lead) {
+  if (!lead || typeof lead !== 'object') return ''
+  const decisionText =
+    lead.decision && lead.decision.reason_text ? String(lead.decision.reason_text).trim() : ''
+  if (decisionText) return decisionText
+  const reject = lead.reject_reason
+  if (!reject) return ''
+  const code = typeof reject === 'string' ? reject : reject.code
+  return rejectCodeLabel(code)
+}
+
+const TUNING_ACTION_LABELS = {
+  append_buyer_cue: '追加买家线索词',
+  append_demand_token: '追加需求形态词',
+  prepend_city: '前置目标城市',
+  append_budget: '追加预算词',
+  no_change: '保持查询不变',
+}
+
+function tuningActionLabel(action) {
+  const key = action === undefined || action === null ? '' : String(action)
+  return TUNING_ACTION_LABELS[key] || '保持查询不变'
+}
+
+const APPLY_MODE_LABELS = {
+  explicit_only: '仅人工确认生效',
+}
+
+function applyModeLabel(value) {
+  const key = value === undefined || value === null ? '' : String(value)
+  return APPLY_MODE_LABELS[key] || '仅人工确认生效'
+}
+
 function packLabelForLead(lead, packs) {
   if (!lead) return '行业包'
   let name = ''
@@ -1739,9 +1827,7 @@ function leadInfo(lead, packs) {
   const claims = (lead.claims && lead.claims.claims) || []
   const unknowns = (lead.claims && lead.claims.unknowns) || []
   const evidence = claims.map((claim) => String(claim.kind || '') + '：' + String(claim.value || '') + '（原文「' + String(claim.quote || '') + '」）')
-  const rejectText = lead.reject_reason
-    ? String(lead.reject_reason.text || lead.reject_reason.label || '').trim()
-    : ''
+  const rejectText = lead.reject_reason ? rejectReasonLabel(lead) : ''
   const decisionText = lead.decision && lead.decision.reason_text ? String(lead.decision.reason_text).trim() : ''
   const hasDiagnostics = Boolean(
     (extended && Object.keys(extended).length) ||
@@ -3521,14 +3607,7 @@ function LeadsView(props) {
 
   const sourceRows = leads === null ? data.leads || [] : leads
   const keyword = search.trim().toLowerCase()
-  const reasonOf = (lead) => {
-    const decisionText =
-      lead.decision && lead.decision.reason_text ? String(lead.decision.reason_text).trim() : ''
-    if (decisionText) return decisionText
-    const reject = lead.reject_reason
-    if (!reject) return ''
-    return String(reject.text || reject.label || '').trim()
-  }
+  const reasonOf = (lead) => rejectReasonLabel(lead)
   const searchTextOf = (lead) =>
     [
       lead.lead_code,
@@ -4302,7 +4381,7 @@ function PreferencesPanel(props) {
                       'span',
                       null,
                       h('strong', null, suggestion.label + '（' + suggestion.count + ' 次）'),
-                      h('span', { className: 'ds-chip' }, suggestion.apply_mode || 'explicit_only'),
+                      h('span', { className: 'ds-chip' }, applyModeLabel(suggestion.apply_mode)),
                       h('div', { className: 'ds-muted' }, suggestion.hint_text || ''),
                     ),
                   ),
@@ -4488,8 +4567,18 @@ function QueryPlanPanel(props) {
           (() => {
             const rejectHistogram = visiblePlan.reject_histogram || {}
             const histogramKeys = Object.keys(rejectHistogram)
-            const histogramText = histogramKeys.length
-              ? histogramKeys.map((key) => key + '×' + rejectHistogram[key]).join('，')
+            const histogramCounts = {}
+            const histogramOrder = []
+            histogramKeys.forEach((key) => {
+              const label = rejectCodeLabel(key) || '其他原因'
+              if (!(label in histogramCounts)) {
+                histogramCounts[label] = 0
+                histogramOrder.push(label)
+              }
+              histogramCounts[label] += Number(rejectHistogram[key] || 0)
+            })
+            const histogramText = histogramOrder.length
+              ? histogramOrder.map((label) => label + '×' + histogramCounts[label]).join('，')
               : '暂无（0 次）'
             const minCount = Number(visiblePlan.min_tuning_count || 2)
             return h(
@@ -4510,8 +4599,8 @@ function QueryPlanPanel(props) {
                   h(
                     'li',
                     { key: entry.code, className: 'ds-row ds-muted' },
-                    h('span', null, '拒因 ' + entry.code + ' ×' + entry.count),
-                    h('span', { className: 'ds-chip' }, entry.action),
+                    h('span', null, '拒因 ' + rejectCodeLabel(entry.code) + ' ×' + entry.count),
+                    h('span', { className: 'ds-chip' }, tuningActionLabel(entry.action)),
                     entry.added_terms && entry.added_terms.length ? h('span', null, '追加 ' + entry.added_terms.join('、')) : null,
                     h('span', null, entry.note || ''),
                   ),
@@ -5695,5 +5784,9 @@ module.exports = {
   SOURCE_LABELS,
   SOURCE_STATUS_LABELS,
   sourceStatusLabel,
+  rejectCodeLabel,
+  rejectReasonLabel,
+  tuningActionLabel,
+  applyModeLabel,
   riskWallActive,
 }

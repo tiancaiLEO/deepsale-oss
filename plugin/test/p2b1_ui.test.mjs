@@ -1144,3 +1144,147 @@ test('PushCard renders feedback in human labels without raw state enums', async 
   assert.ok(visible.includes('回执 A 已联系'))
   assert.equal(visible.includes('contacted'), false)
 })
+
+test('Reject reasons and tuning diagnostics render human Chinese labels, never raw codes or English templates', async () => {
+  // Pure mappings cover every backend reject code family observed in real runs.
+  const client = loadClient(null, simpleReact())
+  assert.equal(client.rejectCodeLabel('semantic_classification:noise'), '非买家需求（噪声）')
+  assert.equal(client.rejectCodeLabel('semantic_classification:past_recap'), '过往复盘/已结束')
+  assert.equal(client.rejectCodeLabel('semantic_classification:guide_share'), '攻略分享/非买家')
+  assert.equal(client.rejectCodeLabel('semantic_classification:seller_ad'), '商家/同行广告')
+  assert.equal(client.rejectCodeLabel('semantic_classification:peer_or_job_seeker'), '同行/求职者')
+  assert.equal(client.rejectCodeLabel('semantic_classification:unknown_kind'), '非买家需求（其他）')
+  assert.equal(client.rejectCodeLabel('semantic_window:unknown'), '需求时间不明确')
+  assert.equal(client.rejectCodeLabel('event_date_expired'), '活动时间已过期')
+  assert.equal(client.rejectCodeLabel('guide_in_title'), '标题为攻略/复盘，无买家诉求')
+  assert.equal(client.rejectCodeLabel('task_mismatch'), '与任务需求不匹配')
+  assert.equal(client.rejectCodeLabel('human_reject'), '人工拒绝')
+  assert.equal(client.rejectCodeLabel('never_seen_code'), '其他原因')
+  assert.equal(client.rejectCodeLabel(''), '')
+  assert.equal(client.rejectReasonLabel({ reject_reason: { code: 'task_mismatch', text: 'Task does not match the pack task.' } }), '与任务需求不匹配')
+  assert.equal(client.rejectReasonLabel({ state: 'rejected_human', decision: { reason_text: '同行广告' } }), '同行广告')
+  assert.equal(client.tuningActionLabel('append_buyer_cue'), '追加买家线索词')
+  assert.equal(client.tuningActionLabel('append_demand_token'), '追加需求形态词')
+  assert.equal(client.tuningActionLabel('prepend_city'), '前置目标城市')
+  assert.equal(client.tuningActionLabel('append_budget'), '追加预算词')
+  assert.equal(client.tuningActionLabel('no_change'), '保持查询不变')
+  assert.equal(client.tuningActionLabel('some_future_action'), '保持查询不变')
+  assert.equal(client.applyModeLabel('explicit_only'), '仅人工确认生效')
+
+  const packs = [{ name: 'design', version: '1.0.0', display_name: '设计' }]
+  const autoRejected = {
+    lead_id: 9,
+    lead_code: 'DS-R9',
+    task_id: 'task-1',
+    state: 'rejected_auto',
+    platform: 'xiaohongshu',
+    pack_name: 'design',
+    pack_version: '1.0.0',
+    city: '宜昌',
+    text: '自动拒绝样例',
+    published_at: '2026-01-01T00:00:00+08:00',
+    reject_reason: { code: 'semantic_classification:noise', text: 'Semantic classification is not buyer_active: noise.' },
+    source_url: '',
+  }
+
+  // Drawer: auto reject shows the human label in both default and details views.
+  const drawerHarness = createHookHarness()
+  const drawerClient = loadClient(null, drawerHarness.react)
+  drawerHarness.mount(drawerClient.LeadDrawer, { lead: autoRejected, packs, busy: false, onClose: () => {} })
+  const drawerText = textOf(byTestId(drawerHarness.tree, 'lead-drawer'))
+  assert.ok(drawerText.includes('判定未通过：非买家需求（噪声）'))
+  assert.ok(drawerText.includes('拒因记录：非买家需求（噪声）'))
+  assert.equal(drawerText.includes('Semantic classification'), false)
+  assert.equal(drawerText.includes('buyer_active'), false)
+  assert.equal(drawerText.includes('noise.'), false)
+  assert.equal(drawerText.includes('rejected_auto'), false)
+
+  // Leads library: status column and search use the same human label.
+  const leadsHarness = createHookHarness()
+  const leadsClient = loadClient(
+    (path) => {
+      const url = new URL(path, 'http://local.invalid')
+      if (url.pathname === '/deepsale/api/v1/leads') {
+        return responseOf({ ok: true, workspace: 'agency/client_alpha', client: 'client_alpha', leads: [autoRejected] })
+      }
+      return responseOf({ ok: true, workspace: 'agency/client_alpha', client: 'client_alpha' })
+    },
+    leadsHarness.react,
+  )
+  leadsHarness.mount(
+    leadsClient.LeadsView,
+    leadsProps({
+      data: { packs, runs: [], leads: [autoRejected] },
+    }),
+  )
+  await flush(leadsHarness)
+  const rowText = textOf(byTestId(leadsHarness.tree, 'lead-row-DS-R9'))
+  assert.ok(rowText.includes('非买家需求（噪声）'))
+  assert.equal(rowText.includes('Semantic classification'), false)
+  assert.equal(rowText.includes('buyer_active'), false)
+  assert.equal(rowText.includes('rejected_auto'), false)
+  byTestId(leadsHarness.tree, 'leads-search-input').props.onChange({ target: { value: '噪声' } })
+  await flush(leadsHarness)
+  assert.equal(findByTestId(leadsHarness.tree, 'lead-row-DS-R9').length, 1)
+  byTestId(leadsHarness.tree, 'leads-search-input').props.onChange({ target: { value: 'buyer_active' } })
+  await flush(leadsHarness)
+  assert.equal(findByTestId(leadsHarness.tree, 'lead-row-DS-R9').length, 0)
+
+  // Settings advanced query plan: histogram and tuning rows show only human labels.
+  const planHarness = createHookHarness()
+  const planClient = loadClient(
+    () =>
+      responseOf({
+        ok: true,
+        workspace: 'agency/client_alpha',
+        client: 'client_alpha',
+        plan: {
+          pack: { name: 'design', version: '1.0.0' },
+          goal: '',
+          city: '',
+          base_queries: ['设计 求推荐'],
+          queries: ['设计 求推荐 外包'],
+          reject_histogram: {
+            'semantic_classification:noise': 57,
+            'semantic_classification:guide_share': 8,
+            event_date_expired: 2,
+            human_reject: 2,
+            task_mismatch: 2,
+          },
+          min_tuning_count: 2,
+          tuning: [
+            { code: 'semantic_classification:noise', count: 57, action: 'append_buyer_cue', added_terms: ['求推荐'], note: '投放词/同行广告偏多：追加本包买家求购线索词' },
+            { code: 'event_date_expired', count: 2, action: 'no_change', added_terms: [], note: '过期内容偏多：保持查询并依赖时间窗口与早停' },
+          ],
+          early_stop: { max_empty_searches: 1, max_duplicate_searches: 2 },
+          word_audit: { zero_yield: [] },
+        },
+      }),
+    planHarness.react,
+  )
+  planHarness.mount(planClient.QueryPlanPanel, {
+    packs,
+    selectedPackKey: 'design@1.0.0',
+    onSelectPackKey: () => {},
+    busy: false,
+    scopeKey: 'agency/client_alpha::client_alpha',
+    onDone: () => {},
+  })
+  byTestId(planHarness.tree, 'query-plan-preview').props.onClick()
+  await flush(planHarness)
+  await planHarness.settle(4)
+  const histogram = textOf(byTestId(planHarness.tree, 'query-plan-reject-histogram'))
+  assert.ok(histogram.includes('非买家需求（噪声）×57'))
+  assert.ok(histogram.includes('攻略分享/非买家×8'))
+  assert.ok(histogram.includes('活动时间已过期×2'))
+  assert.ok(histogram.includes('人工拒绝×2'))
+  assert.ok(histogram.includes('与任务需求不匹配×2'))
+  const planText = textOf(byTestId(planHarness.tree, 'query-plan-result'))
+  assert.ok(planText.includes('拒因 非买家需求（噪声） ×57'))
+  assert.ok(planText.includes('追加买家线索词'))
+  assert.ok(planText.includes('拒因 活动时间已过期 ×2'))
+  assert.ok(planText.includes('保持查询不变'))
+  for (const raw of ['semantic_classification', 'semantic_window', 'event_date_expired', 'human_reject', 'task_mismatch', 'no_change', 'append_buyer_cue']) {
+    assert.equal(planText.includes(raw), false, raw)
+  }
+})
