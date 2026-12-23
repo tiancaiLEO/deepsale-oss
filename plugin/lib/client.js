@@ -103,11 +103,96 @@ const SOURCE_STATUS_LABELS = {
   budget_missing: '缺少预算',
   budget_below_unit_cost: '预算低于单次成本',
   unit_cost_invalid: '单次成本配置异常',
+  request_limit_reached: '已达请求上限',
   risk_wall: '风控熔断（需人工恢复）',
   cooldown: '失败冷却中',
   load_cap_reached: '已达加载总上限',
   batch_cooldown: '批间冷却中',
   state_abnormal: '状态异常（不放行）',
+}
+
+const SOURCE_REASON_LABELS = {
+  usage_state_abnormal: '用量状态异常',
+  risk_state_abnormal: '风控状态异常',
+  risk_wall: '风控熔断',
+  wall: '风控熔断',
+  cooldown_active: '失败冷却中',
+  load_limit_reached: '已达加载上限',
+  batch_cooldown: '批间冷却中',
+  budget_state_abnormal: '预算状态异常',
+  egress_state_abnormal: '出站状态异常',
+  trial_state_abnormal: '试跑状态异常',
+  egress_closed: '付费源未开闸',
+  credential_missing: '缺少凭据',
+  invalid_call_cost_cents: '单次成本配置异常',
+  budget_missing: '缺少预算',
+  request_limit_reached: '已达请求上限',
+  budget_below_unit_cost: '预算低于单次成本',
+  status_unavailable: '状态读取失败',
+}
+
+function sourceReasonLabel(reason) {
+  const raw = reason === undefined || reason === null ? '' : String(reason).trim()
+  if (!raw) return ''
+  return SOURCE_REASON_LABELS[raw] || '来源当前受限'
+}
+
+const RISK_REASON_LABELS = {
+  wall: '风控熔断',
+  daily_limit: '今日轮次限额已用尽',
+  cooldown: '失败冷却中',
+  state_abnormal: '风控状态异常（按不放行）',
+  risk_blocked: '风控阻断',
+}
+
+function riskReasonLabel(reason) {
+  const raw = reason === undefined || reason === null ? '' : String(reason).trim()
+  if (!raw) return ''
+  return RISK_REASON_LABELS[raw] || '已触发风控保护（需人工确认）'
+}
+
+const LLM_ERROR_LABELS = {
+  PROBE_FAILED: '端点未返回有效连通响应',
+  TIMEOUT: '连接超时',
+  NETWORK_ERROR: '网络不可达',
+  TRANSPORT_ERROR: '传输异常',
+  redirect_forbidden: '端点发生重定向（安全拦截）',
+  invalid_response: '端点响应格式无效',
+  response_unreadable: '端点响应无法读取',
+  api_error: '模型接口返回错误',
+  http_error: '模型接口请求失败',
+  NO_MODEL_AVAILABLE: '没有可用模型',
+  STOPPED: '检测已停止',
+  llm_not_configured: '真实模型尚未配置完成',
+}
+
+function llmErrorLabel(code) {
+  const raw = code === undefined || code === null ? '' : String(code).trim()
+  if (!raw) return '连通检测未通过'
+  if (LLM_ERROR_LABELS[raw]) return LLM_ERROR_LABELS[raw]
+  if (/^http_\d+$/.test(raw)) return '模型接口返回 HTTP ' + raw.slice(5) + ' 错误'
+  return '连通检测未通过'
+}
+
+function llmFailureLabel(failure) {
+  const message = String((failure && failure.message) || failure || '').trim()
+  if (!message) return '连通检测未通过'
+  const code = message.split('：')[0].trim()
+  if (LLM_ERROR_LABELS[code]) return LLM_ERROR_LABELS[code]
+  if (/^http_\d+$/.test(code)) return '模型接口返回 HTTP ' + code.slice(5) + ' 错误'
+  if (code === 'llm_not_configured') return '真实模型尚未配置完成'
+  if (/^[A-Z][A-Z0-9_]+$/.test(code)) return '连通检测未通过'
+  if (/[一-鿿]/.test(message)) return message
+  return '网络异常或端点不可达'
+}
+
+function budgetDraftFromSource(source) {
+  const budget = (source && source.budget) || {}
+  return Number(budget.budget_cents || 0) > 0
+    ? budget.budget_usd === undefined || budget.budget_usd === null
+      ? ''
+      : String(budget.budget_usd)
+    : ''
 }
 
 const SINK_STATUS_LABELS = {
@@ -149,7 +234,7 @@ function sourceStatusLabel(source, riskWalled) {
   if (riskWalled) return SOURCE_STATUS_LABELS.risk_wall
   if (!source) return '未知'
   if (source.available) return '可用'
-  return SOURCE_STATUS_LABELS[source.status] || String(source.status || '不可用')
+  return SOURCE_STATUS_LABELS[source.status] || '当前不可用'
 }
 
 function bskLimitsHint(limits) {
@@ -1962,6 +2047,7 @@ function LeadDrawer(props) {
   const lead = props.lead || null
   const packs = props.packs || []
   const code = lead && lead.lead_code ? String(lead.lead_code) : ''
+  const busy = Boolean(props.busy) || Boolean(props.switchingClient)
   React.useEffect(() => {
     if (!lead || typeof document === 'undefined' || !document.addEventListener) return undefined
     const onKey = (event) => {
@@ -2025,7 +2111,7 @@ function LeadDrawer(props) {
         'div',
         { className: 'ds-dbody' },
         leadInfo(lead, packs),
-        showActions ? h(ReviewActions, { lead, busy: props.busy, onReview: props.onReview }) : null,
+        showActions ? h(ReviewActions, { lead, busy, onReview: props.onReview }) : null,
         lead.state === 'rejected_human'
           ? h(
               'div',
@@ -2036,8 +2122,9 @@ function LeadDrawer(props) {
                   type: 'button',
                   className: 'btn ghost',
                   'data-testid': 'drawer-goto-tuning-' + code,
-                  disabled: props.busy,
+                  disabled: busy,
                   onClick: () => {
+                    if (busy) return
                     if (typeof props.onGotoTuning === 'function') props.onGotoTuning(lead)
                   },
                 },
@@ -2335,7 +2422,8 @@ function TasksView(props) {
         runStatus: (doc.run && doc.run.status) || 'queued',
         noticeKind: 'started',
       }),
-    ).then(() => {
+    ).then((applied) => {
+      if (!applied) return
       setMarker('')
       setCreating(false)
       setEditingTask(false)
@@ -2541,7 +2629,7 @@ function TasksView(props) {
                             ? '（所有抓取源暂时被后端 409 阻断，请到「设置」→「就绪体检与熔断状态」由人工解除熔断）'
                             : '（风险状态异常，按不放行处理，不会自动清理；请人工检查本机风险状态）'
                           : sourceInfo && sourceInfo.reason
-                            ? '（' + sourceInfo.reason + '）'
+                            ? '（' + sourceReasonLabel(sourceInfo.reason) + '）'
                             : '') +
                         (source === 'bsk'
                           ? bskLimitsHint(sourceInfo && sourceInfo.limits)
@@ -2890,6 +2978,11 @@ function ReviewView(props) {
   const statusDoc = data.status && data.status.status ? data.status.status : {}
   const funnel = statusDoc.funnel || {}
   const [tab, setTab] = React.useState('review')
+  const scopeKey = String(props.scopeKey || '')
+  const busy = Boolean(props.busy) || Boolean(props.switchingClient)
+  React.useEffect(() => {
+    setTab('review')
+  }, [scopeKey])
   const queueCount = Number(queue.count || 0)
   const pendingCount =
     funnel.pending_review !== undefined && funnel.pending_review !== null
@@ -2908,6 +3001,7 @@ function ReviewView(props) {
         ).length
   const rejectedCount = Number(funnel.rejected_human || 0) + Number(funnel.rejected_auto || 0)
   const retry = () => {
+    if (busy) return
     props.act(
       () => requestJson(API + '/rejudge/run', { method: 'POST', body: {} }),
       (doc) => {
@@ -2980,7 +3074,7 @@ function ReviewView(props) {
               type: 'button',
               className: 'btn',
               'data-testid': 'rejudge-run',
-              disabled: props.busy,
+              disabled: busy,
               onClick: retry,
             },
             '一键重试判定',
@@ -3072,7 +3166,14 @@ function ReviewView(props) {
             h('span', null, props.loading ? '载入中…' : '先到「任务」发起一轮跑批，产出的线索会出现在这里。'),
           )
       : tab === 'push'
-        ? h(PushView, { data, busy: props.busy, act: props.act, loading: props.loading })
+        ? h(PushView, {
+            data,
+            busy,
+            switchingClient: Boolean(props.switchingClient),
+            scopeKey,
+            act: props.act,
+            loading: props.loading,
+          })
         : h(
             'div',
             { className: 'empty', 'data-testid': 'push-sent-placeholder' },
@@ -3088,7 +3189,8 @@ function PushCard(props) {
   const [target, setTarget] = React.useState(targets.length ? targets[0].id : 'simulated_local')
   const [confirm, setConfirm] = React.useState(null)
   const [feedbackBusy, setFeedbackBusy] = React.useState(false)
-  const busy = Boolean(props.busy) || feedbackBusy
+  const scopeKey = String(props.scopeKey || '')
+  const busy = Boolean(props.busy) || Boolean(props.switchingClient) || feedbackBusy
   const statusLabel = DELIVERY_STATUS_LABELS[item.status] || '状态未明'
   const chooseTarget = () => {
     if (!targets.some((entry) => entry.id === target)) return targets.length ? targets[0].id : 'simulated_local'
@@ -3103,9 +3205,10 @@ function PushCard(props) {
   }
   React.useEffect(() => {
     setConfirm(null)
-  }, [item.lead_code, item.content_revision, item.target, item.task_ref, item.status])
+  }, [scopeKey, item.lead_code, item.content_revision, item.target, item.task_ref, item.status, item.text, item.quote])
   const authorizeConfirmValid = Boolean(
     confirm &&
+      confirm.scope === scopeKey &&
       confirm.mode === 'authorize' &&
       confirm.lead_code === item.lead_code &&
       confirm.target === chooseTarget() &&
@@ -3114,6 +3217,7 @@ function PushCard(props) {
   )
   const executeConfirmValid = Boolean(
     confirm &&
+      confirm.scope === scopeKey &&
       confirm.mode === 'execute' &&
       confirm.lead_code === item.lead_code &&
       confirm.task_ref === item.task_ref &&
@@ -3270,6 +3374,7 @@ function PushCard(props) {
                 value: chooseTarget(),
                 disabled: busy || Boolean(confirm),
                 onChange: (event) => {
+                  if (busy) return
                   setTarget(event.target.value)
                   setConfirm(null)
                 },
@@ -3290,8 +3395,10 @@ function PushCard(props) {
                 'data-primary': 'true',
                 'data-testid': 'push-confirm-open-' + item.lead_code,
                 disabled: busy || !targets.length,
-                onClick: () =>
+                onClick: () => {
+                  if (busy) return
                   setConfirm({
+                    scope: scopeKey,
                     mode: 'authorize',
                     lead_code: item.lead_code,
                     target: chooseTarget(),
@@ -3299,7 +3406,8 @@ function PushCard(props) {
                     content_revision: item.content_revision,
                     quote: item.quote || item.text || '',
                     source_url: item.source_url || '',
-                  }),
+                  })
+                },
               },
               '确认授权并本地模拟',
             ),
@@ -3323,8 +3431,10 @@ function PushCard(props) {
               'data-primary': 'true',
               'data-testid': 'push-execute-confirm-open-' + item.lead_code,
               disabled: busy || !item.task_ref,
-              onClick: () =>
+              onClick: () => {
+                if (busy) return
                 setConfirm({
+                  scope: scopeKey,
                   mode: 'execute',
                   lead_code: item.lead_code,
                   task_ref: item.task_ref,
@@ -3333,7 +3443,8 @@ function PushCard(props) {
                   content_revision: item.content_revision,
                   quote: item.quote || item.text || '',
                   source_url: item.source_url || '',
-                }),
+                })
+              },
             },
             item.status === 'failed' ? '确认重试本地模拟' : '确认执行本地模拟',
           ),
@@ -3479,6 +3590,7 @@ function PushView(props) {
   const data = props.data || {}
   const deliveries = data.deliveries || { items: [], targets: [] }
   const items = deliveries.items || []
+  const scopeKey = String(props.scopeKey || '')
   return h(
     'div',
     { className: 'ds-col', 'data-testid': 'push-panel' },
@@ -3495,10 +3607,12 @@ function PushView(props) {
           { className: 'ds-push-list' },
           items.map((item) =>
             h(PushCard, {
-              key: item.lead_code + ':' + item.content_revision,
+              key: scopeKey + ':' + item.lead_code + ':' + item.content_revision,
+              scopeKey,
               item,
               targets: deliveries.targets || [],
               busy: props.busy,
+              switchingClient: props.switchingClient,
               act: props.act,
             }),
           ),
@@ -3531,6 +3645,7 @@ function LeadsView(props) {
   const [filterError, setFilterError] = React.useState(null)
   const [exported, setExported] = React.useState([])
   const [reloadTick, setReloadTick] = React.useState(0)
+  const busy = Boolean(props.busy) || Boolean(props.switchingClient)
   const scopeKey = String(props.scopeKey || '')
   const lastScopeRef = React.useRef ? React.useRef(scopeKey) : { current: scopeKey }
   React.useEffect(() => {
@@ -3571,6 +3686,7 @@ function LeadsView(props) {
   const loadLeads = () => setReloadTick((value) => value + 1)
 
   const exportReport = (format) => {
+    if (busy) return
     const basename = 'leads-' + Date.now().toString(36)
     props.act(
       () => requestJson(API + '/export', { method: 'POST', body: { format, basename } }),
@@ -3644,7 +3760,7 @@ function LeadsView(props) {
           {
             type: 'button',
             className: 'btn',
-            disabled: props.busy || loading,
+            disabled: busy || loading,
             onClick: loadLeads,
           },
           '刷新线索',
@@ -3655,7 +3771,7 @@ function LeadsView(props) {
             type: 'button',
             className: 'btn',
             'data-testid': 'export-csv',
-            disabled: props.busy,
+            disabled: busy,
             onClick: () => exportReport('csv'),
           },
           '导出 CSV',
@@ -3666,7 +3782,7 @@ function LeadsView(props) {
             type: 'button',
             className: 'btn',
             'data-testid': 'export-html',
-            disabled: props.busy,
+            disabled: busy,
             onClick: () => exportReport('html'),
           },
           '导出 HTML',
@@ -3761,7 +3877,7 @@ function LeadsView(props) {
                 h(CopyButton, {
                   value: entry.relative_path,
                   label: '复制相对路径',
-                  busy: props.busy,
+                  busy,
                   onCopied: () => props.setNotice('已复制导出相对路径：' + entry.relative_path),
                   onCopyError: (reason) => props.setNotice({ kind: 'error', text: '复制失败：' + reason }),
                 }),
@@ -3819,8 +3935,11 @@ function LeadsView(props) {
                                 type: 'button',
                                 className: 'btn ghost mini',
                                 'data-testid': 'lead-open-' + lead.lead_code,
-                                disabled: props.busy,
-                                onClick: () => props.onOpenLead(lead),
+                                disabled: busy,
+                                onClick: () => {
+                                  if (busy) return
+                                  props.onOpenLead(lead)
+                                },
                               },
                               '查看详情',
                             )
@@ -4055,6 +4174,7 @@ function DashboardView(props) {
 
 function PreferencesPanel(props) {
   const packs = props.packs || []
+  const busy = Boolean(props.busy) || Boolean(props.switchingClient)
   const emptyForm = { work_mode: 'any', contract_entity: 'any', excluded_subtypes: '', min_budget_note: '', extra_exclusions: '' }
   const [localPackKey, setLocalPackKey] = React.useState('')
   const [doc, setDoc] = React.useState(null)
@@ -4150,7 +4270,7 @@ function PreferencesPanel(props) {
       .map((line) => line.trim())
       .filter(Boolean)
   const save = () => {
-    if (!selectedPack || !bound || props.busy) return
+    if (!selectedPack || !bound || busy) return
     const body = {
       actor: 'human',
       confirm: true,
@@ -4173,7 +4293,7 @@ function PreferencesPanel(props) {
     )
   }
   const clear = () => {
-    if (!selectedPack || !bound || props.busy) return
+    if (!selectedPack || !bound || busy) return
     props.act(
       () =>
         requestJson(
@@ -4184,7 +4304,7 @@ function PreferencesPanel(props) {
     )
   }
   const confirmSuggestions = () => {
-    if (!selectedPack || !bound || props.busy) return
+    if (!selectedPack || !bound || busy) return
     const ids = Object.keys(selected).filter((key) => selected[key])
     if (!ids.length) {
       props.setNotice({ kind: 'error', text: '请显式勾选至少一条建议；空勾选不会应用任何建议。' })
@@ -4262,14 +4382,14 @@ function PreferencesPanel(props) {
               'data-testid': 'preferences-pack-select',
               value: packKey,
               onChange: (event) => choosePack(event.target.value),
-              disabled: props.busy,
+              disabled: busy,
             },
             packs.map((item) => {
               const value = item.name + '@' + item.version
               return h('option', { key: value, value }, item.display_name + '（' + value + '）')
             }),
           ),
-          h('button', { type: 'button', disabled: props.busy || loading, onClick: () => setReloadTick((value) => value + 1) }, '刷新偏好与建议'),
+          h('button', { type: 'button', disabled: busy || loading, onClick: () => setReloadTick((value) => value + 1) }, '刷新偏好与建议'),
         )
       : h('div', { className: 'ds-muted' }, '暂无可选行业包。'),
     h(
@@ -4345,12 +4465,12 @@ function PreferencesPanel(props) {
             { className: 'ds-split' },
             h(
               'button',
-              { type: 'button', 'data-primary': 'true', 'data-testid': 'preferences-save', disabled: props.busy || !bound, onClick: save },
+              { type: 'button', 'data-primary': 'true', 'data-testid': 'preferences-save', disabled: busy || !bound, onClick: save },
               '保存偏好（显式确认写入）',
             ),
             h(
               'button',
-              { type: 'button', 'data-testid': 'preferences-clear', disabled: props.busy || !bound, onClick: clear },
+              { type: 'button', 'data-testid': 'preferences-clear', disabled: busy || !bound, onClick: clear },
               '清空偏好（恢复公共默认）',
             ),
           ),
@@ -4400,7 +4520,7 @@ function PreferencesPanel(props) {
               {
                 type: 'button',
                 'data-testid': 'suggestions-confirm',
-                disabled: props.busy || !bound || !suggestions.length || !Object.keys(selected).some((key) => selected[key]),
+                disabled: busy || !bound || !suggestions.length || !Object.keys(selected).some((key) => selected[key]),
                 onClick: confirmSuggestions,
               },
               '确认应用已勾选建议',
@@ -4633,7 +4753,8 @@ function InsightsView(props) {
   const data = props.data || {}
   const workspace = data.workspace || {}
   const workspaceStorage = workspace.storage || {}
-  const scopeKey = String(workspaceStorage.mode || '') + '/' + String(workspaceStorage.workspace || '') + '/' + String(workspaceStorage.client || '')
+  const storageScopeKey = String(workspaceStorage.mode || '') + '/' + String(workspaceStorage.workspace || '') + '/' + String(workspaceStorage.client || '')
+  const scopeKey = props.scopeKey !== undefined ? String(props.scopeKey || '') : storageScopeKey
   const readiness = data.readiness || {}
   const status = data.status || {}
   const risk = readiness.risk || {}
@@ -4645,41 +4766,49 @@ function InsightsView(props) {
   const tikhubBudget = tikhubSource.budget || {}
   const [testingLlm, setTestingLlm] = React.useState(false)
   const [llmResult, setLlmResult] = React.useState(null)
-  const [budgetUsd, setBudgetUsd] = React.useState(
-    Number(tikhubBudget.budget_cents || 0) > 0
-      ? tikhubBudget.budget_usd === undefined || tikhubBudget.budget_usd === null
-        ? ''
-        : String(tikhubBudget.budget_usd)
-      : '',
-  )
+  const [budgetUsd, setBudgetUsd] = React.useState(budgetDraftFromSource(tikhubSource))
   const resumeInFlightRef = React.useRef ? React.useRef(false) : { current: false }
+  const scopeKeyRef = React.useRef ? React.useRef(scopeKey) : { current: scopeKey }
+  scopeKeyRef.current = scopeKey
   React.useEffect(() => {
     resumeInFlightRef.current = false
+    setBudgetUsd(budgetDraftFromSource(tikhubSource))
+    setLlmResult(null)
+    setTestingLlm(false)
   }, [scopeKey])
   const budgetUsdReady = !(!budgetUsd.trim() || !(Number(budgetUsd.trim()) > 0))
   const copied = (value) => props.setNotice('已复制相对路径：' + value)
   const copyError = (reason) => props.setNotice({ kind: 'error', text: '复制失败：' + reason })
   const testLlm = () => {
-    if (testingLlm || props.busy) return
+    if (testingLlm || props.busy || props.switchingClient) return
+    const requestScope = scopeKey
     setTestingLlm(true)
     setLlmResult(null)
     requestJson(API + '/settings/test-llm', { method: 'POST', body: { actor: 'human' } })
       .then((doc) => {
+        if (scopeKeyRef.current !== requestScope) return
         setLlmResult(doc)
         props.setNotice({
           kind: doc.ok ? 'info' : 'error',
           text: doc.ok
             ? '真实模型连通检测通过（耗时 ' + String(doc.latency_ms || 0) + ' ms）；未返回密钥或地址'
-            : '真实模型连通检测失败：' + String(doc.error_code || doc.error || '未知错误') + '；未回退样例判官',
+            : '真实模型连通检测失败：' + llmErrorLabel(doc.error_code || doc.error) + '；未回退样例判官',
         })
       })
       .catch((failure) => {
-        props.setNotice({ kind: 'error', text: '真实模型连通检测失败：' + errorText(failure) })
+        if (scopeKeyRef.current !== requestScope) return
+        props.setNotice({
+          kind: 'error',
+          text: '真实模型连通检测失败：' + llmFailureLabel(failure) + '；未回退样例判官',
+        })
       })
-      .then(() => setTestingLlm(false))
+      .then(() => {
+        if (scopeKeyRef.current !== requestScope) return
+        setTestingLlm(false)
+      })
   }
   const configureTikhub = (enabled) => {
-    if (props.busy) return
+    if (props.busy || props.switchingClient) return
     if (enabled && !budgetUsdReady) {
       props.setNotice({ kind: 'error', text: '请先输入大于 0 的美元上限后再手动开闸' })
       return
@@ -4784,7 +4913,7 @@ function InsightsView(props) {
             h(
               'div',
               { className: 'ds-debug-block' },
-              source.reason ? h('div', null, '诊断原因：' + source.reason) : null,
+              source.reason ? h('div', null, '诊断原因：' + sourceReasonLabel(source.reason)) : null,
               source.detail ? h('div', null, '诊断详情：' + source.detail) : null,
             ),
           )
@@ -4925,7 +5054,7 @@ function InsightsView(props) {
                   : risk.walled || risk.tripped
                     ? '已熔断（人工恢复）'
                     : risk.blocked_reason
-                      ? '已阻断：' + risk.blocked_reason
+                      ? '已阻断：' + riskReasonLabel(risk.blocked_reason)
                       : '正常',
           ),
           h('span', { className: 'ds-chip' }, '累计命中 ' + (risk.risk_hits === undefined ? '—' : risk.risk_hits)),
@@ -4965,8 +5094,8 @@ function InsightsView(props) {
               h(
                 'div',
                 { className: 'ds-debug-block' },
-                risk.wall_reason ? h('div', null, '熔断原因：' + risk.wall_reason) : null,
-                risk.blocked_reason ? h('div', null, '阻断原因：' + risk.blocked_reason) : null,
+                risk.wall_reason ? h('div', null, '熔断原因：' + riskReasonLabel(risk.wall_reason)) : null,
+                risk.blocked_reason ? h('div', null, '阻断原因：' + riskReasonLabel(risk.blocked_reason)) : null,
               ),
             )
           : null,
@@ -5030,7 +5159,7 @@ function InsightsView(props) {
             h(
               'div',
               { className: 'ds-row' },
-              h('span', { className: 'ds-chip ' + (judge.available ? 'ds-chip-ok' : 'ds-chip-warn') }, '真实判官'),
+              h('span', { className: 'ds-chip ' + (judge.available && judge.real_model_ready ? 'ds-chip-ok' : 'ds-chip-warn') }, '真实判官'),
               h('span', null, judge.real_model_ready ? '已配置（OpenAI 兼容）' : '未配置（真实来源不回退样例）'),
             ),
             judge.error_code || judge.detail
@@ -5054,7 +5183,7 @@ function InsightsView(props) {
                 {
                   type: 'button',
                   'data-testid': 'test-llm',
-                  disabled: props.busy || testingLlm,
+                  disabled: props.busy || props.switchingClient || testingLlm,
                   onClick: testLlm,
                 },
                 testingLlm ? '检测中…' : '检测模型连通',
@@ -5063,7 +5192,7 @@ function InsightsView(props) {
                 ? h(
                     'span',
                     { className: 'ds-muted', 'data-testid': 'test-llm-result' },
-                    (llmResult.ok ? '连通正常' : '连通失败：' + String(llmResult.error_code || llmResult.error || 'error')) +
+                    (llmResult.ok ? '连通正常' : '连通失败：' + llmErrorLabel(llmResult.error_code || llmResult.error)) +
                       '（' +
                       String(llmResult.latency_ms || 0) +
                       'ms；不回传密钥/地址/原文）',
@@ -5091,7 +5220,7 @@ function InsightsView(props) {
               {
                 type: 'button',
                 'data-testid': 'tikhub-open',
-                disabled: props.busy || !budgetUsdReady,
+                disabled: props.busy || props.switchingClient || !budgetUsdReady,
                 onClick: () => configureTikhub(true),
               },
               '开闸并设置预算',
@@ -5101,7 +5230,7 @@ function InsightsView(props) {
               {
                 type: 'button',
                 'data-testid': 'tikhub-close',
-                disabled: props.busy || !tikhubSource.enabled,
+                disabled: props.busy || props.switchingClient || !tikhubSource.enabled,
                 onClick: () => configureTikhub(false),
               },
               '关闭付费源',
@@ -5216,6 +5345,7 @@ function InsightsView(props) {
           expectedWorkspace: workspaceStorage.workspace || '',
           expectedClient: workspaceStorage.client || '',
           busy: props.busy,
+          switchingClient: Boolean(props.switchingClient),
           nonce: props.nonce,
           act: props.act,
           setNotice: props.setNotice,
@@ -5394,6 +5524,10 @@ function DeepSalePanel() {
         const nextScope = scopeKeyFromDocuments(workspace, status)
         const responses = [status, packs, runs, queue, deliveries, pending, workspace, readiness]
         if (nextScope && !responses.every((document) => responseScopeMatches(nextScope, document))) {
+          setData(null)
+          setOpenLead(null)
+          setNotice(null)
+          setError('工作区/客户端响应不一致，已拒绝显示旧缓存；请重试刷新。')
           return
         }
         const previousScope = activeScopeRef.current
@@ -5431,6 +5565,8 @@ function DeepSalePanel() {
       .catch((failure) => {
         if (seq !== refreshSeqRef.current) return
         if (requestScope !== activeScopeRef.current) return
+        setData(null)
+        setOpenLead(null)
         setError(errorText(failure))
       })
       .then(() => {
@@ -5481,7 +5617,7 @@ function DeepSalePanel() {
 
   const act = React.useCallback(
     (operation, message) => {
-      if (actInFlightRef.current) return Promise.resolve(null)
+      if (actInFlightRef.current || switchingClient) return Promise.resolve(null)
       const seq = actSeqRef.current + 1
       actSeqRef.current = seq
       actInFlightRef.current = true
@@ -5501,26 +5637,28 @@ function DeepSalePanel() {
           } else {
             setNotice({ kind: 'info', text: String(result) })
           }
-          return refresh()
+          return refresh().then(() => true)
         })
         .catch((failure) => {
           if (actSeqRef.current !== seq) return null
           if (requestScope !== activeScopeRef.current) return null
           setNotice({ kind: 'error', text: '操作失败：' + errorText(failure) })
-          return refresh().catch(() => {})
+          return refresh()
+            .catch(() => {})
+            .then(() => null)
         })
-        .then(() => {
+        .then((applied) => {
           if (actSeqRef.current !== seq) return null
           actInFlightRef.current = false
           setBusy(false)
-          return null
+          return applied === true ? true : null
         })
     },
-    [refresh],
+    [refresh, switchingClient],
   )
 
   const reviewLead = (lead, decision, reasonCode, reasonText) => {
-    if (busy || !lead) return Promise.resolve(null)
+    if (busy || switchingClient || !lead) return Promise.resolve(null)
     const body = {
       actor: 'human',
       scope: 'review_only',
@@ -5572,6 +5710,7 @@ function DeepSalePanel() {
 
   const identity = data && data.status ? data.status : null
   const activeScopeKey = data ? scopeKeyFromDocuments(data.workspace, data.status) : ''
+  const effectiveBusy = busy || switchingClient
   const connected = Boolean(data) && !error
   const workspaceText =
     identity && identity.workspace
@@ -5636,8 +5775,9 @@ function DeepSalePanel() {
               { className: 'ds-col', 'data-testid': 'view-' + view },
               view === 'tasks'
                 ? h(TasksView, {
+                    key: activeScopeKey,
                     data,
-                    busy,
+                    busy: effectiveBusy,
                     act,
                     loading,
                     nonce,
@@ -5650,16 +5790,21 @@ function DeepSalePanel() {
                   })
                 : view === 'review'
                   ? h(ReviewView, {
+                      key: activeScopeKey,
                       data,
-                      busy,
+                      busy: effectiveBusy,
+                      switchingClient,
+                      scopeKey: activeScopeKey,
                       act,
                       loading,
                       onOpenLead: (lead) => setOpenLead(lead),
                     })
                   : view === 'leads'
                     ? h(LeadsView, {
+                        key: activeScopeKey,
                         data,
-                        busy,
+                        busy: effectiveBusy,
+                        switchingClient,
                         act,
                         loading,
                         nonce,
@@ -5669,11 +5814,13 @@ function DeepSalePanel() {
                       })
                     : view === 'dashboard'
                       ? h(DashboardView, {
+                          key: activeScopeKey,
                           data,
                         })
                       : h(InsightsView, {
+                          key: activeScopeKey,
                           data,
-                          busy,
+                          busy: effectiveBusy,
                           act,
                           nonce,
                           setNotice,
@@ -5688,9 +5835,11 @@ function DeepSalePanel() {
       ),
       data && openLead
         ? h(LeadDrawer, {
+            key: activeScopeKey + ':' + String(openLead.lead_code || ''),
             lead: openLead,
             packs: data.packs || [],
-            busy,
+            busy: effectiveBusy,
+            switchingClient,
             onClose: () => setOpenLead(null),
             onReview: reviewLead,
             onGotoTuning: (lead) => {
@@ -5788,6 +5937,11 @@ module.exports = {
   SOURCE_LABELS,
   SOURCE_STATUS_LABELS,
   sourceStatusLabel,
+  sourceReasonLabel,
+  riskReasonLabel,
+  llmErrorLabel,
+  llmFailureLabel,
+  budgetDraftFromSource,
   rejectCodeLabel,
   rejectReasonLabel,
   tuningActionLabel,

@@ -1288,3 +1288,579 @@ test('Reject reasons and tuning diagnostics render human Chinese labels, never r
     assert.equal(planText.includes(raw), false, raw)
   }
 })
+
+function insightsData(clientName, options) {
+  const opts = options || {}
+  return {
+    workspace: {
+      storage: {
+        mode: 'agency',
+        workspace: 'agency/' + clientName,
+        client: clientName,
+        db_size_bytes: 4096,
+      },
+      paths: [],
+      exports: [],
+    },
+    status: { status: { funnel: {} } },
+    readiness: {
+      judge: opts.judge || { available: true, real_model_ready: false },
+      risk: opts.risk || {},
+      sources: opts.sources || [],
+      sinks: opts.sinks || [],
+      real_integrations_ready: false,
+    },
+    packs: [],
+  }
+}
+
+test('Source, risk and LLM failure labels always render Chinese, never raw backend enums', async () => {
+  const client = loadClient(null, simpleReact())
+  assert.equal(client.sourceStatusLabel({ available: false, status: 'request_limit_reached' }, false), '已达请求上限')
+  assert.equal(client.sourceStatusLabel({ available: false, status: 'cooldown' }, false), '失败冷却中')
+  assert.equal(client.sourceStatusLabel({ available: false, status: 'future_unknown_status' }, false), '当前不可用')
+  assert.equal(client.sourceStatusLabel({ available: true, status: 'ready' }, false), '可用')
+  assert.equal(client.riskReasonLabel('daily_limit'), '今日轮次限额已用尽')
+  assert.equal(client.riskReasonLabel('cooldown'), '失败冷却中')
+  assert.equal(client.riskReasonLabel('wall'), '风控熔断')
+  assert.equal(client.riskReasonLabel('future_unknown_reason'), '已触发风控保护（需人工确认）')
+  assert.equal(client.llmErrorLabel('PROBE_FAILED'), '端点未返回有效连通响应')
+  assert.equal(client.llmErrorLabel('TIMEOUT'), '连接超时')
+  assert.equal(client.llmErrorLabel('http_502'), '模型接口返回 HTTP 502 错误')
+  assert.equal(client.llmErrorLabel('FUTURE_RAW_CODE'), '连通检测未通过')
+  assert.equal(client.llmFailureLabel({ message: 'PROBE_FAILED' }), '端点未返回有效连通响应')
+  assert.equal(client.llmFailureLabel({ message: 'PROBE_FAILED：detail' }), '端点未返回有效连通响应')
+  assert.equal(client.llmFailureLabel({ message: 'http_502' }), '模型接口返回 HTTP 502 错误')
+  assert.equal(client.llmFailureLabel({ message: 'FETCH_ERROR' }), '连通检测未通过')
+  assert.equal(client.llmFailureLabel(new Error('Failed to fetch')), '网络异常或端点不可达')
+  assert.equal(client.budgetDraftFromSource({ budget: { budget_cents: 0, budget_usd: '0.00' } }), '')
+  assert.equal(client.budgetDraftFromSource({ budget: { budget_cents: 42, budget_usd: '0.42' } }), '0.42')
+
+  const fetchCalls = []
+  const notices = []
+  const harness = createHookHarness()
+  const fetchImpl = (path, init) => {
+    fetchCalls.push({ path, method: (init && init.method) || 'GET' })
+    if (String(path).includes('/settings/test-llm')) {
+      return responseOf({
+        ok: false,
+        configured: true,
+        reachable: false,
+        error_code: 'PROBE_FAILED',
+        error: 'PROBE_FAILED',
+        latency_ms: 0,
+      })
+    }
+    return responseOf({ ok: true, workspace: 'agency/client_alpha', client: 'client_alpha' })
+  }
+  const mounted = loadClient(fetchImpl, harness.react)
+  const data = insightsData('client_alpha', {
+    sources: [
+      { id: 'sample', label: '离线样例（合成素材）', available: true, configured: true, status: 'ready' },
+      {
+        id: 'bsk',
+        label: 'BSK 免费只读线',
+        available: false,
+        configured: true,
+        status: 'cooldown',
+        reason: 'cooldown_active',
+      },
+      {
+        id: 'tikhub',
+        label: 'TikHub 付费线',
+        available: false,
+        configured: true,
+        enabled: true,
+        status: 'request_limit_reached',
+        reason: 'request_limit_reached',
+        budget: { budget_cents: 4200, budget_usd: '0.42', spent_usd: '0.00', reserved_usd: '0.00', available_usd: '0.42' },
+      },
+    ],
+    risk: {
+      blocked_reason: 'daily_limit',
+      daily_limit: 10,
+      rounds_today: 10,
+      cooldown_s: 0,
+      risk_hits: 0,
+      wall_reason: null,
+    },
+    judge: { available: true, real_model_ready: false, detail: '未检测到可用的真实模型配置' },
+  })
+  harness.mount(mounted.InsightsView, {
+    data,
+    scopeKey: 'agency/client_alpha::client_alpha',
+    busy: false,
+    switchingClient: false,
+    act: () => Promise.resolve(),
+    nonce: 0,
+    setNotice: (notice) => notices.push(notice),
+    selectedPackKey: '',
+    onSelectPackKey: () => {},
+  })
+  await harness.settle(2)
+  const before = textOf(harness.tree)
+  assert.ok(before.includes('已达请求上限'))
+  assert.ok(before.includes('已阻断：今日轮次限额已用尽'))
+  assert.ok(before.includes('阻断原因：今日轮次限额已用尽'))
+  for (const raw of ['request_limit_reached', 'daily_limit', 'STATE_ABNORMAL']) {
+    assert.equal(before.includes(raw), false, raw)
+  }
+  let judgeChip = null
+  walk(harness.tree, (node) => {
+    if (
+      node.props &&
+      typeof node.props.className === 'string' &&
+      node.props.className.indexOf('ds-chip ') === 0 &&
+      textOf(node) === '真实判官'
+    ) {
+      judgeChip = node
+    }
+  })
+  assert.ok(judgeChip)
+  assert.ok(judgeChip.props.className.includes('ds-chip-warn'))
+  assert.equal(judgeChip.props.className.includes('ds-chip-ok'), false)
+
+  byTestId(harness.tree, 'test-llm').props.onClick()
+  await harness.settle(6)
+  const after = textOf(harness.tree)
+  assert.equal(after.includes('PROBE_FAILED'), false)
+  assert.equal(findByTestId(harness.tree, 'test-llm-result').length, 0)
+  const lastNotice = notices[notices.length - 1]
+  assert.ok(lastNotice && lastNotice.kind === 'error')
+  assert.ok(lastNotice.text.includes('端点未返回有效连通响应'))
+  assert.equal(lastNotice.text.includes('PROBE_FAILED'), false)
+  assert.equal(fetchCalls.filter((call) => call.path.includes('/settings/test-llm')).length, 1)
+})
+
+test('PushCard confirmation is scoped to workspace/client and cannot authorize across a scope switch', async () => {
+  let actCalls = 0
+  const harness = createHookHarness()
+  const client = loadClient(
+    () => {
+      throw new Error('PushCard guard test must not issue a request')
+    },
+    harness.react,
+  )
+  const item = {
+    lead_code: 'DS-SCOPE-PUSH',
+    status: 'awaiting_authorize',
+    content_revision: 'rev-same',
+    task_id: 'task-same',
+    batch_id: 'batch-same',
+    text: '跨客户端确认隔离样例',
+    quote: '跨客户端确认隔离样例',
+    source_url: 'https://www.xiaohongshu.com/explore/x',
+    target: '',
+    simulated: true,
+    real_outbound: false,
+    can_execute: false,
+    can_authorize: true,
+    can_cancel: true,
+  }
+  const baseProps = {
+    item,
+    targets: [{ id: 'simulated_local', label: '本地模拟出口' }],
+    scopeKey: 'agency/client_alpha::client_alpha',
+    busy: false,
+    switchingClient: false,
+    act: () => {
+      actCalls += 1
+      return Promise.resolve(null)
+    },
+  }
+  harness.mount(client.PushCard, baseProps)
+  await harness.settle(2)
+  byTestId(harness.tree, 'push-confirm-open-DS-SCOPE-PUSH').props.onClick()
+  harness.rerender()
+  assert.equal(findByTestId(harness.tree, 'push-confirm-panel-DS-SCOPE-PUSH').length, 1)
+
+  // Same lead code, revision, task and status, but a different client scope.
+  harness.props = Object.assign({}, baseProps, {
+    scopeKey: 'agency/client_beta::client_beta',
+  })
+  harness.rerender()
+  await harness.settle(2)
+  assert.equal(findByTestId(harness.tree, 'push-confirm-panel-DS-SCOPE-PUSH').length, 0)
+  assert.equal(actCalls, 0)
+
+  harness.props = Object.assign({}, harness.props, { switchingClient: true })
+  harness.rerender()
+  const openButton = byTestId(harness.tree, 'push-confirm-open-DS-SCOPE-PUSH')
+  assert.equal(openButton.props.disabled, true)
+  openButton.props.onClick()
+  harness.rerender()
+  assert.equal(findByTestId(harness.tree, 'push-confirm-panel-DS-SCOPE-PUSH').length, 0)
+  assert.equal(actCalls, 0)
+})
+
+test('InsightsView clears budget draft and LLM result on scope switch and blocks mutations while switching', async () => {
+  const fetchCalls = []
+  let actCalls = 0
+  const notices = []
+  const fetchImpl = (path, init) => {
+    fetchCalls.push({ path, method: (init && init.method) || 'GET' })
+    if (String(path).includes('/settings/test-llm')) {
+      return responseOf({
+        ok: true,
+        configured: true,
+        reachable: true,
+        latency_ms: 12,
+      })
+    }
+    return responseOf({ ok: true, workspace: 'agency/client_alpha', client: 'client_alpha' })
+  }
+  const harness = createHookHarness()
+  const client = loadClient(fetchImpl, harness.react)
+  const dataA = insightsData('client_alpha', {
+    sources: [
+      { id: 'tikhub', label: 'TikHub 付费线', available: false, configured: false, enabled: false, status: 'disabled', budget: { budget_cents: 0, budget_usd: '0.00' } },
+    ],
+  })
+  const baseProps = {
+    data: dataA,
+    scopeKey: 'agency/client_alpha::client_alpha',
+    busy: false,
+    switchingClient: false,
+    nonce: 0,
+    act: (operation, message) => {
+      actCalls += 1
+      return Promise.resolve()
+        .then(operation)
+        .then((doc) => {
+          if (typeof message === 'function') message(doc)
+          return doc
+        })
+    },
+    setNotice: (notice) => notices.push(notice),
+    selectedPackKey: '',
+    onSelectPackKey: () => {},
+  }
+  harness.mount(client.InsightsView, baseProps)
+  await harness.settle(2)
+  byTestId(harness.tree, 'tikhub-budget-input').props.onChange({ target: { value: '9.99' } })
+  harness.rerender()
+  assert.equal(byTestId(harness.tree, 'tikhub-budget-input').props.value, '9.99')
+
+  harness.props = Object.assign({}, baseProps, { switchingClient: true })
+  harness.rerender()
+  const llmButton = byTestId(harness.tree, 'test-llm')
+  const openButton = byTestId(harness.tree, 'tikhub-open')
+  assert.equal(llmButton.props.disabled, true)
+  assert.equal(openButton.props.disabled, true)
+  llmButton.props.onClick()
+  openButton.props.onClick()
+  await harness.settle(2)
+  assert.equal(fetchCalls.length, 0)
+  assert.equal(actCalls, 0)
+
+  harness.props = Object.assign({}, baseProps, { switchingClient: false })
+  harness.rerender()
+  byTestId(harness.tree, 'test-llm').props.onClick()
+  await harness.settle(6)
+  assert.equal(findByTestId(harness.tree, 'test-llm-result').length, 1)
+  assert.equal(fetchCalls.filter((call) => call.path.includes('/settings/test-llm')).length, 1)
+
+  harness.props = Object.assign({}, baseProps, {
+    data: insightsData('client_beta', {
+      sources: [
+        { id: 'tikhub', label: 'TikHub 付费线', available: false, configured: false, enabled: false, status: 'disabled', budget: { budget_cents: 0, budget_usd: '0.00' } },
+      ],
+    }),
+    scopeKey: 'agency/client_beta::client_beta',
+  })
+  harness.rerender()
+  await harness.settle(2)
+  assert.equal(byTestId(harness.tree, 'tikhub-budget-input').props.value, '')
+  assert.equal(findByTestId(harness.tree, 'test-llm-result').length, 0)
+})
+
+test('Review, drawer, leads and preference mutations respect switchingClient', async () => {
+  // ReviewView rejudge button is disabled and handler is a no-op.
+  let reviewActCalls = 0
+  const reviewHarness = createHookHarness()
+  const reviewClient = loadClient(null, reviewHarness.react)
+  reviewHarness.mount(reviewClient.ReviewView, {
+    data: {
+      packs: [],
+      queue: { queue: [], count: 1 },
+      leadsPending: [],
+      deliveries: { items: [], targets: [] },
+      status: { status: { funnel: { pending_review: 0, pending_push: 0, rejected_human: 0, rejected_auto: 0 } } },
+    },
+    busy: false,
+    switchingClient: true,
+    act: () => {
+      reviewActCalls += 1
+    },
+    loading: false,
+    onOpenLead: () => {},
+  })
+  const rejudge = byTestId(reviewHarness.tree, 'rejudge-run')
+  assert.equal(rejudge.props.disabled, true)
+  rejudge.props.onClick()
+  await reviewHarness.settle(2)
+  assert.equal(reviewActCalls, 0)
+
+  // LeadDrawer review actions are disabled and never call back.
+  let drawerReviews = 0
+  const drawerHarness = createHookHarness()
+  const drawerClient = loadClient(null, drawerHarness.react)
+  drawerHarness.mount(drawerClient.LeadDrawer, {
+    lead: REVIEW_LEAD,
+    packs: [],
+    busy: false,
+    switchingClient: true,
+    onClose: () => {},
+    onReview: () => {
+      drawerReviews += 1
+    },
+  })
+  const passButton = byTestId(drawerHarness.tree, 'review-pass')
+  const rejectButton = byTestId(drawerHarness.tree, 'review-reject')
+  assert.equal(passButton.props.disabled, true)
+  assert.equal(rejectButton.props.disabled, true)
+  passButton.props.onClick()
+  rejectButton.props.onClick()
+  assert.equal(drawerReviews, 0)
+
+  // Leads library export never fires while switching.
+  let leadsActCalls = 0
+  const leadsHarness = createHookHarness()
+  const leadsCalls = []
+  const leadsClient = loadClient(leadsFetch(leadsCalls), leadsHarness.react)
+  leadsHarness.mount(
+    leadsClient.LeadsView,
+    leadsProps({
+      switchingClient: true,
+      act: () => {
+        leadsActCalls += 1
+      },
+    }),
+  )
+  await flush(leadsHarness)
+  const exportCsv = byTestId(leadsHarness.tree, 'export-csv')
+  const exportHtml = byTestId(leadsHarness.tree, 'export-html')
+  assert.equal(exportCsv.props.disabled, true)
+  assert.equal(exportHtml.props.disabled, true)
+  exportCsv.props.onClick()
+  exportHtml.props.onClick()
+  assert.equal(leadsActCalls, 0)
+
+  // Preferences save/clear never fire while switching even when bound.
+  let prefActCalls = 0
+  const prefHarness = createHookHarness()
+  const prefClient = loadClient(
+    (path) => {
+      if (String(path).includes('/packs/design/preferences')) {
+        return responseOf({
+          ok: true,
+          workspace: 'agency/client_alpha',
+          client: 'client_alpha',
+          pack: { name: 'design', version: '1.0.0' },
+          preferences: {
+            work_mode: 'any',
+            contract_entity: 'any',
+            excluded_subtypes: [],
+            min_budget_note: '',
+            extra_exclusions: [],
+          },
+          fields: [],
+          suggestions: [],
+          overrides: { feedback_hints: [], feedback_exclude: [], has_override: false },
+        })
+      }
+      return responseOf({ ok: true, workspace: 'agency/client_alpha', client: 'client_alpha' })
+    },
+    prefHarness.react,
+  )
+  prefHarness.mount(prefClient.PreferencesPanel, {
+    packs: [{ name: 'design', version: '1.0.0', display_name: '设计' }],
+    selectedPackKey: 'design@1.0.0',
+    onSelectPackKey: () => {},
+    scopeKey: 'agency/client_alpha::client_alpha',
+    expectedWorkspace: 'agency/client_alpha',
+    expectedClient: 'client_alpha',
+    busy: false,
+    switchingClient: true,
+    nonce: 0,
+    act: () => {
+      prefActCalls += 1
+    },
+    setNotice: () => {},
+  })
+  await prefHarness.settle(6)
+  const savePref = byTestId(prefHarness.tree, 'preferences-save')
+  const clearPref = byTestId(prefHarness.tree, 'preferences-clear')
+  assert.equal(savePref.props.disabled, true)
+  assert.equal(clearPref.props.disabled, true)
+  savePref.props.onClick()
+  clearPref.props.onClick()
+  assert.equal(prefActCalls, 0)
+})
+
+test('DeepSalePanel cross-client refresh remounts views and drops a pending push confirmation', async () => {
+  const pushItem = {
+    lead_code: 'DS-CROSS-PUSH',
+    status: 'awaiting_authorize',
+    content_revision: 'rev-cross',
+    task_id: 'task-cross',
+    batch_id: 'batch-cross',
+    text: '跨工作区确认隔离',
+    quote: '跨工作区确认隔离',
+    source_url: 'https://www.xiaohongshu.com/explore/x',
+    target: '',
+    simulated: true,
+    real_outbound: false,
+    can_execute: false,
+    can_authorize: true,
+    can_cancel: true,
+  }
+  const state = {
+    workspace: 'agency/client_alpha',
+    client: 'client_alpha',
+    calls: [],
+  }
+  const identity = () => ({ workspace: state.workspace, client: state.client })
+  const fetchImpl = (path, init) => {
+    const method = (init && init.method) || 'GET'
+    const body = init && typeof init.body === 'string' ? JSON.parse(init.body) : null
+    state.calls.push({ path, method, body })
+    const endpoint = String(path).split('?')[0].replace('/deepsale/api/v1', '')
+    if (endpoint === '/status') {
+      return responseOf(
+        Object.assign({}, identity(), {
+          status: {
+            funnel: { pending_review: 0, pending_push: 1, rejected_human: 0, rejected_auto: 0 },
+          },
+        }),
+      )
+    }
+    if (endpoint === '/packs') {
+      return responseOf(
+        Object.assign({}, identity(), {
+          packs: [{ name: 'design', version: '1.0.0', display_name: '设计', source: 'builtin' }],
+        }),
+      )
+    }
+    if (endpoint === '/runs') return responseOf(Object.assign({}, identity(), { runs: [] }))
+    if (endpoint === '/rejudge/queue') return responseOf(Object.assign({}, identity(), { queue: [], count: 0 }))
+    if (endpoint === '/deliveries') {
+      return responseOf(
+        Object.assign({}, identity(), {
+          items: [pushItem],
+          targets: [{ id: 'simulated_local', label: '本地模拟出口' }],
+        }),
+      )
+    }
+    if (endpoint === '/leads') return responseOf(Object.assign({}, identity(), { leads: [] }))
+    if (endpoint === '/workspace') {
+      return responseOf(
+        Object.assign({}, identity(), {
+          storage: {
+            mode: 'agency',
+            workspace: state.workspace,
+            client: state.client,
+            db_size_bytes: 4096,
+          },
+          paths: [],
+          exports: [],
+        }),
+      )
+    }
+    if (endpoint === '/readiness') {
+      return responseOf(
+        Object.assign({}, identity(), {
+          sources: [],
+          risk: {},
+          judge: { available: true, real_model_ready: false },
+          sinks: [],
+          real_integrations_ready: false,
+        }),
+      )
+    }
+    return responseOf({ ok: false, error: 'unexpected_path', detail: endpoint })
+  }
+  const harness = createHookHarness()
+  const client = loadClient(fetchImpl, harness.react)
+  harness.mount(client.DeepSalePanel, {})
+  await harness.settle(12)
+  byTestId(harness.tree, 'tab-review').props.onClick()
+  await harness.settle(4)
+  byTestId(harness.tree, 'review-tab-push').props.onClick()
+  harness.rerender()
+  byTestId(harness.tree, 'push-confirm-open-DS-CROSS-PUSH').props.onClick()
+  harness.rerender()
+  assert.equal(findByTestId(harness.tree, 'push-confirm-panel-DS-CROSS-PUSH').length, 1)
+
+  state.workspace = 'agency/client_beta'
+  state.client = 'client_beta'
+  const refreshButton = byTestId(harness.tree, 'refresh-all')
+  assert.ok(refreshButton)
+  assert.equal(refreshButton.props.disabled, false)
+  refreshButton.props.onClick()
+  await harness.settle(16)
+  assert.equal(findByTestId(harness.tree, 'push-confirm-panel-DS-CROSS-PUSH').length, 0)
+  assert.ok(textOf(harness.tree).includes('agency/client_beta'))
+  assert.equal(textOf(harness.tree).includes('agency/client_alpha'), false)
+  assert.equal(
+    state.calls.filter((call) => call.method === 'POST' && /deliveries\/(authorize|.*\/execute|cancel)/.test(call.path)).length,
+    0,
+  )
+
+  byTestId(harness.tree, 'tab-review').props.onClick()
+  await harness.settle(4)
+  byTestId(harness.tree, 'review-tab-push').props.onClick()
+  harness.rerender()
+  assert.equal(findByTestId(harness.tree, 'push-confirm-panel-DS-CROSS-PUSH').length, 0)
+  byTestId(harness.tree, 'push-confirm-open-DS-CROSS-PUSH').props.onClick()
+  harness.rerender()
+  assert.equal(findByTestId(harness.tree, 'push-confirm-panel-DS-CROSS-PUSH').length, 1)
+})
+
+test('DeepSalePanel fails closed and clears stale scope data on mixed-scope responses or refresh failure', async () => {
+  const base = panelRouter([])
+  let mode = 'ok'
+  const fetchImpl = (path, init) => {
+    const endpoint = String(path).split('?')[0].replace('/deepsale/api/v1', '')
+    if (mode === 'fail') {
+      return Promise.resolve({
+        ok: false,
+        status: 503,
+        json: () => Promise.resolve({ ok: false, error: 'backend_down' }),
+      })
+    }
+    if (mode === 'mismatch' && endpoint === '/status') {
+      return responseOf({
+        ok: true,
+        workspace: 'agency/client_beta',
+        client: 'client_beta',
+        status: { funnel: {} },
+      })
+    }
+    return base.fetchImpl(path, init)
+  }
+  const harness = createHookHarness()
+  const client = loadClient(fetchImpl, harness.react)
+  harness.mount(client.DeepSalePanel, {})
+  await harness.settle(12)
+  assert.equal(findByTestId(harness.tree, 'view-tasks').length, 1)
+
+  mode = 'mismatch'
+  byTestId(harness.tree, 'refresh-all').props.onClick()
+  await harness.settle(12)
+  assert.equal(findByTestId(harness.tree, 'view-tasks').length, 0)
+  assert.ok(textOf(harness.tree).includes('工作区/客户端响应不一致'))
+
+  mode = 'ok'
+  byTestId(harness.tree, 'refresh-all').props.onClick()
+  await harness.settle(12)
+  assert.equal(findByTestId(harness.tree, 'view-tasks').length, 1)
+
+  mode = 'fail'
+  byTestId(harness.tree, 'refresh-all').props.onClick()
+  await harness.settle(12)
+  assert.equal(findByTestId(harness.tree, 'view-tasks').length, 0)
+  const failedText = textOf(harness.tree)
+  assert.ok(failedText.includes('DeepSale 引擎查询失败'))
+  assert.ok(failedText.includes('不会显示旧缓存'))
+})

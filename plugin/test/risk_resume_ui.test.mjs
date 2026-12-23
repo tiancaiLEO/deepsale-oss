@@ -706,7 +706,10 @@ test('InsightsView hides risk-resume-btn for abnormal and non-resumable risk sta
   harness.props = insightsProps(Object.assign({}, readinessDocs(false), { risk: dailyLimitRisk }))
   tree = harness.rerender()
   assert.equal(findByTestId(tree, 'risk-resume-btn').length, 0)
-  assert.match(textOf(tree), /daily_limit/)
+  const dailyLimitText = textOf(tree)
+  assert.ok(dailyLimitText.includes('已阻断：今日轮次限额已用尽'))
+  assert.ok(dailyLimitText.includes('阻断原因：今日轮次限额已用尽'))
+  assert.equal(dailyLimitText.includes('daily_limit'), false)
 })
 
 test('InsightsView disables risk-resume-btn and sends zero requests while switchingClient', async () => {
