@@ -2,13 +2,15 @@
 
 ## Current Phase
 
-### 2B-1 · UI/UX 对标老 DeepSale 插件 1:1 改造 — IN PROGRESS（2026-12-23）
+### 2B-1 · UI/UX 对标老 DeepSale 插件 1:1 改造 — 待独立 Build / Review 门禁与合并（2026-12-23）
 
 - **阶段定位**：排在 2B 收口之后、2C 之前；只改 UI 展示层与同步文档，后端/接口/数据库/已有 2B 真实 E2E 数据不动；验收截止到 2B 推送卡片（本地模拟），2C 真实外发不实现不测试，「已推送」仅留占位。
 - **冻结执行文档**：[`docs/2B-1_UI_EXECUTION.md`](docs/2B-1_UI_EXECUTION.md)（阶段 0–6 任务、界面映射红线、产品决定、工程管理与回滚）；验收记录：[`docs/verification/2B-1.md`](docs/verification/2B-1.md)。
 - **工程管理**：基线 `863e1d6`（`tiancaiLEO/deepsale-oss-phase-2`，标签 `p2b-1-baseline-863e1d6`）在验收合并前保持不动；特性分支 `tiancaiLEO/oss-p2b-1-ui` 建在现有 UX 工作树 `oss-p2b-ux`；现有 Build 工作树对精确提交独立验证，Review 工作树只读审查，独立 UI 检查 Agent 用 Computer Use 做用户视角验收；不新建 Orca 会话/工作树。失败可逐阶段回滚到上一绿色提交或基线标签；不迁移数据库；合并后可用 revert/退回基线恢复。
-- **当前状态**：M0 文档存档与基线锁定；待执行功能映射 → 展示层改造 → 构建与自动化测试 → 真实跑批/用户视角验收 → 独立 Review → 合并回写。
-- **放行门禁**：UX 自检 → Build 独立构建/全量回归/隔离真机 E2E → 独立 UI 用户视角验收 → Review 只读 PASS → 总控合并。
+- **已完成（提交 `c6fc73d`、`a46fdd6`、`3626285`、`8ade4d2`、`7c0a3fb`、`0d4d6b2`、`29ea09f`、`2bbc2a2`、`d4cfeae` + 文档同步提交）**：M0 文档冻结/基线锁定；M1 外壳/主题/任务页；M2 审核抽屉/推送卡片；M3 线索库/看板/设置；M4 测试迁移与新增；M5 真实隔离 host5 用户视角验收（一轮真实 BSK 只读小批 479s 完成：101 入库/7 待审/94 筛除/加载 16/20/费用 0；V1、V2、V3、V4、V6–V12 PASS 或修复后 PASS；D2a/D2b 机器字段外显已由 `d4cfeae` 修复并复核关闭；V5 链接锚点与首跳 200 正确，正文可见受隔离无登录态浏览器外部限制，未判定 UI 缺陷；D3 窄屏换行、O1 折叠扩展 JSON 为非阻断观察）。
+- **自动化验证（`d4cfeae`）**：构建零差异；Node 24/24；`plugin_ux_regressions` 68/68；插件合约 1/1；后端全量 `1220 passed, 1 skipped`；隐私/防硬编码 34/34；`e2e-host` 122 checks/0 failures；`core/` 与 `plugin/src/node` 0 改动；仅前端展示层/前端测试/文档。
+- **当前状态**：独立 UI QA 已收尾并归档 `.tmp/ux-p2b1-qa5/qa_report.md`（含 §9 复核）；**待执行独立 Build Gate（`oss-p2b-build`）与独立 Review Gate（`oss-p2b-review`）**，两项 PASS 后由总控合并到 `tiancaiLEO/deepsale-oss-phase-2` 并回写合并状态。
+- **放行门禁**：UX 自检 ✅ → 独立 UI 用户视角验收 ✅（V5 外部受限已记录）→ Build 独立构建/全量回归/隔离真机 E2E ⏳ → Review 只读 PASS ⏳ → 总控合并 ⏳。
 
 ### 2B 收口：READY FOR PO SIGN-OFF (A/B) — NOT MERGED YET（2026-12-22）
 
