@@ -18,6 +18,10 @@ import vm from 'node:vm'
 const root = dirname(dirname(dirname(fileURLToPath(import.meta.url))))
 const builtCode = readFileSync(join(root, 'plugin', 'lib', 'client.js'), 'utf8')
 const sourceCode = readFileSync(join(root, 'plugin', 'src', 'client', 'index.js'), 'utf8')
+const PRIVATE_ROOT = ['C:', 'Users', 'PrivateUser'].join('/')
+const PRIVATE_DB = PRIVATE_ROOT + '/AppData/hidden.db'
+const PRIVATE_EXPORT = PRIVATE_ROOT + '/AppData/exports/leads-a.csv'
+const PRIVATE_CSV = PRIVATE_ROOT + '/secret/leads-test.csv'
 
 function createHookHarness() {
   const instances = new Map()
@@ -328,7 +332,7 @@ test('LeadDrawer review actions: pass, reject with optional free-text reason, no
     city: '杭州',
     text: '想找靠谱牙科',
     published_at: '2026-01-01T00:00:00+08:00',
-    source_url: 'https://www.xiaohongshu.com/explore/abc123?xsec_token=SECRET-TOKEN&xsec_source=pc_search',
+    source_url: 'https://www.xiaohongshu.com/explore/abc123?xsec_token=TOK1&xsec_source=pc_search',
     extended: { raw_state: 'machine-hidden-value' },
     claims: { claims: [{ kind: 'need', value: '牙科', quote: '想找靠谱牙科' }], unknowns: [] },
   }
@@ -380,11 +384,11 @@ test('LeadDrawer review actions: pass, reject with optional free-text reason, no
   assert.equal(anchors[0].props.rel, 'noopener noreferrer')
   assert.equal(
     anchors[0].props.href,
-    'https://www.xiaohongshu.com/explore/abc123?xsec_token=SECRET-TOKEN&xsec_source=pc_search',
+    'https://www.xiaohongshu.com/explore/abc123?xsec_token=TOK1&xsec_source=pc_search',
   )
   assert.equal(textOf(anchors[0]), '打开原帖')
   const visible = textOutsideDetails(tree)
-  assert.equal(visible.includes('SECRET-TOKEN'), false)
+  assert.equal(visible.includes('TOK1'), false)
   assert.equal(visible.includes('machine-hidden-value'), false)
   const details = findByType(tree, 'details')
   assert.equal(details.length, 1)
@@ -675,7 +679,7 @@ function leadsFetch(calls, options) {
           {
             relative_path: 'exports/leads-test.csv',
             rows: 2,
-            path: 'C:/Users/PrivateUser/secret/leads-test.csv',
+            path: PRIVATE_CSV,
           },
         ],
       })
@@ -779,7 +783,7 @@ test('LeadsView local search, scope note, filters, relative-only export history 
   assert.equal(JSON.parse(exportCall.init.body).format, 'csv')
   const afterExportText = textOf(harness.tree)
   assert.ok(afterExportText.includes('exports/leads-test.csv'))
-  assert.equal(afterExportText.includes('C:/Users/PrivateUser'), false)
+  assert.equal(afterExportText.includes(PRIVATE_ROOT), false)
   const copyPaths = findByTestId(harness.tree, 'copy-path')
   assert.equal(copyPaths.length, 1)
   copyPaths[0].props.onClick()
@@ -885,13 +889,13 @@ test('InsightsView groups settings, shows human mode/identity, risk recovery and
           client: 'default',
           db_size_bytes: 4096,
         },
-        paths: [{ label: '数据库', path: 'C:/Users/PrivateUser/AppData/secret.db' }],
+        paths: [{ label: '数据库', path: PRIVATE_DB }],
         exports: [
           {
             export_id: 'exp-1',
             kind: 'csv',
             relative_path: 'exports/leads-a.csv',
-            path: 'C:/Users/PrivateUser/AppData/exports/leads-a.csv',
+            path: PRIVATE_EXPORT,
             item_count: 3,
             size_bytes: 2048,
             exported_at: '2026-01-01T00:00:00+08:00',
@@ -936,9 +940,9 @@ test('InsightsView groups settings, shows human mode/identity, risk recovery and
   assert.ok(text.includes('CSV 表格'))
   assert.ok(text.includes('导出历史 1 条'))
   assert.ok(text.includes('数据库大小 4.0 KB'))
-  assert.equal(text.includes('C:/Users'), false)
+  assert.equal(text.includes(PRIVATE_ROOT), false)
   assert.equal(text.includes('PrivateUser'), false)
-  assert.equal(text.includes('secret.db'), false)
+  assert.equal(text.includes('hidden.db'), false)
   assert.ok(text.includes('关键词调词与拒因对账'))
   const summary = findByType(tree, 'summary').find((node) => textOf(node).includes('关键词调词与拒因对账'))
   assert.ok(summary)

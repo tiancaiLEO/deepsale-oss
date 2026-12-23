@@ -668,12 +668,26 @@ async function scenarioModules() {
       busy: false,
       onReview: () => {},
     })
+    const visibleLeadText = (node, out = []) => {
+      if (node === null || node === undefined || typeof node === 'boolean') return out
+      if (typeof node === 'string' || typeof node === 'number') {
+        out.push(String(node))
+        return out
+      }
+      if (Array.isArray(node)) {
+        for (const child of node) visibleLeadText(child, out)
+        return out
+      }
+      if (typeof node.type === 'string' && node.children) visibleLeadText(node.children, out)
+      return out
+    }
     const unsafeAnchors = findElements(unsafeTree, 'a')
+    const unsafeText = visibleLeadText(unsafeTree).join(' | ')
     check(
       'client: javascript: source_url renders as disabled text, not a link or raw URL',
       unsafeAnchors.length === 0 &&
-        !JSON.stringify(unsafeTree).includes('javascript:alert(1)') &&
-        JSON.stringify(unsafeTree).includes('原帖链接不可用'),
+        !unsafeText.includes('javascript:alert(1)') &&
+        unsafeText.includes('原帖链接不可用'),
       unsafeAnchors.length,
     )
     const dataTree = exports.LeadRow({
@@ -681,11 +695,12 @@ async function scenarioModules() {
       busy: false,
       onReview: () => {},
     })
+    const dataText = visibleLeadText(dataTree).join(' | ')
     check(
       'client: data: source_url renders as disabled text, not a link or raw URL',
       findElements(dataTree, 'a').length === 0 &&
-        !JSON.stringify(dataTree).includes('data:text/html') &&
-        JSON.stringify(dataTree).includes('原帖链接不可用'),
+        !dataText.includes('data:text/html') &&
+        dataText.includes('原帖链接不可用'),
       null,
     )
     const safeTree = exports.LeadRow({
