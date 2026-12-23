@@ -26,10 +26,10 @@ const STYLE_ID = 'deepsale-oss-root'
 
 const VIEWS = [
   { id: 'tasks', label: '任务' },
-  { id: 'review', label: '待审核' },
-  { id: 'push', label: '待推送' },
+  { id: 'review', label: '线索处理' },
   { id: 'leads', label: '线索库' },
-  { id: 'insights', label: '看板与设置' },
+  { id: 'dashboard', label: '数据看板' },
+  { id: 'insights', label: '设置' },
 ]
 
 const STATES = [
@@ -206,59 +206,1049 @@ function riskResumable(risk) {
 // The host main panel is a height-constrained flex column under an overflow-hidden
 // ancestor, so the plugin root itself owns the bounded vertical scroll container.
 const STYLE = `
-#deepsale-oss-root { display: flex; flex-direction: column; flex: 1 1 auto; height: 100%; max-height: 100%; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; gap: 10px; padding: 10px; font-size: 12px; color: var(--dsw-alias-text-primary, #1f2933); box-sizing: border-box; width: 100%; max-width: 100%; overflow-wrap: anywhere; }
-#deepsale-oss-root *, #deepsale-oss-root *::before, #deepsale-oss-root *::after { box-sizing: border-box; }
+#deepsale-oss-root {
+  --ds-bg: #ededf0;
+  --ds-surface: #ffffff;
+  --ds-surface-2: #f7f7f9;
+  --ds-line: #e0e1e6;
+  --ds-line-soft: #ececf0;
+  --ds-text: #1c2024;
+  --ds-text-2: #60646c;
+  --ds-text-3: #7c8088;
+  --ds-brand: #3fa9f5;
+  --ds-accent: #40a8f8;
+  --ds-accent-strong: #0090ff;
+  --ds-accent-soft: #e6f4fe;
+  --ds-accent-line: #acd8fc;
+  --ds-ok: #30a46c;
+  --ds-ok-soft: #e6f6eb;
+  --ds-ok-line: #adddc0;
+  --ds-ok-text: #218358;
+  --ds-warn: #ffc53d;
+  --ds-warn-soft: #fff7c2;
+  --ds-warn-line: #f3d673;
+  --ds-warn-text: #ab6400;
+  --ds-err: #e5484d;
+  --ds-err-soft: #feebec;
+  --ds-err-line: #ffc8cd;
+  --ds-err-text: #ce2c31;
+  --ds-shadow-1: 0 1px 2px rgba(16, 24, 40, .04), 0 1px 3px rgba(16, 24, 40, .06);
+  --ds-shadow-2: 0 4px 12px rgba(16, 24, 40, .08), 0 2px 4px rgba(16, 24, 40, .04);
+  --ds-shadow-3: -16px 0 48px rgba(16, 24, 40, .12);
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  height: 100%;
+  max-height: 100%;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  gap: 10px;
+  padding: 10px;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  position: relative;
+  container-type: inline-size;
+  container-name: dsroot;
+  background: #ededf0;
+  background: var(--ds-bg);
+  color: var(--ds-text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+#deepsale-oss-root *,
+#deepsale-oss-root *::before,
+#deepsale-oss-root *::after { box-sizing: border-box; }
 #deepsale-oss-root > * { flex-shrink: 0; }
-#deepsale-oss-root .ds-card { border: 1px solid rgba(127, 127, 127, 0.28); border-radius: 8px; padding: 10px 12px; background: var(--dsw-alias-bg-secondary, transparent); display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-#deepsale-oss-root .ds-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; min-width: 0; }
-#deepsale-oss-root .ds-col { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-#deepsale-oss-root .ds-muted { opacity: 0.72; }
-#deepsale-oss-root .ds-title { font-weight: 600; font-size: 13px; }
-#deepsale-oss-root .ds-subtitle { font-weight: 600; font-size: 12px; margin-top: 2px; }
-#deepsale-oss-root .ds-chip { border: 1px solid rgba(127, 127, 127, 0.32); border-radius: 999px; padding: 1px 8px; font-size: 11px; max-width: 100%; }
-#deepsale-oss-root .ds-chip-warn { border-color: #b54708; color: #b54708; }
-#deepsale-oss-root .ds-chip-bad { border-color: #b42318; color: #b42318; }
-#deepsale-oss-root .ds-chip-ok { border-color: #1a7f37; color: #1a7f37; }
-#deepsale-oss-root .ds-ok { color: #1a7f37; }
-#deepsale-oss-root .ds-bad { color: #b42318; font-weight: 600; }
-#deepsale-oss-root .ds-warn { color: #b54708; }
-#deepsale-oss-root .ds-error { border: 1px solid #b42318; border-radius: 8px; padding: 8px 10px; color: #b42318; background: rgba(180, 35, 24, 0.06); white-space: pre-wrap; }
-#deepsale-oss-root .ds-notice { border: 1px solid rgba(31, 111, 235, 0.45); border-radius: 8px; padding: 8px 10px; background: rgba(31, 111, 235, 0.06); white-space: pre-wrap; }
-#deepsale-oss-root .ds-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(86px, 1fr)); gap: 6px; }
-#deepsale-oss-root .ds-metric { border: 1px solid rgba(127, 127, 127, 0.24); border-radius: 8px; padding: 6px 8px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-#deepsale-oss-root .ds-metric b { font-size: 16px; }
-#deepsale-oss-root input, #deepsale-oss-root select, #deepsale-oss-root textarea { flex: 1 1 130px; min-width: 0; max-width: 100%; padding: 5px 8px; border-radius: 6px; border: 1px solid rgba(127, 127, 127, 0.4); background: transparent; color: inherit; font: inherit; }
-#deepsale-oss-root textarea { min-height: 54px; resize: vertical; width: 100%; }
-#deepsale-oss-root button { padding: 5px 10px; border-radius: 6px; border: 1px solid rgba(127, 127, 127, 0.4); background: transparent; color: inherit; font: inherit; cursor: pointer; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
-#deepsale-oss-root button[data-primary="true"] { border-color: #1f6feb; color: #1f6feb; font-weight: 600; }
-#deepsale-oss-root button:disabled { opacity: 0.5; cursor: default; }
-#deepsale-oss-root ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-#deepsale-oss-root li.ds-lead { border: 1px solid rgba(127, 127, 127, 0.24); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-#deepsale-oss-root .ds-lead-head { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-#deepsale-oss-root .ds-text { white-space: pre-wrap; line-height: 1.5; }
-#deepsale-oss-root .ds-evidence { background: rgba(127, 127, 127, 0.10); border-radius: 6px; padding: 6px 8px; white-space: pre-wrap; line-height: 1.45; }
-#deepsale-oss-root .ds-path { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; white-space: pre-wrap; word-break: break-all; background: rgba(127, 127, 127, 0.10); border-radius: 6px; padding: 3px 6px; }
-#deepsale-oss-root a { color: #1f6feb; word-break: break-all; }
-#deepsale-oss-root .ds-split { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+#deepsale-oss-root > style { display: none; }
+#deepsale-oss-root h1,
+#deepsale-oss-root h2,
+#deepsale-oss-root h3,
+#deepsale-oss-root h4 { margin: 0; }
+#deepsale-oss-root button { font: inherit; cursor: pointer; }
+#deepsale-oss-root button:disabled { cursor: not-allowed; }
+#deepsale-oss-root a { color: var(--ds-accent-strong); text-decoration: none; }
+#deepsale-oss-root a:hover { text-decoration: underline; }
+
+/* ── 外壳：左侧品牌导航 + 右侧主面板 ─────────────────────────── */
+#deepsale-oss-root .ds-app {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  max-height: 100%;
+  display: grid;
+  grid-template-columns: 236px minmax(0, 1fr);
+  gap: 10px;
+  overflow: hidden;
+  position: relative;
+}
+#deepsale-oss-root .ds-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px;
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-line);
+  border-radius: 12px;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+#deepsale-oss-root .ds-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 10px 10px;
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -.01em;
+  color: var(--ds-text);
+  white-space: nowrap;
+}
+#deepsale-oss-root .ds-brand svg { color: var(--ds-brand); flex: 0 0 auto; }
+#deepsale-oss-root .ds-brand-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#deepsale-oss-root .ds-nav-refresh {
+  margin-left: auto;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ds-text-3);
+  font-size: 14px;
+  line-height: 1;
+}
+#deepsale-oss-root .ds-nav-refresh:hover:not(:disabled) { color: var(--ds-text); background: #f1f1f3; }
+#deepsale-oss-root .ds-nav-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ds-text-2);
+  font-size: 13.5px;
+  font-weight: 400;
+  text-align: left;
+  transition: background .14s ease, color .14s ease;
+}
+#deepsale-oss-root .ds-nav-item > span {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#deepsale-oss-root .ds-nav-item svg { flex: 0 0 auto; opacity: .9; }
+#deepsale-oss-root .ds-nav-item:hover { background: #f1f1f3; color: var(--ds-text); }
+#deepsale-oss-root .ds-nav-item.on { background: #ececef; color: var(--ds-text); font-weight: 600; }
+#deepsale-oss-root .ds-nav-item .badge {
+  height: auto;
+  padding: 0 2px;
+  background: transparent;
+  color: var(--ds-text-3);
+  font-size: 11.5px;
+  font-weight: 400;
+}
+#deepsale-oss-root .ds-nav-foot {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 4px 2px;
+  border-top: 1px solid var(--ds-line);
+  font-size: 11.5px;
+  color: var(--ds-text-3);
+  min-width: 0;
+}
+#deepsale-oss-root .ds-eng { display: flex; align-items: center; gap: 6px; min-width: 0; }
+#deepsale-oss-root .ds-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #b9bbc6;
+  box-shadow: 0 0 0 3px #f0f0f3;
+  flex: 0 0 auto;
+}
+#deepsale-oss-root .ds-dot.on { background: var(--ds-ok); box-shadow: 0 0 0 3px var(--ds-ok-soft); }
+#deepsale-oss-root .ds-nav-scope { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#deepsale-oss-root .ds-main {
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding: 28px 30px 48px;
+  background: var(--ds-bg);
+  border: 1px solid var(--ds-line);
+  border-radius: 12px;
+}
+
+/* ── 页头 / 通用排版 ─────────────────────────────────────────── */
+#deepsale-oss-root .ds-vhead {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 20px;
+}
+#deepsale-oss-root .ds-vhead h1 {
+  font-size: 21px;
+  font-weight: 650;
+  letter-spacing: -.02em;
+  line-height: 1.3;
+}
+#deepsale-oss-root .ds-vhead .ds-meta { margin-top: 5px; font-size: 12.5px; color: var(--ds-text-3); }
+#deepsale-oss-root .ds-vhead-right { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; flex-wrap: wrap; }
+#deepsale-oss-root .ds-col { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+#deepsale-oss-root .ds-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; }
+#deepsale-oss-root .ds-split { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; }
+#deepsale-oss-root .ds-muted { color: var(--ds-text-3); }
+#deepsale-oss-root .ds-title { font-weight: 650; font-size: 14px; color: var(--ds-text); }
+#deepsale-oss-root .ds-subtitle { font-weight: 600; font-size: 12.5px; color: var(--ds-text); }
+#deepsale-oss-root .ds-note { margin-top: 8px; font-size: 12px; color: var(--ds-text-3); line-height: 1.55; }
+#deepsale-oss-root .ds-ok { color: var(--ds-ok-text); }
+#deepsale-oss-root .ds-bad { color: var(--ds-err-text); font-weight: 600; }
+#deepsale-oss-root .ds-warn { color: var(--ds-warn-text); }
+#deepsale-oss-root .ds-text { white-space: pre-wrap; line-height: 1.6; overflow-wrap: anywhere; }
+#deepsale-oss-root .ds-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: var(--ds-surface-2);
+  border-radius: 6px;
+  padding: 3px 6px;
+}
+#deepsale-oss-root .ds-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 10px; }
+#deepsale-oss-root .ds-metric {
+  padding: 9px 10px;
+  background: var(--ds-surface-2);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+#deepsale-oss-root .ds-metric > span { font-size: 12px; color: var(--ds-text-2); }
+#deepsale-oss-root .ds-metric b { font-size: 20px; font-weight: 650; line-height: 1.2; font-variant-numeric: tabular-nums; }
+
+/* ── 卡片 / 按钮 / 徽标 ───────────────────────────────────────── */
+#deepsale-oss-root .card,
+#deepsale-oss-root .ds-card {
+  padding: 16px 18px;
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-line-soft);
+  border-radius: 14px;
+  box-shadow: var(--ds-shadow-1);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+#deepsale-oss-root .card-h {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+#deepsale-oss-root .card h2,
+#deepsale-oss-root .ds-card .ds-title { font-size: 14px; font-weight: 650; margin: 0; }
+#deepsale-oss-root .card h3 { font-size: 15px; font-weight: 650; margin-bottom: 4px; }
+#deepsale-oss-root .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--ds-line);
+  border-radius: 8px;
+  background: var(--ds-surface);
+  color: var(--ds-text);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  box-shadow: var(--ds-shadow-1);
+  transition: background .14s ease, border-color .14s ease, color .14s ease;
+  max-width: 100%;
+}
+#deepsale-oss-root .btn:hover:not(:disabled) { background: #f6f6f8; border-color: #cdced6; }
+#deepsale-oss-root .btn:focus-visible { outline: 2px solid var(--ds-accent-line); outline-offset: 1px; }
+#deepsale-oss-root .btn:disabled { opacity: .5; cursor: not-allowed; box-shadow: none; }
+#deepsale-oss-root .btn.primary,
+#deepsale-oss-root .btn[data-primary="true"] {
+  background: var(--ds-accent);
+  border-color: var(--ds-accent);
+  color: #fff;
+  font-weight: 600;
+}
+#deepsale-oss-root .btn.primary:hover:not(:disabled),
+#deepsale-oss-root .btn[data-primary="true"]:hover:not(:disabled) { background: #2e9deb; border-color: #2e9deb; color: #fff; }
+#deepsale-oss-root .btn.ghost { background: transparent; box-shadow: none; border-color: transparent; color: var(--ds-text-2); }
+#deepsale-oss-root .btn.ghost:hover:not(:disabled) { background: #f1f1f3; color: var(--ds-text); }
+#deepsale-oss-root .mini {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--ds-line);
+  background: var(--ds-surface);
+  color: var(--ds-text);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+#deepsale-oss-root .mini:hover:not(:disabled) { background: #f6f6f8; }
+#deepsale-oss-root .mini:disabled { opacity: .5; }
+#deepsale-oss-root .badge,
+#deepsale-oss-root .ds-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border: 0;
+  border-radius: 5px;
+  background: #f3f3f5;
+  color: #71717a;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  white-space: nowrap;
+  max-width: 100%;
+}
+#deepsale-oss-root .badge.ok,
+#deepsale-oss-root .ds-chip-ok { background: #f0f6f2; color: #3f7a56; }
+#deepsale-oss-root .badge.warn,
+#deepsale-oss-root .ds-chip-warn { background: #f6f3ec; color: #8a6a32; }
+#deepsale-oss-root .badge.err,
+#deepsale-oss-root .ds-chip-bad { background: #f7f0f0; color: #8f4a4a; }
+#deepsale-oss-root .badge.acc { background: #eff5fa; color: #3a6f96; }
+
+/* ── 表单 ─────────────────────────────────────────────────────── */
+#deepsale-oss-root input,
+#deepsale-oss-root select,
+#deepsale-oss-root textarea {
+  font: inherit;
+  color: var(--ds-text);
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-line);
+  border-radius: 8px;
+  padding: 7px 10px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+#deepsale-oss-root input,
+#deepsale-oss-root select { height: 32px; padding-top: 0; padding-bottom: 0; }
+#deepsale-oss-root textarea { width: 100%; min-height: 64px; resize: vertical; line-height: 1.6; }
+#deepsale-oss-root input:focus,
+#deepsale-oss-root select:focus,
+#deepsale-oss-root textarea:focus {
+  outline: none;
+  border-color: var(--ds-accent);
+  box-shadow: 0 0 0 3px var(--ds-accent-soft);
+}
+#deepsale-oss-root input[type="checkbox"] {
+  width: auto;
+  height: auto;
+  padding: 0;
+  box-shadow: none;
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+#deepsale-oss-root input::placeholder,
+#deepsale-oss-root textarea::placeholder { color: #9a9da6; }
+#deepsale-oss-root .ds-row > input,
+#deepsale-oss-root .ds-row > select { flex: 1 1 140px; }
+#deepsale-oss-root .ds-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 180px; }
+#deepsale-oss-root .ds-label { font-size: 12px; font-weight: 500; color: var(--ds-text-2); }
+#deepsale-oss-root .ds-check { display: flex; gap: 7px; align-items: flex-start; min-width: 0; font-size: 12.5px; color: var(--ds-text-2); }
+#deepsale-oss-root .ds-input { width: 100%; }
+#deepsale-oss-root .ds-rowbtns { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; }
+
+/* ── 提示条 ───────────────────────────────────────────────────── */
+#deepsale-oss-root .ds-error {
+  border: 1px solid var(--ds-err-line);
+  border-radius: 10px;
+  padding: 9px 12px;
+  color: var(--ds-err-text);
+  background: var(--ds-err-soft);
+  white-space: pre-wrap;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+#deepsale-oss-root .ds-notice {
+  border: 1px solid var(--ds-accent-line);
+  border-radius: 10px;
+  padding: 9px 12px;
+  background: var(--ds-accent-soft);
+  color: #245c87;
+  white-space: pre-wrap;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+#deepsale-oss-root .ds-banner {
+  border: 1px solid var(--ds-warn-line);
+  border-radius: 10px;
+  padding: 9px 12px;
+  background: var(--ds-warn-soft);
+  color: var(--ds-warn-text);
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+#deepsale-oss-root .ds-confirm {
+  border: 1px dashed var(--ds-accent);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: #f7fbff;
+}
+#deepsale-oss-root .ds-evidence {
+  background: var(--ds-surface-2);
+  border-radius: 8px;
+  padding: 8px 10px;
+  white-space: pre-wrap;
+  line-height: 1.55;
+  font-size: 12px;
+  color: var(--ds-text-2);
+  overflow-wrap: anywhere;
+}
+#deepsale-oss-root .ds-sim-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border: 1px solid var(--ds-accent-line);
+  border-radius: 10px;
+  background: var(--ds-accent-soft);
+  color: #245c87;
+  font-size: 12.5px;
+}
+#deepsale-oss-root .ds-fold {
+  border: 1px solid var(--ds-line-soft);
+  border-radius: 10px;
+  background: var(--ds-surface-2);
+  padding: 8px 10px;
+}
+#deepsale-oss-root details.ds-more,
+#deepsale-oss-root details.ds-advanced,
+#deepsale-oss-root details.ds-run-debug,
+#deepsale-oss-root details.ds-settings-fold { margin-top: 8px; }
+#deepsale-oss-root details > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--ds-text-3);
+  user-select: none;
+  outline: none;
+}
+#deepsale-oss-root details > summary:hover { color: var(--ds-text-2); }
+#deepsale-oss-root details[open] > summary { margin-bottom: 8px; color: var(--ds-text-2); }
+#deepsale-oss-root details.ds-advanced,
+#deepsale-oss-root details.ds-run-debug,
+#deepsale-oss-root details.ds-settings-fold {
+  border: 1px solid var(--ds-line-soft);
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: var(--ds-surface-2);
+}
+#deepsale-oss-root details.ds-more > summary { padding: 2px 0; }
+
+/* ── 页内标签 / 筛选 ─────────────────────────────────────────── */
+#deepsale-oss-root .ftabs,
+#deepsale-oss-root .ds-ftabs {
+  display: flex;
+  gap: 0;
+  padding: 2px;
+  margin-bottom: 14px;
+  background: #e8e8ec;
+  border-radius: 9px;
+  width: fit-content;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+#deepsale-oss-root .ftabs button,
+#deepsale-oss-root .ds-ftabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ds-text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+#deepsale-oss-root .ftabs button:hover,
+#deepsale-oss-root .ds-ftabs button:hover { color: var(--ds-text); }
+#deepsale-oss-root .ftabs button.on,
+#deepsale-oss-root .ds-ftabs button.on { background: var(--ds-surface); color: var(--ds-text); font-weight: 600; box-shadow: var(--ds-shadow-1); }
+#deepsale-oss-root .ftabs .n,
+#deepsale-oss-root .ds-ftabs .n { font-size: 11.5px; color: var(--ds-text-3); font-variant-numeric: tabular-nums; }
+#deepsale-oss-root .filters,
+#deepsale-oss-root .ds-filters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; min-width: 0; }
+#deepsale-oss-root .filters .flabel,
+#deepsale-oss-root .ds-filters .ds-filter-label { font-size: 11.5px; color: var(--ds-text-3); }
+
+/* ── 线索处理流水线 / 列表行 ─────────────────────────────────── */
+#deepsale-oss-root .pipeline,
+#deepsale-oss-root .ds-pipeline {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 0 0 14px;
+}
+#deepsale-oss-root .pstep,
+#deepsale-oss-root .ds-pstep {
+  flex: 1 1 96px;
+  min-width: 84px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 11px;
+  border: 1px solid var(--ds-line);
+  border-radius: 10px;
+  background: var(--ds-surface);
+  color: var(--ds-text);
+  text-align: left;
+  font: inherit;
+}
+#deepsale-oss-root button.pstep:hover,
+#deepsale-oss-root button.ds-pstep:hover { border-color: var(--ds-accent-line); background: #f7fbff; }
+#deepsale-oss-root .pstep.on,
+#deepsale-oss-root .ds-pstep.on { border-color: var(--ds-accent); box-shadow: inset 0 0 0 1px var(--ds-accent); }
+#deepsale-oss-root .pstep .pn,
+#deepsale-oss-root .ds-pstep .pn { font-size: 21px; font-weight: 650; line-height: 1.15; font-variant-numeric: tabular-nums; }
+#deepsale-oss-root .pstep .pl,
+#deepsale-oss-root .ds-pstep .pl { font-size: 12px; color: var(--ds-text-2); }
+#deepsale-oss-root .parrow { align-self: center; color: #b9bbc6; font-size: 16px; }
+#deepsale-oss-root .list,
+#deepsale-oss-root .ds-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 0 18px;
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-line);
+  border-radius: 14px;
+  list-style: none;
+  margin: 0;
+}
+#deepsale-oss-root .row.flow,
+#deepsale-oss-root .ds-flow-row {
+  display: grid;
+  grid-template-columns: 104px 84px minmax(0, 1fr) auto 24px;
+  align-items: center;
+  gap: 14px;
+  min-height: 56px;
+  padding: 8px 4px;
+  background: transparent;
+  border: 0;
+  border-top: 1px solid var(--ds-line-soft);
+  border-radius: 0;
+  box-shadow: none;
+  color: var(--ds-text);
+  text-align: left;
+  width: 100%;
+  font: inherit;
+  cursor: pointer;
+}
+#deepsale-oss-root .row.flow:first-child,
+#deepsale-oss-root .ds-flow-row:first-child { border-top: 0; }
+#deepsale-oss-root .row.flow:hover,
+#deepsale-oss-root .ds-flow-row:hover { background: #fafafb; }
+#deepsale-oss-root .ds-flow-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: var(--ds-text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#deepsale-oss-root .ds-flow-cell { display: flex; align-items: center; gap: 7px; min-width: 0; }
+#deepsale-oss-root .ds-packdot { width: 7px; height: 7px; border-radius: 50%; background: #8b8d98; flex: 0 0 auto; }
+#deepsale-oss-root .ds-packdot[data-pack="design"] { background: #0090ff; }
+#deepsale-oss-root .ds-packdot[data-pack="travel"] { background: #30a46c; }
+#deepsale-oss-root .ds-packdot[data-pack="aivideo"] { background: #e2a336; }
+#deepsale-oss-root .ds-flow-pack { font-size: 12.5px; color: var(--ds-text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#deepsale-oss-root .ds-flow-copy { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+#deepsale-oss-root .ds-flow-copy b { font-size: 13px; font-weight: 560; color: var(--ds-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#deepsale-oss-root .ds-flow-copy span { font-size: 11.5px; color: var(--ds-text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#deepsale-oss-root .ds-flow-next { font-size: 12px; color: var(--ds-text-3); white-space: nowrap; }
+#deepsale-oss-root .ds-chev { color: var(--ds-text-3); text-align: right; font-size: 15px; line-height: 1; }
+
+/* 审核卡 / 抽屉 */
+#deepsale-oss-root .ds-lead {
+  border: 1px solid var(--ds-line-soft);
+  border-radius: 14px;
+  padding: 14px 16px;
+  background: var(--ds-surface);
+  box-shadow: var(--ds-shadow-1);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+  list-style: none;
+}
+#deepsale-oss-root .ds-lead-head { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; min-width: 0; }
+#deepsale-oss-root .ds-lead-code { font-size: 12.5px; font-weight: 650; color: var(--ds-text-2); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+#deepsale-oss-root .ds-lead-info { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+#deepsale-oss-root .ds-lead-text { font-size: 13.5px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ds-text); }
+#deepsale-oss-root .ds-lead-meta { display: flex; gap: 10px; flex-wrap: wrap; font-size: 11.5px; color: var(--ds-text-3); }
+#deepsale-oss-root .ds-lead-reason {
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--ds-err-soft);
+  color: var(--ds-err-text);
+  font-size: 12px;
+  line-height: 1.55;
+}
+#deepsale-oss-root .ds-reason-note { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 11.5px; color: var(--ds-text-3); }
+#deepsale-oss-root .ds-review-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--ds-line-soft);
+}
+#deepsale-oss-root .ds-review-actions textarea { min-height: 48px; }
+#deepsale-oss-root .ds-review-actions .ds-rowbtns { margin-top: 2px; }
+#deepsale-oss-root .ds-feedback-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+
+#deepsale-oss-root .ds-drawer-layer { position: absolute; inset: 0; z-index: 39; pointer-events: none; }
+#deepsale-oss-root .ds-drawer-mask {
+  position: absolute;
+  inset: 0;
+  background: rgba(17, 24, 39, .16);
+  pointer-events: auto;
+  animation: ds-fade .18s ease;
+}
+#deepsale-oss-root .ds-drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(520px, 92%);
+  display: flex;
+  flex-direction: column;
+  background: var(--ds-surface);
+  border-left: 1px solid var(--ds-line);
+  box-shadow: -12px 0 32px rgba(17, 24, 39, .14);
+  pointer-events: auto;
+  animation: ds-slide .18s ease;
+  z-index: 40;
+}
+@keyframes ds-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes ds-slide { from { transform: translateX(16px); opacity: .6; } to { transform: none; opacity: 1; } }
+#deepsale-oss-root .ds-dhead {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--ds-line);
+}
+#deepsale-oss-root .ds-dh1 { min-width: 0; flex: 1 1 auto; }
+#deepsale-oss-root .ds-dh1 b {
+  display: block;
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#deepsale-oss-root .ds-dh2 { margin-top: 4px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; color: var(--ds-text-3); }
+#deepsale-oss-root .ds-close {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ds-text-3);
+  font-size: 18px;
+  line-height: 1;
+}
+#deepsale-oss-root .ds-close:hover { background: #f1f1f3; color: var(--ds-text); }
+#deepsale-oss-root .ds-dbody { flex: 1 1 auto; overflow-y: auto; padding: 14px 18px 22px; min-height: 0; }
+#deepsale-oss-root .ds-drawer .ds-lead { border: 0; box-shadow: none; padding: 0; border-radius: 0; }
+#deepsale-oss-root .ds-drawer .ds-lead-head { display: none; }
+#deepsale-oss-root .ds-drawer .ds-more { margin-top: 4px; }
+
+/* 线索库表格 */
+#deepsale-oss-root table.libtable,
+#deepsale-oss-root table.ds-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  background: var(--ds-surface);
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--ds-line-soft);
+  box-shadow: none;
+}
+#deepsale-oss-root table th {
+  text-align: left;
+  padding: 9px 12px;
+  background: var(--ds-surface-2);
+  border-bottom: 1px solid var(--ds-line);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: .02em;
+  color: var(--ds-text-3);
+  white-space: nowrap;
+}
+#deepsale-oss-root table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--ds-line-soft);
+  font-size: 12.5px;
+  vertical-align: middle;
+}
+#deepsale-oss-root table tbody tr:last-child td { border-bottom: 0; }
+#deepsale-oss-root table tbody tr:hover td { background: #fafafb; }
+#deepsale-oss-root table.ds-table .ds-table-summary { max-width: 420px; }
+#deepsale-oss-root table.ds-table .ds-table-title {
+  display: block;
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 560;
+  color: var(--ds-text);
+  background: transparent;
+  border: 0;
+  padding: 0;
+  text-align: left;
+  font-size: 12.5px;
+}
+#deepsale-oss-root .ds-table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+#deepsale-oss-root .ds-table-meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 11.5px; color: var(--ds-text-3); }
+#deepsale-oss-root .ds-lib-toolbar { gap: 12px; }
+#deepsale-oss-root .ds-lib-search { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+#deepsale-oss-root .ds-lib-search input { flex: 1 1 240px; max-width: 100%; }
+#deepsale-oss-root .ds-lib-search select { flex: 0 1 150px; }
+#deepsale-oss-root .ds-lib-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+
+/* 任务页 */
+#deepsale-oss-root .split,
+#deepsale-oss-root .ds-task-split {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+#deepsale-oss-root .jlist,
+#deepsale-oss-root .ds-task-list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+#deepsale-oss-root .task-list-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--ds-text-2);
+  font-size: 12px;
+  padding: 0 2px 2px;
+}
+#deepsale-oss-root .jcard,
+#deepsale-oss-root .ds-task-card {
+  padding: 12px 14px;
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-line-soft);
+  border-radius: 14px;
+  box-shadow: var(--ds-shadow-1);
+  cursor: pointer;
+  transition: border-color .14s ease, box-shadow .14s ease;
+  min-width: 0;
+}
+#deepsale-oss-root .jcard:hover,
+#deepsale-oss-root .ds-task-card:hover { border-color: var(--ds-accent-line); box-shadow: var(--ds-shadow-2); }
+#deepsale-oss-root .jcard.on,
+#deepsale-oss-root .ds-task-card.on { border-color: var(--ds-accent); box-shadow: 0 0 0 1px var(--ds-accent) inset; }
+#deepsale-oss-root .jc-h { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--ds-text-3); }
+#deepsale-oss-root .jc-dot { width: 6px; height: 6px; border-radius: 50%; background: #c9c9cf; flex: 0 0 auto; }
+#deepsale-oss-root .jc-dot.on { background: #18a058; }
+#deepsale-oss-root .jc-time { white-space: nowrap; }
+#deepsale-oss-root .jc-state { margin-left: auto; white-space: nowrap; }
+#deepsale-oss-root .jg { margin: 4px 0 8px; font-size: 13px; font-weight: 550; color: var(--ds-text); line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+#deepsale-oss-root .jm { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--ds-text-3); flex-wrap: wrap; }
+#deepsale-oss-root .ds-task-detail { gap: 12px; }
+#deepsale-oss-root .jd-h { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; min-width: 0; }
+#deepsale-oss-root .jd-h > div:first-child { flex: 1 1 260px; min-width: 0; }
+#deepsale-oss-root .jd-h h3 { margin: 0 0 4px; font-size: 15px; font-weight: 650; line-height: 1.45; overflow-wrap: anywhere; }
+#deepsale-oss-root .jd-h .meta { font-size: 12px; color: var(--ds-text-3); display: flex; gap: 8px; flex-wrap: wrap; }
+#deepsale-oss-root .jd-acts { flex: 0 0 auto; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+#deepsale-oss-root .ds-task-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--ds-line-soft);
+  font-size: 12.5px;
+  color: var(--ds-text-2);
+}
+#deepsale-oss-root .ds-task-status b { color: var(--ds-text); font-weight: 600; }
+#deepsale-oss-root .ds-batch-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(104px, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+#deepsale-oss-root .ds-batch-metrics > div { padding: 8px 10px; background: var(--ds-surface-2); border-radius: 8px; min-width: 0; }
+#deepsale-oss-root .ds-batch-metrics dt { color: var(--ds-text-2); font-size: 11.5px; margin: 0; }
+#deepsale-oss-root .ds-batch-metrics dd { margin: 3px 0 0; font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.2; }
+#deepsale-oss-root .ds-composer { gap: 10px; }
+#deepsale-oss-root .ds-composer .ds-goal { min-height: 88px; font-size: 13.5px; }
+#deepsale-oss-root .ds-composer-row { align-items: flex-start; gap: 10px; }
+#deepsale-oss-root .ds-composer-actions { margin-top: 4px; }
+#deepsale-oss-root .ds-run-debug { font-size: 11.5px; }
+#deepsale-oss-root .ds-run-debug-body { display: flex; flex-direction: column; gap: 5px; color: var(--ds-text-3); overflow-wrap: anywhere; }
+#deepsale-oss-root .ds-batch-history { margin-top: 4px; }
+
+/* 看板 */
+#deepsale-oss-root .kpis,
+#deepsale-oss-root .ds-kpis {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+#deepsale-oss-root .kpi,
+#deepsale-oss-root .ds-kpi {
+  padding: 14px 16px;
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-line-soft);
+  border-radius: 14px;
+  box-shadow: var(--ds-shadow-1);
+  min-width: 0;
+}
+#deepsale-oss-root .kpi .v,
+#deepsale-oss-root .ds-kpi .v { font-size: 24px; font-weight: 650; letter-spacing: -.02em; font-variant-numeric: tabular-nums; line-height: 1.2; }
+#deepsale-oss-root .kpi .l,
+#deepsale-oss-root .ds-kpi .l { margin-top: 2px; font-size: 12px; font-weight: 500; color: var(--ds-text-2); }
+#deepsale-oss-root .kpi .d { margin-top: 4px; font-size: 11px; color: var(--ds-text-3); }
+#deepsale-oss-root .boardcard {
+  padding: 16px 18px;
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-line-soft);
+  border-radius: 14px;
+  box-shadow: var(--ds-shadow-1);
+  min-width: 0;
+}
+#deepsale-oss-root .boardcard h3 { font-size: 13.5px; font-weight: 650; margin-bottom: 12px; }
+#deepsale-oss-root .an-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+#deepsale-oss-root .brow { display: grid; grid-template-columns: 96px 1fr 52px; align-items: center; gap: 10px; padding: 6px 0; font-size: 12.5px; color: var(--ds-text-2); }
+#deepsale-oss-root .brow .bname { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#deepsale-oss-root .brow .bnum { text-align: right; font-variant-numeric: tabular-nums; color: var(--ds-text-3); }
+#deepsale-oss-root .bw { height: 7px; border-radius: 99px; background: #f1f1f4; overflow: hidden; display: block; }
+#deepsale-oss-root .bw > i { display: block; height: 100%; border-radius: 99px; background: var(--ds-accent); }
+#deepsale-oss-root .bw > i.c-g { background: #8fc3a2; }
+#deepsale-oss-root .bw > i.c-e { background: #e0a8a4; }
+#deepsale-oss-root .bw > i.c-n { background: #d6d6db; }
+#deepsale-oss-root .bw > i.c-a { background: #e8c98a; }
+#deepsale-oss-root .ds-board-note { font-size: 12px; color: var(--ds-text-3); line-height: 1.6; margin-top: 8px; }
+
+/* 设置 */
+#deepsale-oss-root .settings,
+#deepsale-oss-root .ds-settings { display: flex; flex-direction: column; gap: 14px; }
+#deepsale-oss-root .sgroup {
+  padding: 18px;
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-line-soft);
+  border-radius: 14px;
+  box-shadow: var(--ds-shadow-1);
+  min-width: 0;
+}
+#deepsale-oss-root .sgroup h3 {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: .03em;
+  color: var(--ds-text-3);
+  margin-bottom: 12px;
+}
+#deepsale-oss-root .srow {
+  display: grid;
+  grid-template-columns: 150px minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+  padding: 10px 0;
+  border-top: 1px solid var(--ds-line-soft);
+}
+#deepsale-oss-root .sgroup > .srow:first-of-type { border-top: 0; padding-top: 0; }
+#deepsale-oss-root .sgroup > .srow:last-child { padding-bottom: 0; }
+#deepsale-oss-root .srow .lbl { font-size: 12.5px; color: var(--ds-text-2); }
+#deepsale-oss-root .srow .ds-setting-value { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+#deepsale-oss-root .ds-settings .ds-card,
+#deepsale-oss-root .ds-settings .ds-card[data-testid="preferences-panel"],
+#deepsale-oss-root .ds-settings .ds-card[data-testid="query-plan-panel"] { display: flex; }
+#deepsale-oss-root .ds-readiness-list { display: flex; flex-direction: column; gap: 10px; }
+#deepsale-oss-root .ds-source-item {
+  border: 1px solid var(--ds-line-soft);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--ds-surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+#deepsale-oss-root .ds-exports { display: flex; flex-direction: column; gap: 8px; }
+#deepsale-oss-root .ds-export-row {
+  border: 1px solid var(--ds-line-soft);
+  border-radius: 10px;
+  padding: 9px 11px;
+  background: var(--ds-surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+#deepsale-oss-root .ds-debug-block {
+  font-size: 11.5px;
+  color: var(--ds-text-3);
+  overflow-wrap: anywhere;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+#deepsale-oss-root .ds-prefills { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
+
+/* 空态 */
+#deepsale-oss-root .empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 36px 24px;
+  text-align: center;
+  color: var(--ds-text-3);
+  background: var(--ds-surface);
+  border: 1px dashed var(--ds-line);
+  border-radius: 14px;
+  font-size: 12.5px;
+}
+#deepsale-oss-root .empty b { font-size: 13.5px; font-weight: 600; color: var(--ds-text-2); }
+
+/* 旧组件兼容 */
 #deepsale-oss-root .ds-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
-#deepsale-oss-root .ds-tabs button[data-active="true"] { border-color: #1f6feb; color: #1f6feb; font-weight: 600; }
-#deepsale-oss-root .ds-banner { border: 1px solid #b54708; border-radius: 8px; padding: 8px 10px; background: rgba(181, 71, 8, 0.06); display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-#deepsale-oss-root .ds-confirm { border: 1px dashed #1f6feb; border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; background: rgba(31, 111, 235, 0.04); }
-#deepsale-oss-root .ds-pref-grid { display: flex; flex-direction: column; gap: 8px; }
-#deepsale-oss-root .ds-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-#deepsale-oss-root .ds-check { display: flex; gap: 6px; align-items: flex-start; }
-#deepsale-oss-root .ds-check input { flex: 0 0 auto; width: auto; min-width: 0; margin-top: 3px; }
+#deepsale-oss-root .ds-pref-grid { display: flex; flex-direction: column; gap: 10px; }
 #deepsale-oss-root .ds-prefs-list { display: flex; flex-direction: column; gap: 6px; }
+#deepsale-oss-root .ds-check label,
+#deepsale-oss-root label.ds-check { cursor: pointer; }
+#deepsale-oss-root .ds-prefs-list .ds-check { display: flex; gap: 8px; padding: 8px 10px; background: var(--ds-surface-2); border-radius: 8px; }
+#deepsale-oss-root .ds-prefs-list .ds-check > span { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+#deepsale-oss-root .ds-confirm .ds-evidence { margin: 0; }
+
+/* 响应式：兼容近几版 Chromium 的容器查询，同时保留视口断点兜底 */
+@container dsroot (max-width: 1040px) {
+  #deepsale-oss-root .ds-app { grid-template-columns: 176px minmax(0, 1fr); }
+  #deepsale-oss-root .ds-main { padding: 22px 22px 40px; }
+  #deepsale-oss-root .kpis,
+  #deepsale-oss-root .ds-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  #deepsale-oss-root .split,
+  #deepsale-oss-root .ds-task-split { grid-template-columns: 240px minmax(0, 1fr); }
+}
+@container dsroot (max-width: 760px) {
+  #deepsale-oss-root .ds-app { grid-template-columns: 64px minmax(0, 1fr); }
+  #deepsale-oss-root .ds-nav { padding: 10px 8px; }
+  #deepsale-oss-root .ds-brand { justify-content: center; padding: 0 0 8px; gap: 0; }
+  #deepsale-oss-root .ds-brand-name,
+  #deepsale-oss-root .ds-nav-item .ds-nav-label,
+  #deepsale-oss-root .ds-nav-foot .ds-nav-scope { display: none; }
+  #deepsale-oss-root .ds-nav-item { justify-content: center; padding: 0; }
+  #deepsale-oss-root .ds-nav-item > span { justify-content: center; }
+  #deepsale-oss-root .ds-nav-item .badge { display: none; }
+  #deepsale-oss-root .ds-nav-refresh { margin-left: 0; position: absolute; top: 14px; right: 10px; width: 20px; height: 20px; }
+  #deepsale-oss-root .ds-nav-foot { align-items: center; padding: 8px 0 0; }
+  #deepsale-oss-root .ds-eng > span:last-child { display: none; }
+  #deepsale-oss-root .ds-main { padding: 16px 14px 32px; }
+  #deepsale-oss-root .split,
+  #deepsale-oss-root .ds-task-split { grid-template-columns: minmax(0, 1fr); }
+  #deepsale-oss-root .jlist,
+  #deepsale-oss-root .ds-task-list { position: static; max-height: none; overflow: visible; }
+  #deepsale-oss-root .kpis,
+  #deepsale-oss-root .ds-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #deepsale-oss-root .an-grid { grid-template-columns: minmax(0, 1fr); }
+  #deepsale-oss-root .srow { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  #deepsale-oss-root .ds-flow-row { grid-template-columns: 88px 72px minmax(0, 1fr) auto; }
+  #deepsale-oss-root .ds-flow-row .ds-flow-next { display: none; }
+  #deepsale-oss-root .ds-drawer { width: 100%; }
+  #deepsale-oss-root .ds-vhead { align-items: flex-start; flex-wrap: wrap; }
+  #deepsale-oss-root .ds-vhead h1 { font-size: 19px; }
+}
+@container dsroot (max-width: 520px) {
+  #deepsale-oss-root .ds-app { grid-template-columns: 52px minmax(0, 1fr); }
+  #deepsale-oss-root .kpis,
+  #deepsale-oss-root .ds-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #deepsale-oss-root .ds-drawer { width: 100%; }
+  #deepsale-oss-root .ds-flow-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+    padding: 9px 4px;
+  }
+  #deepsale-oss-root .ds-flow-copy { flex: 1 1 100%; order: 3; }
+  #deepsale-oss-root .ds-drawer .ds-lead-text { font-size: 13px; }
+  #deepsale-oss-root .ds-prefills { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 1080px) {
+  #deepsale-oss-root .kpis,
+  #deepsale-oss-root .ds-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  #deepsale-oss-root .split,
+  #deepsale-oss-root .ds-task-split { grid-template-columns: 240px minmax(0, 1fr); }
+}
+@media (max-width: 820px) {
+  #deepsale-oss-root .ds-app { grid-template-columns: 64px minmax(0, 1fr); }
+  #deepsale-oss-root .ds-brand { justify-content: center; padding: 0 0 8px; gap: 0; }
+  #deepsale-oss-root .ds-brand-name,
+  #deepsale-oss-root .ds-nav-item .ds-nav-label,
+  #deepsale-oss-root .ds-nav-foot .ds-nav-scope { display: none; }
+  #deepsale-oss-root .ds-nav-item { justify-content: center; padding: 0; }
+  #deepsale-oss-root .ds-nav-item > span { justify-content: center; }
+  #deepsale-oss-root .ds-nav-item .badge { display: none; }
+  #deepsale-oss-root .ds-main { padding: 18px 16px 36px; }
+  #deepsale-oss-root .split,
+  #deepsale-oss-root .ds-task-split { grid-template-columns: minmax(0, 1fr); }
+  #deepsale-oss-root .an-grid { grid-template-columns: minmax(0, 1fr); }
+  #deepsale-oss-root .srow { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  #deepsale-oss-root .ds-drawer { width: 100%; }
+}
 @media (max-width: 560px) {
   #deepsale-oss-root { padding: 6px; gap: 8px; }
-  #deepsale-oss-root .ds-card { padding: 8px; }
-  #deepsale-oss-root .ds-tabs button { flex: 1 1 30%; padding: 6px 4px; }
-  #deepsale-oss-root .ds-split { flex-direction: column; align-items: stretch; }
-  #deepsale-oss-root .ds-split > button, #deepsale-oss-root .ds-row > button { flex: 1 1 auto; }
-  #deepsale-oss-root .ds-grid { grid-template-columns: repeat(auto-fit, minmax(74px, 1fr)); }
+  #deepsale-oss-root .ds-app { grid-template-columns: 52px minmax(0, 1fr); gap: 6px; }
+  #deepsale-oss-root .ds-main { padding: 14px 12px 30px; border-radius: 10px; }
+  #deepsale-oss-root .kpis,
+  #deepsale-oss-root .ds-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  #deepsale-oss-root .grid { gap: 8px; }
+  #deepsale-oss-root .ds-grid { grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); }
+  #deepsale-oss-root .ds-flow-row { display: flex; flex-wrap: wrap; gap: 4px 10px; padding: 9px 4px; }
+  #deepsale-oss-root .ds-flow-copy { flex: 1 1 100%; order: 3; }
+  #deepsale-oss-root .list,
+  #deepsale-oss-root .ds-list { padding: 0 10px; }
+  #deepsale-oss-root .ds-prefills { grid-template-columns: minmax(0, 1fr); }
 }
-`
 
+`
 function requestJson(path, options) {
   const init = options || {}
   init.headers = Object.assign({ Accept: 'application/json' }, init.headers || {})
@@ -785,6 +1775,93 @@ function noticeText(notice) {
   return typeof notice === 'string' ? notice : String(notice.text || '')
 }
 
+function ViewHead(props) {
+  return h(
+    'div',
+    { className: 'ds-vhead' },
+    h(
+      'div',
+      null,
+      h('h1', null, props.title || ''),
+      props.meta ? h('div', { className: 'ds-meta' }, props.meta) : null,
+    ),
+    props.right ? h('div', { className: 'ds-vhead-right' }, props.right) : null,
+  )
+}
+
+function runIsActive(run) {
+  return Boolean(run && (run.status === 'queued' || run.status === 'running'))
+}
+
+function packDisplay(pack) {
+  if (!pack) return '—'
+  return String(pack.display_name || pack.name || '行业包')
+}
+
+function runGoal(run) {
+  const conditions = (run && run.conditions) || {}
+  if (conditions.goal) return String(conditions.goal)
+  if (run && run.goal) return String(run.goal)
+  return '未填写目标描述'
+}
+
+function runSourceText(run) {
+  if (!run) return '—'
+  if (run.synthetic === false || (run.source && run.source !== 'sample')) {
+    return SOURCE_LABELS[run.source] || '真实只读源'
+  }
+  return '离线样例'
+}
+
+function runStatusText(run) {
+  if (!run) return '—'
+  return STAGE_LABELS[run.stage] || STAGE_LABELS[run.status] || '待处理'
+}
+
+function runTone(run) {
+  if (!run) return ''
+  if (runIsActive(run)) return 'warn'
+  if (run.status === 'failed' || run.status === 'interrupted') return 'err'
+  if (run.status === 'stopped') return ''
+  return 'ok'
+}
+
+function RunDiagnostics(props) {
+  const group = props.group
+  const runs = group.runs || []
+  return h(
+    'details',
+    {
+      className: 'ds-run-debug',
+      onClick: (event) => event.stopPropagation(),
+      onKeyDown: (event) => event.stopPropagation(),
+    },
+    h('summary', null, '运行详情与诊断'),
+    h(
+      'div',
+      { className: 'ds-run-debug-body' },
+      runs.map((run) => {
+        const plan = run.plan
+        const queries =
+          plan && Array.isArray(plan.queries) && plan.queries.length
+            ? (plan.planner_mode === 'llm_digested' ? 'AI 消化检索词：' : '规则检索词：') +
+              plan.queries.join(' · ') +
+              (plan.intent_summary ? '（诉求：' + plan.intent_summary + '）' : '')
+            : ''
+        return h(
+          'div',
+          { key: run.run_id, className: 'ds-debug-run' },
+          h('div', null, '任务编号 ' + String(run.task_id || '—') + ' · 运行编号 ' + String(run.run_id || '—')),
+          run.batch_id ? h('div', null, '批次 ' + String(run.batch_id)) : null,
+          run.marker ? h('div', null, '本轮标记 ' + String(run.marker)) : null,
+          queries ? h('div', { 'data-testid': 'run-queries-' + run.run_id }, queries) : null,
+          run.error ? h('div', null, '异常：' + run.error) : null,
+        )
+      }),
+    ),
+  )
+}
+
 function TasksView(props) {
   const data = props.data
   const packs = data.packs || []
@@ -797,12 +1874,20 @@ function TasksView(props) {
   const [source, setSource] = React.useState('sample')
   const [smallTrial, setSmallTrial] = React.useState(true)
   const [smallTrialSingle, setSmallTrialSingle] = React.useState(false)
+  const [creating, setCreating] = React.useState(false)
+  const [editingTask, setEditingTask] = React.useState(false)
+  const [selectedTaskId, setSelectedTaskId] = React.useState('')
+  const [showAllTasks, setShowAllTasks] = React.useState(false)
   React.useEffect(() => {
     setGoal('')
     setCity('')
     setTaskId('')
     setMarker('')
     setSmallTrialSingle(false)
+    setCreating(false)
+    setEditingTask(false)
+    setSelectedTaskId('')
+    setShowAllTasks(false)
   }, [props.scopeKey])
   const readiness = data.readiness || {}
   const readinessSources = readiness.sources || []
@@ -825,7 +1910,70 @@ function TasksView(props) {
     if (typeof props.onSelectPackKey === 'function') props.onSelectPackKey(value)
   }
   const selected = packs.find((item) => packKeyOf(item) === packKey) || null
-  const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') || null
+  const activeRun = runs.find((run) => runIsActive(run)) || null
+
+  // 以 task_id 将异步 /runs 聚合成任务；默认只展示最近 5 个任务。
+  const taskGroups = []
+  const groupByTask = {}
+  runs.forEach((run) => {
+    const key = String(run.task_id || run.run_id || '')
+    let group = groupByTask[key]
+    if (!group) {
+      group = { taskId: key, latest: run, runs: [] }
+      groupByTask[key] = group
+      taskGroups.push(group)
+    }
+    group.runs.push(run)
+    const runAt = Date.parse(run.created_at || '') || 0
+    const latestAt = Date.parse(group.latest.created_at || '') || 0
+    if (runAt >= latestAt) group.latest = run
+  })
+  taskGroups.sort(
+    (a, b) => (Date.parse(b.latest.created_at || '') || 0) - (Date.parse(a.latest.created_at || '') || 0),
+  )
+  const activeGroup = taskGroups.find((group) => group.runs.some((run) => runIsActive(run))) || null
+  const selectedGroup =
+    taskGroups.find((group) => group.taskId === selectedTaskId) || activeGroup || taskGroups[0] || null
+  const TASK_PREVIEW = 5
+  let shownGroups = showAllTasks || taskGroups.length <= TASK_PREVIEW ? taskGroups : taskGroups.slice(0, TASK_PREVIEW)
+  if (selectedGroup && !shownGroups.some((group) => group.taskId === selectedGroup.taskId)) {
+    shownGroups = shownGroups.concat([selectedGroup])
+  }
+  const showComposer = runs.length === 0 || creating
+  const goalSplitHint =
+    '提示：直接用自然语言描述目标客户与诉求；真实跑批前会自动结合当前行业包与目标城市消化生成小红书买家检索词（可用「词」锁定精确词）。'
+
+  const beginNewTask = () => {
+    setEditingTask(false)
+    setCreating(true)
+    setGoal('')
+    setCity('')
+    setTaskId('')
+    setMarker('')
+  }
+  const beginEditTask = (group) => {
+    if (!group || !group.latest) return
+    const latest = group.latest
+    const conditions = latest.conditions || {}
+    setEditingTask(true)
+    setCreating(true)
+    setSelectedTaskId(group.taskId)
+    setGoal(conditions.goal || latest.goal || '')
+    setCity(conditions.city || latest.city || '')
+    setTaskId(latest.task_id || group.taskId || '')
+    setMarker('')
+    if (latest.pack && packs.some((item) => packKeyOf(item) === packKeyOf(latest.pack))) {
+      choosePack(packKeyOf(latest.pack))
+    }
+  }
+  const cancelComposer = () => {
+    setCreating(false)
+    setEditingTask(false)
+    setGoal('')
+    setCity('')
+    setTaskId('')
+    setMarker('')
+  }
   const start = () => {
     if (!selected || props.busy || props.switchingClient) return
     if (!sourceReady) {
@@ -844,7 +1992,7 @@ function TasksView(props) {
           '；不会回退到样例或发出请求。' +
           (riskWalled
             ? riskResumeAllowed
-              ? '请到「看板与设置」→「就绪体检与熔断状态」由人工解除熔断。'
+              ? '请到「设置」→「就绪体检与熔断状态」由人工解除熔断。'
               : '风险状态异常，按不放行处理，不会自动清理；请人工检查本机风险状态。'
             : ''),
       })
@@ -893,6 +2041,9 @@ function TasksView(props) {
       }),
     ).then(() => {
       setMarker('')
+      setCreating(false)
+      setEditingTask(false)
+      setSelectedTaskId('')
     })
   }
   const stop = (run) => {
@@ -906,339 +2057,529 @@ function TasksView(props) {
       }),
     )
   }
-  return h(
+
+  const packSelect = packs.length
+    ? h(
+        'select',
+        {
+          'data-testid': 'pack-select',
+          value: packKey,
+          onChange: (event) => choosePack(event.target.value),
+        },
+        packs.map((item) =>
+          h(
+            'option',
+            { key: item.name + '@' + item.version, value: item.name + '@' + item.version },
+            String(item.display_name || item.name) + (item.source === 'workspace' ? ' · 工作区' : ' · 内置'),
+          ),
+        ),
+      )
+    : null
+
+  const composer = h(
     'div',
-    { className: 'ds-col' },
+    { className: 'card ds-composer' },
     h(
       'div',
-      { className: 'ds-card' },
-      h('div', { className: 'ds-title' }, '提需求与选行业包'),
-      packs.length
-        ? h(
+      { className: 'card-h' },
+      h('h2', null, editingTask ? '调整需求后再跑' : '新建任务'),
+      runs.length > 0 ? h('button', { type: 'button', className: 'btn ghost mini', disabled: props.busy, onClick: cancelComposer }, '取消') : null,
+    ),
+    packs.length
+      ? h(
+          'div',
+          { className: 'ds-col' },
+          h('label', { className: 'ds-label' }, '想找什么样的客户或需求？'),
+          h('textarea', {
+            className: 'ds-input ds-goal',
+            value: goal,
+            'data-testid': 'goal-input',
+            placeholder: '例：找最近准备装修、想对比本地团队报价的业主；或直接写下你的目标客户与诉求',
+            onChange: (event) => setGoal(event.target.value),
+          }),
+          h('div', { className: 'ds-note', 'data-testid': 'goal-split-hint' }, goalSplitHint),
+          h(
             'div',
-            { className: 'ds-col' },
+            { className: 'ds-row ds-composer-row' },
             h(
-              'div',
-              { className: 'ds-row' },
-              h('span', { className: 'ds-muted' }, '行业包'),
-              h(
-                'select',
-                {
-                  'data-testid': 'pack-select',
-                  value: packKey,
-                  onChange: (event) => choosePack(event.target.value),
-                },
-                packs.map((item) =>
-                  h(
-                    'option',
-                    { key: item.name + '@' + item.version, value: item.name + '@' + item.version },
-                    item.display_name + '（' + item.name + '@' + item.version + '）' + (item.source === 'workspace' ? ' 工作区' : ' 内置'),
-                  ),
-                ),
-              ),
-            ),
-            h(
-              'div',
-              { className: 'ds-row' },
-              h('span', { className: 'ds-muted' }, '抓取源'),
-              h(
-                'select',
-                {
-                  'data-testid': 'source-select',
-                  value: source,
-                  disabled: riskWalled,
-                  onChange: (event) => setSource(event.target.value),
-                },
-                ['sample', 'bsk', 'tikhub'].map((value) => {
-                  const entry = readinessSources.find((item) => item.id === value)
-                  const statusText = riskWalled
-                    ? riskResumeAllowed
-                      ? SOURCE_STATUS_LABELS.risk_wall
-                      : SOURCE_STATUS_LABELS.state_abnormal
-                    : value === 'sample'
-                      ? '可用'
-                      : entry
-                        ? sourceStatusLabel(entry)
-                        : '未接入'
-                  return h(
-                    'option',
-                    { key: value, value, disabled: riskWalled },
-                    (SOURCE_LABELS[value] || value) + '（' + statusText + '）',
-                  )
-                }),
-              ),
-            ),
-            source === 'tikhub'
-              ? h(
-                  'div',
-                  { className: 'ds-col', 'data-testid': 'small-trial-box' },
-                  h(
-                    'div',
-                    { className: 'ds-check' },
-                    h('input', {
-                      type: 'checkbox',
-                      'data-testid': 'small-trial-toggle',
-                      checked: smallTrial,
-                      disabled: Boolean(activeRun),
-                      onChange: (event) => setSmallTrial(Boolean(event.target.checked)),
-                    }),
-                    h('span', null, '小批试跑（默认）'),
-                  ),
-                  smallTrial
-                    ? h(
-                        'div',
-                        { className: 'ds-check' },
-                        h('input', {
-                          type: 'checkbox',
-                          'data-testid': 'small-trial-single-toggle',
-                          checked: smallTrialSingle,
-                          disabled: Boolean(activeRun),
-                          onChange: (event) => setSmallTrialSingle(Boolean(event.target.checked)),
-                        }),
-                        h('span', null, '精简单篇（1 篇详情 / 最多 3 次请求 / 首屏评论最多 4 条）'),
-                      )
-                    : null,
-                  smallTrial
-                    ? h(
-                        'div',
-                        {
-                          className:
-                            smallTrialConsistent && sourceInfo && sourceInfo.available && !riskWalled
-                              ? 'ds-notice'
-                              : 'ds-warn',
-                          'data-testid': 'small-trial-summary',
-                        },
-                        smallTrialSummaryText(smallTrialQuote, smallTrialSingle),
-                      )
-                    : h(
-                        'div',
-                        { className: 'ds-muted', 'data-testid': 'small-trial-summary' },
-                        '普通批：沿用现有 API 批选项（全局 API 单批上限 ≤' +
-                          String(
-                            (sourceInfo && sourceInfo.limits && sourceInfo.limits.batch_max_requests) ||
-                              200,
-                          ) +
-                          '，默认 21 次/0 重试）；不套用小批试跑上限。',
-                      ),
-                )
-              : null,
-            h(
-              'div',
-              { className: 'ds-row' },
-              h('input', {
-                value: goal,
-                'data-testid': 'goal-input',
-                placeholder: '目标（选填）',
-                onChange: (event) => setGoal(event.target.value),
-              }),
+              'label',
+              { className: 'ds-field' },
+              h('span', { className: 'ds-label' }, '目标城市'),
               h('input', {
                 value: city,
                 'data-testid': 'city-input',
-                placeholder: '目标城市（选填）',
+                placeholder: '例如：上海（选填）',
                 onChange: (event) => setCity(event.target.value),
               }),
             ),
             h(
-              'div',
-              { className: 'ds-muted', 'data-testid': 'goal-split-hint' },
-              '提示：直接用自然语言描述目标客户与诉求；真实跑批前会自动结合当前行业包与目标城市消化生成小红书买家检索词（可用「词」锁定精确词）。',
+              'label',
+              { className: 'ds-field' },
+              h('span', { className: 'ds-label' }, '行业包'),
+              packSelect,
             ),
+          ),
+          h(
+            'details',
+            { className: 'ds-advanced' },
+            h('summary', null, '数据源与高级选项（当前：' + (SOURCE_LABELS[source] || source) + '）'),
             h(
               'div',
-              { className: 'ds-row' },
+              { className: 'ds-col' },
+              h(
+                'div',
+                { className: 'ds-row' },
+                h('span', { className: 'ds-label' }, '抓取源'),
+                h(
+                  'select',
+                  {
+                    'data-testid': 'source-select',
+                    value: source,
+                    disabled: riskWalled,
+                    onChange: (event) => setSource(event.target.value),
+                  },
+                  ['sample', 'bsk', 'tikhub'].map((value) => {
+                    const entry = readinessSources.find((item) => item.id === value)
+                    const statusText = riskWalled
+                      ? riskResumeAllowed
+                        ? SOURCE_STATUS_LABELS.risk_wall
+                        : SOURCE_STATUS_LABELS.state_abnormal
+                      : value === 'sample'
+                        ? '可用'
+                        : entry
+                          ? sourceStatusLabel(entry)
+                          : '未接入'
+                    return h(
+                      'option',
+                      { key: value, value, disabled: riskWalled },
+                      (SOURCE_LABELS[value] || value) + '（' + statusText + '）',
+                    )
+                  }),
+                ),
+              ),
+              source === 'tikhub'
+                ? h(
+                    'div',
+                    { className: 'ds-col ds-small-trial', 'data-testid': 'small-trial-box' },
+                    h(
+                      'div',
+                      { className: 'ds-check' },
+                      h('input', {
+                        type: 'checkbox',
+                        'data-testid': 'small-trial-toggle',
+                        checked: smallTrial,
+                        disabled: Boolean(activeRun),
+                        onChange: (event) => setSmallTrial(Boolean(event.target.checked)),
+                      }),
+                      h('span', null, '小批试跑（默认）'),
+                    ),
+                    smallTrial
+                      ? h(
+                          'div',
+                          { className: 'ds-check' },
+                          h('input', {
+                            type: 'checkbox',
+                            'data-testid': 'small-trial-single-toggle',
+                            checked: smallTrialSingle,
+                            disabled: Boolean(activeRun),
+                            onChange: (event) => setSmallTrialSingle(Boolean(event.target.checked)),
+                          }),
+                          h('span', null, '精简单篇（1 篇详情 / 最多 3 次请求 / 首屏评论最多 4 条）'),
+                        )
+                      : null,
+                    smallTrial
+                      ? h(
+                          'div',
+                          {
+                            className:
+                              smallTrialConsistent && sourceInfo && sourceInfo.available && !riskWalled
+                                ? 'ds-notice'
+                                : 'ds-warn',
+                            'data-testid': 'small-trial-summary',
+                          },
+                          smallTrialSummaryText(smallTrialQuote, smallTrialSingle),
+                        )
+                      : h(
+                          'div',
+                          { className: 'ds-muted', 'data-testid': 'small-trial-summary' },
+                          '普通批：沿用现有 API 批选项（全局 API 单批上限 ≤' +
+                            String(
+                              (sourceInfo && sourceInfo.limits && sourceInfo.limits.batch_max_requests) ||
+                                200,
+                            ) +
+                            '，默认 21 次/0 重试）；不套用小批试跑上限。',
+                        ),
+                  )
+                : null,
               h('input', {
                 value: taskId,
                 'data-testid': 'task-id-input',
                 placeholder: '沿用任务编号（选填，跨源对照延续同任务去重）',
                 onChange: (event) => setTaskId(event.target.value),
               }),
-            ),
-            h(
-              'div',
-              { className: 'ds-row' },
               h('input', {
                 value: marker,
                 'data-testid': 'marker-input',
-                placeholder: '本轮独有标记（选填，写入首条样例）',
+                placeholder: '本轮独有标记（选填，仅离线样例写入首条样例）',
                 onChange: (event) => setMarker(event.target.value),
               }),
               h(
-                'button',
-                {
-                  type: 'button',
-                  'data-primary': 'true',
-                  'data-testid': 'start-run',
-                  disabled: props.busy || props.switchingClient || Boolean(activeRun) || !sourceReady || (smallTrialActive && !smallTrialConsistent),
-                  onClick: start,
-                },
-                activeRun
-                  ? '跑批进行中…'
+                'div',
+                { className: 'ds-col', 'data-testid': 'source-hint' },
+                realSource
+                  ? h(
+                      'div',
+                      {
+                        className:
+                          sourceInfo && sourceInfo.available && !riskWalled ? 'ds-notice' : 'ds-warn',
+                      },
+                      (SOURCE_LABELS[source] || source) +
+                        '：' +
+                        (riskWalled
+                          ? riskResumeAllowed
+                            ? SOURCE_STATUS_LABELS.risk_wall
+                            : SOURCE_STATUS_LABELS.state_abnormal
+                          : sourceStatusLabel(sourceInfo)) +
+                        (riskWalled
+                          ? riskResumeAllowed
+                            ? '（所有抓取源暂时被后端 409 阻断，请到「设置」→「就绪体检与熔断状态」由人工解除熔断）'
+                            : '（风险状态异常，按不放行处理，不会自动清理；请人工检查本机风险状态）'
+                          : sourceInfo && sourceInfo.reason
+                            ? '（' + sourceInfo.reason + '）'
+                            : '') +
+                        (source === 'bsk'
+                          ? bskLimitsHint(sourceInfo && sourceInfo.limits)
+                          : '；逐请求原子预留并扣减预算，单次调用有明确上界；仅 App V2 只读搜索/图文详情/评论三个只读 GET；分页/重试由批选项控制，默认不翻页不重试。') +
+                        (sourceInfo && sourceInfo.detail ? ' ' + sourceInfo.detail : ''),
+                    )
                   : riskWalled
-                    ? riskResumeAllowed
-                      ? '已阻断：风控熔断（需人工恢复）'
-                      : '已阻断：' + SOURCE_STATUS_LABELS.state_abnormal
-                    : realSource
-                      ? '开始真实只读跑批（' + (SOURCE_LABELS[source] || source) + '）'
-                      : '开始跑批（离线样例）',
+                    ? h(
+                        'div',
+                        { className: 'ds-warn', 'data-testid': 'source-wall-hint' },
+                        riskResumeAllowed
+                          ? '抓取源：风控熔断（需人工恢复）生效中，离线样例与真实只读线均被后端 409 统一阻断；请到「设置」→「就绪体检与熔断状态」由人工解除熔断。'
+                          : '抓取源：风险状态异常（不放行）生效中，离线样例与真实只读线均被后端 409 统一阻断；不会自动清理，请人工检查本机风险状态。',
+                      )
+                    : h(
+                        'div',
+                        { className: 'ds-muted' },
+                        '抓取源：离线样例（合成素材，未访问任何真实平台）。真实 BSK 免费线与 TikHub 付费线需在「设置」按就绪状态与限额选用，未就绪时不会回退样例或伪装成功。',
+                      ),
+              ),
+            ),
+          ),
+        )
+      : h(
+          'div',
+          { className: 'ds-error' },
+          '未发现可用行业包（无默认回退）。请在当前工作区 packs/ 下新增行业包文件夹，模板目录 _template 不展示。',
+        ),
+    h(
+      'div',
+      { className: 'ds-rowbtns ds-composer-actions' },
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'btn primary',
+          'data-primary': 'true',
+          'data-testid': 'start-run',
+          disabled:
+            !selected ||
+            props.busy ||
+            props.switchingClient ||
+            Boolean(activeRun) ||
+            !sourceReady ||
+            (smallTrialActive && !smallTrialConsistent),
+          onClick: start,
+        },
+        activeRun
+          ? '跑批进行中…'
+          : riskWalled
+            ? riskResumeAllowed
+              ? '已阻断：风控熔断（需人工恢复）'
+              : '已阻断：' + SOURCE_STATUS_LABELS.state_abnormal
+            : realSource
+              ? '开始真实只读跑批（' + (SOURCE_LABELS[source] || source) + '）'
+              : '开始跑批（离线样例）',
+      ),
+    ),
+  )
+
+  const activeBanner = activeRun
+    ? h(
+        'div',
+        { className: 'ds-banner ds-active-banner' },
+        h('span', { className: 'badge warn' }, runStatusText(activeRun)),
+        h('strong', null, runGoal(activeRun)),
+        h('span', { className: 'ds-muted' }, packDisplay(activeRun.pack) + ' · ' + runSourceText(activeRun)),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'btn',
+            'data-testid': 'stop-run',
+            disabled: props.busy || props.switchingClient,
+            onClick: () => stop(activeRun),
+          },
+          '立即停止',
+        ),
+      )
+    : null
+
+  const detail = selectedGroup
+    ? (() => {
+        const latest = selectedGroup.latest
+        const counts = latest.counts || {}
+        const pendingCount = Number(counts.pending_review || 0)
+        const valueOrDash = (value) => (value === undefined || value === null ? '—' : String(value))
+        const status = runStatusText(latest)
+        return h(
+          'div',
+          { className: 'card ds-task-detail', 'data-testid': 'run-' + latest.run_id },
+          h(
+            'div',
+            { className: 'jd-h' },
+            h(
+              'div',
+              null,
+              h('h3', null, runGoal(latest)),
+              h(
+                'div',
+                { className: 'meta' },
+                h('span', null, packDisplay(latest.pack)),
+                h('span', null, runSourceText(latest)),
+                h('span', null, formatAge(latest.created_at)),
+                h('span', null, selectedGroup.runs.length + ' 批'),
               ),
             ),
             h(
               'div',
-              { className: 'ds-col', 'data-testid': 'source-hint' },
-              realSource
+              { className: 'jd-acts' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn',
+                  'data-testid': 'rerun-task',
+                  disabled: props.busy || props.switchingClient,
+                  onClick: () => beginEditTask(selectedGroup),
+                },
+                '沿用需求再跑',
+              ),
+              pendingCount > 0 && typeof props.onOpenReview === 'function'
                 ? h(
-                    'div',
+                    'button',
                     {
-                      className:
-                        sourceInfo && sourceInfo.available && !riskWalled ? 'ds-notice' : 'ds-warn',
+                      type: 'button',
+                      className: 'btn primary',
+                      disabled: props.busy,
+                      onClick: props.onOpenReview,
                     },
-                    (SOURCE_LABELS[source] || source) +
-                      '：' +
-                      (riskWalled
-                        ? riskResumeAllowed
-                          ? SOURCE_STATUS_LABELS.risk_wall
-                          : SOURCE_STATUS_LABELS.state_abnormal
-                        : sourceStatusLabel(sourceInfo)) +
-                      (riskWalled
-                        ? riskResumeAllowed
-                          ? '（所有抓取源暂时被后端 409 阻断，请到「看板与设置」→「就绪体检与熔断状态」由人工解除熔断）'
-                          : '（风险状态异常，按不放行处理，不会自动清理；请人工检查本机风险状态）'
-                        : sourceInfo && sourceInfo.reason
-                          ? '（' + sourceInfo.reason + '）'
-                          : '') +
-                      (source === 'bsk'
-                        ? bskLimitsHint(sourceInfo && sourceInfo.limits)
-                        : '；逐请求原子预留并扣减预算，单次调用有明确上界；仅 App V2 只读搜索/图文详情/评论三个只读 GET；分页/重试由批选项控制，默认不翻页不重试。') +
-                      (sourceInfo && sourceInfo.detail ? ' ' + sourceInfo.detail : ''),
+                    '去审核 ' + pendingCount + ' 条',
                   )
-                : riskWalled
-                  ? h(
-                      'div',
-                      { className: 'ds-warn', 'data-testid': 'source-wall-hint' },
-                      riskResumeAllowed
-                        ? '抓取源：风控熔断（需人工恢复）生效中，离线样例与真实只读线均被后端 409 统一阻断；请到「看板与设置」→「就绪体检与熔断状态」由人工解除熔断。'
-                        : '抓取源：风险状态异常（不放行）生效中，离线样例与真实只读线均被后端 409 统一阻断；不会自动清理，请人工检查本机风险状态。',
-                    )
-                  : h(
-                      'div',
-                      { className: 'ds-muted' },
-                      '抓取源：离线样例（合成素材，未访问任何真实平台）。真实 BSK 免费线与 TikHub 付费线需在「看板与设置」按就绪状态与限额选用，未就绪时不会回退样例或伪装成功。',
-                    ),
+                : null,
             ),
-          )
-        : h(
-            'div',
-            { className: 'ds-error' },
-            '未发现可用行业包（无默认回退）。请在当前工作区 packs/ 下新增行业包文件夹，模板目录 _template 不展示。',
           ),
-    ),
+          h(
+            'div',
+            { className: 'ds-task-status' },
+            h('span', { className: 'badge ' + runTone(latest) }, status),
+            latest.stop_requested ? h('span', null, '已收到停止请求') : null,
+            latest.status === 'interrupted' ? h('span', null, '服务重启或手动停止导致中断，可重新发起。') : null,
+            latest.status === 'stopped' ? h('span', null, '任务已按停止请求中途停止。') : null,
+          ),
+          h(
+            'dl',
+            { className: 'ds-batch-metrics' },
+            h('div', null, h('dt', null, '页面加载'), h('dd', null, valueOrDash(counts.loads_used))),
+            h(
+              'div',
+              null,
+              h('dt', null, '搜到帖子'),
+              h('dd', null, valueOrDash(counts.observations_total !== undefined ? counts.observations_total : counts.discovered_total)),
+            ),
+            h(
+              'div',
+              null,
+              h('dt', null, '已读详情'),
+              h('dd', null, valueOrDash(counts.posts_fetched !== undefined ? counts.posts_fetched : counts.fetched_total)),
+            ),
+            h(
+              'div',
+              null,
+              h('dt', null, '入库线索'),
+              h('dd', null, valueOrDash(counts.leads_total !== undefined ? counts.leads_total : counts.observations_ingested)),
+            ),
+            h('div', null, h('dt', null, '待审核'), h('dd', null, valueOrDash(counts.pending_review))),
+            h(
+              'div',
+              null,
+              h('dt', null, '已筛除'),
+              h('dd', null, valueOrDash(counts.rejected !== undefined ? counts.rejected : counts.filtered_total)),
+            ),
+          ),
+          latest.notice ? h('div', { className: 'ds-note' }, latest.notice) : null,
+          counts.circuit_open
+            ? h('div', { className: 'ds-banner' }, '已触发熔断：需人工解除后才能再次从该来源抓取。')
+            : null,
+          counts.budget_exhausted
+            ? h('div', { className: 'ds-banner' }, '预算耗尽已停止；未超支，未发起新请求。')
+            : null,
+          counts.load_limit_reached
+            ? h('div', { className: 'ds-banner' }, '已达到加载次数上限；未继续发起新请求。')
+            : null,
+          counts.early_stopped
+            ? h('div', { className: 'ds-note' }, '已按零产出/重复规则提前结束，未继续加载或重试。')
+            : null,
+          latest.status === 'failed' || latest.status === 'interrupted'
+            ? h('div', { className: 'ds-note' }, '本批未正常完成；技术诊断已收在左侧任务卡的「运行详情与诊断」中。')
+            : null,
+        )
+      })()
+    : null
+
+  const list = runs.length
+    ? h(
+        'div',
+        { className: 'ds-task-list jlist' },
+        h(
+          'div',
+          { className: 'task-list-label' },
+          h('span', null, '采集任务 · ' + taskGroups.length),
+          taskGroups.length > TASK_PREVIEW
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'mini',
+                  'aria-expanded': showAllTasks,
+                  onClick: () => setShowAllTasks((value) => !value),
+                },
+                showAllTasks ? '收起' : '展开全部 ' + taskGroups.length + ' 个',
+              )
+            : null,
+        ),
+        shownGroups.map((group) => {
+          const latest = group.latest
+          const counts = latest.counts || {}
+          const running = group.runs.some((run) => runIsActive(run))
+          const pending = Number(counts.pending_review || 0)
+          const leads = Number(counts.leads_total || 0)
+          const isSelected = selectedGroup && selectedGroup.taskId === group.taskId
+          const choose = () => {
+            setSelectedTaskId(group.taskId)
+            setCreating(false)
+            setEditingTask(false)
+          }
+          return h(
+            'div',
+            {
+              key: group.taskId,
+              className: 'jcard' + (isSelected ? ' on' : ''),
+              role: 'button',
+              tabIndex: 0,
+              'aria-pressed': isSelected,
+              'data-testid': 'task-card-' + group.taskId,
+              onClick: choose,
+              onKeyDown: (event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault()
+                  choose()
+                }
+              },
+            },
+            h(
+              'div',
+              { className: 'jc-h' },
+              h('span', { className: 'jc-dot' + (running ? ' on' : '') }),
+              h('span', { className: 'jc-time' }, formatAge(latest.created_at)),
+              h('span', { className: 'jc-state' }, runStatusText(latest)),
+            ),
+            h('div', { className: 'jg' }, runGoal(latest)),
+            h(
+              'div',
+              { className: 'jm' },
+              h('span', { className: 'badge' }, packDisplay(latest.pack)),
+              h('span', { className: 'badge' }, runSourceText(latest)),
+              h(
+                'span',
+                { style: { marginLeft: 'auto' } },
+                group.runs.length +
+                  ' 批' +
+                  (running
+                    ? leads
+                      ? ' · 已入库 ' + leads
+                      : ' · 进行中'
+                    : pending
+                      ? ' · 待审 ' + pending
+                      : leads
+                        ? ' · 线索 ' + leads
+                        : ''),
+              ),
+            ),
+            RunDiagnostics({ group }),
+          )
+        }),
+      )
+    : h(
+        'div',
+        { className: 'ds-task-list jlist' },
+        h(
+          'div',
+          { className: 'empty' },
+          h('b', null, '还没有采集批次'),
+          h('span', null, '在右侧填写目标客户与需求，选择行业包后开始跑批。'),
+        ),
+      )
+
+  if (runs.length === 0) {
+    return h(
+      'div',
+      { className: 'ds-col' },
+      h(ViewHead, {
+        title: '任务',
+        meta: '用自然语言描述目标客户，按行业包发起只读跑批；结果进入待审核。',
+        right: props.onOpenReview
+          ? h(
+              'button',
+              { type: 'button', className: 'btn', disabled: props.busy, onClick: props.onOpenReview },
+              '去线索处理',
+            )
+          : null,
+      }),
+      composer,
+    )
+  }
+
+  return h(
+    'div',
+    { className: 'ds-col' },
+    h(ViewHead, {
+      title: '任务',
+      meta: '查看最近采集任务的进度与结果；每个任务只展示人话摘要，诊断信息默认折叠。',
+      right: h(
+        'button',
+        {
+          type: 'button',
+          className: 'btn primary',
+          'data-testid': 'new-task',
+          disabled: props.busy || Boolean(activeRun),
+          onClick: beginNewTask,
+        },
+        '新建任务',
+      ),
+    }),
+    activeBanner,
     h(
       'div',
-      { className: 'ds-card' },
-      h('div', { className: 'ds-title' }, '后台异步跑批'),
-      activeRun
-        ? h(
-            'div',
-            { className: 'ds-banner' },
-            h('span', { className: 'ds-chip ds-chip-warn' }, STAGE_LABELS[activeRun.stage] || activeRun.stage),
-            h('strong', null, activeRun.run_id),
-            h('span', { className: 'ds-muted' }, activeRun.pack.name + '@' + activeRun.pack.version),
-            h(
-              'button',
-              {
-                type: 'button',
-                'data-testid': 'stop-run',
-                disabled: props.busy || props.switchingClient,
-                onClick: () => stop(activeRun),
-              },
-              '立即停止',
-            ),
-          )
-        : h('div', { className: 'ds-muted' }, '当前没有进行中的后台任务。提交后立即返回 run_id，刷新页面不会丢失状态。'),
-      runs.length
-        ? h(
-            'ul',
-            null,
-            runs.map((run) => {
-              const counts = run.counts || {}
-              const active = run.status === 'queued' || run.status === 'running'
-              const label = STAGE_LABELS[run.stage] || run.stage || run.status
-              return h(
-                'li',
-                { key: run.run_id, className: 'ds-lead', 'data-testid': 'run-' + run.run_id },
-                h(
-                  'div',
-                  { className: 'ds-lead-head' },
-                  h('strong', null, run.run_id),
-                  h('span', { className: 'ds-chip' }, run.pack.name + '@' + run.pack.version),
-                  h('span', { className: 'ds-chip ' + (active ? 'ds-chip-warn' : run.status === 'failed' || run.status === 'interrupted' ? 'ds-chip-bad' : 'ds-chip-ok') }, label),
-                  h('span', { className: 'ds-chip' }, SOURCE_LABELS[run.source] || (run.synthetic === false ? String(run.source || '真实来源') : '离线样例')),
-                ),
-                h(
-                  'div',
-                  { className: 'ds-row ds-muted' },
-                  h('span', null, '任务 ' + run.task_id),
-                  h('span', null, '创建 ' + formatAge(run.created_at)),
-                  run.batch_id ? h('span', null, '批次 ' + run.batch_id) : null,
-                  run.marker ? h('span', null, '标记 ' + run.marker) : null,
-                ),
-                run.plan && Array.isArray(run.plan.queries) && run.plan.queries.length
-                  ? h(
-                      'div',
-                      {
-                        className: 'ds-muted',
-                        'data-testid': 'run-queries-' + run.run_id,
-                      },
-                      (run.plan.planner_mode === 'llm_digested' ? 'AI 消化检索词：' : '规则检索词：') +
-                        run.plan.queries.join(' · ') +
-                        (run.plan.intent_summary ? '（诉求：' + run.plan.intent_summary + '）' : ''),
-                    )
-                  : null,
-                h(
-                  'div',
-                  { className: 'ds-grid' },
-                  h(Metric, { label: '已入库', value: String(counts.observations_ingested || 0) + '/' + String(counts.observations_total || 0) }),
-                  h(Metric, { label: '发现/抓到', value: String(counts.discovered_total || 0) + '/' + String(counts.fetched_total || 0) }),
-                  h(Metric, { label: '已判', value: String(counts.judged_total || 0) + '/' + String(counts.leads_total || 0) }),
-                  h(Metric, { label: '待审核', value: counts.pending_review || 0 }),
-                  h(Metric, { label: '自动拒绝', value: counts.rejected || 0 }),
-                  h(Metric, { label: '待重判', value: counts.needs_rejudge || 0 }),
-                  h(Metric, { label: '缓存命中', value: counts.cache_hits || 0 }),
-                  h(Metric, { label: '技术失败', value: counts.technical_failures || 0 }),
-                  h(Metric, { label: '已过滤', value: counts.filtered_total || 0 }),
-                  h(Metric, { label: '已读跳过', value: counts.skipped_reads || 0 }),
-                  h(Metric, { label: '请求/计费', value: String(counts.requests_made || 0) + '/' + String(counts.billable_requests || 0) }),
-                  h(Metric, { label: '成本(美分)', value: counts.cost_cents || 0 }),
-                  h(Metric, { label: '加载次数', value: counts.loads_used || 0 }),
-                ),
-                run.notice ? h('div', { className: 'ds-muted' }, run.notice) : null,
-                counts.circuit_open ? h('div', { className: 'ds-error' }, '已触发熔断：需人工解除后才能再次从该来源抓取。') : null,
-                counts.budget_exhausted ? h('div', { className: 'ds-warn' }, '预算耗尽已停止；未超支，未发起新请求。') : null,
-                counts.load_limit_reached ? h('div', { className: 'ds-warn' }, '已达到持久化加载总上限；未发起新请求。') : null,
-                counts.early_stopped ? h('div', { className: 'ds-muted' }, '零产出/已读跳过/重复触发早停；未继续加载或重试。') : null,
-                run.error ? h('div', { className: 'ds-error' }, '异常：' + run.error) : null,
-                run.status === 'interrupted' ? h('div', { className: 'ds-warn' }, '服务重启或停止导致任务中断，状态已明确记录；可重新发起样例跑批。') : null,
-                run.status === 'stopped' ? h('div', { className: 'ds-muted' }, '任务已按停止请求中途停止。') : null,
-                active
-                  ? h(
-                      'div',
-                      { className: 'ds-split' },
-                      h(
-                        'button',
-                        {
-                          type: 'button',
-                          'data-testid': 'stop-run-' + run.run_id,
-                          disabled: props.busy || props.switchingClient,
-                          onClick: () => stop(run),
-                        },
-                        '立即停止',
-                      ),
-                    )
-                  : null,
-              )
-            }),
-          )
-        : h('div', { className: 'ds-muted' }, props.loading ? '载入中…' : '暂无跑批记录。'),
+      { className: 'split ds-task-split' },
+      list,
+      h(
+        'div',
+        { className: 'ds-task-right ds-col' },
+        showComposer ? composer : detail,
+      ),
     ),
   )
 }
@@ -2948,6 +4289,111 @@ function InsightsView(props) {
   )
 }
 
+function AnchorIcon(props) {
+  const size = (props && props.size) || 18
+  return h(
+    'svg',
+    {
+      width: size,
+      height: size,
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.8,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': 'true',
+    },
+    h('circle', { cx: 12, cy: 5, r: 2.4 }),
+    h('path', { d: 'M12 7.4V21' }),
+    h('path', { d: 'M7.2 10.5H16.8' }),
+    h('path', { d: 'M4.5 14.2c0 4.2 3.4 6.8 7.5 6.8s7.5-2.6 7.5-6.8' }),
+  )
+}
+
+const NAV_ICON_PATHS = {
+  tasks: 'M4 6h8M4 12h8M4 18h8M15.4 6.6l1.8 1.8 3.4-3.6M15.4 17.2l1.8 1.8 3.4-3.6',
+  review: 'M6 4a2.1 2.1 0 100 4.2A2.1 2.1 0 006 4zM18 16a2.1 2.1 0 100 4.2A2.1 2.1 0 0018 16zM8.1 6h3.4a3 3 0 013 3v6a3 3 0 003 3',
+  leads: 'M12 3c3.9 0 7 1.2 7 2.6S15.9 8.2 12 8.2 5 7 5 5.6 8.1 3 12 3zM5 5.6v6.2c0 1.4 3.1 2.6 7 2.6s7-1.2 7-2.6V5.6M5 11.8V18c0 1.4 3.1 2.6 7 2.6s7-1.2 7-2.6v-6.2',
+  dashboard: 'M4 20h16M6.5 11h3.2v6H6.5zM12 6.5h3.2V17H12zM17.5 14h3.2v3h-3.2z',
+  insights: 'M4 8h9M17.5 8H20M4 16h3M11.5 16H20M15 5.9a2.1 2.1 0 100 4.2 2.1 2.1 0 000-4.2zM9 13.9a2.1 2.1 0 100 4.2 2.1 2.1 0 000-4.2z',
+}
+
+function NavIcon(props) {
+  return h(
+    'svg',
+    {
+      width: 16,
+      height: 16,
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.6,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': 'true',
+    },
+    h('path', { d: NAV_ICON_PATHS[props.name] || NAV_ICON_PATHS.tasks }),
+  )
+}
+
+function NavRail(props) {
+  return h(
+    'nav',
+    { className: 'ds-nav', 'aria-label': '深潜销售导航' },
+    h(
+      'div',
+      { className: 'ds-brand' },
+      h(AnchorIcon, { size: 18 }),
+      h('span', { className: 'ds-brand-name' }, '深潜销售'),
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'ds-nav-refresh',
+          'data-testid': 'refresh-all',
+          disabled: props.busy || props.loading,
+          title: '刷新全部数据',
+          'aria-label': '刷新全部数据',
+          onClick: props.onClick,
+        },
+        '⟳',
+      ),
+    ),
+    VIEWS.map((entry) => {
+      const active = props.view === entry.id
+      return h(
+        'button',
+        {
+          key: entry.id,
+          type: 'button',
+          className: 'ds-nav-item' + (active ? ' on' : ''),
+          'data-testid': 'tab-' + entry.id,
+          'aria-current': active ? 'page' : undefined,
+          onClick: () => props.onChange(entry.id),
+        },
+        h('span', null, h(NavIcon, { name: entry.id }), h('span', { className: 'ds-nav-label' }, entry.label)),
+        entry.id === 'review' && props.pendingBadge
+          ? h('span', { className: 'badge' }, String(props.pendingBadge))
+          : null,
+      )
+    }),
+    h(
+      'div',
+      { className: 'ds-nav-foot' },
+      h(
+        'div',
+        { className: 'ds-eng' },
+        h('span', { className: 'ds-dot' + (props.connected ? ' on' : '') }),
+        h('span', null, props.connected ? '已连接本机引擎' : props.loading ? '连接中…' : '引擎未连接'),
+      ),
+      props.identityText
+        ? h('div', { className: 'ds-nav-scope', title: '当前工作区' }, props.identityText)
+        : null,
+    ),
+  )
+}
+
 function DeepSalePanel() {
   const [data, setData] = React.useState(null)
   const [loading, setLoading] = React.useState(true)
@@ -3146,109 +4592,116 @@ function DeepSalePanel() {
   const identity = data && data.status ? data.status : null
   const activeScopeKey = data ? scopeKeyFromDocuments(data.workspace, data.status) : ''
   const connected = Boolean(data) && !error
+  const workspaceText =
+    identity && identity.workspace
+      ? String(identity.workspace)
+      : data && data.workspace && data.workspace.storage && data.workspace.storage.workspace
+        ? String(data.workspace.storage.workspace)
+        : ''
+  const clientText = identity && identity.client ? String(identity.client) : ''
+  const identityText = workspaceText
+    ? clientText && !workspaceText.endsWith('/' + clientText)
+      ? workspaceText + ' / ' + clientText
+      : workspaceText
+    : clientText
+  const selectedPackEntry =
+    data && data.packs
+      ? data.packs.find((item) => packKeyOf(item) === selectedPackKey) || null
+      : null
+  const selectedPackDisplay = selectedPackEntry
+    ? String(selectedPackEntry.display_name || selectedPackEntry.name)
+    : selectedPackKey
   const packSelectionHint =
     data && selectedPackKey
       ? packSelection.source === 'fallback'
-        ? '本工作区无有效历史任务包，已明确回退到首个可用行业包：' + selectedPackKey
+        ? '本工作区无有效历史任务包，已明确回退到首个可用行业包：' + selectedPackDisplay
         : packSelection.source === 'recent'
-          ? '已按本工作区最近有效任务包选中：' + selectedPackKey
-          : '当前手动选择行业包：' + selectedPackKey
+          ? '已按本工作区最近有效任务包选中：' + selectedPackDisplay
+          : '当前手动选择行业包：' + selectedPackDisplay
       : ''
+  const funnel = (identity && identity.status && identity.status.funnel) || {}
   return h(
     'div',
     { id: STYLE_ID, 'data-testid': 'deepsale-root' },
     h('style', null, STYLE),
     h(
       'div',
-      { className: 'ds-card' },
+      { className: 'ds-app' },
+      h(NavRail, {
+        view,
+        onChange: switchView,
+        connected,
+        loading,
+        busy,
+        identityText,
+        pendingBadge: Number(funnel.pending_review || 0) || 0,
+        onClick: refreshAll,
+      }),
       h(
-        'div',
-        { className: 'ds-row' },
-        h('span', { className: 'ds-title' }, 'DeepSale OSS'),
-        identity ? h('span', { className: 'ds-chip' }, String(identity.mode || '') + '/' + String(identity.client || '')) : null,
-        h('span', { className: connected ? 'ds-ok' : 'ds-bad' }, loading && !data ? '连接中…' : connected ? '● 已连接本实例引擎' : '● 引擎不可用'),
-      ),
-      identity
-        ? h(
-            'div',
-            { className: 'ds-row ds-muted' },
-            h('span', null, '工作区 ' + String(identity.workspace || '')),
-            h('span', null, '实例 ' + String(identity.instance_id || '')),
-            h('span', null, data && data.readiness && data.readiness.real_integrations_ready ? '真实能力已按配置就绪（来源与判官按工作区）' : '离线样例模式'),
-          )
-        : h('div', { className: 'ds-muted' }, '尚未取得本实例身份。'),
-      h(
-        'div',
-        { className: 'ds-tabs' },
-        VIEWS.map((entry) =>
-          h(
-            'button',
-            {
-              key: entry.id,
-              type: 'button',
-              'data-testid': 'tab-' + entry.id,
-              'data-active': view === entry.id ? 'true' : 'false',
-              onClick: () => switchView(entry.id),
-            },
-            entry.label,
-          ),
-        ),
-        h('button', { type: 'button', 'data-testid': 'refresh-all', disabled: busy || loading, onClick: refreshAll }, '刷新'),
+        'main',
+        { className: 'ds-main', 'data-testid': 'ds-main' },
+        error
+          ? h('div', { className: 'ds-error' }, 'DeepSale 引擎查询失败：' + error + '\n不会显示旧缓存，也不会假装成功。')
+          : null,
+        notice ? h('div', { className: noticeClass(notice), 'data-testid': 'notice' }, noticeText(notice)) : null,
+        !data && loading ? h('div', { className: 'ds-card ds-muted' }, '载入本机工作区数据…') : null,
+        !data && !loading && !error ? h('div', { className: 'ds-muted' }, '尚未取得本实例身份。') : null,
+        packSelectionHint
+          ? h('div', { className: 'ds-muted', 'data-testid': 'selected-pack-hint' }, packSelectionHint)
+          : null,
+        data
+          ? h(
+              'div',
+              { className: 'ds-col', 'data-testid': 'view-' + view },
+              view === 'tasks'
+                ? h(TasksView, {
+                    data,
+                    busy,
+                    act,
+                    loading,
+                    nonce,
+                    setNotice,
+                    selectedPackKey,
+                    onSelectPackKey: setSelectedPackKey,
+                    scopeKey: activeScopeKey,
+                    switchingClient,
+                    onOpenReview: () => switchView('review'),
+                  })
+                : view === 'review'
+                  ? h(ReviewView, { data, busy, act, loading })
+                  : view === 'leads'
+                    ? h(LeadsView, {
+                        data,
+                        busy,
+                        act,
+                        loading,
+                        nonce,
+                        setNotice,
+                        onGotoTuning: gotoInsights,
+                      })
+                    : view === 'dashboard'
+                      ? h(
+                          'div',
+                          { className: 'empty' },
+                          h('b', null, '数据看板'),
+                          h('span', null, '空态占位，下一阶段接入现有漏斗与批次计数。'),
+                        )
+                      : h(InsightsView, {
+                          data,
+                          busy,
+                          act,
+                          nonce,
+                          setNotice,
+                          selectedPackKey,
+                          onSelectPackKey: setSelectedPackKey,
+                          scopeKey: activeScopeKey,
+                          switchingClient,
+                          previewSeqRef,
+                        }),
+            )
+          : null,
       ),
     ),
-    error
-      ? h('div', { className: 'ds-error' }, 'DeepSale 引擎查询失败：' + error + '\n不会显示旧缓存，也不会假装成功。')
-      : null,
-    notice ? h('div', { className: noticeClass(notice), 'data-testid': 'notice' }, noticeText(notice)) : null,
-    !data && loading ? h('div', { className: 'ds-card ds-muted' }, '载入本机工作区数据…') : null,
-    packSelectionHint
-      ? h('div', { className: 'ds-muted', 'data-testid': 'selected-pack-hint' }, packSelectionHint)
-      : null,
-    data
-      ? h(
-          'div',
-          { className: 'ds-col', 'data-testid': 'view-' + view },
-          view === 'tasks'
-            ? h(TasksView, {
-                data,
-                busy,
-                act,
-                loading,
-                nonce,
-                setNotice,
-                selectedPackKey,
-                onSelectPackKey: setSelectedPackKey,
-                scopeKey: activeScopeKey,
-                switchingClient,
-              })
-            : view === 'review'
-              ? h(ReviewView, { data, busy, act, loading })
-              : view === 'push'
-                ? h(PushView, { data, busy, act, loading })
-                : view === 'leads'
-                  ? h(LeadsView, {
-                      data,
-                      busy,
-                      act,
-                      loading,
-                      nonce,
-                      setNotice,
-                      onGotoTuning: gotoInsights,
-                    })
-                  : h(InsightsView, {
-                      data,
-                      busy,
-                      act,
-                      nonce,
-                      setNotice,
-                      selectedPackKey,
-                      onSelectPackKey: setSelectedPackKey,
-                      scopeKey: activeScopeKey,
-                      switchingClient,
-                      previewSeqRef,
-                    }),
-        )
-      : null,
   )
 }
 
