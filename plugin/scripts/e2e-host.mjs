@@ -668,10 +668,26 @@ async function scenarioModules() {
       busy: false,
       onReview: () => {},
     })
+    const visibleLeadText = (node, out = []) => {
+      if (node === null || node === undefined || typeof node === 'boolean') return out
+      if (typeof node === 'string' || typeof node === 'number') {
+        out.push(String(node))
+        return out
+      }
+      if (Array.isArray(node)) {
+        for (const child of node) visibleLeadText(child, out)
+        return out
+      }
+      if (typeof node.type === 'string' && node.children) visibleLeadText(node.children, out)
+      return out
+    }
     const unsafeAnchors = findElements(unsafeTree, 'a')
+    const unsafeText = visibleLeadText(unsafeTree).join(' | ')
     check(
-      'client: javascript: source_url renders as plain text, not a link',
-      unsafeAnchors.length === 0 && JSON.stringify(unsafeTree).includes('javascript:alert(1)'),
+      'client: javascript: source_url renders as disabled text, not a link or raw URL',
+      unsafeAnchors.length === 0 &&
+        !unsafeText.includes('javascript:alert(1)') &&
+        unsafeText.includes('原帖链接不可用'),
       unsafeAnchors.length,
     )
     const dataTree = exports.LeadRow({
@@ -679,9 +695,12 @@ async function scenarioModules() {
       busy: false,
       onReview: () => {},
     })
+    const dataText = visibleLeadText(dataTree).join(' | ')
     check(
-      'client: data: source_url renders as plain text, not a link',
-      findElements(dataTree, 'a').length === 0 && JSON.stringify(dataTree).includes('data:text/html'),
+      'client: data: source_url renders as disabled text, not a link or raw URL',
+      findElements(dataTree, 'a').length === 0 &&
+        !dataText.includes('data:text/html') &&
+        dataText.includes('原帖链接不可用'),
       null,
     )
     const safeTree = exports.LeadRow({
@@ -694,7 +713,8 @@ async function scenarioModules() {
       'client: http(s) source_url renders a safe anchor',
       safeAnchors.length === 1 &&
         safeAnchors[0].props.href === 'HTTPS://example.com/x' &&
-        safeAnchors[0].props.rel === 'noopener noreferrer',
+        safeAnchors[0].props.rel === 'noopener noreferrer' &&
+        JSON.stringify(safeAnchors[0]).includes('打开原帖'),
       safeAnchors.length,
     )
   } else {
@@ -754,10 +774,11 @@ async function scenarioModules() {
   check('artifacts: ops treats 8520 only as a refusal', texts[0].text.includes('RESERVED_PORT = 8520') && !/fallback[^\n]*8520/i.test(texts[0].text), null)
   check('artifacts: built client bundle uses LF line endings only', !texts[3].text.includes('\r'), null)
   check(
-    'client: five views are registered (tasks, review, push, leads, insights)',
+    'client: five views are registered (tasks, review, leads, dashboard, insights)',
     Array.isArray(exports.VIEWS) &&
       exports.VIEWS.length === 5 &&
-      ['tasks', 'review', 'push', 'leads', 'insights'].every((id) => exports.VIEWS.some((view) => view.id === id)),
+      ['tasks', 'review', 'leads', 'dashboard', 'insights'].every((id) => exports.VIEWS.some((view) => view.id === id)) &&
+      ['任务', '线索处理', '线索库', '数据看板', '设置'].every((label) => exports.VIEWS.some((view) => view.label === label)),
     exports.VIEWS,
   )
   check(
@@ -789,7 +810,11 @@ async function scenarioModules() {
       texts[3].text.includes('preferences-bound-state') &&
       texts[3].text.includes('reject(\'human_reject\', text)') &&
       texts[3].text.includes('task_id: lead.task_id') &&
-      texts[3].text.includes('content_revision: lead.content_revision'),
+      texts[3].text.includes('content_revision: lead.content_revision') &&
+      texts[3].text.includes('leads-search-input') &&
+      texts[3].text.includes('leads-search-scope') &&
+      texts[3].text.includes('口径：总线索 = 待审核 + 待重判 + 未判定/中止 + 自动拒绝 + 已通过 + 人工拒绝') &&
+      texts[3].text.includes('本地模拟交付'),
     null,
   )
 }

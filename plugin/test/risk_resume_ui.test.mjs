@@ -623,7 +623,8 @@ test('DeepSalePanel clear failure notices for non-human and abnormal resume resp
     button.props.onClick()
     await harness.settle(12)
     const notice = textOf(byTestId(harness.tree, 'notice'))
-    assert.match(notice, new RegExp('操作失败：' + failure))
+    assert.match(notice, /^操作失败：/)
+    assert.equal(notice.includes(failure), false)
     if (failure === 'unauthorized_actor') {
       assert.match(notice, /仅人工显式操作/)
     } else {
@@ -706,7 +707,10 @@ test('InsightsView hides risk-resume-btn for abnormal and non-resumable risk sta
   harness.props = insightsProps(Object.assign({}, readinessDocs(false), { risk: dailyLimitRisk }))
   tree = harness.rerender()
   assert.equal(findByTestId(tree, 'risk-resume-btn').length, 0)
-  assert.match(textOf(tree), /daily_limit/)
+  const dailyLimitText = textOf(tree)
+  assert.ok(dailyLimitText.includes('已阻断：今日轮次限额已用尽'))
+  assert.ok(dailyLimitText.includes('阻断原因：今日轮次限额已用尽'))
+  assert.equal(dailyLimitText.includes('daily_limit'), false)
 })
 
 test('InsightsView disables risk-resume-btn and sends zero requests while switchingClient', async () => {
@@ -927,6 +931,7 @@ test('in-flight resume from client_alpha never writes client_beta notice on dela
     assert.equal(byTestId(harness.tree, 'notice'), undefined)
     const betaText = textOf(harness.tree)
     assert.ok(!betaText.includes('人工解除熔断清除熔断墙并重置'))
+    assert.ok(!betaText.includes('risk_state_abnormal'))
     assert.ok(!betaText.includes('操作失败：risk_state_abnormal'))
     const betaButton = byTestId(harness.tree, 'risk-resume-btn')
     assert.ok(betaButton)

@@ -149,6 +149,9 @@ check('bundle exports required components and helpers', typeof exports.TasksView
   typeof exports.PreferencesPanel === 'function' &&
   typeof exports.InsightsView === 'function' &&
   typeof exports.LeadsView === 'function' &&
+  typeof exports.DashboardView === 'function' &&
+  typeof exports.ReviewView === 'function' &&
+  typeof exports.LeadDrawer === 'function' &&
   typeof exports.PushCard === 'function' &&
   typeof exports.nextStopNotice === 'function' &&
   typeof exports.formatAge === 'function' &&
@@ -241,11 +244,16 @@ const stateOptions = (stateFilter.children || []).filter((child) => child && chi
 check('D4 leads state filter offers unresolved', stateOptions.some((option) => option.props.value === 'unresolved' && textOf(option) === '未判定/中止'))
 
 // D5: stop notice becomes terminal status and top refresh clears info.
-const runningNotice = { kind: 'info', runId: 'run-abc123', text: '已请求停止 run-abc123（当前状态：running）' }
+const runStatusLabels = { stopped: '已停止', completed: '已完成', failed: '失败', interrupted: '已中断' }
+const runningNotice = { kind: 'info', runId: 'run-abc123', text: '已请求停止跑批（当前状态：运行中）' }
 for (const status of ['stopped', 'completed', 'failed']) {
   const updated = exports.nextStopNotice(runningNotice, [{ run_id: 'run-abc123', status }])
   check('D5 stop notice updates to terminal status ' + status,
-    updated.text.includes('已请求停止 run-abc123') && updated.text.includes('当前状态：' + status) && updated.runStatus === status)
+    updated.text.includes('已请求停止跑批') &&
+      updated.text.includes('当前状态：' + runStatusLabels[status]) &&
+      !updated.text.includes('run-abc123') &&
+      !updated.text.includes(status) &&
+      updated.runStatus === status)
 }
 const stillRunning = exports.nextStopNotice(runningNotice, [{ run_id: 'run-abc123', status: 'running' }])
 check('D5 still-running notice is left pending', stillRunning === runningNotice)
@@ -256,11 +264,13 @@ const startNotice = {
   runId: 'run-start-1',
   noticeKind: 'started',
   runStatus: 'running',
-  text: '已启动异步样例跑批：run-start-1（任务 demo，离线样例源，未访问任何真实平台）',
+  text: '已启动样例跑批（离线样例源，未访问任何真实平台）',
 }
 const settledStart = exports.nextStopNotice(startNotice, [{ run_id: 'run-start-1', status: 'stopped' }])
 check('D5 started run terminal status replaces old start banner',
-  settledStart.text === '跑批 run-start-1 已停止（当前状态：stopped）' &&
+  settledStart.text === '跑批已结束（当前状态：已停止）' &&
+    !settledStart.text.includes('run-start-1') &&
+    !settledStart.text.includes('stopped') &&
     settledStart.runStatus === 'stopped' &&
     !settledStart.text.includes('已启动'))
 check('D5 stop records runId and refresh button clears temporary info', source.includes('runId: run.run_id') &&
@@ -316,7 +326,8 @@ check('D6 DeepSalePanel lifts selectedPackKey and resolves recent valid exact pa
   source.includes('本工作区无有效历史任务包，已明确回退到首个可用行业包') &&
   source.includes('selectedPackKey,') &&
   source.includes('onSelectPackKey: setSelectedPackKey') &&
-  source.includes('onGotoTuning: gotoInsights') &&
+  source.includes('onGotoTuning: (lead) => {') &&
+  source.includes('gotoInsights(lead)') &&
   source.includes('requestSeqRef') &&
   source.includes('visiblePlan') &&
   source.includes('packKeyOf(nextPlan.pack) !== requestKey') &&
@@ -462,21 +473,16 @@ const setOpen = findByTestId(insightsSet, 'tikhub-open')[0]
 check('D9 existing positive budget prefills budget_usd and enables open',
   setInput.props.value === '0.42' && setOpen.props.disabled === false)
 
-// D4 insights funnel unresolved card and reconciliation text.
-const insightsFunnel = render(exports.InsightsView, {
+// D4 dashboard funnel unresolved card and reconciliation text.
+const dashboardFunnel = render(exports.DashboardView, {
   data: {
-    workspace: { paths: [], exports: [] },
-    readiness: { sources: [], risk: {} },
+    runs: [],
     status: { status: { funnel: { total_leads: 1, unresolved: 1, feedback: {} } } },
   },
-  busy: false,
-  act: () => Promise.resolve(),
-  nonce: 0,
-  setNotice: () => {},
 })
-check('D4 insights shows unresolved card and reconciliation legend',
-  textOf(insightsFunnel).includes('未判定/中止') &&
-    textOf(insightsFunnel).includes('口径：总线索 = 待审核 + 待重判 + 未判定/中止 + 自动拒绝 + 已通过 + 人工拒绝；待推送为「已通过」中尚未交付的子集。'))
+check('D4 dashboard shows unresolved card and reconciliation legend',
+  textOf(dashboardFunnel).includes('未判定/中止') &&
+    textOf(dashboardFunnel).includes('口径：总线索 = 待审核 + 待重判 + 未判定/中止 + 自动拒绝 + 已通过 + 人工拒绝；待推送为「已通过」中尚未交付的子集。'))
 
 // R31: task records surface only fixed safe failure diagnostics, with legacy fallback.
 const diagTree = render(exports.TasksView, {
