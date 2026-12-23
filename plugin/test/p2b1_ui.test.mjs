@@ -1884,6 +1884,11 @@ test('Default UI error notices humanize backend codes, internal IDs and network 
     '启动选项已失效或发生变化，请刷新后重新确认',
   )
   assert.equal(client.errorText({ code: 'unauthorized_actor' }), '仅人工显式操作可执行该动作')
+  assert.ok(
+    client
+      .errorText({ code: 'small_trial_quote_stale' })
+      .includes('请刷新页面确认最新单价与本批费用上限后重试'),
+  )
   assert.equal(client.errorText(new Error('Failed to fetch')), '无法连接本地 DeepSale 引擎，请确认引擎运行正常后重试')
   assert.equal(client.errorText(new Error('copy failed')), '请手动选择文本复制')
   assert.equal(client.errorText(new Error('空内容')), '没有可复制的内容')
