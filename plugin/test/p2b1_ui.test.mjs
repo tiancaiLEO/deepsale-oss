@@ -917,7 +917,23 @@ test('InsightsView groups settings, shows human mode/identity, risk recovery and
         ],
         risk: {},
         judge: { available: true, real_model_ready: false },
-        sinks: [],
+        sinks: [
+          {
+            id: 'simulated_local',
+            label: '本地模拟出口（无真实外发）',
+            available: true,
+            configured: true,
+            simulated: true,
+            status: 'ready',
+          },
+          {
+            id: 'wecom',
+            label: '企业微信',
+            available: false,
+            configured: false,
+            status: 'not_implemented',
+          },
+        ],
       },
       status: { status: { funnel: { total_leads: 123 } } },
     },
@@ -944,6 +960,10 @@ test('InsightsView groups settings, shows human mode/identity, risk recovery and
   assert.equal(text.includes('PrivateUser'), false)
   assert.equal(text.includes('hidden.db'), false)
   assert.ok(text.includes('关键词调词与拒因对账'))
+  assert.ok(text.includes('可用 · 仅本地模拟，无真实外发'))
+  assert.ok(text.includes('2C 接入'))
+  assert.equal(text.includes('not_implemented'), false)
+  assert.equal(text.includes('ready ·'), false)
   const summary = findByType(tree, 'summary').find((node) => textOf(node).includes('关键词调词与拒因对账'))
   assert.ok(summary)
   const budgetInput = byTestId(tree, 'tikhub-budget-input')
@@ -1092,4 +1112,35 @@ test('PushCard requires explicit two-step confirmation before local-simulation a
   assert.ok(withdrawCall)
   assert.deepEqual(withdrawCall.body, { actor: 'human', reason: 'sidebar_withdraw' })
   assert.match(lastMessage, /不会发生任何外发/)
+})
+
+test('PushCard renders feedback in human labels without raw state enums', async () => {
+  const harness = createHookHarness()
+  const client = loadClient(null, harness.react)
+  harness.mount(client.PushCard, {
+    item: {
+      lead_code: 'DS-FB-1',
+      status: 'delivered',
+      delivery_ref: 'delivery-fb-1',
+      task_ref: 'task-fb-1',
+      target: 'simulated_local',
+      content_revision: 'rev-fb-1',
+      text: '已完成本地模拟交付的线索',
+      quote: '已完成本地模拟交付的线索',
+      source_url: 'https://www.xiaohongshu.com/explore/x',
+      simulated: true,
+      real_outbound: false,
+      feedback: { reply: 'A', state: 'contacted' },
+      can_authorize: false,
+      can_execute: false,
+      can_cancel: false,
+    },
+    targets: [{ id: 'simulated_local', label: '本地模拟出口' }],
+    busy: false,
+    act: () => Promise.resolve(),
+  })
+  await harness.settle(2)
+  const visible = textOutsideDetails(harness.tree)
+  assert.ok(visible.includes('回执 A 已联系'))
+  assert.equal(visible.includes('contacted'), false)
 })

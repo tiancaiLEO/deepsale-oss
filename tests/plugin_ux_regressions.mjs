@@ -244,11 +244,16 @@ const stateOptions = (stateFilter.children || []).filter((child) => child && chi
 check('D4 leads state filter offers unresolved', stateOptions.some((option) => option.props.value === 'unresolved' && textOf(option) === '未判定/中止'))
 
 // D5: stop notice becomes terminal status and top refresh clears info.
-const runningNotice = { kind: 'info', runId: 'run-abc123', text: '已请求停止 run-abc123（当前状态：running）' }
+const runStatusLabels = { stopped: '已停止', completed: '已完成', failed: '失败', interrupted: '已中断' }
+const runningNotice = { kind: 'info', runId: 'run-abc123', text: '已请求停止跑批（当前状态：运行中）' }
 for (const status of ['stopped', 'completed', 'failed']) {
   const updated = exports.nextStopNotice(runningNotice, [{ run_id: 'run-abc123', status }])
   check('D5 stop notice updates to terminal status ' + status,
-    updated.text.includes('已请求停止 run-abc123') && updated.text.includes('当前状态：' + status) && updated.runStatus === status)
+    updated.text.includes('已请求停止跑批') &&
+      updated.text.includes('当前状态：' + runStatusLabels[status]) &&
+      !updated.text.includes('run-abc123') &&
+      !updated.text.includes(status) &&
+      updated.runStatus === status)
 }
 const stillRunning = exports.nextStopNotice(runningNotice, [{ run_id: 'run-abc123', status: 'running' }])
 check('D5 still-running notice is left pending', stillRunning === runningNotice)
@@ -259,11 +264,13 @@ const startNotice = {
   runId: 'run-start-1',
   noticeKind: 'started',
   runStatus: 'running',
-  text: '已启动异步样例跑批：run-start-1（任务 demo，离线样例源，未访问任何真实平台）',
+  text: '已启动样例跑批（离线样例源，未访问任何真实平台）',
 }
 const settledStart = exports.nextStopNotice(startNotice, [{ run_id: 'run-start-1', status: 'stopped' }])
 check('D5 started run terminal status replaces old start banner',
-  settledStart.text === '跑批 run-start-1 已停止（当前状态：stopped）' &&
+  settledStart.text === '跑批已结束（当前状态：已停止）' &&
+    !settledStart.text.includes('run-start-1') &&
+    !settledStart.text.includes('stopped') &&
     settledStart.runStatus === 'stopped' &&
     !settledStart.text.includes('已启动'))
 check('D5 stop records runId and refresh button clears temporary info', source.includes('runId: run.run_id') &&

@@ -106,6 +106,41 @@ const SOURCE_STATUS_LABELS = {
   state_abnormal: '状态异常（不放行）',
 }
 
+const SINK_STATUS_LABELS = {
+  ready: '可用',
+  not_implemented: '2C 接入',
+  disabled: '未启用',
+  not_configured: '未配置',
+  unavailable: '未接入',
+}
+
+const FEEDBACK_LABELS = {
+  A: 'A 已联系',
+  B: 'B 未联系',
+  C: 'C 不感兴趣',
+  D: 'D 已成单',
+}
+
+const FEEDBACK_STATE_LABELS = {
+  contacted: '已联系',
+  not_contacted: '未联系',
+  not_interested: '不感兴趣',
+  deal: '已成单',
+}
+
+function feedbackLabel(entry) {
+  if (!entry || typeof entry !== 'object') return ''
+  const reply = String(entry.reply || '').trim().toUpperCase()
+  if (reply && FEEDBACK_LABELS[reply]) return FEEDBACK_LABELS[reply]
+  const state = String(entry.state || '').trim()
+  if (state && FEEDBACK_STATE_LABELS[state]) return FEEDBACK_STATE_LABELS[state]
+  return reply || '已登记'
+}
+
+function runStatusLabel(status) {
+  return STAGE_LABELS[status] || '状态更新'
+}
+
 function sourceStatusLabel(source, riskWalled) {
   if (riskWalled) return SOURCE_STATUS_LABELS.risk_wall
   if (!source) return '未知'
@@ -1294,14 +1329,13 @@ function nextStopNotice(current, nextRuns) {
   if (!run) return current
   if (!['stopped', 'completed', 'failed', 'interrupted'].includes(run.status)) return current
   if (current.noticeKind === 'started' || String(current.text || '').startsWith('已启动')) {
-    const labels = { stopped: '已停止', completed: '已完成', failed: '已失败', interrupted: '已中断' }
     return Object.assign({}, current, {
-      text: '跑批 ' + current.runId + ' ' + (labels[run.status] || '已结束') + '（当前状态：' + run.status + '）',
+      text: '跑批已结束（当前状态：' + runStatusLabel(run.status) + '）',
       runStatus: run.status,
     })
   }
   return Object.assign({}, current, {
-    text: '已请求停止 ' + current.runId + '（当前状态：' + run.status + '）',
+    text: '已请求停止跑批（当前状态：' + runStatusLabel(run.status) + '）',
     runStatus: run.status,
   })
 }
@@ -2203,18 +2237,10 @@ function TasksView(props) {
       () => requestJson(API + '/runs', { method: 'POST', body: payload }),
       (doc) => ({
         text: realSource
-          ? '已启动异步真实只读跑批：' +
-            doc.run_id +
-            '（任务 ' +
-            doc.run.task_id +
-            '，来源 ' +
-            (SOURCE_LABELS[source] || source) +
+          ? '已启动真实只读跑批（' +
+            (SOURCE_LABELS[source] || '真实只读源') +
             '；仅只读，严格限额）'
-          : '已启动异步样例跑批：' +
-            doc.run_id +
-            '（任务 ' +
-            doc.run.task_id +
-            '，离线样例源，未访问任何真实平台）',
+          : '已启动样例跑批（离线样例源，未访问任何真实平台）',
         runId: doc.run_id,
         runStatus: (doc.run && doc.run.status) || 'queued',
         noticeKind: 'started',
@@ -2231,7 +2257,7 @@ function TasksView(props) {
     props.act(
       () => requestJson(API + '/runs/' + encodeURIComponent(run.run_id) + '/stop', { method: 'POST', body: {} }),
       (doc) => ({
-        text: '已请求停止 ' + run.run_id + '（当前状态：' + ((doc.run && doc.run.status) || '') + '）',
+        text: '已请求停止跑批（当前状态：' + runStatusLabel((doc.run && doc.run.status) || '') + '）',
         runId: run.run_id,
         runStatus: (doc.run && doc.run.status) || '',
       }),
@@ -3040,7 +3066,11 @@ function PushCard(props) {
       (doc) =>
         doc.status === 'delivered'
           ? '模拟交付完成（本地模拟出口，无真实外发）'
-          : '本地模拟执行结果：' + (doc.status || '') + (doc.reason ? '（' + doc.reason + '）' : ''),
+          : doc.status === 'suppressed'
+            ? '本地模拟未重复执行：该任务已交付或状态已变化（无真实外发）'
+            : doc.status === 'refused'
+              ? '本地模拟执行被拒绝：授权、内容或目标状态不满足（无真实外发）'
+              : '本地模拟执行未完成，请刷新查看最新状态（无真实外发）',
     ).then(() => setConfirm(null))
   }
   const cancel = () => {
@@ -3074,8 +3104,13 @@ function PushCard(props) {
           method: 'POST',
           body: { actor: 'human', reply: letter },
         }),
-      (doc) =>
-        '已登记回执 ' + letter + '（' + (doc.feedback && doc.feedback.state ? doc.feedback.state : '') + '）；A 不计入成交，仅 D 计为成交。',
+      (doc) => {
+        const label =
+          feedbackLabel({ reply: letter, state: doc.feedback && doc.feedback.state }) ||
+          FEEDBACK_LABELS[letter] ||
+          letter
+        return '已登记回执 ' + label + '；A 不计入成交，仅 D 计为成交。'
+      },
     ).then(() => setFeedbackBusy(false))
   }
   const statusTone =
@@ -3096,7 +3131,7 @@ function PushCard(props) {
       h('span', { className: 'badge ' + statusTone }, statusLabel),
       h('span', { className: 'badge acc' }, '本地模拟出口 · 无真实外发'),
       item.feedback
-        ? h('span', { className: 'badge' }, '回执 ' + String(item.feedback.reply || '') + ' / ' + String(item.feedback.state || ''))
+        ? h('span', { className: 'badge' }, '回执 ' + feedbackLabel(item.feedback))
         : null,
     ),
     h(
@@ -4869,15 +4904,23 @@ function InsightsView(props) {
           sourceItems.length
             ? sourceItems
             : h('div', { className: 'ds-muted' }, '未返回抓取来源就绪信息。'),
-          (readiness.sinks || []).map((sink) =>
-            h(
+          (readiness.sinks || []).map((sink) => {
+            const sinkStatus =
+              SINK_STATUS_LABELS[sink.status] || (sink.available ? '可用' : '未接入')
+            return h(
               'div',
               { key: sink.id, className: 'ds-source-item ds-row' },
               h('span', { className: 'ds-chip ' + (sink.available ? 'ds-chip-ok' : 'ds-chip-warn') }, sink.available ? '可用' : '未接入'),
               h('span', null, sink.label),
-              h('span', { className: 'ds-muted' }, sink.status + (sink.simulated ? ' · 仅本地模拟，无真实外发' : '') + (sink.configured ? ' · 已检测到配置项' : ' · 未配置')),
-            ),
-          ),
+              h(
+                'span',
+                { className: 'ds-muted' },
+                sinkStatus +
+                  (sink.simulated ? ' · 仅本地模拟，无真实外发' : '') +
+                  (sink.configured ? ' · 已检测到配置项' : ' · 未配置'),
+              ),
+            )
+          }),
         ),
       ),
       h(
