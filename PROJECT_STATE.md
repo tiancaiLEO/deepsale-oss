@@ -2,6 +2,14 @@
 
 ## Current Phase
 
+### 2B-1 · UI/UX 对标老 DeepSale 插件 1:1 改造 — IN PROGRESS（2026-12-23）
+
+- **阶段定位**：排在 2B 收口之后、2C 之前；只改 UI 展示层与同步文档，后端/接口/数据库/已有 2B 真实 E2E 数据不动；验收截止到 2B 推送卡片（本地模拟），2C 真实外发不实现不测试，「已推送」仅留占位。
+- **冻结执行文档**：[`docs/2B-1_UI_EXECUTION.md`](docs/2B-1_UI_EXECUTION.md)（阶段 0–6 任务、界面映射红线、产品决定、工程管理与回滚）；验收记录：[`docs/verification/2B-1.md`](docs/verification/2B-1.md)。
+- **工程管理**：基线 `863e1d6`（`tiancaiLEO/deepsale-oss-phase-2`，标签 `p2b-1-baseline-863e1d6`）在验收合并前保持不动；特性分支 `tiancaiLEO/oss-p2b-1-ui` 建在现有 UX 工作树 `oss-p2b-ux`；现有 Build 工作树对精确提交独立验证，Review 工作树只读审查，独立 UI 检查 Agent 用 Computer Use 做用户视角验收；不新建 Orca 会话/工作树。失败可逐阶段回滚到上一绿色提交或基线标签；不迁移数据库；合并后可用 revert/退回基线恢复。
+- **当前状态**：M0 文档存档与基线锁定；待执行功能映射 → 展示层改造 → 构建与自动化测试 → 真实跑批/用户视角验收 → 独立 Review → 合并回写。
+- **放行门禁**：UX 自检 → Build 独立构建/全量回归/隔离真机 E2E → 独立 UI 用户视角验收 → Review 只读 PASS → 总控合并。
+
 ### 2B 收口：READY FOR PO SIGN-OFF (A/B) — NOT MERGED YET（2026-12-22）
 
 分支 `tiancaiLEO/oss-p2b-safe31`，基线 `5e1b489`（已确认旧污染提交 `b821a0a` 非祖先提交）。状态：**`READY FOR PO SIGN-OFF (A/B) — NOT MERGED YET`**。代码与 UI 工程、BSK 真机链路、独立 UX 验收与 `blind-38` 盲评均已通过；唯独存在 1 项外部上游阻塞（TikHub `app_v2/get_image_note_detail` 对连续 3 篇新鲜 `normal` 图文笔记返回上游 HTTP 400），因此**尚未合并入 `tiancaiLEO/deepsale-oss-phase-2`、尚未开启 2C**，等待产品负责人 A/B 拍板（A：批准合并并推进 2C，保留外部 400 记录待恢复后单篇复验；B：暂缓合并等待上游恢复或切换详情端点）。详见 [2B 回执](docs/verification/2B.md)。
