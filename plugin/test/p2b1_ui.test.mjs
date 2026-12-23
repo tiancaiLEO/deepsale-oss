@@ -1864,3 +1864,125 @@ test('DeepSalePanel fails closed and clears stale scope data on mixed-scope resp
   assert.ok(failedText.includes('DeepSale 引擎查询失败'))
   assert.ok(failedText.includes('不会显示旧缓存'))
 })
+
+test('Default UI error notices humanize backend codes, internal IDs and network failures', async () => {
+  const client = loadClient(null, simpleReact())
+  assert.equal(
+    client.errorText({ code: 'judge_not_configured', detail: 'missing_required_config:DEEPSALE_LLM_BASE_URL' }),
+    '真实判官模型尚未配置完成；请先在设置完成模型配置',
+  )
+  assert.equal(
+    client.errorText({ code: 'run_in_progress', detail: 'run-0123456789abcdef' }),
+    '已有跑批正在进行，请等待结束或先停止当前跑批',
+  )
+  assert.equal(
+    client.errorText({ code: 'risk_blocked', detail: 'wall: environment_error:bsk_cli_exit' }),
+    '触发风控保护，当前操作已阻断；请确认风控状态后由人工处理',
+  )
+  assert.equal(
+    client.errorText({ code: 'invalid_options', detail: 'small_trial_quote_stale' }),
+    '启动选项已失效或发生变化，请刷新后重新确认',
+  )
+  assert.equal(client.errorText({ code: 'unauthorized_actor' }), '仅人工显式操作可执行该动作')
+  assert.equal(client.errorText(new Error('Failed to fetch')), '无法连接本地 DeepSale 引擎，请确认引擎运行正常后重试')
+  assert.equal(client.errorText(new Error('copy failed')), '请手动选择文本复制')
+  assert.equal(client.errorText(new Error('空内容')), '没有可复制的内容')
+  const unknown = client.errorText({ code: 'future_backend_code', detail: 'run-abcdef0123456789' })
+  assert.ok(/[一-鿿]/.test(unknown))
+  assert.equal(unknown.includes('future_backend_code'), false)
+  assert.equal(unknown.includes('run-abcdef'), false)
+
+  // Task start failure: backend 409 judge_not_configured + machine detail never reach the notice bar.
+  const base = panelRouter([])
+  let mode = 'start-fail'
+  const fetchImpl = (path, init) => {
+    const endpoint = String(path).split('?')[0].replace('/deepsale/api/v1', '')
+    const method = (init && init.method) || 'GET'
+    if (mode === 'start-fail' && endpoint === '/runs' && method === 'POST') {
+      return responseOf(
+        { ok: false, error: 'judge_not_configured', detail: 'missing_required_config:DEEPSALE_LLM_BASE_URL' },
+        409,
+      )
+    }
+    if (mode === 'refresh-fail' && endpoint === '/status') {
+      return responseOf({ ok: false, error: 'engine_unreachable', detail: 'fetch failed' }, 502)
+    }
+    return base.fetchImpl(path, init)
+  }
+  const harness = createHookHarness()
+  const mounted = loadClient(fetchImpl, harness.react)
+  harness.mount(mounted.DeepSalePanel, {})
+  await harness.settle(12)
+  byTestId(harness.tree, 'start-run').props.onClick()
+  await harness.settle(16)
+  const startNotice = textOf(byTestId(harness.tree, 'notice'))
+  assert.ok(startNotice.includes('真实判官模型尚未配置完成'))
+  for (const raw of ['judge_not_configured', 'missing_required_config', 'DEEPSALE_LLM_BASE_URL']) {
+    assert.equal(startNotice.includes(raw), false, raw)
+  }
+
+  mode = 'refresh-fail'
+  byTestId(harness.tree, 'refresh-all').props.onClick()
+  await harness.settle(12)
+  const refreshFailText = textOf(harness.tree)
+  assert.ok(refreshFailText.includes('无法连接本地 DeepSale 引擎'))
+  for (const raw of ['engine_unreachable', 'fetch failed']) {
+    assert.equal(refreshFailText.includes(raw), false, raw)
+  }
+
+  // Leads filter load failure uses the same humanized error path.
+  const leadsHarness = createHookHarness()
+  const leadsClient = loadClient(
+    () => responseOf({ ok: false, error: 'unknown_path', detail: '/leads' }, 404),
+    leadsHarness.react,
+  )
+  leadsHarness.mount(leadsClient.LeadsView, leadsProps())
+  await flush(leadsHarness)
+  const leadsText = textOf(leadsHarness.tree)
+  assert.ok(leadsText.includes('筛选失败：本地服务接口不可用'))
+  assert.equal(leadsText.includes('unknown_path'), false)
+
+  // Preferences load failure and query-plan preview failure stay Chinese-only.
+  const prefHarness = createHookHarness()
+  const prefClient = loadClient(
+    () => responseOf({ ok: false, error: 'invalid_pack', detail: 'design@1.0.0' }, 400),
+    prefHarness.react,
+  )
+  prefHarness.mount(prefClient.PreferencesPanel, {
+    packs: [{ name: 'design', version: '1.0.0', display_name: '设计' }],
+    selectedPackKey: 'design@1.0.0',
+    onSelectPackKey: () => {},
+    scopeKey: 'agency/client_alpha::client_alpha',
+    expectedWorkspace: 'agency/client_alpha',
+    expectedClient: 'client_alpha',
+    busy: false,
+    switchingClient: false,
+    nonce: 0,
+    act: () => Promise.resolve(),
+    setNotice: () => {},
+  })
+  await prefHarness.settle(6)
+  const prefText = textOf(prefHarness.tree)
+  assert.ok(prefText.includes('偏好读取失败：行业包信息无效'))
+  assert.equal(prefText.includes('invalid_pack'), false)
+
+  const planHarness = createHookHarness()
+  const planClient = loadClient(
+    () => responseOf({ ok: false, error: 'invalid_options', detail: 'small_trial_quote_stale' }, 409),
+    planHarness.react,
+  )
+  planHarness.mount(planClient.QueryPlanPanel, {
+    packs: [{ name: 'design', version: '1.0.0', display_name: '设计' }],
+    selectedPackKey: 'design@1.0.0',
+    onSelectPackKey: () => {},
+    busy: false,
+    scopeKey: 'agency/client_alpha::client_alpha',
+    onDone: () => {},
+  })
+  byTestId(planHarness.tree, 'query-plan-preview').props.onClick()
+  await flush(planHarness)
+  const planText = textOf(planHarness.tree)
+  assert.ok(planText.includes('调词计划失败：启动选项已失效或发生变化'))
+  assert.equal(planText.includes('invalid_options'), false)
+  assert.equal(planText.includes('small_trial_quote_stale'), false)
+})

@@ -1363,6 +1363,24 @@ const STYLE = `
 }
 
 `
+function requestError(code, detail, status) {
+  const error = new Error(String(code || 'request_failed'))
+  error.code = String(code || '')
+  error.status = status
+  if (detail === undefined || detail === null) {
+    error.detail = ''
+  } else if (typeof detail === 'string') {
+    error.detail = detail
+  } else {
+    try {
+      error.detail = JSON.stringify(detail)
+    } catch (failure) {
+      error.detail = ''
+    }
+  }
+  return error
+}
+
 function requestJson(path, options) {
   const init = options || {}
   init.headers = Object.assign({ Accept: 'application/json' }, init.headers || {})
@@ -1378,33 +1396,150 @@ function requestJson(path, options) {
       document = null
     }
     if (!document || typeof document !== 'object') {
-      throw new Error('返回体不是 JSON（HTTP ' + response.status + '）')
+      throw requestError('invalid_response', 'non_json_http_' + response.status, response.status)
     }
     if (!response.ok || document.ok === false) {
-      const reason = document.error || 'HTTP ' + response.status
-      const detail = document.detail ? '：' + document.detail : ''
-      throw new Error(String(reason) + detail)
+      throw requestError(document.error || 'http_' + response.status, document.detail, response.status)
     }
     return document
   })
 }
 
+const ERROR_LABELS = {
+  unauthorized: '当前会话未通过引擎鉴权，请刷新或在设置中检查连接',
+  unauthorized_actor: '仅人工显式操作可执行该动作',
+  confirmation_required: '需要人工二次确认后才能继续',
+  confirm_required: '需要人工二次确认后才能继续',
+  invalid_confirm: '二次确认信息无效，请重新确认后再操作',
+  risk_state_abnormal: '风险状态异常，已按不放行处理；不会自动清理或重置',
+  risk_blocked: '触发风控保护，当前操作已阻断；请确认风控状态后由人工处理',
+  risk_record_failed: '风险保护记录写入失败，操作已中止',
+  judge_not_configured: '真实判官模型尚未配置完成；请先在设置完成模型配置',
+  llm_not_configured: '模型尚未配置完成；请先在设置完成模型配置',
+  run_in_progress: '已有跑批正在进行，请等待结束或先停止当前跑批',
+  run_start_failed: '跑批启动失败，请稍后重试',
+  run_not_found: '未找到对应跑批记录，请刷新任务列表',
+  invalid_options: '启动选项已失效或发生变化，请刷新后重新确认',
+  small_trial_quote_stale: '小批试跑报价已变化，请刷新后确认最新单价与费用上限',
+  small_trial_quote_invalid: '小批试跑报价无效，请刷新后确认最新单价与费用上限',
+  small_trial_quote_required: '小批试跑需要先确认报价，请刷新后确认',
+  source_not_available: '当前来源未就绪，无法启动；请在设置查看来源状态',
+  source_not_configurable: '该来源不支持此配置',
+  scope_not_available: '当前工作区暂不支持该操作',
+  egress_state_abnormal: '付费源状态异常，已保持关闭',
+  budget_state_abnormal: '付费源预算状态异常，已保持关闭',
+  trial_state_abnormal: '试跑状态异常，已保持关闭',
+  budget_required: '请先填写有效的预算上限',
+  budget_conflict: '预算已被其他操作更新，请刷新后重试',
+  budget_precision_invalid: '预算精度不符合要求，请调整后重试',
+  invalid_budget: '预算金额无效，请重新填写',
+  invalid_budget_usd: '预算金额无效，请重新填写',
+  trial_budget_exceeded: '试跑预算超出上限，已拒绝',
+  enabled_must_be_boolean: '开关参数无效，请刷新后重试',
+  review_conflict: '该线索已被其他人审处理或版本已变化，请刷新后重试',
+  review_rejected: '该审核操作无法应用到当前线索，请刷新后重试',
+  decision_invalid: '审核决定无效，请刷新后重试',
+  content_revision_invalid: '线索版本无效，请刷新后重试',
+  content_revision_stale: '线索内容已更新，请刷新后重审',
+  judgment_protected: '该线索已有人工决定或交付记录，不能再被技术结果覆盖',
+  human_approval_required: '需要先有人工审核通过记录才能继续',
+  authorization_required: '需要先完成人工授权确认',
+  authorization_invalid: '授权信息与当前线索不一致，请刷新后重新确认',
+  delivery_refused: '发送前检查未通过，本次交付已拒绝',
+  delivery_blocked: '当前交付被阻断，请刷新后查看状态',
+  delivery_not_found: '未找到该交付记录，请刷新后重试',
+  delivery_not_awaiting_authorize: '该交付当前状态不允许授权或执行，请刷新后重试',
+  delivery_scope_invalid: '交付范围无效，已拒绝',
+  delivery_withdrawn: '该交付已撤回，不能继续操作',
+  already_delivered: '该线索已交付，不能重复执行',
+  payload_hash_changed: '交付内容已变化，请重新确认授权',
+  feedback_invalid: '回执信息无效，请刷新后重试',
+  feedback_requires_simulated_delivery: '仅本地模拟交付可填写回执',
+  invalid_delivery_id: '交付记录标识无效，请刷新后重试',
+  invalid_execute: '执行参数无效，请刷新后重试',
+  invalid_lead_id: '线索标识无效，请刷新后重试',
+  invalid_scope: '操作范围无效，请刷新后重试',
+  invalid_task_id: '任务标识无效，请刷新后重试',
+  invalid_workspace_id: '工作区标识无效，请刷新后重试',
+  task_unknown: '未找到对应任务，请刷新任务列表',
+  task_not_found: '未找到对应任务，请刷新任务列表',
+  task_invalid: '任务信息无效，请刷新后重试',
+  task_mismatch: '任务与线索不匹配，请刷新后重试',
+  task_pack_mismatch: '任务与行业包不匹配，请刷新后重试',
+  task_context_mismatch: '任务上下文不一致，请刷新后重试',
+  lead_missing: '未找到对应线索，请刷新后重试',
+  lead_required: '请先选择线索',
+  target_required: '请先选择交付目标',
+  target_changed: '交付目标已变化，请重新确认',
+  target_not_available: '所选交付目标当前不可用',
+  pack_not_found: '未找到对应行业包，请刷新后重试',
+  pack_required: '请先选择行业包',
+  invalid_pack: '行业包信息无效，请刷新后重试',
+  invalid_pack_filter: '行业包筛选无效，请刷新后重试',
+  invalid_pack_name: '行业包名称无效',
+  invalid_pack_version: '行业包版本无效',
+  pack_install_failed: '行业包安装失败，请刷新后重试',
+  pack_identity_mismatch: '行业包身份不一致，已拒绝',
+  pack_declaration_invalid: '行业包声明无效，已拒绝',
+  pack_must_be_an_object: '行业包内容格式无效',
+  invalid_selected_suggestions: '已选偏好建议无效，请刷新后重试',
+  selected_suggestions_required: '请先选择要应用的偏好建议',
+  too_many_suggestions: '选择的偏好建议过多，请调整后重试',
+  unknown_selected_suggestion: '偏好建议已失效，请刷新后重试',
+  invalid_clear: '清空参数无效，请刷新后重试',
+  invalid_client_preferences: '客户偏好信息无效，请刷新后重试',
+  invalid_max_queries: '调词数量上限无效，请调整后重试',
+  invalid_limit: '查询数量无效',
+  format_invalid: '导出格式无效，请选择 CSV 或 HTML',
+  invalid_format: '导出格式无效，请选择 CSV 或 HTML',
+  basename_invalid: '导出文件名无效，请重新生成',
+  path_escape: '导出路径超出允许范围，已拒绝',
+  export_directory_unavailable: '导出目录不可用，请检查导出设置',
+  field_not_allowed: '请求包含不支持的字段，请刷新后重试',
+  object_keys_invalid: '请求参数格式无效，请刷新后重试',
+  invalid_response: '本地服务返回格式异常，请稍后重试',
+  engine_unreachable: '无法连接本地 DeepSale 引擎，请确认引擎运行正常后重试',
+  identity_mismatch: '插件与本地引擎身份不一致，已拒绝连接',
+  proof_invalid: '本地引擎身份校验失败，已拒绝连接',
+  unknown_path: '本地服务接口不可用，请确认插件版本',
+  route_not_allowed: '当前操作不被允许',
+  method_not_allowed: '当前操作方式不被允许',
+  bad_url: '请求地址无效',
+  body_too_large: '请求内容过大，已拒绝',
+  body_must_be_an_object: '请求内容格式无效',
+  body_not_json: '请求内容格式无效',
+  body_unreadable: '请求内容读取失败',
+  unreadable: '返回内容读取失败',
+}
+
+function errorLabelForCode(code) {
+  const raw = code === undefined || code === null ? '' : String(code).trim()
+  if (!raw) return '操作未完成，请稍后重试'
+  if (ERROR_LABELS[raw]) return ERROR_LABELS[raw]
+  if (/^http_\d+$/.test(raw)) return '本地服务暂时不可用，请稍后重试'
+  if (/_mismatch$/.test(raw)) return '当前工作区、客户端或任务上下文不一致，请刷新后重试'
+  if (/_too_long$/.test(raw)) return '输入内容过长，请精简后重试'
+  if (/^invalid_/.test(raw) || /_invalid$/.test(raw)) return '请求参数无效，请刷新后重试'
+  if (/_required$/.test(raw)) return '缺少必要参数，请刷新后重试'
+  return '操作未完成，请稍后重试；如持续失败，请查看设置页的就绪状态'
+}
+
 function errorText(error) {
-  const text = String((error && error.message) || error)
-  if (
-    text.includes('small_trial_quote_stale') ||
-    text.includes('small_trial_quote_required') ||
-    text.includes('small_trial_quote_invalid')
-  ) {
-    return text + '；请刷新页面确认最新单价与本批费用上限后重试'
+  const explicitCode = error && typeof error.code === 'string' ? error.code.trim() : ''
+  if (explicitCode) return errorLabelForCode(explicitCode)
+  const text = String((error && error.message) || error || '').trim()
+  if (!text) return '操作未完成，请稍后重试'
+  if (ERROR_LABELS[text]) return ERROR_LABELS[text]
+  if (/Failed to fetch|fetch failed|NetworkError|Load failed|network error/i.test(text)) {
+    return ERROR_LABELS.engine_unreachable
   }
-  if (text.includes('unauthorized_actor')) {
-    return text + '；仅人工显式操作（actor=human）可解除熔断'
+  if (text === '空内容') return '没有可复制的内容'
+  if (text === 'copy failed') return '请手动选择文本复制'
+  if (/返回体不是 JSON|not valid json|unexpected token|unexpected end/i.test(text)) {
+    return ERROR_LABELS.invalid_response
   }
-  if (text.includes('risk_state_abnormal')) {
-    return text + '；风险状态异常，按不放行处理，不会自动清理或重置'
-  }
-  return text
+  if (/^[a-z][a-z0-9_]*$/i.test(text)) return errorLabelForCode(text)
+  return '操作未完成，请稍后重试；如持续失败，请查看设置页的就绪状态'
 }
 
 function formatAge(stamp) {
@@ -5941,6 +6076,7 @@ module.exports = {
   riskReasonLabel,
   llmErrorLabel,
   llmFailureLabel,
+  errorText,
   budgetDraftFromSource,
   rejectCodeLabel,
   rejectReasonLabel,

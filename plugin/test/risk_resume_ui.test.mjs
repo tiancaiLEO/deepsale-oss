@@ -623,7 +623,8 @@ test('DeepSalePanel clear failure notices for non-human and abnormal resume resp
     button.props.onClick()
     await harness.settle(12)
     const notice = textOf(byTestId(harness.tree, 'notice'))
-    assert.match(notice, new RegExp('操作失败：' + failure))
+    assert.match(notice, /^操作失败：/)
+    assert.equal(notice.includes(failure), false)
     if (failure === 'unauthorized_actor') {
       assert.match(notice, /仅人工显式操作/)
     } else {
@@ -930,6 +931,7 @@ test('in-flight resume from client_alpha never writes client_beta notice on dela
     assert.equal(byTestId(harness.tree, 'notice'), undefined)
     const betaText = textOf(harness.tree)
     assert.ok(!betaText.includes('人工解除熔断清除熔断墙并重置'))
+    assert.ok(!betaText.includes('risk_state_abnormal'))
     assert.ok(!betaText.includes('操作失败：risk_state_abnormal'))
     const betaButton = byTestId(harness.tree, 'risk-resume-btn')
     assert.ok(betaButton)
