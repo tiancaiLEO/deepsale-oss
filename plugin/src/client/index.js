@@ -38,21 +38,14 @@ const STATES = [
   { value: 'rejected_human', label: '人工拒绝' },
 ]
 
-const QUICK_REJECT_REASONS = [
-  { code: 'advertising', label: '同行广告' },
-  { code: 'fulltime_job', label: '全职求职' },
-  { code: 'city_mismatch', label: '非目标城市' },
-  { code: 'expired', label: '过期' },
-  { code: 'budget_mismatch', label: '预算不符' },
-]
 
 const DELIVERY_STATUS_LABELS = {
-  awaiting_authorize: '待推送（尚未授权）',
+  awaiting_authorize: '待推送',
   pending_execute: '已授权待执行（本地模拟）',
-  sending: '模拟发送中',
-  delivered: '已模拟交付（无真实外发）',
-  failed: '模拟发送失败（可重试）',
-  needs_reconcile: '待核对（禁止盲发）',
+  sending: '本地模拟中',
+  delivered: '已本地模拟交付',
+  failed: '本地模拟失败（可重试）',
+  needs_reconcile: '待核对（暂停执行）',
   revoked: '已取消/撤销',
   blocked: '已阻断',
 }
@@ -1577,18 +1570,80 @@ function CopyButton(props) {
   )
 }
 
-function safeLink(lead) {
-  const sourceText = lead.source_url === undefined || lead.source_url === null ? '' : String(lead.source_url)
+function safeLink(lead, options) {
+  const sourceText = lead && (lead.source_url === undefined || lead.source_url === null) ? '' : String(lead.source_url)
   if (!sourceText) return null
   const sourceHref = safeSourceUrl(sourceText)
+  const label = (options && options.label) || '打开原帖'
   if (sourceHref) {
-    return h('a', { href: sourceHref, target: '_blank', rel: 'noopener noreferrer' }, sourceText)
+    return h(
+      'a',
+      {
+        className: 'ds-original-link',
+        href: sourceHref,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        title: '在新标签页打开原帖',
+      },
+      label,
+    )
   }
-  return h('span', { className: 'ds-muted' }, sourceText)
+  return h('span', { className: 'ds-muted ds-link-disabled' }, '原帖链接不可用')
+}
+
+const PLATFORM_LABELS = {
+  xiaohongshu: '小红书',
+  boss_zhipin: 'BOSS直聘',
+}
+
+const LEAD_STATE_LABELS = {
+  pending_review: '待审核',
+  needs_rejudge: '待重判',
+  unresolved: '未判定/中止',
+  rejected_auto: '自动拒绝',
+  approved: '已通过',
+  rejected_human: '人工拒绝',
+}
+
+function platformLabel(value) {
+  const key = value === undefined || value === null ? '' : String(value)
+  return PLATFORM_LABELS[key] || '其他来源'
+}
+
+function leadStateLabel(value) {
+  const key = value === undefined || value === null ? '' : String(value)
+  return LEAD_STATE_LABELS[key] || '状态未知'
+}
+
+function packLabelForLead(lead, packs) {
+  if (!lead) return '行业包'
+  let name = ''
+  let version = ''
+  let display = ''
+  if (lead.pack && typeof lead.pack === 'object') {
+    name = String(lead.pack.name || '')
+    version = String(lead.pack.version || '')
+    display = String(lead.pack.display_name || '')
+  } else if (typeof lead.pack === 'string' && lead.pack) {
+    const parts = lead.pack.split('@')
+    name = parts[0] || ''
+    version = parts[1] || ''
+  }
+  if (!name) name = String(lead.pack_name || '')
+  if (!version) version = String(lead.pack_version || '')
+  if (display) return display
+  if (name && Array.isArray(packs)) {
+    const exact = packs.find(
+      (item) => String(item.name) === name && (!version || String(item.version) === version),
+    )
+    const byName = exact || packs.find((item) => String(item.name) === name)
+    if (byName) return String(byName.display_name || byName.name)
+  }
+  return name || '行业包'
 }
 
 function ReviewActions(props) {
-  const [customReason, setCustomReason] = React.useState('')
+  const inputRef = React.useRef ? React.useRef(null) : { current: null }
   const busy = Boolean(props.busy)
   const reject = (code, text) => {
     if (!props.onReview || busy) return
@@ -1596,74 +1651,137 @@ function ReviewActions(props) {
   }
   return h(
     'div',
-    { className: 'ds-col' },
+    { className: 'ds-review-actions' },
+    h('label', { className: 'ds-label' }, '拒绝原因（选填）'),
+    h('textarea', {
+      ref: inputRef,
+      defaultValue: '',
+      'data-testid': 'review-reason-input',
+      placeholder: '可写下拒绝原因，例如：同行广告、需求不匹配、已过期；留空也可直接拒绝。',
+      disabled: busy,
+    }),
     h(
       'div',
-      { className: 'ds-split' },
+      { className: 'ds-rowbtns' },
       h(
         'button',
         {
           type: 'button',
+          className: 'btn primary',
           'data-primary': 'true',
           'data-testid': 'review-pass',
           disabled: busy,
-          onClick: () => props.onReview && props.onReview(props.lead, 'pass'),
+          onClick: () => {
+            if (!props.onReview || busy) return
+            props.onReview(props.lead, 'pass')
+          },
         },
-        '通过（仅审核，进入待推送）',
+        '通过',
       ),
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'btn',
+          'data-testid': 'review-reject',
+          disabled: busy,
+          onClick: () => {
+            if (!props.onReview || busy) return
+            const node = inputRef.current
+            const text = node && typeof node.value === 'string' ? node.value.trim() : ''
+            reject('human_reject', text)
+          },
+        },
+        '拒绝',
+      ),
+    ),
+    h('div', { className: 'ds-note' }, '通过仅记录审核结论并进入待推送，不会自动外发；拒绝原因可留空。'),
+  )
+}
+
+function leadInfo(lead, packs) {
+  const extended = lead.extended && typeof lead.extended === 'object' ? lead.extended : null
+  const claims = (lead.claims && lead.claims.claims) || []
+  const unknowns = (lead.claims && lead.claims.unknowns) || []
+  const evidence = claims.map((claim) => String(claim.kind || '') + '：' + String(claim.value || '') + '（原文「' + String(claim.quote || '') + '」）')
+  const rejectText = lead.reject_reason
+    ? String(lead.reject_reason.text || lead.reject_reason.label || '').trim()
+    : ''
+  const decisionText = lead.decision && lead.decision.reason_text ? String(lead.decision.reason_text).trim() : ''
+  const hasDiagnostics = Boolean(
+    (extended && Object.keys(extended).length) ||
+      evidence.length ||
+      unknowns.length ||
+      lead.failure_reason ||
+      rejectText ||
+      decisionText,
+  )
+  return h(
+    'div',
+    { className: 'ds-lead-info' },
+    h('div', { className: 'ds-lead-text' }, lead.text || ''),
+    h(
+      'div',
+      { className: 'ds-lead-meta' },
+      h('span', null, '行业包：' + packLabelForLead(lead, packs)),
+      h('span', null, '来源：' + platformLabel(lead.platform)),
+      lead.city ? h('span', null, '城市：' + String(lead.city)) : null,
+      h('span', null, '发布：' + formatAge(lead.published_at)),
     ),
     h(
       'div',
       { className: 'ds-row' },
-      h('span', { className: 'ds-muted' }, '快捷拒因：'),
-      QUICK_REJECT_REASONS.map((item) =>
-        h(
-          'button',
-          {
-            key: item.code,
-            type: 'button',
-            'data-testid': 'quick-reject-' + item.code,
-            disabled: busy,
-            onClick: () => reject(item.code, item.label),
-          },
-          item.label,
-        ),
-      ),
+      lead.state === 'rejected_human'
+        ? h('span', { className: 'badge err' }, '人工拒因已记录（仅本工作区同包按批统计）')
+        : null,
+      lead.decision_actor ? h('span', { className: 'badge' }, '已人工审核') : null,
+      lead.delivery_count ? h('span', { className: 'badge ok' }, '本地模拟交付 ' + String(lead.delivery_count) + ' 次') : null,
+      lead.feedback_code ? h('span', { className: 'badge acc' }, '回执 ' + String(lead.feedback_code)) : null,
     ),
-    h(
-      'div',
-      { className: 'ds-split' },
-      h('input', {
-        value: customReason,
-        'data-testid': 'custom-reject-input',
-        placeholder: '自定义拒因（写入 reason_code=human_reject / reason_text）',
-        onChange: (event) => setCustomReason(event.target.value),
-      }),
-      h(
-        'button',
-        {
-          type: 'button',
-          'data-testid': 'custom-reject-button',
-          disabled: busy || !customReason.trim(),
-          onClick: () => {
-            const text = customReason.trim()
-            if (!text) return
-            reject('human_reject', text)
-          },
-        },
-        '自定义拒绝',
-      ),
-    ),
+    safeLink(lead, { label: '打开原帖' }),
+    decisionText
+      ? h('div', { className: 'ds-lead-reason' }, '人工拒绝原因：' + decisionText)
+      : lead.state === 'rejected_human'
+        ? h('div', { className: 'ds-lead-reason' }, '人工拒绝（未填写原因）')
+        : null,
+    rejectText
+      ? h('div', { className: 'ds-lead-reason' }, '判定未通过：' + rejectText)
+      : null,
+    hasDiagnostics
+      ? h(
+          'details',
+          { className: 'ds-more' },
+          h('summary', null, '详情与诊断'),
+          h(
+            'div',
+            { className: 'ds-debug-block' },
+            rejectText ? h('div', null, '拒因记录：' + rejectText) : null,
+            decisionText ? h('div', null, '人工拒因：' + decisionText) : null,
+            extended && Object.keys(extended).length
+              ? h('div', null, '扩展字段：' + JSON.stringify(extended))
+              : null,
+            evidence.length ? h('div', null, '证据引用：\n' + evidence.join('\n')) : null,
+            unknowns.length ? h('div', null, '未知项：' + unknowns.join('、')) : null,
+            lead.failure_reason
+              ? h(
+                  'div',
+                  null,
+                  '技术失败：' +
+                    (lead.error_code ? '[' + String(lead.error_code) + '] ' : '') +
+                    String(lead.failure_reason) +
+                    (lead.failure_count ? '（累计 ' + String(lead.failure_count) + ' 次）' : '') +
+                    (lead.next_retry_at ? '；最早可重试时点 ' + formatAge(lead.next_retry_at) : '') +
+                    '；待重判，不计质量拒绝',
+                )
+              : null,
+          ),
+        )
+      : null,
   )
 }
 
 function LeadRow(props) {
   const lead = props.lead
-  const extended = lead.extended && typeof lead.extended === 'object' ? lead.extended : null
-  const claims = (lead.claims && lead.claims.claims) || []
-  const unknowns = (lead.claims && lead.claims.unknowns) || []
-  const evidence = claims.map((claim) => claim.kind + '：' + claim.value + '（原文「' + claim.quote + '」）')
-  const sourceText = lead.source_url === undefined || lead.source_url === null ? '' : String(lead.source_url)
   const showActions = lead.state === 'pending_review' && typeof props.onReview === 'function'
   const deliveryRefs = Array.isArray(lead.delivery_refs) ? lead.delivery_refs : []
   const latestDeliveryRef = deliveryRefs.length ? deliveryRefs[deliveryRefs.length - 1] : ''
@@ -1674,57 +1792,13 @@ function LeadRow(props) {
     h(
       'div',
       { className: 'ds-lead-head' },
-      h('strong', null, lead.lead_code),
-      h('span', { className: 'ds-chip' }, String(lead.platform || '') + '/' + String(lead.object_type || '')),
-      h('span', { className: 'ds-chip' }, lead.state || ''),
-      lead.pack_name ? h('span', { className: 'ds-chip' }, String(lead.pack_name) + '@' + String(lead.pack_version || '')) : null,
-      lead.decision_actor ? h('span', { className: 'ds-chip' }, '人工 ' + (lead.decision_scope || '')) : null,
-      lead.state === 'rejected_human' ? h('span', { className: 'ds-chip' }, '人工拒因已记录（仅本工作区同包按批统计）') : null,
-      lead.feedback_code ? h('span', { className: 'ds-chip' }, '反馈 ' + lead.feedback_code) : null,
-      lead.delivery_count ? h('span', { className: 'ds-chip' }, '已模拟交付 ' + lead.delivery_count) : null,
+      h('span', { className: 'ds-lead-code' }, String(lead.lead_code || '')),
+      h('span', { className: 'badge' }, packLabelForLead(lead, props.packs)),
+      h('span', { className: 'badge acc' }, leadStateLabel(lead.state)),
+      lead.decision_actor ? h('span', { className: 'badge' }, '已人工审核') : null,
+      lead.state === 'rejected_auto' ? h('span', { className: 'badge err' }, '自动拒绝') : null,
     ),
-    h('div', { className: 'ds-text' }, lead.text || ''),
-    h(
-      'div',
-      { className: 'ds-row ds-muted' },
-      lead.task_id ? h('span', null, '任务 ' + lead.task_id) : null,
-      lead.city ? h('span', null, '城市 ' + lead.city) : null,
-      h('span', null, '版本 ' + (lead.content_revision || '')),
-      h('span', null, '发布时间 ' + formatAge(lead.published_at)),
-      h('span', null, '批次 ' + (lead.batches || []).join(', ')),
-    ),
-    safeLink(lead),
-    extended && Object.keys(extended).length
-      ? h('div', { className: 'ds-evidence' }, '扩展字段：' + JSON.stringify(extended))
-      : null,
-    evidence.length ? h('div', { className: 'ds-evidence' }, '证据引用：\n' + evidence.join('\n')) : null,
-    unknowns.length ? h('div', { className: 'ds-muted' }, '未知项：' + unknowns.join('、')) : null,
-    lead.reject_reason
-      ? h(
-          'div',
-          { className: 'ds-evidence' },
-          '判定依据：' + (lead.reject_reason.code || '') + ' ' + (lead.reject_reason.text || ''),
-        )
-      : null,
-    lead.decision && lead.decision.reason_text
-      ? h(
-          'div',
-          { className: 'ds-evidence' },
-          '人工拒因：' + (lead.decision.reason_code || '') + ' ' + (lead.decision.reason_text || ''),
-        )
-      : null,
-    lead.failure_reason
-      ? h(
-          'div',
-          { className: 'ds-evidence' },
-          '技术失败：' +
-            (lead.error_code ? '[' + lead.error_code + '] ' : '') +
-            lead.failure_reason +
-            (lead.failure_count ? '（累计 ' + lead.failure_count + ' 次）' : '') +
-            (lead.next_retry_at ? '；最早可重试时点 ' + formatAge(lead.next_retry_at) : '') +
-            '；待重判，不计质量拒绝',
-        )
-      : null,
+    leadInfo(lead, props.packs),
     lead.state === 'rejected_human'
       ? h(
           'div',
@@ -1733,6 +1807,7 @@ function LeadRow(props) {
             'button',
             {
               type: 'button',
+              className: 'btn ghost mini',
               'data-testid': 'goto-tuning-' + lead.lead_code,
               disabled: props.busy,
               onClick: () => {
@@ -1747,18 +1822,106 @@ function LeadRow(props) {
     showFeedback
       ? h(
           'div',
-          { className: 'ds-col' },
-          h(
-            'div',
-            { className: 'ds-split' },
-            h('span', { className: 'ds-muted' }, '已模拟交付快捷回执：'),
-            h('button', { type: 'button', 'data-testid': 'lead-feedback-A-' + lead.lead_code, disabled: props.busy, onClick: () => props.onFeedback(lead, 'A', latestDeliveryRef) }, 'A 已联系'),
-            h('button', { type: 'button', 'data-testid': 'lead-feedback-B-' + lead.lead_code, disabled: props.busy, onClick: () => props.onFeedback(lead, 'B', latestDeliveryRef) }, 'B 未联系'),
-            h('button', { type: 'button', 'data-testid': 'lead-feedback-C-' + lead.lead_code, disabled: props.busy, onClick: () => props.onFeedback(lead, 'C', latestDeliveryRef) }, 'C 不感兴趣'),
-            h('button', { type: 'button', 'data-testid': 'lead-feedback-D-' + lead.lead_code, disabled: props.busy, onClick: () => props.onFeedback(lead, 'D', latestDeliveryRef) }, 'D 已成单'),
-          ),
+          { className: 'ds-feedback-row' },
+          h('span', { className: 'ds-muted' }, '本地模拟交付回执：'),
+          h('button', { type: 'button', className: 'btn mini', 'data-testid': 'lead-feedback-A-' + lead.lead_code, disabled: props.busy, onClick: () => props.onFeedback(lead, 'A', latestDeliveryRef) }, 'A 已联系'),
+          h('button', { type: 'button', className: 'btn mini', 'data-testid': 'lead-feedback-B-' + lead.lead_code, disabled: props.busy, onClick: () => props.onFeedback(lead, 'B', latestDeliveryRef) }, 'B 未联系'),
+          h('button', { type: 'button', className: 'btn mini', 'data-testid': 'lead-feedback-C-' + lead.lead_code, disabled: props.busy, onClick: () => props.onFeedback(lead, 'C', latestDeliveryRef) }, 'C 不感兴趣'),
+          h('button', { type: 'button', className: 'btn mini', 'data-testid': 'lead-feedback-D-' + lead.lead_code, disabled: props.busy, onClick: () => props.onFeedback(lead, 'D', latestDeliveryRef) }, 'D 已成单'),
         )
       : null,
+  )
+}
+
+function LeadDrawer(props) {
+  const lead = props.lead || null
+  const packs = props.packs || []
+  const code = lead && lead.lead_code ? String(lead.lead_code) : ''
+  React.useEffect(() => {
+    if (!lead || typeof document === 'undefined' || !document.addEventListener) return undefined
+    const onKey = (event) => {
+      if (event && event.key === 'Escape' && typeof props.onClose === 'function') props.onClose()
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [code])
+  if (!lead) return null
+  const showActions = lead.state === 'pending_review' && typeof props.onReview === 'function'
+  return h(
+    'div',
+    { className: 'ds-drawer-layer', 'data-testid': 'lead-drawer-layer' },
+    h('div', {
+      className: 'ds-drawer-mask',
+      'data-testid': 'lead-drawer-mask',
+      onClick: () => {
+        if (typeof props.onClose === 'function') props.onClose()
+      },
+    }),
+    h(
+      'aside',
+      {
+        className: 'ds-drawer',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': '线索详情',
+        'data-testid': 'lead-drawer',
+      },
+      h(
+        'div',
+        { className: 'ds-dhead' },
+        h(
+          'div',
+          { className: 'ds-dh1' },
+          h('b', null, code),
+          h(
+            'div',
+            { className: 'ds-dh2' },
+            h('span', { className: 'badge' }, packLabelForLead(lead, packs)),
+            h('span', { className: 'badge acc' }, leadStateLabel(lead.state)),
+            lead.city ? h('span', null, String(lead.city)) : null,
+            h('span', null, formatAge(lead.published_at)),
+          ),
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'ds-close',
+            'data-testid': 'lead-drawer-close',
+            'aria-label': '关闭线索详情',
+            onClick: () => {
+              if (typeof props.onClose === 'function') props.onClose()
+            },
+          },
+          '×',
+        ),
+      ),
+      h(
+        'div',
+        { className: 'ds-dbody' },
+        leadInfo(lead, packs),
+        showActions ? h(ReviewActions, { lead, busy: props.busy, onReview: props.onReview }) : null,
+        lead.state === 'rejected_human'
+          ? h(
+              'div',
+              { className: 'ds-row', style: { marginTop: '10px' } },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn ghost',
+                  'data-testid': 'drawer-goto-tuning-' + code,
+                  disabled: props.busy,
+                  onClick: () => {
+                    if (typeof props.onGotoTuning === 'function') props.onGotoTuning(lead)
+                  },
+                },
+                '查看调词与偏好',
+              ),
+            )
+          : null,
+      ),
+    ),
   )
 }
 
@@ -2581,9 +2744,32 @@ function TasksView(props) {
 }
 
 function ReviewView(props) {
-  const data = props.data
+  const data = props.data || {}
+  const packs = data.packs || []
   const queue = data.queue || { queue: [], count: 0 }
   const pending = data.leadsPending || []
+  const deliveries = data.deliveries || { items: [], targets: [] }
+  const deliveryItems = Array.isArray(deliveries.items) ? deliveries.items : []
+  const statusDoc = data.status && data.status.status ? data.status.status : {}
+  const funnel = statusDoc.funnel || {}
+  const [tab, setTab] = React.useState('review')
+  const queueCount = Number(queue.count || 0)
+  const pendingCount =
+    funnel.pending_review !== undefined && funnel.pending_review !== null
+      ? Number(funnel.pending_review || 0)
+      : pending.length
+  const pushCount =
+    funnel.pending_push !== undefined && funnel.pending_push !== null
+      ? Number(funnel.pending_push || 0)
+      : deliveryItems.filter(
+          (item) =>
+            item.status === 'awaiting_authorize' ||
+            item.status === 'pending_execute' ||
+            item.status === 'sending' ||
+            item.status === 'failed' ||
+            item.status === 'needs_reconcile',
+        ).length
+  const rejectedCount = Number(funnel.rejected_human || 0) + Number(funnel.rejected_auto || 0)
   const retry = () => {
     props.act(
       () => requestJson(API + '/rejudge/run', { method: 'POST', body: {} }),
@@ -2596,90 +2782,166 @@ function ReviewView(props) {
       },
     )
   }
-  const review = (lead, decision, reasonCode, reasonText) => {
-    if (props.busy) return
-    const body = {
-      actor: 'human',
-      scope: 'review_only',
-      decision,
-      task_id: lead.task_id,
-      content_revision: lead.content_revision,
-    }
-    if (decision === 'reject') {
-      body.reason_code = reasonCode || 'human_reject'
-      body.reason_text = reasonText || ''
-    }
-    props.act(
-      () => requestJson(API + '/leads/' + encodeURIComponent(lead.lead_code) + '/review', { method: 'POST', body }),
-      () =>
-        decision === 'pass'
-          ? '已通过（仅审核，进入待推送；未创建外发授权）：' + lead.lead_code
-          : '已拒绝并记录拒因（' + (reasonCode || 'human_reject') + '）：' + lead.lead_code,
-    )
+  const openLead = (lead) => {
+    if (typeof props.onOpenLead === 'function') props.onOpenLead(lead)
   }
+  const pipelineStep = (label, value, tone) =>
+    h(
+      'div',
+      { className: 'ds-pstep' },
+      h('span', { className: 'pn' }, value === null || value === undefined ? '—' : String(value)),
+      h('span', { className: 'pl' }, label),
+      tone ? h('span', { className: 'badge ' + tone }, tone === 'warn' ? '需处理' : tone === 'acc' ? '2C 接入' : '') : null,
+    )
+  const tabButton = (id, label, count) =>
+    h(
+      'button',
+      {
+        type: 'button',
+        role: 'tab',
+        'aria-selected': tab === id ? 'true' : 'false',
+        className: tab === id ? 'on' : '',
+        'data-testid': 'review-tab-' + id,
+        onClick: () => setTab(id),
+      },
+      h('span', null, label),
+      h('span', { className: 'n' }, count === null || count === undefined ? '' : String(count)),
+    )
   return h(
     'div',
     { className: 'ds-col' },
+    h(ViewHead, {
+      title: '线索处理',
+      meta: '逐条核对线索，再决定通过或拒绝；通过后进入待推送，可在此确认本地模拟交付与回执。',
+    }),
     h(
       'div',
-      { className: queue.count > 0 ? 'ds-banner' : 'ds-card' },
-      h(
-        'div',
-        { className: 'ds-row' },
-        h('span', { className: 'ds-title' }, '待重判'),
-        h('span', { className: 'ds-chip' }, String(queue.count || 0) + ' 条技术失败'),
-        queue.count > 0
-          ? h(
-              'button',
-              {
-                type: 'button',
-                'data-primary': 'true',
-                'data-testid': 'rejudge-run',
-                disabled: props.busy,
-                onClick: retry,
-              },
-              '一键重试判定',
-            )
-          : null,
-      ),
-      h('div', { className: 'ds-muted' }, '仅人工点击后重判超时/解析失败等技术失败项；已人审或已交付的线索受保护，不会覆盖，也不会自动重判。'),
-      (queue.queue || []).length
+      { className: 'ds-pipeline', 'aria-label': '线索流转概览' },
+      pipelineStep('待审核', pendingCount),
+      h('span', { className: 'parrow', 'aria-hidden': 'true' }, '›'),
+      pipelineStep('待重判', queueCount, queueCount > 0 ? 'warn' : ''),
+      h('span', { className: 'parrow', 'aria-hidden': 'true' }, '›'),
+      pipelineStep('待推送', pushCount),
+      h('span', { className: 'parrow', 'aria-hidden': 'true' }, '›'),
+      pipelineStep('已推送', null, 'acc'),
+      h('span', { className: 'parrow', 'aria-hidden': 'true' }, '›'),
+      pipelineStep('已拒绝', rejectedCount),
+    ),
+    queueCount > 0
+      ? h(
+          'div',
+          { className: 'ds-banner', role: 'status', 'data-testid': 'rejudge-banner' },
+          h('b', null, '待重判 ' + queueCount + ' 条'),
+          h(
+            'span',
+            null,
+            '仅人工点击后重判超时/解析失败等技术失败项；已人审或已交付的线索受保护，不会覆盖，也不会自动重判。',
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'btn',
+              'data-testid': 'rejudge-run',
+              disabled: props.busy,
+              onClick: retry,
+            },
+            '一键重试判定',
+          ),
+          (queue.queue || []).length
+            ? h(
+                'details',
+                { className: 'ds-more', style: { flexBasis: '100%' } },
+                h('summary', null, '查看待重判明细'),
+                h(
+                  'div',
+                  { className: 'ds-debug-block' },
+                  (queue.queue || []).slice(0, 10).map((item) =>
+                    h(
+                      'div',
+                      { key: String(item.judgment_id), 'data-testid': 'rejudge-item-' + String(item.judgment_id) },
+                      '错误 ' +
+                        String(item.error_code || '—') +
+                        ' · ' +
+                        String(item.failure_reason || '') +
+                        ' · 累计失败 ' +
+                        String(item.failure_count || 0) +
+                        ' 次' +
+                        (item.next_retry_at ? ' · 最早重试 ' + formatAge(item.next_retry_at) : ''),
+                    ),
+                  ),
+                ),
+              )
+            : null,
+        )
+      : null,
+    h(
+      'div',
+      { className: 'ftabs', role: 'tablist', 'aria-label': '线索处理分区' },
+      tabButton('review', '待审核', pendingCount),
+      tabButton('push', '待推送', pushCount),
+      tabButton('sent', '已推送', null),
+    ),
+    tab === 'review'
+      ? pending.length
         ? h(
             'ul',
-            null,
-            (queue.queue || []).slice(0, 10).map((item) =>
+            { className: 'list ds-flow-list' },
+            pending.map((lead) =>
               h(
                 'li',
-                { key: String(item.judgment_id), className: 'ds-row ds-muted', 'data-testid': 'rejudge-item-' + String(item.judgment_id) },
-                h('span', null, '错误 ' + String(item.error_code || '—')),
-                h('span', null, String(item.failure_reason || '')),
-                h('span', null, '累计失败 ' + String(item.failure_count || 0) + ' 次'),
-                item.next_retry_at ? h('span', null, '最早重试 ' + formatAge(item.next_retry_at)) : null,
-                item.judge_version ? h('span', null, String(item.judge_version)) : null,
+                { key: lead.lead_id || lead.lead_code },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'ds-flow-row',
+                    'data-testid': 'flow-lead-' + lead.lead_code,
+                    onClick: () => openLead(lead),
+                  },
+                  h('span', { className: 'ds-flow-code' }, String(lead.lead_code || '')),
+                  h(
+                    'span',
+                    { className: 'ds-flow-cell' },
+                    h('span', { className: 'ds-packdot' }),
+                    h('span', { className: 'ds-flow-pack' }, packLabelForLead(lead, packs)),
+                  ),
+                  h(
+                    'span',
+                    { className: 'ds-flow-copy' },
+                    h('b', null, String(lead.text || '（无正文）')),
+                    h(
+                      'span',
+                      null,
+                      [
+                        lead.city ? String(lead.city) : '',
+                        platformLabel(lead.platform),
+                        formatAge(lead.published_at),
+                      ]
+                        .filter(Boolean)
+                        .join(' · '),
+                    ),
+                  ),
+                  h('span', { className: 'badge acc' }, leadStateLabel(lead.state)),
+                  h('span', { className: 'ds-chev', 'aria-hidden': 'true' }, '›'),
+                ),
               ),
             ),
           )
-        : null,
-    ),
-    h(
-      'div',
-      { className: 'ds-card' },
-      h('div', { className: 'ds-title' }, '待审核线索（' + pending.length + '）'),
-      pending.length
-        ? h(
-            'ul',
-            null,
-            pending.map((lead) =>
-              h(LeadRow, {
-                key: lead.lead_id,
-                lead,
-                busy: props.busy,
-                onReview: review,
-              }),
-            ),
+        : h(
+            'div',
+            { className: 'empty' },
+            h('b', null, '暂无待审核线索'),
+            h('span', null, props.loading ? '载入中…' : '先到「任务」发起一轮跑批，产出的线索会出现在这里。'),
           )
-        : h('div', { className: 'ds-muted' }, props.loading ? '载入中…' : '暂无待审核线索。先到「任务」视图发起一次离线样例跑批。'),
-    ),
+      : tab === 'push'
+        ? h(PushView, { data, busy: props.busy, act: props.act, loading: props.loading })
+        : h(
+            'div',
+            { className: 'empty', 'data-testid': 'push-sent-placeholder' },
+            h('b', null, '已推送 · 2C 阶段接入'),
+            h('span', null, '真实飞书 / 企业微信推送与外部回执将在 2C 阶段接入；当前不展示、不伪造任何推送记录。'),
+          ),
   )
 }
 
@@ -2690,7 +2952,7 @@ function PushCard(props) {
   const [confirm, setConfirm] = React.useState(null)
   const [feedbackBusy, setFeedbackBusy] = React.useState(false)
   const busy = Boolean(props.busy) || feedbackBusy
-  const statusLabel = DELIVERY_STATUS_LABELS[item.status] || item.status
+  const statusLabel = DELIVERY_STATUS_LABELS[item.status] || '状态未明'
   const chooseTarget = () => {
     if (!targets.some((entry) => entry.id === target)) return targets.length ? targets[0].id : 'simulated_local'
     return target
@@ -2699,7 +2961,7 @@ function PushCard(props) {
     const found = targets.find((entry) => entry.id === id)
     if (found) return found.label
     if (id === item.target && item.target_label) return item.target_label
-    return String(id || '（未指定）')
+    return id ? String(id) : '本地模拟出口'
   }
   React.useEffect(() => {
     setConfirm(null)
@@ -2733,91 +2995,118 @@ function PushCard(props) {
     }
     props.act(
       () => requestJson(API + '/deliveries/authorize', { method: 'POST', body }),
-      (doc) => doc.status === 'delivered'
-        ? '模拟交付完成：' + (doc.delivery_ref || '') + '（本地模拟出口，无真实外发）'
-        : '已记录结果：' + (doc.status || '') + '（无真实外发）',
+      (doc) =>
+        doc.status === 'delivered'
+          ? '模拟交付完成（本地模拟出口，无真实外发）'
+          : '已记录本地模拟结果（无真实外发）',
     ).then(() => setConfirm(null))
   }
   const executePending = () => {
     if (busy || !item.task_ref || !executeConfirmValid || !confirm) return
     const snap = confirm
     props.act(
-      () => requestJson(API + '/deliveries/' + encodeURIComponent(item.task_ref) + '/execute', {
-        method: 'POST',
-        body: {
-          actor: 'human',
-          confirm: true,
-          target: snap.target,
-          content_revision: snap.content_revision,
-        },
-      }),
-      (doc) => doc.status === 'delivered'
-        ? '模拟交付完成：' + (doc.delivery_ref || '') + '（无真实外发）'
-        : '执行结果：' + (doc.status || '') + (doc.reason ? '（' + doc.reason + '）' : ''),
+      () =>
+        requestJson(API + '/deliveries/' + encodeURIComponent(item.task_ref) + '/execute', {
+          method: 'POST',
+          body: {
+            actor: 'human',
+            confirm: true,
+            target: snap.target,
+            content_revision: snap.content_revision,
+          },
+        }),
+      (doc) =>
+        doc.status === 'delivered'
+          ? '模拟交付完成（本地模拟出口，无真实外发）'
+          : '本地模拟执行结果：' + (doc.status || '') + (doc.reason ? '（' + doc.reason + '）' : ''),
     ).then(() => setConfirm(null))
   }
   const cancel = () => {
     if (busy || !item.task_ref) return
     props.act(
-      () => requestJson(API + '/deliveries/' + encodeURIComponent(item.task_ref) + '/cancel', {
-        method: 'POST',
-        body: { actor: 'human', reason: 'sidebar_cancel' },
-      }),
-      (doc) => '已撤销待推送授权：' + (doc.authorization_id || item.task_ref || ''),
+      () =>
+        requestJson(API + '/deliveries/' + encodeURIComponent(item.task_ref) + '/cancel', {
+          method: 'POST',
+          body: { actor: 'human', reason: 'sidebar_cancel' },
+        }),
+      () => '已撤销待推送授权（仅本地记录，不会发生任何外发）',
     )
   }
   const withdraw = () => {
     if (busy || item.status !== 'awaiting_authorize') return
     props.act(
-      () => requestJson(API + '/deliveries/' + encodeURIComponent(item.lead_code) + '/cancel', {
-        method: 'POST',
-        body: { actor: 'human', reason: 'sidebar_withdraw' },
-      }),
-      (doc) =>
-        '已从待推送撤出：' +
-        (doc.lead_code || item.lead_code) +
-        '（仅本地记录，零授权/零任务/零交付，不会发生任何外发）',
+      () =>
+        requestJson(API + '/deliveries/' + encodeURIComponent(item.lead_code) + '/cancel', {
+          method: 'POST',
+          body: { actor: 'human', reason: 'sidebar_withdraw' },
+        }),
+      () => '已从待推送撤出（仅本地记录，未创建授权/任务/交付，不会发生任何外发）',
     )
   }
   const feedback = (letter) => {
     if (busy || !item.delivery_ref) return
     setFeedbackBusy(true)
     props.act(
-      () => requestJson(API + '/deliveries/' + encodeURIComponent(item.delivery_ref) + '/feedback', {
-        method: 'POST',
-        body: { actor: 'human', reply: letter },
-      }),
-      (doc) => '已登记回执 ' + letter + '（' + (doc.feedback && doc.feedback.state ? doc.feedback.state : '') + '）；A 不计入成交，仅 D 计为成交。',
+      () =>
+        requestJson(API + '/deliveries/' + encodeURIComponent(item.delivery_ref) + '/feedback', {
+          method: 'POST',
+          body: { actor: 'human', reply: letter },
+        }),
+      (doc) =>
+        '已登记回执 ' + letter + '（' + (doc.feedback && doc.feedback.state ? doc.feedback.state : '') + '）；A 不计入成交，仅 D 计为成交。',
     ).then(() => setFeedbackBusy(false))
   }
-  const preview = item.preview || {}
+  const statusTone =
+    item.status === 'delivered'
+      ? 'ok'
+      : item.status === 'needs_reconcile' || item.status === 'failed' || item.status === 'blocked'
+        ? 'err'
+        : item.status === 'revoked'
+          ? ''
+          : 'warn'
   return h(
     'li',
-    { className: 'ds-lead', 'data-testid': 'push-' + item.lead_code },
+    { className: 'ds-lead ds-push-card', 'data-testid': 'push-' + item.lead_code },
     h(
       'div',
       { className: 'ds-lead-head' },
-      h('strong', null, item.lead_code),
-      h('span', { className: 'ds-chip ' + (item.status === 'delivered' ? 'ds-chip-ok' : item.status === 'needs_reconcile' || item.status === 'failed' ? 'ds-chip-bad' : 'ds-chip-warn') }, statusLabel),
-      h('span', { className: 'ds-chip' }, '本地模拟出口 · 无真实外发'),
-      item.feedback ? h('span', { className: 'ds-chip' }, '回执 ' + item.feedback.reply + ' / ' + item.feedback.state) : null,
+      h('span', { className: 'ds-lead-code' }, String(item.lead_code || '')),
+      h('span', { className: 'badge ' + statusTone }, statusLabel),
+      h('span', { className: 'badge acc' }, '本地模拟出口 · 无真实外发'),
+      item.feedback
+        ? h('span', { className: 'badge' }, '回执 ' + String(item.feedback.reply || '') + ' / ' + String(item.feedback.state || ''))
+        : null,
     ),
     h(
       'div',
-      { className: 'ds-row ds-muted' },
-      h('span', null, '任务 ' + item.task_id),
-      h('span', { 'data-testid': 'push-revision-' + item.lead_code }, '版本 ' + item.content_revision),
-      item.target
-        ? h('span', { 'data-testid': 'push-target-' + item.lead_code }, '实际目标 ' + targetLabel(item.target) + '（' + item.target + '）')
-        : h('span', null, '目标 ' + targetLabel(chooseTarget()) + '（' + chooseTarget() + '）'),
-      h('span', null, '批次 ' + item.batch_id),
+      { className: 'ds-lead-meta' },
+      h('span', null, '目标：' + targetLabel(item.status === 'awaiting_authorize' ? chooseTarget() : item.target || chooseTarget())),
+      item.source_url ? h('span', null, platformLabel(item.platform)) : null,
     ),
-    h('div', { className: 'ds-text' }, item.text || ''),
-    safeLink(item),
+    h('div', { className: 'ds-text ds-lead-text' }, item.text || ''),
     h(
       'div',
-      { className: 'ds-evidence' },
-      '推送内容预览（原样引用）：\n' + String(item.quote || item.text || '') + '\n来源链接：' + String(item.source_url || '（无）'),
+      { className: 'ds-row' },
+      safeLink(item, { label: '打开原帖' }),
+      item.status === 'awaiting_authorize'
+        ? h(
+            'button',
+            {
+              type: 'button',
+              className: 'btn mini',
+              'data-testid': 'push-withdraw-' + item.lead_code,
+              disabled: busy,
+              onClick: withdraw,
+            },
+            '取消/撤出待推送',
+          )
+        : null,
+    ),
+    h(
+      'details',
+      { className: 'ds-more' },
+      h('summary', null, '查看待推送内容预览'),
+      h('div', { className: 'ds-evidence' }, String(item.quote || item.text || '')),
     ),
     item.status === 'awaiting_authorize'
       ? h(
@@ -2826,7 +3115,7 @@ function PushCard(props) {
           h(
             'div',
             { className: 'ds-row' },
-            h('span', { className: 'ds-muted' }, '模拟出口目标'),
+            h('span', { className: 'ds-label' }, '模拟出口目标'),
             h(
               'select',
               {
@@ -2838,16 +3127,19 @@ function PushCard(props) {
                   setConfirm(null)
                 },
               },
-              targets.map((entry) => h('option', { key: entry.id, value: entry.id }, entry.label)),
+              targets.length
+                ? targets.map((entry) => h('option', { key: entry.id, value: entry.id }, entry.label))
+                : h('option', { value: 'simulated_local' }, '本地模拟出口'),
             ),
           ),
           h(
             'div',
-            { className: 'ds-split' },
+            { className: 'ds-rowbtns' },
             h(
               'button',
               {
                 type: 'button',
+                className: 'btn primary',
                 'data-primary': 'true',
                 'data-testid': 'push-confirm-open-' + item.lead_code,
                 disabled: busy || !targets.length,
@@ -2862,19 +3154,25 @@ function PushCard(props) {
                     source_url: item.source_url || '',
                   }),
               },
-              '确认推送执行卡',
+              '确认授权并本地模拟',
             ),
+          ),
+          h(
+            'div',
+            { className: 'ds-note' },
+            '普通通过仅进入待推送；未授权前不会创建交付记录。取消/撤出待推送仅本地记录，不会发生任何外发。',
           ),
         )
       : null,
     item.can_execute && item.status !== 'awaiting_authorize'
       ? h(
           'div',
-          { className: 'ds-split' },
+          { className: 'ds-rowbtns' },
           h(
             'button',
             {
               type: 'button',
+              className: 'btn primary',
               'data-primary': 'true',
               'data-testid': 'push-execute-confirm-open-' + item.lead_code,
               disabled: busy || !item.task_ref,
@@ -2890,10 +3188,20 @@ function PushCard(props) {
                   source_url: item.source_url || '',
                 }),
             },
-            item.status === 'failed' ? '确认重试模拟推送（无真实外发）' : '确认执行模拟推送（无真实外发）',
+            item.status === 'failed' ? '确认重试本地模拟' : '确认执行本地模拟',
           ),
           item.can_cancel
-            ? h('button', { type: 'button', 'data-testid': 'push-cancel-' + item.lead_code, disabled: busy, onClick: cancel }, '取消/撤销授权')
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn',
+                  'data-testid': 'push-cancel-' + item.lead_code,
+                  disabled: busy,
+                  onClick: cancel,
+                },
+                '取消/撤销授权',
+              )
             : null,
         )
       : null,
@@ -2904,30 +3212,34 @@ function PushCard(props) {
           h(
             'div',
             { className: 'ds-subtitle' },
-            executeConfirmValid ? '二次确认：执行/重试待推送任务（仅本地模拟出口，无真实外发）' : '二次确认：仅本地模拟出口，无真实外发',
+            executeConfirmValid
+              ? '二次确认：执行/重试待推送任务（仅本地模拟出口，无真实外发）'
+              : '二次确认：仅本地模拟出口，无真实外发',
           ),
           h(
             'div',
             { className: 'ds-evidence', 'data-testid': 'push-confirm-summary-' + item.lead_code },
             '实际目标：' +
               confirm.target_label +
-              '（' +
-              confirm.target +
-              '）\n内容版本：' +
-              confirm.content_revision +
+              '\n内容版本：' +
+              String(confirm.content_revision || '当前版本') +
               '\n推送内容预览（原样引用）：\n' +
-              confirm.quote +
-              '\n来源链接：' +
-              (confirm.source_url || '（无）'),
+              confirm.quote,
           ),
-          h('div', { className: 'ds-muted' }, '将按以上实际目标、内容与版本写入本工作区模拟交付记录；不会调用企微/飞书或任何外部服务，也不代表真实推送成功。切换目标或内容版本会使本确认失效，必须重新核对。'),
+          confirm.source_url ? safeLink({ source_url: confirm.source_url }, { label: '打开原帖核对' }) : null,
           h(
             'div',
-            { className: 'ds-split' },
+            { className: 'ds-muted' },
+            '将按以上实际目标、内容与版本写入本工作区模拟交付记录；不会调用企微/飞书或任何外部服务，也不代表真实推送成功。切换目标或内容版本会使本确认失效，必须重新核对。',
+          ),
+          h(
+            'div',
+            { className: 'ds-rowbtns' },
             h(
               'button',
               {
                 type: 'button',
+                className: 'btn primary',
                 'data-primary': 'true',
                 'data-testid': executeConfirmValid
                   ? 'push-execute-confirm-final-' + item.lead_code
@@ -2941,6 +3253,7 @@ function PushCard(props) {
               'button',
               {
                 type: 'button',
+                className: 'btn ghost',
                 'data-testid': 'push-confirm-cancel-' + item.lead_code,
                 disabled: busy,
                 onClick: () => setConfirm(null),
@@ -2954,28 +3267,21 @@ function PushCard(props) {
       ? h(
           'div',
           { className: 'ds-banner' },
-          h('span', { className: 'ds-chip ds-chip-bad' }, '待核对（禁止盲发）'),
-          h('span', { className: 'ds-muted' }, '上次结果不明，不自动重发；可先核对后撤销授权。'),
+          h('span', { className: 'badge err' }, '待核对（暂停执行）'),
+          h('span', null, '上次模拟结果不确定，不自动重发；可先核对后撤销授权。'),
           item.can_cancel
-            ? h('button', { type: 'button', disabled: busy, onClick: cancel }, '取消/撤销授权')
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn mini',
+                  'data-testid': 'push-cancel-' + item.lead_code,
+                  disabled: busy,
+                  onClick: cancel,
+                },
+                '取消/撤销授权',
+              )
             : null,
-        )
-      : null,
-    item.status === 'awaiting_authorize'
-      ? h(
-          'div',
-          { className: 'ds-row' },
-          h(
-            'button',
-            {
-              type: 'button',
-              'data-testid': 'push-withdraw-' + item.lead_code,
-              disabled: busy,
-              onClick: withdraw,
-            },
-            '取消/撤出待推送',
-          ),
-          h('span', { className: 'ds-muted' }, '普通通过仅进入待推送，未授权前不会产生任何交付记录；取消/撤出待推送仅本地记录，不会发生任何外发。'),
         )
       : null,
     item.status === 'delivered'
@@ -2984,45 +3290,62 @@ function PushCard(props) {
           { className: 'ds-col' },
           h(
             'div',
-            { className: 'ds-row ds-muted' },
-            h('span', null, '交付编号 ' + (item.delivery_ref || '')),
+            { className: 'ds-lead-meta' },
             h('span', null, '本地模拟交付（无真实外发）'),
+            h('span', null, item.delivery_ref ? '已有模拟交付记录' : ''),
           ),
           h(
             'div',
-            { className: 'ds-split' },
-            h('button', { type: 'button', 'data-testid': 'feedback-A-' + item.lead_code, disabled: busy, onClick: () => feedback('A') }, 'A 已联系'),
-            h('button', { type: 'button', 'data-testid': 'feedback-B-' + item.lead_code, disabled: busy, onClick: () => feedback('B') }, 'B 未联系'),
-            h('button', { type: 'button', 'data-testid': 'feedback-C-' + item.lead_code, disabled: busy, onClick: () => feedback('C') }, 'C 不感兴趣'),
-            h('button', { type: 'button', 'data-testid': 'feedback-D-' + item.lead_code, disabled: busy, onClick: () => feedback('D') }, 'D 已成单'),
+            { className: 'ds-feedback-row' },
+            h('span', { className: 'ds-muted' }, '登记回执：'),
+            h('button', { type: 'button', className: 'btn mini', 'data-testid': 'feedback-A-' + item.lead_code, disabled: busy, onClick: () => feedback('A') }, 'A 已联系'),
+            h('button', { type: 'button', className: 'btn mini', 'data-testid': 'feedback-B-' + item.lead_code, disabled: busy, onClick: () => feedback('B') }, 'B 未联系'),
+            h('button', { type: 'button', className: 'btn mini', 'data-testid': 'feedback-C-' + item.lead_code, disabled: busy, onClick: () => feedback('C') }, 'C 不感兴趣'),
+            h('button', { type: 'button', className: 'btn mini', 'data-testid': 'feedback-D-' + item.lead_code, disabled: busy, onClick: () => feedback('D') }, 'D 已成单'),
           ),
+          h('div', { className: 'ds-note' }, '回执口径：A 已联系不计成交；B 未联系；C 不感兴趣；仅 D 已成单计为成交。'),
         )
       : null,
     item.status === 'revoked' || item.status === 'blocked'
-      ? h('div', { className: 'ds-muted' }, '该待推送授权已撤销或被阻断，不会再执行本地模拟出口。')
+      ? h('div', { className: 'ds-note' }, '该待推送授权已撤销或被阻断，不会再执行本地模拟出口。')
       : null,
-    h('div', { className: 'ds-muted' }, '交付预览文本：' + String(preview.text || item.text || '').slice(0, 120)),
+    h(
+      'details',
+      { className: 'ds-more' },
+      h('summary', null, '技术详情'),
+      h(
+        'div',
+        { className: 'ds-debug-block' },
+        h('div', null, '任务编号：' + String(item.task_id || '—')),
+        h('div', null, '批次编号：' + String(item.batch_id || '—')),
+        h('div', null, '内容版本：' + String(item.content_revision || '—')),
+        h('div', null, '模拟目标：' + String(item.target || '—')),
+        item.delivery_ref ? h('div', null, '交付记录：' + String(item.delivery_ref)) : null,
+        item.authorization_id ? h('div', null, '授权记录：' + String(item.authorization_id)) : null,
+        item.last_error ? h('div', null, '最近错误：' + String(item.last_error)) : null,
+      ),
+    ),
   )
 }
 
 function PushView(props) {
-  const data = props.data
+  const data = props.data || {}
   const deliveries = data.deliveries || { items: [], targets: [] }
   const items = deliveries.items || []
   return h(
     'div',
-    { className: 'ds-col' },
+    { className: 'ds-col', 'data-testid': 'push-panel' },
     h(
       'div',
-      { className: 'ds-card' },
-      h('div', { className: 'ds-title' }, '待推送与本地模拟交付'),
-      h('div', { className: 'ds-muted' }, deliveries.notice || '本地模拟出口：仅写入本工作区记录，无真实外发。'),
-      h('div', { className: 'ds-muted' }, '普通通过仅进入待推送；需选择模拟目标、核对预览并二次确认后才会写入本地模拟交付记录。'),
+      { className: 'ds-sim-notice' },
+      h('span', { className: 'badge acc' }, '本地模拟'),
+      h('span', null, '待推送与本地模拟交付：只写入本工作区记录，不会调用企微/飞书或任何外部服务，没有真实外发。'),
     ),
+    deliveries.notice ? h('div', { className: 'ds-note' }, deliveries.notice) : null,
     items.length
       ? h(
           'ul',
-          null,
+          { className: 'ds-push-list' },
           items.map((item) =>
             h(PushCard, {
               key: item.lead_code + ':' + item.content_revision,
@@ -3033,7 +3356,18 @@ function PushView(props) {
             }),
           ),
         )
-      : h('div', { className: 'ds-card ds-muted' }, props.loading ? '载入中…' : '暂无待推送线索。先到「待审核」通过一条线索；普通通过不会隐式授权或发卡。'),
+      : h(
+          'div',
+          { className: 'empty' },
+          h('b', null, '暂无待推送线索'),
+          h(
+            'span',
+            null,
+            props.loading
+              ? '载入中…'
+              : '先在「待审核」通过一条线索，它会进入待推送。普通通过不会自动授权，也不会发生任何外发。',
+          ),
+        ),
   )
 }
 
@@ -4400,6 +4734,7 @@ function DeepSalePanel() {
   const [nonce, setNonce] = React.useState(0)
   const [packSelection, setPackSelection] = React.useState({ key: '', source: '' })
   const [switchingClient, setSwitchingClient] = React.useState(false)
+  const [openLead, setOpenLead] = React.useState(null)
   const refreshSeqRef = React.useRef ? React.useRef(0) : { current: 0 }
   const runsPollSeqRef = React.useRef ? React.useRef(0) : { current: 0 }
   const previewSeqRef = React.useRef ? React.useRef(0) : { current: 0 }
@@ -4443,6 +4778,7 @@ function DeepSalePanel() {
         const previousScope = activeScopeRef.current
         const scopeChanged = Boolean(previousScope) && Boolean(nextScope) && nextScope !== previousScope
         if (scopeChanged) {
+          setOpenLead(null)
           runsPollSeqRef.current += 1
           previewSeqRef.current += 1
           actSeqRef.current += 1
@@ -4562,6 +4898,34 @@ function DeepSalePanel() {
     [refresh],
   )
 
+  const reviewLead = (lead, decision, reasonCode, reasonText) => {
+    if (busy || !lead) return Promise.resolve(null)
+    const body = {
+      actor: 'human',
+      scope: 'review_only',
+      decision,
+      task_id: lead.task_id,
+      content_revision: lead.content_revision,
+    }
+    if (decision === 'reject') {
+      body.reason_code = reasonCode || 'human_reject'
+      body.reason_text = reasonText || ''
+    }
+    return act(
+      () =>
+        requestJson(API + '/leads/' + encodeURIComponent(lead.lead_code) + '/review', {
+          method: 'POST',
+          body,
+        }),
+      () => {
+        setOpenLead(null)
+        return decision === 'pass'
+          ? '已通过：仅记录审核结论，进入待推送（未创建外发授权）'
+          : '已拒绝并记录人工拒因（仅本工作区审核记录，不会发生任何外发）'
+      },
+    )
+  }
+
   const switchView = (next) => {
     setView(next)
     refresh()
@@ -4664,7 +5028,13 @@ function DeepSalePanel() {
                     onOpenReview: () => switchView('review'),
                   })
                 : view === 'review'
-                  ? h(ReviewView, { data, busy, act, loading })
+                  ? h(ReviewView, {
+                      data,
+                      busy,
+                      act,
+                      loading,
+                      onOpenLead: (lead) => setOpenLead(lead),
+                    })
                   : view === 'leads'
                     ? h(LeadsView, {
                         data,
@@ -4697,6 +5067,19 @@ function DeepSalePanel() {
             )
           : null,
       ),
+      data && openLead
+        ? h(LeadDrawer, {
+            lead: openLead,
+            packs: data.packs || [],
+            busy,
+            onClose: () => setOpenLead(null),
+            onReview: reviewLead,
+            onGotoTuning: (lead) => {
+              setOpenLead(null)
+              gotoInsights(lead)
+            },
+          })
+        : null,
     ),
   )
 }
@@ -4769,6 +5152,8 @@ module.exports = {
   smallTrialSummaryText,
   smallTrialPayloadOptions,
   TasksView,
+  ReviewView,
+  LeadDrawer,
   PushCard,
   PushView,
   LeadsView,
@@ -4778,7 +5163,6 @@ module.exports = {
   formatBytes,
   PANEL_ID,
   VIEWS,
-  QUICK_REJECT_REASONS,
   DELIVERY_STATUS_LABELS,
   STAGE_LABELS,
   SOURCE_LABELS,
