@@ -2,15 +2,16 @@
 
 ## Current Phase
 
-### 2B-1 · UI/UX 对标老 DeepSale 插件 1:1 改造 — Review 首轮阻断已修复，待最终 Build / Review 复核门禁与合并（2026-12-23）
+### 2B-1 · UI/UX 对标老 DeepSale 插件 1:1 改造 — Review 两轮阻断已修复（`2b12347` + 文档修正），待最终复核门禁与合并（2026-12-23）
 
 - **阶段定位**：排在 2B 收口之后、2C 之前；只改 UI 展示层与同步文档，后端/接口/数据库/已有 2B 真实 E2E 数据不动；验收截止到 2B 推送卡片（本地模拟），2C 真实外发不实现不测试，「已推送」仅留占位。
 - **冻结执行文档**：[`docs/2B-1_UI_EXECUTION.md`](docs/2B-1_UI_EXECUTION.md)（阶段 0–6 任务、界面映射红线、产品决定、工程管理与回滚）；验收记录：[`docs/verification/2B-1.md`](docs/verification/2B-1.md)。
 - **工程管理**：基线 `863e1d6`（`tiancaiLEO/deepsale-oss-phase-2`，标签 `p2b-1-baseline-863e1d6`）在验收合并前保持不动；特性分支 `tiancaiLEO/oss-p2b-1-ui` 建在现有 UX 工作树 `oss-p2b-ux`；现有 Build 工作树对精确提交独立验证，Review 工作树只读审查，独立 UI 检查 Agent 用 Computer Use 做用户视角验收；不新建 Orca 会话/工作树。失败可逐阶段回滚到上一绿色提交或基线标签；不迁移数据库；合并后可用 revert/退回基线恢复。
-- **已完成（提交 `c6fc73d`、`a46fdd6`、`3626285`、`8ade4d2`、`7c0a3fb`、`0d4d6b2`、`29ea09f`、`2bbc2a2`、`d4cfeae`、`24f61fb`、`8e8a7f7` + 文档同步提交）**：M0 文档冻结/基线锁定；M1 外壳/主题/任务页；M2 审核抽屉/推送卡片；M3 线索库/看板/设置；M4 测试迁移与新增；M5 真实隔离 host5 用户视角验收（一轮真实 BSK 只读小批 479s 完成：101 入库/7 待审/94 筛除/加载 16/20/费用 0；V1、V2、V3、V4、V6–V11 PASS 或修复后 PASS；V12 自动化复核通过，真实 host5 风控墙与切换客户端手测 N/A（部分 PASS）；V5 链接锚点与首跳 200 正确，正文可见受隔离无登录态浏览器外部限制，未判定 UI 缺陷，仓库无本轮登录态验证证据；D2a/D2b 机器字段外显已由 `d4cfeae` 修复并复核关闭；R1 跨客户端确认/状态串扰与 `switchingClient` 守卫缺口、R2 残余 raw enum 与 LLM 失败码、R3 文档过度声明/失实均已由 `8e8a7f7` + 文档同步修复；D3 窄屏换行、O1 折叠扩展 JSON、O2 其余观察为非阻断记录）。
-- **自动化验证（`8e8a7f7`）**：构建零差异；Node 30/30；`plugin_ux_regressions` 68/68；插件合约 1/1；后端全量 1220 passed/1 skipped；隐私/防硬编码 34/34；`e2e-host` 122 checks/0 failures；`core/` 与 `plugin/src/node` 0 改动；仅前端展示层/前端测试/文档。
-- **当前状态**：独立 Build Gate 首轮 PASS（`24f61fb`）；独立 Review Gate 首轮 FAIL（`24f61fb`，3 项阻断 R1–R3）；阻断修复提交 `8e8a7f7` 并同步验收文档；**待最终复核 Build / Review 门禁（`oss-p2b-build` / `oss-p2b-review`）均为 PASS 后由总控合并到 `tiancaiLEO/deepsale-oss-phase-2` 并回写合并状态**。
-- **放行门禁**：UX 自检 ✅ → 独立 UI 用户视角验收 ✅（V5 外部受限、V12 风控墙/切换手测 N/A 已记录并由自动化补足）→ Build ⏳（首轮 PASS @`24f61fb`，待复核 `8e8a7f7`+文档）→ Review ⏳（首轮 FAIL，待复核）→ 总控合并 ⏳。
+- **已完成（提交 `c6fc73d`、`a46fdd6`、`3626285`、`8ade4d2`、`7c0a3fb`、`0d4d6b2`、`29ea09f`、`2bbc2a2`、`d4cfeae`、`24f61fb`、`8e8a7f7`、`2774748`、`2ce9855`、`2b12347` + 文档同步提交）**：M0 文档冻结/基线锁定；M1 外壳/主题/任务页；M2 审核抽屉/推送卡片；M3 线索库/看板/设置；M4 测试迁移与新增；M5 真实隔离 host5 用户视角验收（一轮真实 BSK 只读小批 479s 完成：101 入库/7 待审/94 筛除/加载 16/20/费用 0；V1、V2、V3、V4、V6–V11 PASS 或修复后 PASS；V12 自动化复核通过，真实 host5 风控墙与切换客户端手测 N/A（部分 PASS）；V5 链接锚点与首跳 200 正确，正文可见受隔离无登录态浏览器外部限制，未判定 UI 缺陷，仓库无本轮登录态验证证据；D2a/D2b 机器字段外显已由 `d4cfeae` 修复并复核关闭；R1 跨客户端确认/状态串扰与 `switchingClient` 守卫缺口、R2 残余 raw enum 与 LLM 失败码、R3 文档过度声明/失实已由 `8e8a7f7` + `2774748` 修复（`2774748` 复核确认 R1 关闭、R2 原列表面关闭、R3 的 V5/V12 关闭）；复核新发现 B1 默认错误提示 raw code/run ID/英文异常与 B2 文档计数/`reason_text` 存储语义失实，已由 `2b12347`（含 `2ce9855`）+ 本次文档修正处理；D3 窄屏换行、O1 折叠扩展 JSON、O2 其余观察为非阻断记录）。
+- **自动化验证（`2b12347`）**：构建零差异；Node 31/31（`scroll_layout` 1、`openable_link` 2、`risk_resume_ui` 10、`p2b1_ui` 18）；`plugin_ux_regressions` 68/68；插件合约 1/1；后端全量 1220 passed/1 skipped（423.00s）；隐私/防硬编码 34/34；`e2e-host` 122 checks/0 failures；定向红队反例 11 后端 + 11 Node 通过；`core/` 与 `plugin/src/node` 0 改动；仅前端展示层/前端测试/文档。
+- **当前状态**：独立 Build Gate 首轮 PASS（`24f61fb`）、复核 PASS（`2774748`）；独立 Review Gate 首轮 FAIL（`24f61fb`，R1–R3）、复核 FAIL（`2774748`，B1–B2）；阻断修复提交 `2b12347` 并同步验收文档；**待最终复核 Build / Review 门禁（`oss-p2b-build` / `oss-p2b-review`）均为 PASS 后由总控合并到 `tiancaiLEO/deepsale-oss-phase-2` 并回写合并状态**。
+- **放行门禁**：UX 自检 ✅ → 独立 UI 用户视角验收 ✅（V5 外部受限、V12 风控墙/切换手测 N/A 已记录并由自动化补足）→ Build ⏳（首轮 PASS @`24f61fb`、复核 PASS @`2774748`，待最终复核 `2b12347`+文档）→ Review ⏳（两轮 FAIL 均已修复，待最终复核）→ 总控合并 ⏳。
+- **Lock 4 两连击根因记录（2026-12-23）**：同一类阻断连续两轮 Review 触发（R2/B1：默认界面仍暴露后端 raw enum/内部信息；R3/B2：验收文档计数与字段语义失实）。根因：① 首轮仅修补列出的错误字段，未对全部默认错误提示路径做集中兜底；② 文档沿用汇总测试数，未逐文件/逐后端字段核对。处置：`requestJson` 结构化错误 + 集中中文映射与安全兜底（`2b12347`），文档逐文件/逐字段对账并修正；后续按流程由独立复核门禁确认。
 
 ### 2B 收口：READY FOR PO SIGN-OFF (A/B) — NOT MERGED YET（2026-12-22）
 
