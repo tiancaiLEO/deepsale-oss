@@ -149,6 +149,9 @@ check('bundle exports required components and helpers', typeof exports.TasksView
   typeof exports.PreferencesPanel === 'function' &&
   typeof exports.InsightsView === 'function' &&
   typeof exports.LeadsView === 'function' &&
+  typeof exports.DashboardView === 'function' &&
+  typeof exports.ReviewView === 'function' &&
+  typeof exports.LeadDrawer === 'function' &&
   typeof exports.PushCard === 'function' &&
   typeof exports.nextStopNotice === 'function' &&
   typeof exports.formatAge === 'function' &&
@@ -316,7 +319,8 @@ check('D6 DeepSalePanel lifts selectedPackKey and resolves recent valid exact pa
   source.includes('本工作区无有效历史任务包，已明确回退到首个可用行业包') &&
   source.includes('selectedPackKey,') &&
   source.includes('onSelectPackKey: setSelectedPackKey') &&
-  source.includes('onGotoTuning: gotoInsights') &&
+  source.includes('onGotoTuning: (lead) => {') &&
+  source.includes('gotoInsights(lead)') &&
   source.includes('requestSeqRef') &&
   source.includes('visiblePlan') &&
   source.includes('packKeyOf(nextPlan.pack) !== requestKey') &&
@@ -462,21 +466,16 @@ const setOpen = findByTestId(insightsSet, 'tikhub-open')[0]
 check('D9 existing positive budget prefills budget_usd and enables open',
   setInput.props.value === '0.42' && setOpen.props.disabled === false)
 
-// D4 insights funnel unresolved card and reconciliation text.
-const insightsFunnel = render(exports.InsightsView, {
+// D4 dashboard funnel unresolved card and reconciliation text.
+const dashboardFunnel = render(exports.DashboardView, {
   data: {
-    workspace: { paths: [], exports: [] },
-    readiness: { sources: [], risk: {} },
+    runs: [],
     status: { status: { funnel: { total_leads: 1, unresolved: 1, feedback: {} } } },
   },
-  busy: false,
-  act: () => Promise.resolve(),
-  nonce: 0,
-  setNotice: () => {},
 })
-check('D4 insights shows unresolved card and reconciliation legend',
-  textOf(insightsFunnel).includes('未判定/中止') &&
-    textOf(insightsFunnel).includes('口径：总线索 = 待审核 + 待重判 + 未判定/中止 + 自动拒绝 + 已通过 + 人工拒绝；待推送为「已通过」中尚未交付的子集。'))
+check('D4 dashboard shows unresolved card and reconciliation legend',
+  textOf(dashboardFunnel).includes('未判定/中止') &&
+    textOf(dashboardFunnel).includes('口径：总线索 = 待审核 + 待重判 + 未判定/中止 + 自动拒绝 + 已通过 + 人工拒绝；待推送为「已通过」中尚未交付的子集。'))
 
 // R31: task records surface only fixed safe failure diagnostics, with legacy fallback.
 const diagTree = render(exports.TasksView, {
