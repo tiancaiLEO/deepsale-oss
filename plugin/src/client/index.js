@@ -1520,7 +1520,22 @@ function errorLabelForCode(code) {
   return '操作未完成，请稍后重试；如持续失败，请查看设置页的就绪状态'
 }
 
+const DETAIL_ERROR_CODES = ['small_trial_quote_stale', 'small_trial_quote_invalid', 'small_trial_quote_required']
+
+function errorLabelForDetail(detail) {
+  const raw = typeof detail === 'string' ? detail.trim() : ''
+  if (!raw) return ''
+  for (const token of DETAIL_ERROR_CODES) {
+    if (raw === token || raw.startsWith(token + ':') || raw.endsWith(':' + token)) {
+      return ERROR_LABELS[token]
+    }
+  }
+  return ''
+}
+
 function errorText(error) {
+  const explicitDetail = error && typeof error === 'object' ? errorLabelForDetail(error.detail) : ''
+  if (explicitDetail) return explicitDetail
   const explicitCode = error && typeof error.code === 'string' ? error.code.trim() : ''
   if (explicitCode) return errorLabelForCode(explicitCode)
   const text = String((error && error.message) || error || '').trim()

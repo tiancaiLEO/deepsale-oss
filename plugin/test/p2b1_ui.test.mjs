@@ -1881,6 +1881,18 @@ test('Default UI error notices humanize backend codes, internal IDs and network 
   )
   assert.equal(
     client.errorText({ code: 'invalid_options', detail: 'small_trial_quote_stale' }),
+    '小批试跑报价已变化；请刷新页面确认最新单价与本批费用上限后重试',
+  )
+  assert.equal(
+    client.errorText({ code: 'invalid_options', detail: 'small_trial_quote_invalid' }),
+    '小批试跑报价无效；请刷新页面确认最新单价与本批费用上限后重试',
+  )
+  assert.equal(
+    client.errorText({ code: 'invalid_options', detail: 'small_trial_quote_required' }),
+    '小批试跑需要先确认报价；请刷新页面确认最新单价与本批费用上限后重试',
+  )
+  assert.equal(
+    client.errorText({ code: 'invalid_options', detail: 'other_machine_option_reason' }),
     '启动选项已失效或发生变化，请刷新后重新确认',
   )
   assert.equal(client.errorText({ code: 'unauthorized_actor' }), '仅人工显式操作可执行该动作')
@@ -1987,7 +1999,7 @@ test('Default UI error notices humanize backend codes, internal IDs and network 
   byTestId(planHarness.tree, 'query-plan-preview').props.onClick()
   await flush(planHarness)
   const planText = textOf(planHarness.tree)
-  assert.ok(planText.includes('调词计划失败：启动选项已失效或发生变化'))
+  assert.ok(planText.includes('调词计划失败：小批试跑报价已变化；请刷新页面确认最新单价与本批费用上限后重试'))
   assert.equal(planText.includes('invalid_options'), false)
   assert.equal(planText.includes('small_trial_quote_stale'), false)
 })
