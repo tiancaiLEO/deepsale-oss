@@ -1658,7 +1658,7 @@ function ReviewActions(props) {
       ref: inputRef,
       defaultValue: '',
       'data-testid': 'review-reason-input',
-      placeholder: '可写下拒绝原因，例如：同行广告、需求不匹配、已过期；留空也可直接拒绝。',
+      placeholder: '可写下拒绝原因（自然语言，选填），例如：原因说明；留空也可直接拒绝。',
       disabled: busy,
     }),
     h(
@@ -1953,9 +1953,29 @@ function runIsActive(run) {
   return Boolean(run && (run.status === 'queued' || run.status === 'running'))
 }
 
-function packDisplay(pack) {
+function packDisplay(pack, packs) {
   if (!pack) return '—'
-  return String(pack.display_name || pack.name || '行业包')
+  let name = ''
+  let version = ''
+  let display = ''
+  if (typeof pack === 'string') {
+    const parts = pack.split('@')
+    name = parts[0] || ''
+    version = parts[1] || ''
+  } else if (typeof pack === 'object') {
+    name = String(pack.name || '')
+    version = String(pack.version || '')
+    display = String(pack.display_name || '')
+  }
+  if (display) return display
+  if (name && Array.isArray(packs)) {
+    const exact = packs.find(
+      (item) => String(item.name) === name && (!version || String(item.version) === version),
+    )
+    const found = exact || packs.find((item) => String(item.name) === name)
+    if (found) return String(found.display_name || found.name)
+  }
+  return name || '行业包'
 }
 
 function runGoal(run) {
@@ -2472,7 +2492,7 @@ function TasksView(props) {
         { className: 'ds-banner ds-active-banner' },
         h('span', { className: 'badge warn' }, runStatusText(activeRun)),
         h('strong', null, runGoal(activeRun)),
-        h('span', { className: 'ds-muted' }, packDisplay(activeRun.pack) + ' · ' + runSourceText(activeRun)),
+        h('span', { className: 'ds-muted' }, packDisplay(activeRun.pack, packs) + ' · ' + runSourceText(activeRun)),
         h(
           'button',
           {
@@ -2507,7 +2527,7 @@ function TasksView(props) {
               h(
                 'div',
                 { className: 'meta' },
-                h('span', null, packDisplay(latest.pack)),
+                h('span', null, packDisplay(latest.pack, packs)),
                 h('span', null, runSourceText(latest)),
                 h('span', null, formatAge(latest.created_at)),
                 h('span', null, selectedGroup.runs.length + ' 批'),
@@ -2660,7 +2680,7 @@ function TasksView(props) {
             h(
               'div',
               { className: 'jm' },
-              h('span', { className: 'badge' }, packDisplay(latest.pack)),
+              h('span', { className: 'badge' }, packDisplay(latest.pack, packs)),
               h('span', { className: 'badge' }, runSourceText(latest)),
               h(
                 'span',
@@ -2962,7 +2982,8 @@ function PushCard(props) {
     const found = targets.find((entry) => entry.id === id)
     if (found) return found.label
     if (id === item.target && item.target_label) return item.target_label
-    return id ? String(id) : '本地模拟出口'
+    if (!id || id === 'simulated_local') return '本地模拟出口'
+    return String(id)
   }
   React.useEffect(() => {
     setConfirm(null)
@@ -3897,7 +3918,7 @@ function DashboardView(props) {
                     'tr',
                     { key: (run && run.run_id) || 'run-' + index },
                     h('td', { className: 'ds-table-summary' }, runGoal(run)),
-                    h('td', null, packDisplay(run && run.pack)),
+                    h('td', null, packDisplay(run && run.pack, data.packs || [])),
                     h('td', null, runSourceText(run)),
                     h('td', null, runStatusText(run)),
                     h('td', null, dashValue(counts.loads_used)),
@@ -4625,14 +4646,21 @@ function InsightsView(props) {
           statusText,
         ),
         h('span', null, source.label),
-        h(
-          'span',
-          { className: 'ds-muted' },
-          (source.configured ? '已检测到配置项' : '未配置') +
-            (source.reason ? ' · 原因 ' + source.reason : '') +
-            (source.detail ? ' · ' + source.detail : ''),
-        ),
+        h('span', { className: 'ds-muted' }, source.configured ? '已检测到配置项' : '未配置'),
       ),
+      source.reason || source.detail
+        ? h(
+            'details',
+            { className: 'ds-more' },
+            h('summary', null, '诊断详情'),
+            h(
+              'div',
+              { className: 'ds-debug-block' },
+              source.reason ? h('div', null, '诊断原因：' + source.reason) : null,
+              source.detail ? h('div', null, '诊断详情：' + source.detail) : null,
+            ),
+          )
+        : null,
       source.id === 'bsk' && source.login_guide
         ? h('div', { className: 'ds-muted', 'data-testid': 'bsk-login-guide' }, '登录/隔离指引：' + source.login_guide)
         : null,
@@ -4722,7 +4750,7 @@ function InsightsView(props) {
               { className: 'ds-row' },
               h('span', { className: 'ds-chip ds-chip-ok' }, '已连接'),
               h('span', null, '本机 DeepSale 引擎'),
-              h('span', { className: 'ds-muted' }, '仅通过同源 /deepsale/api/v1 访问'),
+              h('span', { className: 'ds-muted' }, '仅通过同源本机接口访问当前工作区'),
             ),
           ),
         ),
@@ -4790,18 +4818,30 @@ function InsightsView(props) {
               '风险状态异常：按不放行处理，不会自动清理。',
             )
           : risk.wall_reason
-            ? h('div', { className: 'ds-error' }, '熔断原因：' + risk.wall_reason)
+            ? h('div', { className: 'ds-error' }, '当前处于熔断状态且暂不可人工解除；按不放行处理。')
             : risk.blocked_reason
               ? h(
                   'div',
                   { className: 'ds-warn' },
-                  '阻断原因：' +
-                    risk.blocked_reason +
+                  '当前暂不可启动新一轮抓取，按不放行处理。' +
                     (riskResumeAllowed
-                      ? '；人工恢复清除熔断墙并重置环境失败计数/冷却，不重置额度或当日计数。'
-                      : '；当前不可人工解除，按不放行处理。'),
+                      ? '人工恢复清除熔断墙并重置环境失败计数/冷却，不重置额度或当日计数。'
+                      : '请稍后重试，或展开下方诊断详情查看原因。'),
                 )
               : h('div', { className: 'ds-muted' }, '当前无熔断；真实判官、BSK 免费只读线与 TikHub 付费线按本工作区配置与限额就绪，未就绪时不会回退样例。'),
+        risk.wall_reason || risk.blocked_reason
+          ? h(
+              'details',
+              { className: 'ds-settings-fold' },
+              h('summary', null, '风险诊断详情'),
+              h(
+                'div',
+                { className: 'ds-debug-block' },
+                risk.wall_reason ? h('div', null, '熔断原因：' + risk.wall_reason) : null,
+                risk.blocked_reason ? h('div', null, '阻断原因：' + risk.blocked_reason) : null,
+              ),
+            )
+          : null,
         riskResumeAllowed
           ? h(
               'div',
@@ -4856,9 +4896,20 @@ function InsightsView(props) {
               { className: 'ds-row' },
               h('span', { className: 'ds-chip ' + (judge.available ? 'ds-chip-ok' : 'ds-chip-warn') }, '真实判官'),
               h('span', null, judge.real_model_ready ? '已配置（OpenAI 兼容）' : '未配置（真实来源不回退样例）'),
-              h('span', { className: 'ds-muted' }, judge.detail || ''),
             ),
-            judge.error_code ? h('div', { className: 'ds-warn' }, '模型配置原因：' + judge.error_code) : null,
+            judge.error_code || judge.detail
+              ? h(
+                  'details',
+                  { className: 'ds-more' },
+                  h('summary', null, '模型诊断详情'),
+                  h(
+                    'div',
+                    { className: 'ds-debug-block' },
+                    judge.error_code ? h('div', null, '模型配置原因：' + judge.error_code) : null,
+                    judge.detail ? h('div', null, String(judge.detail)) : null,
+                  ),
+                )
+              : null,
             h(
               'div',
               { className: 'ds-row' },
@@ -4930,7 +4981,7 @@ function InsightsView(props) {
           h(
             'div',
             { className: 'ds-muted' },
-            '默认锁闭零请求。仅本工作区、人工确认（actor=human, confirm=true）、凭据与正数预算共同满足后才会请求；开闸/关闸本身不发起任何网络请求，样例源不受影响。当前状态：' +
+            '默认锁闭零请求。仅在本工作区经人工显式确认、凭据与正数预算共同满足后才会请求；开闸/关闸本身不发起任何网络请求，样例源不受影响。当前状态：' +
               (riskWalled
                 ? risk.abnormal
                   ? SOURCE_STATUS_LABELS.state_abnormal
