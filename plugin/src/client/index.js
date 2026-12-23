@@ -1089,6 +1089,7 @@ const STYLE = `
 #deepsale-oss-root .ds-settings .ds-card,
 #deepsale-oss-root .ds-settings .ds-card[data-testid="preferences-panel"],
 #deepsale-oss-root .ds-settings .ds-card[data-testid="query-plan-panel"] { display: flex; }
+#deepsale-oss-root .sgroup .ds-card { border: 0; box-shadow: none; padding: 0; background: transparent; border-radius: 0; }
 #deepsale-oss-root .ds-readiness-list { display: flex; flex-direction: column; gap: 10px; }
 #deepsale-oss-root .ds-source-item {
   border: 1px solid var(--ds-line-soft);
@@ -3372,29 +3373,44 @@ function PushView(props) {
 }
 
 function LeadsView(props) {
-  const data = props.data
+  const data = props.data || {}
   const packs = data.packs || []
   const runs = data.runs || []
   const [stateFilter, setStateFilter] = React.useState('')
   const [taskFilter, setTaskFilter] = React.useState('')
   const [packFilter, setPackFilter] = React.useState('')
+  const [search, setSearch] = React.useState('')
   const [leads, setLeads] = React.useState(null)
   const [loading, setLoading] = React.useState(false)
   const [filterError, setFilterError] = React.useState(null)
   const [exported, setExported] = React.useState([])
   const [reloadTick, setReloadTick] = React.useState(0)
+  const scopeKey = String(props.scopeKey || '')
+  const lastScopeRef = React.useRef ? React.useRef(scopeKey) : { current: scopeKey }
+  React.useEffect(() => {
+    if (lastScopeRef.current === scopeKey) return
+    lastScopeRef.current = scopeKey
+    setSearch('')
+    setStateFilter('')
+    setTaskFilter('')
+    setPackFilter('')
+    setExported([])
+  }, [scopeKey])
   React.useEffect(() => {
     let cancelled = false
+    const requestScope = String(props.scopeKey || '')
     setLeads(null)
     setLoading(true)
     setFilterError(null)
     requestJson(
       API +
         '/leads' +
-        withQuery('', { limit: 300, state: stateFilter, task_id: taskFilter, pack: packFilter }),
+        withQuery('', { limit: 500, state: stateFilter, task_id: taskFilter, pack: packFilter }),
     )
       .then((doc) => {
-        if (!cancelled) setLeads(doc.leads || [])
+        if (cancelled) return
+        if (requestScope && !responseScopeMatches(requestScope, doc)) return
+        setLeads(doc.leads || [])
       })
       .catch((error) => {
         if (!cancelled) setFilterError(errorText(error))
@@ -3405,8 +3421,9 @@ function LeadsView(props) {
     return () => {
       cancelled = true
     }
-  }, [stateFilter, taskFilter, packFilter, props.nonce, reloadTick])
+  }, [stateFilter, taskFilter, packFilter, props.nonce, reloadTick, props.scopeKey])
   const loadLeads = () => setReloadTick((value) => value + 1)
+
   const exportReport = (format) => {
     const basename = 'leads-' + Date.now().toString(36)
     props.act(
@@ -3422,125 +3439,477 @@ function LeadsView(props) {
       },
     )
   }
-  const feedbackLead = (lead, letter, deliveryRef) => {
-    if (props.busy || !deliveryRef) return
-    props.act(
-      () =>
-        requestJson(API + '/deliveries/' + encodeURIComponent(deliveryRef) + '/feedback', {
-          method: 'POST',
-          body: { actor: 'human', reply: letter },
-        }),
-      (doc) =>
-        '已登记回执 ' +
-        letter +
-        '（' +
-        (doc.feedback && doc.feedback.state ? doc.feedback.state : '') +
-        '）；A 不计入成交，仅 D 计为成交。',
-    )
-  }
+
   const tasks = []
   const seenTasks = {}
   const addTask = (value) => {
-    if (!value || seenTasks[value]) return
-    seenTasks[value] = true
-    tasks.push(value)
+    if (!value) return
+    const key = String(value)
+    if (seenTasks[key]) return
+    seenTasks[key] = true
+    tasks.push(key)
   }
   ;(data.leads || []).forEach((lead) => addTask(lead.task_id))
+  ;(leads || []).forEach((lead) => addTask(lead.task_id))
   runs.forEach((run) => addTask(run.task_id))
-  const rows = leads === null ? data.leads || [] : leads
+  const taskLabels = {}
+  runs.forEach((run) => {
+    const id = String(run.task_id || '')
+    if (!id) return
+    const goal = runGoal(run)
+    if (!taskLabels[id] || taskLabels[id] === '未填写目标描述') {
+      taskLabels[id] = goal
+    }
+  })
+  const taskLabel = (value) => taskLabels[String(value || '')] || '历史任务'
+
+  const sourceRows = leads === null ? data.leads || [] : leads
+  const keyword = search.trim().toLowerCase()
+  const reasonOf = (lead) => {
+    const decisionText =
+      lead.decision && lead.decision.reason_text ? String(lead.decision.reason_text).trim() : ''
+    if (decisionText) return decisionText
+    const reject = lead.reject_reason
+    if (!reject) return ''
+    return String(reject.text || reject.label || '').trim()
+  }
+  const searchTextOf = (lead) =>
+    [
+      lead.lead_code,
+      lead.text,
+      lead.city,
+      packLabelForLead(lead, packs),
+      platformLabel(lead.platform),
+      leadStateLabel(lead.state),
+      reasonOf(lead),
+      taskLabel(lead.task_id),
+    ]
+      .filter((value) => value !== undefined && value !== null && String(value).trim() !== '')
+      .join(' ')
+      .toLowerCase()
+  const rows = keyword
+    ? sourceRows.filter((lead) => searchTextOf(lead).includes(keyword))
+    : sourceRows
+
   return h(
     'div',
     { className: 'ds-col' },
+    h(ViewHead, {
+      title: '线索库',
+      meta: '本工作区线索记录 · 导出仅包含已通过项',
+      right: h(
+        'div',
+        { className: 'ds-lib-controls' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'btn',
+            disabled: props.busy || loading,
+            onClick: loadLeads,
+          },
+          '刷新线索',
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'btn',
+            'data-testid': 'export-csv',
+            disabled: props.busy,
+            onClick: () => exportReport('csv'),
+          },
+          '导出 CSV',
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'btn',
+            'data-testid': 'export-html',
+            disabled: props.busy,
+            onClick: () => exportReport('html'),
+          },
+          '导出 HTML',
+        ),
+      ),
+    }),
     h(
       'div',
-      { className: 'ds-card' },
-      h('div', { className: 'ds-title' }, '线索库筛选与导出'),
+      { className: 'ds-card ds-lib-toolbar' },
       h(
         'div',
-        { className: 'ds-row' },
+        { className: 'ds-lib-search' },
+        h('input', {
+          type: 'search',
+          value: search,
+          'data-testid': 'leads-search-input',
+          'aria-label': '搜索已载入线索',
+          placeholder: '搜索编号、摘要、城市、行业包、平台或拒绝原因',
+          onChange: (event) => setSearch(event.target.value),
+        }),
         h(
           'select',
-          { 'data-testid': 'leads-state-filter', value: stateFilter, onChange: (event) => setStateFilter(event.target.value) },
+          {
+            'data-testid': 'leads-state-filter',
+            'aria-label': '按状态筛选',
+            value: stateFilter,
+            onChange: (event) => setStateFilter(event.target.value),
+          },
           STATES.map((entry) => h('option', { key: entry.value, value: entry.value }, entry.label)),
         ),
         h(
           'select',
-          { 'data-testid': 'leads-task-filter', value: taskFilter, onChange: (event) => setTaskFilter(event.target.value) },
+          {
+            'data-testid': 'leads-task-filter',
+            'aria-label': '按任务筛选',
+            value: taskFilter,
+            onChange: (event) => setTaskFilter(event.target.value),
+          },
           h('option', { value: '' }, '全部任务'),
-          tasks.map((task) => h('option', { key: task, value: task }, task)),
+          tasks.map((task) =>
+            h('option', { key: task, value: task }, taskLabels[task] || '历史任务'),
+          ),
         ),
         h(
           'select',
-          { 'data-testid': 'leads-pack-filter', value: packFilter, onChange: (event) => setPackFilter(event.target.value) },
+          {
+            'data-testid': 'leads-pack-filter',
+            'aria-label': '按行业包筛选',
+            value: packFilter,
+            onChange: (event) => setPackFilter(event.target.value),
+          },
           h('option', { value: '' }, '全部行业包'),
           packs.map((item) => {
             const value = item.name + '@' + item.version
-            return h('option', { key: value, value }, item.display_name + '（' + value + '）')
+            return h(
+              'option',
+              { key: value, value },
+              String(item.display_name || item.name) + '（' + String(item.version || '') + '）',
+            )
           }),
         ),
       ),
       h(
         'div',
-        { className: 'ds-split' },
-        h(
-          'button',
-          { type: 'button', 'data-testid': 'export-csv', disabled: props.busy, onClick: () => exportReport('csv') },
-          '导出 CSV',
-        ),
-        h(
-          'button',
-          { type: 'button', 'data-testid': 'export-html', disabled: props.busy, onClick: () => exportReport('html') },
-          '导出 HTML',
-        ),
-        h('button', { type: 'button', disabled: props.busy || loading, onClick: loadLeads }, '重新筛选'),
+        { className: 'ds-muted', 'data-testid': 'leads-search-scope' },
+        '搜索范围：仅当前已载入的 ' +
+          sourceRows.length +
+          ' 条线索（单次最多载入 500 条；更早或超出部分未载入，可先按状态/任务/包筛选缩小范围后再搜索）。',
       ),
-      h(
-        'div',
-        { className: 'ds-muted', 'data-testid': 'export-scope-label' },
-        '导出范围：当前工作区全部已通过线索（固定导出全工作区已通过项，不受上方状态/任务/包筛选影响）。',
-      ),
-      filterError ? h('div', { className: 'ds-error' }, '筛选失败：' + filterError) : null,
-      exported.length
-        ? h(
-            'div',
-            { className: 'ds-col' },
-            exported.map((entry) =>
+    ),
+    h(
+      'div',
+      { className: 'ds-muted', 'data-testid': 'export-scope-label' },
+      '导出范围：当前工作区全部已通过线索（固定导出全工作区已通过项，不受上方状态/任务/包筛选影响，也不受搜索关键词影响）。',
+    ),
+    filterError ? h('div', { className: 'ds-error' }, '筛选失败：' + filterError) : null,
+    exported.length
+      ? h(
+          'div',
+          { className: 'ds-card ds-exports' },
+          h('div', { className: 'ds-title' }, '刚生成的导出'),
+          exported.map((entry) =>
+            h(
+              'div',
+              { key: entry.relative_path, className: 'ds-export-row' },
               h(
                 'div',
-                { key: entry.relative_path, className: 'ds-row' },
-                h('span', { className: 'ds-path' }, entry.path),
+                { className: 'ds-row' },
+                h('span', { className: 'ds-muted' }, '相对路径'),
+                h('span', { className: 'ds-mono' }, String(entry.relative_path || '')),
+                h('span', { className: 'ds-muted' }, String(entry.rows === undefined ? '' : entry.rows) + ' 条'),
                 h(CopyButton, {
-                  value: entry.path,
+                  value: entry.relative_path,
+                  label: '复制相对路径',
                   busy: props.busy,
-                  onCopied: () => props.setNotice('已复制导出路径：' + entry.relative_path),
+                  onCopied: () => props.setNotice('已复制导出相对路径：' + entry.relative_path),
                   onCopyError: (reason) => props.setNotice({ kind: 'error', text: '复制失败：' + reason }),
                 }),
               ),
             ),
-          )
-        : null,
-    ),
+          ),
+        )
+      : null,
     h(
       'div',
       { className: 'ds-card' },
       h('div', { className: 'ds-title' }, '线索列表（' + rows.length + ' 条）'),
       loading
-        ? h('div', { className: 'ds-muted' }, '筛选中…')
+        ? h('div', { className: 'ds-muted' }, '载入线索中…')
         : rows.length
           ? h(
-              'ul',
-              null,
-              rows.map((lead) =>
-                h(LeadRow, {
-                  key: lead.lead_id,
-                  lead,
-                  busy: props.busy,
-                  onFeedback: feedbackLead,
-                  onGotoTuning: props.onGotoTuning,
-                }),
+              'div',
+              { className: 'ds-table-wrap' },
+              h(
+                'table',
+                { className: 'ds-table' },
+                h(
+                  'thead',
+                  null,
+                  h(
+                    'tr',
+                    null,
+                    h('th', null, '编号'),
+                    h('th', null, '行业包'),
+                    h('th', null, '线索摘要'),
+                    h('th', null, '状态'),
+                    h('th', null, '来源与时间'),
+                    h('th', null, '原帖'),
+                  ),
+                ),
+                h(
+                  'tbody',
+                  null,
+                  rows.map((lead) => {
+                    const reason = reasonOf(lead)
+                    return h(
+                      'tr',
+                      {
+                        key: lead.lead_id || lead.lead_code,
+                        'data-testid': 'lead-row-' + lead.lead_code,
+                      },
+                      h(
+                        'td',
+                        null,
+                        h('div', { className: 'ds-mono' }, String(lead.lead_code || '')),
+                        typeof props.onOpenLead === 'function'
+                          ? h(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'btn ghost mini',
+                                'data-testid': 'lead-open-' + lead.lead_code,
+                                disabled: props.busy,
+                                onClick: () => props.onOpenLead(lead),
+                              },
+                              '查看详情',
+                            )
+                          : null,
+                      ),
+                      h('td', null, packLabelForLead(lead, packs)),
+                      h('td', { className: 'ds-table-summary' }, String(lead.text || '')),
+                      h(
+                        'td',
+                        null,
+                        h('span', { className: 'badge acc' }, leadStateLabel(lead.state)),
+                        reason ? h('div', { className: 'ds-muted' }, reason) : null,
+                      ),
+                      h(
+                        'td',
+                        null,
+                        h('div', null, platformLabel(lead.platform)),
+                        h(
+                          'div',
+                          { className: 'ds-muted' },
+                          (lead.city ? String(lead.city) + ' · ' : '') +
+                            (lead.published_at ? formatAge(lead.published_at) : '时间未知'),
+                        ),
+                      ),
+                      h(
+                        'td',
+                        null,
+                        safeLink(lead, { label: '打开原帖' }) ||
+                          h('span', { className: 'ds-muted' }, '无原帖链接'),
+                      ),
+                    )
+                  }),
+                ),
               ),
             )
-          : h('div', { className: 'ds-muted' }, props.loading ? '载入中…' : '当前筛选条件下暂无线索。'),
+          : h(
+              'div',
+              { className: 'ds-muted' },
+              props.loading ? '载入中…' : keyword ? '没有匹配搜索词的线索。' : '当前筛选条件下暂无线索。',
+            ),
+    ),
+  )
+}
+
+function dashValue(value) {
+  return value === undefined || value === null ? '—' : String(value)
+}
+
+function DashboardView(props) {
+  const data = props.data || {}
+  const status = data.status || {}
+  const funnel = (status.status && status.status.funnel) || status.funnel || {}
+  const feedback = funnel.feedback || {}
+  const runs = data.runs || []
+  const total = Number(funnel.total_leads || 0) || 0
+  const kpis = [
+    ['总线索', funnel.total_leads],
+    ['待审核', funnel.pending_review],
+    ['待重判', funnel.needs_rejudge],
+    ['已通过', funnel.approved],
+    ['待推送', funnel.pending_push],
+    ['本地模拟交付', funnel.delivered_cards],
+  ]
+  const funnelRows = [
+    ['待审核', funnel.pending_review || 0],
+    ['待重判', funnel.needs_rejudge || 0],
+    ['未判定/中止', funnel.unresolved || 0],
+    ['自动拒绝', funnel.rejected_auto || 0],
+    ['已通过', funnel.approved || 0],
+    ['人工拒绝', funnel.rejected_human || 0],
+  ]
+  const barClasses = {
+    待审核: '',
+    待重判: 'c-a',
+    '未判定/中止': 'c-n',
+    自动拒绝: 'c-e',
+    已通过: 'c-g',
+    人工拒绝: 'c-e',
+  }
+  const feedbackEntries = [
+    ['A 已联系', feedback.A],
+    ['B 未联系', feedback.B],
+    ['C 不感兴趣', feedback.C],
+    ['D 已成单', feedback.D],
+    ['待反馈', feedback.pending_feedback],
+  ]
+  let feedbackTotal = 0
+  feedbackEntries.forEach((entry) => {
+    if (typeof entry[1] === 'number' && Number.isFinite(entry[1])) feedbackTotal += entry[1]
+  })
+  const percent = (value, base) => {
+    const count = Number(value || 0) || 0
+    if (!base || base <= 0) return 0
+    return Math.max(0, Math.min(100, Math.round((count / base) * 100)))
+  }
+  return h(
+    'div',
+    { className: 'ds-col' },
+    h(ViewHead, {
+      title: '数据看板',
+      meta: '只读汇总：本机漏斗计数与运行记录；当前仅本地模拟交付，未接入真实外发',
+    }),
+    h(
+      'div',
+      { className: 'ds-kpis' },
+      kpis.map((entry) =>
+        h(
+          'div',
+          { key: entry[0], className: 'ds-kpi' },
+          h('div', { className: 'v' }, dashValue(entry[1])),
+          h('div', { className: 'l' }, entry[0]),
+        ),
+      ),
+    ),
+    h(
+      'div',
+      { className: 'an-grid' },
+      h(
+        'div',
+        { className: 'boardcard' },
+        h('h3', null, '线索流转分布'),
+        funnelRows.map((entry) =>
+          h(
+            'div',
+            { key: entry[0], className: 'brow' },
+            h('span', { className: 'bname' }, entry[0]),
+            h(
+              'span',
+              { className: 'bw' },
+              h('i', {
+                className: barClasses[entry[0]] || '',
+                style: { width: percent(entry[1], total) + '%' },
+              }),
+            ),
+            h('span', { className: 'bnum' }, dashValue(entry[1])),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'ds-board-note' },
+          '口径：总线索 = 待审核 + 待重判 + 未判定/中止 + 自动拒绝 + 已通过 + 人工拒绝；待推送为「已通过」中尚未交付的子集。',
+        ),
+        h(
+          'div',
+          { className: 'ds-board-note' },
+          '进度条按总线索占比计算；总线索为 0 时显示 0%。本地模拟交付不在六类分布内。',
+        ),
+      ),
+      h(
+        'div',
+        { className: 'boardcard' },
+        h('h3', null, '本地模拟交付回执'),
+        feedbackEntries.map((entry) =>
+          h(
+            'div',
+            { key: entry[0], className: 'brow' },
+            h('span', { className: 'bname' }, entry[0]),
+            h(
+              'span',
+              { className: 'bw' },
+              h('i', {
+                className: entry[0].indexOf('D ') === 0 ? 'c-g' : '',
+                style: { width: percent(entry[1], feedbackTotal) + '%' },
+              }),
+            ),
+            h('span', { className: 'bnum' }, dashValue(entry[1])),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'ds-board-note' },
+          '回执口径：A 已联系不计入成交；仅 D 计为成交。回执仅记录本工作区本地模拟交付，不代表真实外发或外部平台数据。',
+        ),
+      ),
+    ),
+    h(
+      'div',
+      { className: 'ds-card' },
+      h('div', { className: 'ds-title' }, '近期运行记录（最多显示 8 条）'),
+      runs.length
+        ? h(
+            'div',
+            { className: 'ds-table-wrap' },
+            h(
+              'table',
+              { className: 'ds-table' },
+              h(
+                'thead',
+                null,
+                h(
+                  'tr',
+                  null,
+                  h('th', null, '任务目标'),
+                  h('th', null, '行业包'),
+                  h('th', null, '来源'),
+                  h('th', null, '状态'),
+                  h('th', null, '页面加载'),
+                  h('th', null, '搜到帖子'),
+                  h('th', null, '入库线索'),
+                  h('th', null, '待审核'),
+                ),
+              ),
+              h(
+                'tbody',
+                null,
+                runs.slice(0, 8).map((run, index) => {
+                  const counts = (run && run.counts) || {}
+                  const found =
+                    counts.observations_total !== undefined
+                      ? counts.observations_total
+                      : counts.discovered_total
+                  return h(
+                    'tr',
+                    { key: (run && run.run_id) || 'run-' + index },
+                    h('td', { className: 'ds-table-summary' }, runGoal(run)),
+                    h('td', null, packDisplay(run && run.pack)),
+                    h('td', null, runSourceText(run)),
+                    h('td', null, runStatusText(run)),
+                    h('td', null, dashValue(counts.loads_used)),
+                    h('td', null, dashValue(found)),
+                    h('td', null, dashValue(counts.leads_total)),
+                    h('td', null, dashValue(counts.pending_review)),
+                  )
+                }),
+              ),
+            ),
+          )
+        : h('div', { className: 'ds-muted' }, '暂无运行记录。'),
     ),
   )
 }
@@ -4112,14 +4481,12 @@ function QueryPlanPanel(props) {
 }
 
 function InsightsView(props) {
-  const data = props.data
+  const data = props.data || {}
   const workspace = data.workspace || {}
   const workspaceStorage = workspace.storage || {}
   const scopeKey = String(workspaceStorage.mode || '') + '/' + String(workspaceStorage.workspace || '') + '/' + String(workspaceStorage.client || '')
   const readiness = data.readiness || {}
   const status = data.status || {}
-  const funnel = (status.status && status.status.funnel) || status.funnel || {}
-  const feedback = funnel.feedback || {}
   const risk = readiness.risk || {}
   const riskWalled = riskWallActive(risk)
   const riskResumeAllowed = riskResumable(risk)
@@ -4141,7 +4508,7 @@ function InsightsView(props) {
     resumeInFlightRef.current = false
   }, [scopeKey])
   const budgetUsdReady = !(!budgetUsd.trim() || !(Number(budgetUsd.trim()) > 0))
-  const copied = (value) => props.setNotice('已复制路径：' + value)
+  const copied = (value) => props.setNotice('已复制相对路径：' + value)
   const copyError = (reason) => props.setNotice({ kind: 'error', text: '复制失败：' + reason })
   const testLlm = () => {
     if (testingLlm || props.busy) return
@@ -4219,97 +4586,32 @@ function InsightsView(props) {
       },
     )
   }
-  const risks = [
-    ['总线索', funnel.total_leads],
-    ['待审核', funnel.pending_review],
-    ['待重判', funnel.needs_rejudge],
-    ['未判定/中止', funnel.unresolved || 0],
-    ['自动拒绝', funnel.rejected_auto],
-    ['已通过', funnel.approved],
-    ['人工拒绝', funnel.rejected_human],
-    ['待推送', funnel.pending_push],
-    ['已模拟交付', funnel.delivered_cards],
-    ['待执行任务', funnel.pending_delivery_tasks],
-    ['A 已联系', feedback.A],
-    ['B 未联系', feedback.B],
-    ['C 不感兴趣', feedback.C],
-    ['D 已成单', feedback.D],
-    ['待反馈', feedback.pending_feedback],
-  ]
-  return h(
-    'div',
-    { className: 'ds-col' },
-    h(
+
+  const workspaceName = String(workspaceStorage.workspace || '')
+  const clientName = String(workspaceStorage.client || '')
+  const identityText =
+    workspaceName && clientName && !workspaceName.endsWith('/' + clientName)
+      ? workspaceName + ' / ' + clientName
+      : workspaceName || clientName || '—'
+  const modeRaw = String(workspaceStorage.mode || '')
+  const modeText =
+    modeRaw === 'self-hosted'
+      ? '本机自托管'
+      : modeRaw === 'agency'
+        ? '代运营多客户'
+        : '—'
+  const workspaceExports = workspace.exports || []
+  const judge = readiness.judge || {}
+
+  const sourceItems = readinessSources.map((source) => {
+    const statusText = riskWalled
+      ? risk.abnormal
+        ? SOURCE_STATUS_LABELS.state_abnormal
+        : SOURCE_STATUS_LABELS.risk_wall
+      : sourceStatusLabel(source)
+    return h(
       'div',
-      { className: 'ds-card' },
-      h('div', { className: 'ds-title' }, '看板 · 漏斗与回执'),
-      h(
-        'div',
-        { className: 'ds-grid' },
-        risks.map((entry) => h(Metric, { key: entry[0], label: entry[0], value: entry[1] || 0 })),
-      ),
-      h(
-        'div',
-        { className: 'ds-muted' },
-        '口径：总线索 = 待审核 + 待重判 + 未判定/中止 + 自动拒绝 + 已通过 + 人工拒绝；待推送为「已通过」中尚未交付的子集。',
-      ),
-      h('div', { className: 'ds-muted' }, 'A 已联系不计为成交；仅 D 自成单。回执登记经本工作区本地记录与防重校验。'),
-    ),
-    h(
-      'div',
-      { className: 'ds-card' },
-      h('div', { className: 'ds-title' }, '本机数据存放（路径可复制）'),
-      h(
-        'div',
-        { className: 'ds-col' },
-        (workspace.paths || []).map((entry) =>
-          h(
-            'div',
-            { key: entry.label, className: 'ds-row' },
-            h('span', { className: 'ds-muted' }, entry.label),
-            h('span', { className: 'ds-path', 'data-testid': 'path-' + entry.label }, entry.path),
-            h(CopyButton, { value: entry.path, busy: props.busy, onCopied: copied, onCopyError: copyError }),
-          ),
-        ),
-        h(
-          'div',
-          { className: 'ds-row ds-muted' },
-          h('span', null, '数据库大小 ' + formatBytes(workspace.storage && workspace.storage.db_size_bytes)),
-          h('span', null, '导出历史 ' + ((workspace.exports && workspace.exports.length) || 0) + ' 条'),
-        ),
-        h('div', { className: 'ds-subtitle' }, '导出历史'),
-        (workspace.exports || []).length
-          ? h(
-              'ul',
-              null,
-              (workspace.exports || []).map((entry) =>
-                h(
-                  'li',
-                  { key: entry.export_id, className: 'ds-lead' },
-                  h(
-                    'div',
-                    { className: 'ds-lead-head' },
-                    h('span', { className: 'ds-chip' }, entry.kind),
-                    h('span', null, entry.relative_path),
-                    h('span', { className: 'ds-muted' }, entry.item_count + ' 条 · ' + formatBytes(entry.size_bytes)),
-                  ),
-                  h(
-                    'div',
-                    { className: 'ds-row' },
-                    h('span', { className: 'ds-path' }, entry.path),
-                    h(CopyButton, { value: entry.path, busy: props.busy, onCopied: copied, onCopyError: copyError }),
-                  ),
-                  h('span', { className: 'ds-muted' }, '导出时间 ' + formatAge(entry.exported_at)),
-                ),
-              ),
-            )
-          : h('div', { className: 'ds-muted' }, '暂无导出记录。可在「线索库」导出 CSV / HTML。'),
-      ),
-    ),
-    h(
-      'div',
-      { className: 'ds-card' },
-      h('div', { className: 'ds-title' }, '就绪体检与熔断状态'),
+      { key: source.id, className: 'ds-source-item ds-col', 'data-testid': 'source-status-' + source.id },
       h(
         'div',
         { className: 'ds-row' },
@@ -4318,221 +4620,278 @@ function InsightsView(props) {
           {
             className:
               'ds-chip ' +
-              (risk.abnormal || riskWalled || risk.walled || risk.tripped || risk.blocked_reason
-                ? 'ds-chip-bad'
-                : 'ds-chip-ok'),
+              (riskWalled ? 'ds-chip-bad' : source.available ? 'ds-chip-ok' : 'ds-chip-warn'),
           },
-          risk.abnormal
-            ? SOURCE_STATUS_LABELS.state_abnormal
-            : riskWalled && riskResumeAllowed
-              ? '风控熔断（需人工恢复）'
-              : riskWalled
-                ? '已熔断（不可人工解除）'
-                : risk.walled || risk.tripped
-                  ? '已熔断（人工恢复）'
-                  : risk.blocked_reason
-                    ? '已阻断：' + risk.blocked_reason
-                    : '正常',
+          statusText,
         ),
-        h('span', { className: 'ds-chip' }, '累计命中 ' + (risk.risk_hits === undefined ? '—' : risk.risk_hits)),
-        h('span', { className: 'ds-chip' }, '今日 ' + (risk.rounds_today === undefined ? '—' : risk.rounds_today) + '/' + (risk.daily_limit === undefined ? '—' : risk.daily_limit)),
-        h('span', { className: 'ds-chip' }, '冷却 ' + (risk.cooldown_s === undefined ? '—' : risk.cooldown_s) + 's'),
+        h('span', null, source.label),
+        h(
+          'span',
+          { className: 'ds-muted' },
+          (source.configured ? '已检测到配置项' : '未配置') +
+            (source.reason ? ' · 原因 ' + source.reason : '') +
+            (source.detail ? ' · ' + source.detail : ''),
+        ),
       ),
-      riskWalled && riskResumeAllowed
+      source.id === 'bsk' && source.login_guide
+        ? h('div', { className: 'ds-muted', 'data-testid': 'bsk-login-guide' }, '登录/隔离指引：' + source.login_guide)
+        : null,
+      source.id === 'bsk' && source.missing_keys && source.missing_keys.length
+        ? h('div', { className: 'ds-warn' }, '缺少配置项：' + source.missing_keys.join('、') + '（仅读取本工作区 secrets.env）')
+        : null,
+      source.id === 'bsk' && source.limits
+        ? h('div', { className: 'ds-muted' }, bskLimitsSummary(source.limits))
+        : null,
+      source.id === 'tikhub' && source.budget
         ? h(
             'div',
-            { className: 'ds-error', 'data-testid': 'risk-wall-banner' },
-            '风控熔断（需人工恢复）：所有抓取源（含 BSK 免费只读线、TikHub 付费只读线与离线样例）启动都会被后端 409 阻断；请确认后点击「人工解除熔断」。',
+            { className: 'ds-muted', 'data-testid': 'tikhub-cost-summary' },
+            '付费预算：上限 $' +
+              String(source.budget.budget_usd || '0.00') +
+              '（' +
+              String(source.budget.budget_cents || 0) +
+              ' 美分），已用 $' +
+              String(source.budget.spent_usd || '0.00') +
+              '，预留 $' +
+              String(source.budget.reserved_usd || '0.00') +
+              '，可用 $' +
+              String(source.budget.available_usd || '0.00') +
+              '；单次 $' +
+              String(source.cost_usd || '0.01') +
+              '；全局 API 单批上限 ≤' +
+              String((source.limits && source.limits.batch_max_requests) || '—') +
+              '；小批试跑本批 ≤' +
+              String(
+                ((source.limits && source.limits.small_trial) || TIKHUB_SMALL_TRIAL_OPTIONS)
+                  .max_requests,
+              ) +
+              ' 次（' +
+              String(
+                ((source.limits && source.limits.small_trial) || TIKHUB_SMALL_TRIAL_OPTIONS)
+                  .max_queries,
+              ) +
+              ' 查询/' +
+              String(
+                ((source.limits && source.limits.small_trial) || TIKHUB_SMALL_TRIAL_OPTIONS)
+                  .max_notes,
+              ) +
+              ' 详情/每篇 1 次首屏评论，0 重试，最高 $' +
+              String(
+                ((source.limits && source.limits.small_trial) || {})
+                  .estimated_max_cost_usd || '0.05',
+              ) +
+              '）' +
+              (source.trial && source.trial.active
+                ? '；本次试跑累计 ' +
+                  String(source.trial.requests_used || 0) +
+                  '/' +
+                  String(source.trial.max_requests || 0) +
+                  ' 次，试跑预算 ' +
+                  String(source.trial.budget_cents || 0) +
+                  ' 美分'
+                : '；累计按显式预算') +
+              '，不翻页',
           )
         : null,
-      risk.abnormal
-        ? h(
-            'div',
-            { className: 'ds-error', 'data-testid': 'risk-abnormal-banner' },
-            '风险状态异常：按不放行处理，不会自动清理。',
-          )
-        : risk.wall_reason
-          ? h('div', { className: 'ds-error' }, '熔断原因：' + risk.wall_reason)
-          : risk.blocked_reason
-            ? h(
-                'div',
-                { className: 'ds-warn' },
-                '阻断原因：' +
-                  risk.blocked_reason +
-                  (riskResumeAllowed
-                    ? '；人工恢复清除熔断墙并重置环境失败计数/冷却，不重置额度或当日计数。'
-                    : '；当前不可人工解除，按不放行处理。'),
-              )
-            : h('div', { className: 'ds-muted' }, '当前无熔断；真实判官、BSK 免费只读线与 TikHub 付费线按本工作区配置与限额就绪，未就绪时不会回退样例。'),
-      riskResumeAllowed
-        ? h(
-            'div',
-            { className: 'ds-row' },
-            h(
-              'button',
-              {
-                type: 'button',
-                'data-testid': 'risk-resume-btn',
-                disabled: props.busy || props.switchingClient,
-                onClick: resumeRisk,
-              },
-              '人工解除熔断',
-            ),
-            h(
-              'span',
-              { className: 'ds-muted' },
-              '不会重置已用额度、当日计数、累计命中与 BSK 加载计数；仅清除熔断墙并重置环境失败计数/冷却。',
-            ),
-          )
-        : null,
+    )
+  })
+
+  return h(
+    'div',
+    { className: 'ds-col' },
+    h(ViewHead, {
+      title: '设置',
+      meta: '仅作用于本机当前工作区；密钥、令牌与本机绝对路径不会显示在界面上。',
+    }),
+    h(
+      'div',
+      { className: 'ds-settings' },
       h(
         'div',
-        { className: 'ds-col' },
-        (readiness.sources || []).map((source) =>
+        { className: 'sgroup' },
+        h('h3', null, '连接与工作区'),
+        h(
+          'div',
+          { className: 'srow' },
+          h('span', { className: 'lbl' }, '连接状态'),
           h(
             'div',
-            { key: source.id, className: 'ds-col', 'data-testid': 'source-status-' + source.id },
+            { className: 'ds-setting-value' },
+            h(
+              'div',
+              { className: 'ds-row' },
+              h('span', { className: 'ds-chip ds-chip-ok' }, '已连接'),
+              h('span', null, '本机 DeepSale 引擎'),
+              h('span', { className: 'ds-muted' }, '仅通过同源 /deepsale/api/v1 访问'),
+            ),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'srow' },
+          h('span', { className: 'lbl' }, '运行模式'),
+          h('div', { className: 'ds-setting-value' }, modeText),
+        ),
+        h(
+          'div',
+          { className: 'srow' },
+          h('span', { className: 'lbl' }, '工作区 / 客户端'),
+          h(
+            'div',
+            { className: 'ds-setting-value' },
+            h('div', { 'data-testid': 'settings-identity' }, identityText),
+            h('span', { className: 'ds-muted' }, '线索、偏好、导出与来源配额均只作用于当前工作区；切换后页面会重新载入并清空未提交表单。'),
+          ),
+        ),
+      ),
+      h(
+        'div',
+        { className: 'sgroup' },
+        h('h3', null, '抓取来源与安全状态'),
+        h(
+          'div',
+          { className: 'ds-row' },
+          h(
+            'span',
+            {
+              className:
+                'ds-chip ' +
+                (risk.abnormal || riskWalled || risk.walled || risk.tripped || risk.blocked_reason
+                  ? 'ds-chip-bad'
+                  : 'ds-chip-ok'),
+            },
+            risk.abnormal
+              ? SOURCE_STATUS_LABELS.state_abnormal
+              : riskWalled && riskResumeAllowed
+                ? '风控熔断（需人工恢复）'
+                : riskWalled
+                  ? '已熔断（不可人工解除）'
+                  : risk.walled || risk.tripped
+                    ? '已熔断（人工恢复）'
+                    : risk.blocked_reason
+                      ? '已阻断：' + risk.blocked_reason
+                      : '正常',
+          ),
+          h('span', { className: 'ds-chip' }, '累计命中 ' + (risk.risk_hits === undefined ? '—' : risk.risk_hits)),
+          h('span', { className: 'ds-chip' }, '今日 ' + (risk.rounds_today === undefined ? '—' : risk.rounds_today) + '/' + (risk.daily_limit === undefined ? '—' : risk.daily_limit)),
+          h('span', { className: 'ds-chip' }, '冷却 ' + (risk.cooldown_s === undefined ? '—' : risk.cooldown_s) + 's'),
+        ),
+        riskWalled && riskResumeAllowed
+          ? h(
+              'div',
+              { className: 'ds-error', 'data-testid': 'risk-wall-banner' },
+              '风控熔断（需人工恢复）：所有抓取源（含 BSK 免费只读线、TikHub 付费只读线与离线样例）启动都会被后端 409 阻断；请确认后点击「人工解除熔断」。',
+            )
+          : null,
+        risk.abnormal
+          ? h(
+              'div',
+              { className: 'ds-error', 'data-testid': 'risk-abnormal-banner' },
+              '风险状态异常：按不放行处理，不会自动清理。',
+            )
+          : risk.wall_reason
+            ? h('div', { className: 'ds-error' }, '熔断原因：' + risk.wall_reason)
+            : risk.blocked_reason
+              ? h(
+                  'div',
+                  { className: 'ds-warn' },
+                  '阻断原因：' +
+                    risk.blocked_reason +
+                    (riskResumeAllowed
+                      ? '；人工恢复清除熔断墙并重置环境失败计数/冷却，不重置额度或当日计数。'
+                      : '；当前不可人工解除，按不放行处理。'),
+                )
+              : h('div', { className: 'ds-muted' }, '当前无熔断；真实判官、BSK 免费只读线与 TikHub 付费线按本工作区配置与限额就绪，未就绪时不会回退样例。'),
+        riskResumeAllowed
+          ? h(
+              'div',
+              { className: 'ds-row' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  'data-testid': 'risk-resume-btn',
+                  disabled: props.busy || props.switchingClient,
+                  onClick: resumeRisk,
+                },
+                '人工解除熔断',
+              ),
+              h(
+                'span',
+                { className: 'ds-muted' },
+                '不会重置已用额度、当日计数、累计命中与 BSK 加载计数；仅清除熔断墙并重置环境失败计数/冷却。',
+              ),
+            )
+          : null,
+        h(
+          'div',
+          { className: 'ds-readiness-list', style: { marginTop: '10px' } },
+          sourceItems.length
+            ? sourceItems
+            : h('div', { className: 'ds-muted' }, '未返回抓取来源就绪信息。'),
+          (readiness.sinks || []).map((sink) =>
+            h(
+              'div',
+              { key: sink.id, className: 'ds-source-item ds-row' },
+              h('span', { className: 'ds-chip ' + (sink.available ? 'ds-chip-ok' : 'ds-chip-warn') }, sink.available ? '可用' : '未接入'),
+              h('span', null, sink.label),
+              h('span', { className: 'ds-muted' }, sink.status + (sink.simulated ? ' · 仅本地模拟，无真实外发' : '') + (sink.configured ? ' · 已检测到配置项' : ' · 未配置')),
+            ),
+          ),
+        ),
+      ),
+      h(
+        'div',
+        { className: 'sgroup' },
+        h('h3', null, '模型与付费源'),
+        h(
+          'div',
+          { className: 'srow' },
+          h('span', { className: 'lbl' }, '真实判官（模型连通）'),
+          h(
+            'div',
+            { className: 'ds-setting-value' },
+            h(
+              'div',
+              { className: 'ds-row' },
+              h('span', { className: 'ds-chip ' + (judge.available ? 'ds-chip-ok' : 'ds-chip-warn') }, '真实判官'),
+              h('span', null, judge.real_model_ready ? '已配置（OpenAI 兼容）' : '未配置（真实来源不回退样例）'),
+              h('span', { className: 'ds-muted' }, judge.detail || ''),
+            ),
+            judge.error_code ? h('div', { className: 'ds-warn' }, '模型配置原因：' + judge.error_code) : null,
             h(
               'div',
               { className: 'ds-row' },
               h(
-                'span',
+                'button',
                 {
-                  className:
-                    'ds-chip ' +
-                    (riskWalled ? 'ds-chip-bad' : source.available ? 'ds-chip-ok' : 'ds-chip-warn'),
+                  type: 'button',
+                  'data-testid': 'test-llm',
+                  disabled: props.busy || testingLlm,
+                  onClick: testLlm,
                 },
-                riskWalled
-                  ? risk.abnormal
-                    ? SOURCE_STATUS_LABELS.state_abnormal
-                    : SOURCE_STATUS_LABELS.risk_wall
-                  : sourceStatusLabel(source),
+                testingLlm ? '检测中…' : '检测模型连通',
               ),
-              h('span', null, source.label),
-              h(
-                'span',
-                { className: 'ds-muted' },
-                source.id +
-                  (source.configured ? ' · 已检测到配置项' : ' · 未配置') +
-                  (source.reason ? ' · 原因 ' + source.reason : '') +
-                  (source.detail ? ' · ' + source.detail : ''),
-              ),
+              llmResult
+                ? h(
+                    'span',
+                    { className: 'ds-muted', 'data-testid': 'test-llm-result' },
+                    (llmResult.ok ? '连通正常' : '连通失败：' + String(llmResult.error_code || llmResult.error || 'error')) +
+                      '（' +
+                      String(llmResult.latency_ms || 0) +
+                      'ms；不回传密钥/地址/原文）',
+                  )
+                : null,
             ),
-            source.id === 'bsk' && source.login_guide
-              ? h('div', { className: 'ds-muted', 'data-testid': 'bsk-login-guide' }, '登录/隔离指引：' + source.login_guide)
-              : null,
-            source.id === 'bsk' && source.missing_keys && source.missing_keys.length
-              ? h('div', { className: 'ds-warn' }, '缺少配置项：' + source.missing_keys.join('、') + '（仅读取本工作区 secrets.env）')
-              : null,
-            source.id === 'bsk' && source.limits
-              ? h(
-                  'div',
-                  { className: 'ds-muted' },
-                  bskLimitsSummary(source.limits),
-                )
-              : null,
-            source.id === 'tikhub' && source.budget
-              ? h(
-                  'div',
-                  { className: 'ds-muted', 'data-testid': 'tikhub-cost-summary' },
-                  '付费预算：上限 $' +
-                    String(source.budget.budget_usd || '0.00') +
-                    '（' +
-                    String(source.budget.budget_cents || 0) +
-                    ' 美分），已用 $' +
-                    String(source.budget.spent_usd || '0.00') +
-                    '，预留 $' +
-                    String(source.budget.reserved_usd || '0.00') +
-                    '，可用 $' +
-                    String(source.budget.available_usd || '0.00') +
-                    '；单次 $' +
-                    String(source.cost_usd || '0.01') +
-                    '；全局 API 单批上限 ≤' +
-                    String((source.limits && source.limits.batch_max_requests) || '—') +
-                    '；小批试跑本批 ≤' +
-                    String(
-                      ((source.limits && source.limits.small_trial) || TIKHUB_SMALL_TRIAL_OPTIONS)
-                        .max_requests,
-                    ) +
-                    ' 次（' +
-                    String(
-                      ((source.limits && source.limits.small_trial) || TIKHUB_SMALL_TRIAL_OPTIONS)
-                        .max_queries,
-                    ) +
-                    ' 查询/' +
-                    String(
-                      ((source.limits && source.limits.small_trial) || TIKHUB_SMALL_TRIAL_OPTIONS)
-                        .max_notes,
-                    ) +
-                    ' 详情/每篇 1 次首屏评论，0 重试，最高 $' +
-                    String(
-                      ((source.limits && source.limits.small_trial) || {})
-                        .estimated_max_cost_usd || '0.05',
-                    ) +
-                    '）' +
-                    (source.trial && source.trial.active
-                      ? '；本次试跑累计 ' +
-                        String(source.trial.requests_used || 0) +
-                        '/' +
-                        String(source.trial.max_requests || 0) +
-                        ' 次，试跑预算 ' +
-                        String(source.trial.budget_cents || 0) +
-                        ' 美分'
-                      : '；累计按显式预算') +
-                    '，不翻页',
-                )
-              : null,
           ),
         ),
         h(
           'div',
-          { className: 'ds-col' },
-          h(
-            'div',
-            { className: 'ds-row' },
-            h('span', { className: 'ds-chip ' + ((readiness.judge && readiness.judge.available) ? 'ds-chip-ok' : 'ds-chip-warn') }, '真实判官'),
-            h(
-              'span',
-              null,
-              readiness.judge && readiness.judge.real_model_ready ? '已配置（OpenAI 兼容）' : '未配置（真实来源不回退样例）',
-            ),
-            h('span', { className: 'ds-muted' }, (readiness.judge && readiness.judge.detail) || ''),
-          ),
-          readiness.judge && readiness.judge.error_code
-            ? h('div', { className: 'ds-warn' }, '模型配置原因：' + readiness.judge.error_code)
-            : null,
-          h(
-            'div',
-            { className: 'ds-row' },
-            h(
-              'button',
-              {
-                type: 'button',
-                'data-testid': 'test-llm',
-                disabled: props.busy || testingLlm,
-                onClick: testLlm,
-              },
-              testingLlm ? '检测中…' : '检测模型连通',
-            ),
-            llmResult
-              ? h(
-                  'span',
-                  { className: 'ds-muted', 'data-testid': 'test-llm-result' },
-                  (llmResult.ok ? '连通正常' : '连通失败：' + String(llmResult.error_code || llmResult.error || 'error')) +
-                    '（' +
-                    String(llmResult.latency_ms || 0) +
-                    'ms；不回传密钥/地址/原文）',
-                )
-              : null,
-          ),
-        ),
-        h(
-          'div',
-          { className: 'ds-card', 'data-testid': 'tikhub-controls' },
+          { className: 'ds-source-item', 'data-testid': 'tikhub-controls', style: { marginTop: '10px' } },
           h('div', { className: 'ds-subtitle' }, 'TikHub 付费源开关与预算（人类显式操作）'),
           h(
             'div',
-            { className: 'ds-row' },
+            { className: 'ds-row', style: { marginTop: '8px' } },
             h('span', { className: 'ds-muted' }, '预算上限（美元）'),
             h('input', {
               value: budgetUsd,
@@ -4583,39 +4942,114 @@ function InsightsView(props) {
               String(tikhubBudget.budget_usd || '0.00'),
           ),
         ),
-        (readiness.sinks || []).map((sink) =>
+      ),
+      h(
+        'div',
+        { className: 'sgroup' },
+        h('h3', null, '本机数据与导出历史'),
+        h(
+          'div',
+          { className: 'srow' },
+          h('span', { className: 'lbl' }, '本机数据'),
           h(
             'div',
-            { key: sink.id, className: 'ds-row' },
-            h('span', { className: 'ds-chip ' + (sink.available ? 'ds-chip-ok' : 'ds-chip-warn') }, sink.available ? '可用' : '未接入'),
-            h('span', null, sink.label),
-            h('span', { className: 'ds-muted' }, sink.status + (sink.simulated ? ' · 仅本地模拟，无真实外发' : '') + (sink.configured ? ' · 已检测到配置项' : ' · 未配置')),
+            { className: 'ds-setting-value' },
+            h(
+              'div',
+              { className: 'ds-row', 'data-testid': 'local-data-summary' },
+              h('span', null, '数据库大小 ' + formatBytes(workspace.storage && workspace.storage.db_size_bytes)),
+              h('span', { className: 'ds-muted' }, '导出历史 ' + workspaceExports.length + ' 条'),
+            ),
+            h('span', { className: 'ds-muted' }, '此处仅显示导出相对路径，不显示本机绝对路径。导出文件位于当前工作区的 exports 目录。'),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'srow' },
+          h('span', { className: 'lbl' }, '导出历史'),
+          h(
+            'div',
+            { className: 'ds-setting-value' },
+            workspaceExports.length
+              ? h(
+                  'div',
+                  { className: 'ds-exports' },
+                  workspaceExports.map((entry) => {
+                    const relativePath = String(entry.relative_path || '')
+                    const kindLabel =
+                      entry.kind === 'csv'
+                        ? 'CSV 表格'
+                        : entry.kind === 'html'
+                          ? 'HTML 报告'
+                          : '导出文件'
+                    return h(
+                      'div',
+                      { key: entry.export_id || relativePath, className: 'ds-export-row' },
+                      h(
+                        'div',
+                        { className: 'ds-row' },
+                        h('span', { className: 'ds-chip' }, kindLabel),
+                        h('span', { className: 'ds-mono' }, relativePath),
+                        h(
+                          'span',
+                          { className: 'ds-muted' },
+                          String(entry.item_count === undefined || entry.item_count === null ? 0 : entry.item_count) +
+                            ' 条 · ' +
+                            formatBytes(entry.size_bytes),
+                        ),
+                      ),
+                      h(
+                        'div',
+                        { className: 'ds-row' },
+                        h('span', { className: 'ds-muted' }, '导出时间 ' + formatAge(entry.exported_at)),
+                        h(CopyButton, {
+                          value: relativePath,
+                          label: '复制相对路径',
+                          busy: props.busy,
+                          onCopied: copied,
+                          onCopyError: copyError,
+                        }),
+                      ),
+                    )
+                  }),
+                )
+              : h('div', { className: 'ds-muted' }, '暂无导出记录。可在「线索库」导出 CSV / HTML。'),
           ),
         ),
       ),
+      h(
+        'div',
+        { className: 'sgroup' },
+        h('h3', null, '行业包与客户偏好'),
+        h(PreferencesPanel, {
+          packs: data.packs || [],
+          selectedPackKey: props.selectedPackKey,
+          onSelectPackKey: props.onSelectPackKey,
+          scopeKey: props.scopeKey !== undefined ? String(props.scopeKey || '') : scopeKey,
+          expectedWorkspace: workspaceStorage.workspace || '',
+          expectedClient: workspaceStorage.client || '',
+          busy: props.busy,
+          nonce: props.nonce,
+          act: props.act,
+          setNotice: props.setNotice,
+        }),
+      ),
+      h(
+        'details',
+        { className: 'ds-settings-fold' },
+        h('summary', null, '关键词调词与拒因对账（高级；仅人工确认生效）'),
+        h(QueryPlanPanel, {
+          packs: data.packs || [],
+          selectedPackKey: props.selectedPackKey,
+          onSelectPackKey: props.onSelectPackKey,
+          scopeKey: props.scopeKey !== undefined ? String(props.scopeKey || '') : scopeKey,
+          switchingClient: Boolean(props.switchingClient),
+          previewSeqRef: props.previewSeqRef,
+          busy: props.busy || testingLlm,
+          onDone: (text) => props.setNotice({ kind: 'info', text }),
+        }),
+      ),
     ),
-    h(QueryPlanPanel, {
-      packs: data.packs || [],
-      selectedPackKey: props.selectedPackKey,
-      onSelectPackKey: props.onSelectPackKey,
-      scopeKey: props.scopeKey !== undefined ? String(props.scopeKey || '') : scopeKey,
-      switchingClient: Boolean(props.switchingClient),
-      previewSeqRef: props.previewSeqRef,
-      busy: props.busy || testingLlm,
-      onDone: (text) => props.setNotice({ kind: 'info', text }),
-    }),
-    h(PreferencesPanel, {
-      packs: data.packs || [],
-      selectedPackKey: props.selectedPackKey,
-      onSelectPackKey: props.onSelectPackKey,
-      scopeKey: props.scopeKey !== undefined ? String(props.scopeKey || '') : scopeKey,
-      expectedWorkspace: workspaceStorage.workspace || '',
-      expectedClient: workspaceStorage.client || '',
-      busy: props.busy,
-      nonce: props.nonce,
-      act: props.act,
-      setNotice: props.setNotice,
-    }),
   )
 }
 
@@ -5043,15 +5477,13 @@ function DeepSalePanel() {
                         loading,
                         nonce,
                         setNotice,
-                        onGotoTuning: gotoInsights,
+                        scopeKey: activeScopeKey,
+                        onOpenLead: (lead) => setOpenLead(lead),
                       })
                     : view === 'dashboard'
-                      ? h(
-                          'div',
-                          { className: 'empty' },
-                          h('b', null, '数据看板'),
-                          h('span', null, '空态占位，下一阶段接入现有漏斗与批次计数。'),
-                        )
+                      ? h(DashboardView, {
+                          data,
+                        })
                       : h(InsightsView, {
                           data,
                           busy,
@@ -5157,6 +5589,7 @@ module.exports = {
   PushCard,
   PushView,
   LeadsView,
+  DashboardView,
   QueryPlanPanel,
   PreferencesPanel,
   InsightsView,
