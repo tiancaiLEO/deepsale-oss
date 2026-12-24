@@ -541,11 +541,14 @@ const diagTree = render(exports.TasksView, {
   onSelectPackKey: () => {},
 })
 const diagText = textOf(diagTree)
-check('R31 sidebar task records distinguish safe BSK/TikHub failures and keep legacy hint',
-  diagText.includes('异常：environment_error: bsk_cli_exit [command=status exit=1]') &&
-    diagText.includes('异常：tikhub_comments_failed: auth_failed:http_403') &&
-    diagText.includes('异常：tikhub_detail_failed: auth_failed:business_auth') &&
-    diagText.includes('异常：environment_error: bsk_cli_exit'))
+check('R31 sidebar task records humanize safe BSK/TikHub failures and keep technical codes',
+  diagText.includes('异常：本机 BSK 命令执行失败（环境未就绪）') &&
+    diagText.includes('异常：TikHub 鉴权失败；请检查 TikHub Token 与来源状态') &&
+    diagText.includes('技术代码') &&
+    diagText.includes('environment_error: bsk_cli_exit [command=status exit=1]') &&
+    diagText.includes('tikhub_comments_failed: auth_failed:http_403') &&
+    diagText.includes('tikhub_detail_failed: auth_failed:business_auth') &&
+    diagText.includes('environment_error: bsk_cli_exit'))
 
 // Small-trial single-note option: default unchanged, explicit single profile
 // takes the stricter of UI intent and server-verified limits/quote.

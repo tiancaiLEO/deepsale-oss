@@ -2003,3 +2003,129 @@ test('Default UI error notices humanize backend codes, internal IDs and network 
   assert.equal(planText.includes('invalid_options'), false)
   assert.equal(planText.includes('small_trial_quote_stale'), false)
 })
+
+test('P2B-1-Fix50: task pending counts live, review jump filters by task, rerun keeps source, diagnostics humanize and query-plan wording is honest', async () => {
+  const client = loadClient(null, simpleReact())
+  assert.ok(client.runErrorLabel('environment_error: bsk_cli_exit [command=status exit=2 detail=daemon_not_running]').includes('BSK 守护进程未运行'))
+  assert.ok(client.runErrorLabel('environment_error: bsk_cli_exit [command=status exit=1]').includes('BSK 命令执行失败'))
+  assert.ok(client.runErrorLabel('tikhub_comments_failed: auth_failed:http_403').includes('TikHub 鉴权失败'))
+  assert.equal(client.runErrorLabel('some_unknown_thing'), '')
+  assert.equal(client.defaultRunSource({ sources: [{ id: 'bsk', available: true }], risk: {} }), 'bsk')
+  assert.equal(client.defaultRunSource({ sources: [{ id: 'bsk', available: true }], risk: { wall: true } }), 'sample')
+  assert.equal(client.defaultRunSource({ sources: [{ id: 'bsk', available: false }], risk: {} }), 'sample')
+
+  const packs = [{ name: 'dental', version: '1.0.0', display_name: '口腔', source: 'workspace' }]
+  const runs = [
+    { run_id: 'run-old', task_id: 'task-old', pack: { name: 'dental', version: '1.0.0' }, source: 'bsk', status: 'completed', stage: 'completed', created_at: '2026-12-23T18:13:36+08:00', counts: { pending_review: 7, leads_total: 101 } },
+    { run_id: 'run-new', task_id: 'task-new', pack: { name: 'dental', version: '1.0.0' }, source: 'bsk', status: 'completed', stage: 'completed', created_at: '2026-12-23T23:19:18+08:00', counts: { pending_review: 16, leads_total: 132 } },
+  ]
+  const livePending = Array.from({ length: 13 }, (_, index) => ({
+    lead_id: 'live-' + index,
+    lead_code: 'DS-' + String(100 + index),
+    task_id: 'task-new',
+    state: 'pending_review',
+    object_type: 'post',
+    text: '待审线索 ' + index,
+  }))
+  let openedTask = null
+  const tasksHarness = createHookHarness()
+  const tasksClient = loadClient(null, tasksHarness.react)
+  tasksHarness.mount(tasksClient.TasksView, {
+    data: { packs, runs, leads: livePending, leadsPending: livePending, readiness: { sources: [], risk: {} } },
+    busy: false,
+    act: () => Promise.resolve(),
+    loading: false,
+    nonce: 0,
+    setNotice: () => {},
+    selectedPackKey: 'dental@1.0.0',
+    onSelectPackKey: () => {},
+    scopeKey: 'self-hosted/default',
+    onOpenReview: (taskId) => { openedTask = taskId },
+  })
+  const tasksText = textOf(tasksHarness.tree)
+  assert.ok(tasksText.includes('待审核（当前）'))
+  assert.ok(tasksText.includes('跑批时快照待审核 16 条，当前实际待审核 13 条'))
+  assert.ok(tasksText.includes('去审核 13 条'))
+  assert.equal(tasksText.includes('去审核 16 条'), false)
+  byTestId(tasksHarness.tree, 'open-review-task').props.onClick()
+  assert.equal(openedTask, 'task-new')
+  byTestId(tasksHarness.tree, 'rerun-task').props.onClick()
+  const composerTree = tasksHarness.rerender()
+  assert.equal(byTestId(composerTree, 'source-select').props.value, 'bsk')
+  assert.ok(textOf(composerTree).includes('数据源与高级选项（当前：BSK 免费只读线）'))
+
+  let cleared = 0
+  const reviewLeads = [
+    { lead_id: 'a1', lead_code: 'DS-A1', task_id: 'task-old', state: 'pending_review', text: 'A 线索' },
+    { lead_id: 'b1', lead_code: 'DS-B1', task_id: 'task-new', state: 'pending_review', text: 'B 线索 1' },
+    { lead_id: 'b2', lead_code: 'DS-B2', task_id: 'task-new', state: 'pending_review', text: 'B 线索 2' },
+  ]
+  const reviewHarness = createHookHarness()
+  const reviewClient = loadClient(null, reviewHarness.react)
+  const reviewProps = {
+    data: {
+      queue: { queue: [], count: 0 },
+      leadsPending: reviewLeads,
+      deliveries: { items: [], targets: [] },
+      status: { status: { funnel: { pending_review: 3 } } },
+    },
+    busy: false,
+    switchingClient: false,
+    scopeKey: 'self-hosted/default',
+    act: () => Promise.resolve(),
+    loading: false,
+    taskFilter: 'task-new',
+    onOpenLead: () => {},
+    onClearTaskFilter: () => { cleared += 1 },
+  }
+  reviewHarness.mount(reviewClient.ReviewView, reviewProps)
+  let reviewText = textOf(reviewHarness.tree)
+  assert.ok(reviewText.includes('仅显示任务 task-new 的待审核线索（当前 2 条）'))
+  assert.equal(findByTestId(reviewHarness.tree, 'flow-lead-DS-A1').length, 0)
+  assert.equal(findByTestId(reviewHarness.tree, 'flow-lead-DS-B1').length, 1)
+  byTestId(reviewHarness.tree, 'review-task-filter-clear').props.onClick()
+  assert.equal(cleared, 1)
+  reviewHarness.props = Object.assign({}, reviewProps, { taskFilter: '' })
+  reviewText = textOf(reviewHarness.rerender())
+  assert.equal(findByTestId(reviewHarness.tree, 'flow-lead-DS-A1').length, 1)
+  assert.equal(reviewText.includes('仅显示任务'), false)
+
+  const planNotices = []
+  const planHarness = createHookHarness()
+  const planClient = loadClient(
+    () =>
+      responseOf({
+        ok: true,
+        workspace: 'agency/client_alpha',
+        client: 'client_alpha',
+        plan: {
+          pack: { name: 'dental', version: '1.0.0' },
+          goal: '',
+          city: '',
+          base_queries: ['口腔 种植'],
+          queries: ['口腔 种植'],
+          reject_histogram: {},
+          tuning: [],
+        },
+      }),
+    planHarness.react,
+  )
+  planHarness.mount(planClient.QueryPlanPanel, {
+    packs,
+    selectedPackKey: 'dental@1.0.0',
+    onSelectPackKey: () => {},
+    busy: false,
+    scopeKey: 'agency/client_alpha::client_alpha',
+    onDone: (message) => planNotices.push(message),
+  })
+  const planIntroText = textOf(planHarness.tree)
+  assert.ok(planIntroText.includes('填写目标且已配置模型时，预览生成检索词会调用模型'))
+  assert.equal(planIntroText.includes('不调用模型'), false)
+  byTestId(planHarness.tree, 'query-plan-preview').props.onClick()
+  await flush(planHarness)
+  assert.ok(planNotices[planNotices.length - 1].includes('如填写目标且已配置模型，生成检索词会调用模型'))
+  assert.equal(planNotices[planNotices.length - 1].includes('不调用模型'), false)
+
+  assert.ok(sourceCode.includes('ds-leads-table'))
+  assert.ok(sourceCode.includes('@container dsroot (max-width: 900px)'))
+})

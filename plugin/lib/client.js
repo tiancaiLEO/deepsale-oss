@@ -316,6 +316,13 @@ function riskResumable(risk) {
   return Boolean(!risk.abnormal && risk.can_resume === true)
 }
 
+function defaultRunSource(readiness) {
+  if (riskWallActive(readiness && readiness.risk)) return 'sample'
+  const sources = (readiness && readiness.sources) || []
+  const bsk = sources.find((entry) => entry && entry.id === 'bsk')
+  return bsk && bsk.available === true ? 'bsk' : 'sample'
+}
+
 // The host main panel is a height-constrained flex column under an overflow-hidden
 // ancestor, so the plugin root itself owns the bounded vertical scroll container.
 const STYLE = `
@@ -717,6 +724,14 @@ const STYLE = `
   font-size: 12.5px;
   line-height: 1.55;
 }
+#deepsale-oss-root .ds-review-filter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  white-space: normal;
+}
 #deepsale-oss-root .ds-banner {
   border: 1px solid var(--ds-warn-line);
   border-radius: 10px;
@@ -925,6 +940,8 @@ const STYLE = `
 #deepsale-oss-root .ds-lead-code { font-size: 12.5px; font-weight: 650; color: var(--ds-text-2); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 #deepsale-oss-root .ds-lead-info { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
 #deepsale-oss-root .ds-lead-links { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; min-width: 0; }
+#deepsale-oss-root .ds-lead-links a,
+#deepsale-oss-root .ds-lead-links .ds-link-disabled { white-space: nowrap; }
 #deepsale-oss-root .ds-comment-locator { font-size: 11.5px; line-height: 1.5; color: var(--ds-text-3); overflow-wrap: anywhere; }
 #deepsale-oss-root .ds-lead-text { font-size: 13.5px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ds-text); }
 #deepsale-oss-root .ds-lead-meta { display: flex; gap: 10px; flex-wrap: wrap; font-size: 11.5px; color: var(--ds-text-3); }
@@ -1285,6 +1302,16 @@ const STYLE = `
   #deepsale-oss-root .split,
   #deepsale-oss-root .ds-task-split { grid-template-columns: 240px minmax(0, 1fr); }
 }
+@container dsroot (max-width: 900px) {
+  #deepsale-oss-root .ds-leads-table th:nth-child(2),
+  #deepsale-oss-root .ds-leads-table td:nth-child(2),
+  #deepsale-oss-root .ds-leads-table th:nth-child(5),
+  #deepsale-oss-root .ds-leads-table td:nth-child(5) { display: none; }
+  #deepsale-oss-root .ds-leads-table th,
+  #deepsale-oss-root .ds-leads-table td { padding-left: 8px; padding-right: 8px; }
+  #deepsale-oss-root .ds-leads-table .ds-table-summary,
+  #deepsale-oss-root .ds-leads-table .ds-table-title { max-width: none; }
+}
 @container dsroot (max-width: 760px) {
   #deepsale-oss-root .ds-app { grid-template-columns: 64px minmax(0, 1fr); }
   #deepsale-oss-root .ds-nav { padding: 10px 8px; }
@@ -1558,6 +1585,28 @@ function errorText(error) {
   }
   if (/^[a-z][a-z0-9_]*$/i.test(text)) return errorLabelForCode(text)
   return '操作未完成，请稍后重试；如持续失败，请查看设置页的就绪状态'
+}
+
+const RUN_ERROR_LABELS = [
+  [/daemon_not_running/i, '本机 BSK 守护进程未运行，真实抓取无法启动；请先启动本机 BSK 守护进程并确认浏览器已连接后重试'],
+  [/browser_offline/i, '本机浏览器离线或未连接；请打开已登录小红书的浏览器后重试'],
+  [/cli_argument_error/i, '本机 BSK 命令参数异常；请检查插件与 BSK 版本是否匹配'],
+  [/circuit_open/i, '已触发风控熔断；需在设置中由人工解除后再重试'],
+  [/budget_exhausted/i, '预算已耗尽，已安全停止，未超支'],
+  [/human_required/i, '需要人工处理（例如完成登录或风控确认），已停止'],
+  [/tikhub_.*auth_failed|tikhub_auth_failed/i, 'TikHub 鉴权失败；请检查 TikHub Token 与来源状态'],
+  [/bsk_config_error/i, 'BSK 配置异常；请到设置检查来源配置'],
+  [/source_not_available/i, '当前抓取源不可用，已停止'],
+  [/environment_error:\s*bsk_cli_exit/i, '本机 BSK 命令执行失败（环境未就绪）；请检查设置中的就绪体检'],
+]
+
+function runErrorLabel(raw) {
+  const text = raw === undefined || raw === null ? '' : String(raw).trim()
+  if (!text) return ''
+  for (const [pattern, label] of RUN_ERROR_LABELS) {
+    if (pattern.test(text)) return label
+  }
+  return ''
 }
 
 function formatAge(stamp) {
@@ -2515,7 +2564,21 @@ function RunDiagnostics(props) {
           run.batch_id ? h('div', null, '批次 ' + String(run.batch_id)) : null,
           run.marker ? h('div', null, '本轮标记 ' + String(run.marker)) : null,
           queries ? h('div', { 'data-testid': 'run-queries-' + run.run_id }, queries) : null,
-          run.error ? h('div', null, '异常：' + run.error) : null,
+          run.error
+            ? h(
+                'div',
+                { 'data-testid': 'run-error-' + run.run_id },
+                '异常：' + (runErrorLabel(run.error) || '运行未正常完成，请展开下方技术代码查看原因'),
+              )
+            : null,
+          run.error
+            ? h(
+                'details',
+                { className: 'ds-more ds-tech-code' },
+                h('summary', null, '技术代码'),
+                h('div', { className: 'ds-muted' }, String(run.error)),
+              )
+            : null,
         )
       }),
     ),
@@ -2531,7 +2594,7 @@ function TasksView(props) {
   const [city, setCity] = React.useState('')
   const [marker, setMarker] = React.useState('')
   const [taskId, setTaskId] = React.useState('')
-  const [source, setSource] = React.useState('sample')
+  const [source, setSource] = React.useState(() => defaultRunSource(data.readiness))
   const [smallTrial, setSmallTrial] = React.useState(true)
   const [smallTrialSingle, setSmallTrialSingle] = React.useState(false)
   const [creating, setCreating] = React.useState(false)
@@ -2594,6 +2657,31 @@ function TasksView(props) {
   const activeGroup = taskGroups.find((group) => group.runs.some((run) => runIsActive(run))) || null
   const selectedGroup =
     taskGroups.find((group) => group.taskId === selectedTaskId) || activeGroup || taskGroups[0] || null
+  const livePendingSource = Array.isArray(data.leads)
+    ? data.leads
+    : Array.isArray(data.leadsPending)
+      ? data.leadsPending
+      : null
+  const livePendingComplete = Array.isArray(livePendingSource) && livePendingSource.length < 300
+  const livePendingByTask = {}
+  if (livePendingComplete) {
+    livePendingSource.forEach((lead) => {
+      if (!lead) return
+      const state = lead.state === undefined || lead.state === null ? 'pending_review' : String(lead.state)
+      if (state !== 'pending_review') return
+      const key = String(lead.task_id || '')
+      if (!key) return
+      livePendingByTask[key] = (livePendingByTask[key] || 0) + 1
+    })
+  }
+  const livePendingFor = (taskId) => {
+    const key = String(taskId || '')
+    if (!livePendingComplete || !key) return null
+    return livePendingByTask[key] || 0
+  }
+  const openReviewFor = (taskId) => {
+    if (typeof props.onOpenReview === 'function') props.onOpenReview(taskId || '')
+  }
   const TASK_PREVIEW = 5
   let shownGroups = showAllTasks || taskGroups.length <= TASK_PREVIEW ? taskGroups : taskGroups.slice(0, TASK_PREVIEW)
   if (selectedGroup && !shownGroups.some((group) => group.taskId === selectedGroup.taskId)) {
@@ -2610,6 +2698,7 @@ function TasksView(props) {
     setCity('')
     setTaskId('')
     setMarker('')
+    setSource(defaultRunSource(readiness))
   }
   const beginEditTask = (group) => {
     if (!group || !group.latest) return
@@ -2622,6 +2711,9 @@ function TasksView(props) {
     setCity(conditions.city || latest.city || '')
     setTaskId(latest.task_id || group.taskId || '')
     setMarker('')
+    if (['sample', 'bsk', 'tikhub'].includes(String(latest.source || ''))) {
+      setSource(String(latest.source))
+    }
     if (latest.pack && packs.some((item) => packKeyOf(item) === packKeyOf(latest.pack))) {
       choosePack(packKeyOf(latest.pack))
     }
@@ -2984,7 +3076,9 @@ function TasksView(props) {
     ? (() => {
         const latest = selectedGroup.latest
         const counts = latest.counts || {}
-        const pendingCount = Number(counts.pending_review || 0)
+        const snapshotPending = Number(counts.pending_review || 0)
+        const livePending = livePendingFor(selectedGroup.taskId)
+        const pendingCount = livePending !== null ? livePending : snapshotPending
         const valueOrDash = (value) => (value === undefined || value === null ? '—' : String(value))
         const status = runStatusText(latest)
         return h(
@@ -3027,7 +3121,8 @@ function TasksView(props) {
                       type: 'button',
                       className: 'btn primary',
                       disabled: props.busy,
-                      onClick: props.onOpenReview,
+                      'data-testid': 'open-review-task',
+                      onClick: () => openReviewFor(selectedGroup.taskId),
                     },
                     '去审核 ' + pendingCount + ' 条',
                   )
@@ -3064,7 +3159,12 @@ function TasksView(props) {
               h('dt', null, '入库线索'),
               h('dd', null, valueOrDash(counts.leads_total !== undefined ? counts.leads_total : counts.observations_ingested)),
             ),
-            h('div', null, h('dt', null, '待审核'), h('dd', null, valueOrDash(counts.pending_review))),
+            h(
+              'div',
+              null,
+              h('dt', null, '待审核' + (livePending !== null ? '（当前）' : '（跑批时）')),
+              h('dd', null, valueOrDash(livePending !== null ? livePending : counts.pending_review)),
+            ),
             h(
               'div',
               null,
@@ -3072,6 +3172,17 @@ function TasksView(props) {
               h('dd', null, valueOrDash(counts.rejected !== undefined ? counts.rejected : counts.filtered_total)),
             ),
           ),
+          livePending !== null && livePending !== snapshotPending
+            ? h(
+                'div',
+                { className: 'ds-note', 'data-testid': 'pending-reconcile-note' },
+                '跑批时快照待审核 ' +
+                  snapshotPending +
+                  ' 条，当前实际待审核 ' +
+                  livePending +
+                  ' 条（差额来自跑批后已人工处理的线索）。',
+              )
+            : null,
           latest.notice ? h('div', { className: 'ds-note' }, latest.notice) : null,
           counts.circuit_open
             ? h('div', { className: 'ds-banner' }, '已触发熔断：需人工解除后才能再次从该来源抓取。')
@@ -3117,7 +3228,8 @@ function TasksView(props) {
           const latest = group.latest
           const counts = latest.counts || {}
           const running = group.runs.some((run) => runIsActive(run))
-          const pending = Number(counts.pending_review || 0)
+          const livePending = livePendingFor(group.taskId)
+          const pending = livePending !== null ? livePending : Number(counts.pending_review || 0)
           const leads = Number(counts.leads_total || 0)
           const isSelected = selectedGroup && selectedGroup.taskId === group.taskId
           const choose = () => {
@@ -3196,7 +3308,7 @@ function TasksView(props) {
         right: props.onOpenReview
           ? h(
               'button',
-              { type: 'button', className: 'btn', disabled: props.busy, onClick: props.onOpenReview },
+              { type: 'button', className: 'btn', disabled: props.busy, onClick: () => openReviewFor('') },
               '去线索处理',
             )
           : null,
@@ -3242,6 +3354,10 @@ function ReviewView(props) {
   const packs = data.packs || []
   const queue = data.queue || { queue: [], count: 0 }
   const pending = data.leadsPending || []
+  const taskFilter = String(props.taskFilter || '')
+  const visiblePending = taskFilter
+    ? pending.filter((lead) => String((lead && lead.task_id) || '') === taskFilter)
+    : pending
   const deliveries = data.deliveries || { items: [], targets: [] }
   const deliveryItems = Array.isArray(deliveries.items) ? deliveries.items : []
   const statusDoc = data.status && data.status.status ? data.status.status : {}
@@ -3327,6 +3443,25 @@ function ReviewView(props) {
       h('span', { className: 'parrow', 'aria-hidden': 'true' }, '›'),
       pipelineStep('已拒绝', rejectedCount),
     ),
+    taskFilter
+      ? h(
+          'div',
+          { className: 'ds-notice ds-review-filter', role: 'status', 'data-testid': 'review-task-filter' },
+          h('span', null, '仅显示任务 ' + taskFilter + ' 的待审核线索（当前 ' + visiblePending.length + ' 条）'),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'btn mini',
+              'data-testid': 'review-task-filter-clear',
+              onClick: () => {
+                if (typeof props.onClearTaskFilter === 'function') props.onClearTaskFilter()
+              },
+            },
+            '查看全部待审核',
+          ),
+        )
+      : null,
     queueCount > 0
       ? h(
           'div',
@@ -3378,16 +3513,16 @@ function ReviewView(props) {
     h(
       'div',
       { className: 'ftabs', role: 'tablist', 'aria-label': '线索处理分区' },
-      tabButton('review', '待审核', pendingCount),
+      tabButton('review', '待审核', taskFilter ? visiblePending.length : pendingCount),
       tabButton('push', '待推送', pushCount),
       tabButton('sent', '已推送', null),
     ),
     tab === 'review'
-      ? pending.length
+      ? visiblePending.length
         ? h(
             'ul',
             { className: 'list ds-flow-list' },
-            pending.map((lead) =>
+            visiblePending.map((lead) =>
               h(
                 'li',
                 { key: lead.lead_id || lead.lead_code },
@@ -3435,9 +3570,17 @@ function ReviewView(props) {
           )
         : h(
             'div',
-            { className: 'empty' },
-            h('b', null, '暂无待审核线索'),
-            h('span', null, props.loading ? '载入中…' : '先到「任务」发起一轮跑批，产出的线索会出现在这里。'),
+            { className: 'empty', 'data-testid': 'review-empty' },
+            h('b', null, taskFilter ? '该任务暂无待审核线索' : '暂无待审核线索'),
+            h(
+              'span',
+              null,
+              props.loading
+                ? '载入中…'
+                : taskFilter
+                  ? '可能已全部人工处理；可点击上方「查看全部待审核」恢复全部线索。'
+                  : '先到「任务」发起一轮跑批，产出的线索会出现在这里。',
+            ),
           )
       : tab === 'push'
         ? h(PushView, {
@@ -4182,7 +4325,7 @@ function LeadsView(props) {
               { className: 'ds-table-wrap' },
               h(
                 'table',
-                { className: 'ds-table' },
+                { className: 'ds-table ds-leads-table' },
                 h(
                   'thead',
                   null,
@@ -4924,7 +5067,7 @@ function QueryPlanPanel(props) {
         }
         setPlan(nextPlan)
         setError('')
-        props.onDone && props.onDone('已生成本任务/行业包的拒因调词预览（仅预览，不调用模型、不发起抓取、不自动重判或应用偏好）')
+        props.onDone && props.onDone('已生成本任务/行业包的拒因调词预览（仅预览：不发起抓取、不自动重判或应用偏好；如填写目标且已配置模型，生成检索词会调用模型）')
       })
       .catch((failure) => {
         const currentScope = scopeKeyRef.current
@@ -4981,6 +5124,11 @@ function QueryPlanPanel(props) {
       'div',
       { className: 'ds-muted', 'data-testid': 'query-plan-split-hint' },
       '提示：直接用自然语言描述目标客户与诉求；真实跑批前会自动结合当前行业包与目标城市消化生成小红书买家检索词（可用「词」锁定精确词）。',
+    ),
+    h(
+      'div',
+      { className: 'ds-muted', 'data-testid': 'query-plan-model-note' },
+      '说明：目标留空时仅生成规则检索词；填写目标且已配置模型时，预览生成检索词会调用模型，但仍不会发起抓取或自动应用建议。',
     ),
     error ? h('div', { className: 'ds-error' }, '调词计划失败：' + error) : null,
     visiblePlan
@@ -5783,6 +5931,7 @@ function DeepSalePanel() {
   const [error, setError] = React.useState(null)
   const [notice, setNotice] = React.useState(null)
   const [view, setView] = React.useState('tasks')
+  const [reviewTaskFilter, setReviewTaskFilter] = React.useState('')
   const [nonce, setNonce] = React.useState(0)
   const [packSelection, setPackSelection] = React.useState({ key: '', source: '' })
   const [switchingClient, setSwitchingClient] = React.useState(false)
@@ -5835,6 +5984,7 @@ function DeepSalePanel() {
         const scopeChanged = Boolean(previousScope) && Boolean(nextScope) && nextScope !== previousScope
         if (scopeChanged) {
           setOpenLead(null)
+          setReviewTaskFilter('')
           runsPollSeqRef.current += 1
           previewSeqRef.current += 1
           actSeqRef.current += 1
@@ -5987,7 +6137,14 @@ function DeepSalePanel() {
   }
 
   const switchView = (next) => {
+    setReviewTaskFilter('')
     setView(next)
+    refresh()
+  }
+
+  const openReviewForTask = (taskId) => {
+    setReviewTaskFilter(String(taskId || ''))
+    setView('review')
     refresh()
   }
 
@@ -6087,7 +6244,7 @@ function DeepSalePanel() {
                     onSelectPackKey: setSelectedPackKey,
                     scopeKey: activeScopeKey,
                     switchingClient,
-                    onOpenReview: () => switchView('review'),
+                    onOpenReview: openReviewForTask,
                   })
                 : view === 'review'
                   ? h(ReviewView, {
@@ -6098,6 +6255,8 @@ function DeepSalePanel() {
                       scopeKey: activeScopeKey,
                       act,
                       loading,
+                      taskFilter: reviewTaskFilter,
+                      onClearTaskFilter: () => setReviewTaskFilter(''),
                       onOpenLead: (lead) => setOpenLead(lead),
                     })
                   : view === 'leads'
@@ -6243,6 +6402,8 @@ module.exports = {
   llmErrorLabel,
   llmFailureLabel,
   errorText,
+  runErrorLabel,
+  defaultRunSource,
   budgetDraftFromSource,
   rejectCodeLabel,
   rejectReasonLabel,
