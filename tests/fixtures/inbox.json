@@ -9,8 +9,8 @@
     "Every identifier, handle, city, price and quote below is invented for this sample.",
     "URLs use the reserved .invalid TLD so no host can resolve.",
     "This file holds raw input only. Expected outcomes live in tests/expected/expectations.json.",
-    "context_sources are read for linking only and are never ingested as candidate objects.",
-    "structured_city is a feed field. Whether the source text itself states a location is a separate fact, recorded by structured_city_visible_in_text."
+    "structured_city is a feed field. Whether the source text itself states a location is a separate fact, recorded by structured_city_visible_in_text.",
+    "Every post is an independent lead; no comment is ingested as a lead."
   ],
   "clock": {
     "clock_id": "clock-sample-v1",
@@ -40,17 +40,6 @@
     {"driver_id": "sim-xhs-a", "platform": "xiaohongshu", "read_only": true, "synthetic": true},
     {"driver_id": "sim-xhs-b", "platform": "xiaohongshu", "read_only": true, "synthetic": true},
     {"driver_id": "sim-jobs-a", "platform": "generic_jobs", "read_only": true, "synthetic": true}
-  ],
-  "context_sources": [
-    {
-      "platform": "xiaohongshu",
-      "object_type": "post",
-      "stable_source_id": "SRC-POST-0002",
-      "canonical_url": "https://example.invalid/xhs/post/SRC-POST-0002",
-      "author_handle": "sample_author_context",
-      "text": "Sample parent post: we want to change our shop packaging, any suggestions?",
-      "role": "parent_context_only"
-    }
   ],
   "batches": [
     {
@@ -103,16 +92,16 @@
           "collected_at": "2026-12-13T08:53:00+08:00",
           "fetch": {
             "platform": "xiaohongshu",
-            "object_type": "comment",
-            "stable_source_id": "SRC-CMT-0001",
-            "parent_stable_source_id": "SRC-POST-0002",
-            "canonical_url": "https://example.invalid/xhs/comment/SRC-CMT-0001",
+            "object_type": "post",
+            "stable_source_id": "SRC-POST-0006",
+            "parent_stable_source_id": null,
+            "canonical_url": "https://example.invalid/xhs/post/SRC-POST-0006",
             "author_handle": "sample_buyer_cmt_a",
             "author_display": "SAMPLE BUYER COMMENT A",
             "published_at": "2026-12-11T14:20:00+08:00",
             "structured_city": "SAMPLE-CITY-A",
             "structured_city_visible_in_text": false,
-            "text": "Same question here. We are also looking for packaging design, for pet snacks, and would like a reliable team recommendation.",
+            "text": "We are also looking for packaging design, for pet snacks, and would like a reliable team recommendation.",
             "extended": {}
           }
         },
@@ -122,16 +111,16 @@
           "collected_at": "2026-12-13T08:53:10+08:00",
           "fetch": {
             "platform": "xiaohongshu",
-            "object_type": "comment",
-            "stable_source_id": "SRC-CMT-0002",
-            "parent_stable_source_id": "SRC-POST-0002",
-            "canonical_url": "https://example.invalid/xhs/comment/SRC-CMT-0002",
+            "object_type": "post",
+            "stable_source_id": "SRC-POST-0007",
+            "parent_stable_source_id": null,
+            "canonical_url": "https://example.invalid/xhs/post/SRC-POST-0007",
             "author_handle": "sample_buyer_cmt_b",
             "author_display": "SAMPLE BUYER COMMENT B",
             "published_at": "2026-12-11T16:05:00+08:00",
             "structured_city": "SAMPLE-CITY-A",
             "structured_city_visible_in_text": false,
-            "text": "Bookmarking this. We roast coffee beans and are also outsourcing packaging design right now, so we would take a price reference.",
+            "text": "We roast coffee beans and are also outsourcing packaging design right now, so we would take a price reference.",
             "extended": {}
           }
         },
@@ -231,16 +220,16 @@
           "collected_at": "2026-12-13T08:58:20+08:00",
           "fetch": {
             "platform": "xiaohongshu",
-            "object_type": "comment",
-            "stable_source_id": "SRC-CMT-0002",
-            "parent_stable_source_id": "SRC-POST-0002",
-            "canonical_url": "https://example.invalid/xhs/comment/SRC-CMT-0002",
+            "object_type": "post",
+            "stable_source_id": "SRC-POST-0007",
+            "parent_stable_source_id": null,
+            "canonical_url": "https://example.invalid/xhs/post/SRC-POST-0007",
             "author_handle": "sample_buyer_cmt_b",
             "author_display": "SAMPLE BUYER COMMENT B",
             "published_at": "2026-12-11T16:05:00+08:00",
             "structured_city": "SAMPLE-CITY-A",
             "structured_city_visible_in_text": false,
-            "text": "Bookmarking this. We roast coffee beans and are also outsourcing packaging design right now, so we would take a price reference.",
+            "text": "We roast coffee beans and are also outsourcing packaging design right now, so we would take a price reference.",
             "extended": {}
           }
         },

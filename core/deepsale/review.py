@@ -107,11 +107,10 @@ def _resolve_lead_id(connection, *, lead_id=None, code=None, object_key=None, ta
 def _batch_contains(connection, lead: dict, batch_id: str) -> bool:
     row = connection.execute(
         "SELECT 1 FROM batches b JOIN observations o ON o.batch_id = b.batch_id "
-        "WHERE b.batch_id = ? AND b.task_id = ? AND b.client = ? AND b.workspace_id = ? "
+        "WHERE b.batch_id = ? AND b.client = ? AND b.workspace_id = ? "
         "AND o.source_id = ? AND o.content_id = ? LIMIT 1",
         (
             batch_id,
-            lead["task_id"],
             lead["client"],
             lead["workspace_id"],
             lead["source_id"],

@@ -776,9 +776,26 @@ class Store:
                 (batch_id, signal.observation_id, source_id, content_id, signal.driver_id, signal.observed_at, evidence),
             )
             lead = connection.execute(
-                "SELECT lead_id, code, content_id FROM leads WHERE task_id = ? AND source_id = ?",
+                "SELECT lead_id, code, content_id, task_id FROM leads WHERE task_id = ? AND source_id = ?",
                 (task_id, source_id),
             ).fetchone()
+            if lead is None:
+                # DeepSale dedup rule: one source object (one post) is one lead
+                # per workspace, never one lead per run/task. Re-ingesting the
+                # same post under a new task reuses the existing lead and moves
+                # its ownership to the current task instead of issuing a second
+                # lead that points at the same post.
+                existing = connection.execute(
+                    "SELECT lead_id, code, content_id, task_id FROM leads "
+                    "WHERE source_id = ? ORDER BY lead_id LIMIT 1",
+                    (source_id,),
+                ).fetchone()
+                if existing is not None:
+                    connection.execute(
+                        "UPDATE leads SET task_id = ? WHERE lead_id = ?",
+                        (task_id, existing["lead_id"]),
+                    )
+                    lead = existing
             if lead is None:
                 code = codes.issue(connection)
                 connection.execute(
@@ -880,9 +897,9 @@ class Store:
             "SELECT o.observation_id AS observation_id, l.code AS code, "
             "s.platform || '|' || s.object_type || '|' || s.stable_source_id AS object_key "
             "FROM observations o JOIN sources s USING(source_id) "
-            "JOIN leads l ON l.source_id = s.source_id AND l.task_id = ? "
+            "JOIN leads l ON l.lead_id = (SELECT MIN(lead_id) FROM leads WHERE source_id = s.source_id) "
             "WHERE o.batch_id = ? ORDER BY o.rowid",
-            (task_id, batch_id),
+            (batch_id,),
         ).fetchall()
         codes = {row["observation_id"]: row["code"] for row in rows}
         objects = {row["object_key"]: row["code"] for row in rows}
@@ -915,8 +932,8 @@ class Store:
         observations = self._connection.execute(
             "SELECT o.batch_id, o.observation_id, o.driver_id, o.observed_at, o.evidence_json "
             "FROM observations o JOIN batches b ON b.batch_id = o.batch_id "
-            "WHERE o.source_id = ? AND b.task_id = ? ORDER BY o.rowid",
-            (row["source_id"], row["task_id"]),
+            "WHERE o.source_id = ? AND b.client = ? ORDER BY o.rowid",
+            (row["source_id"], row["client"]),
         ).fetchall()
         batches: list[str] = []
         for observation in observations:
@@ -979,7 +996,7 @@ class Store:
     # --- 1C: judgments, admission cache, rejudge and delivery records ---------
 
     def resolve_lead(self, task_id: str, object_key: str) -> dict | None:
-        """Map a task + object key to its lead, current content and code."""
+        """Map an object key to its workspace-unique lead, current content and code."""
         parts = object_key.split("|")
         if len(parts) != 3:
             raise StoreError("object_key_malformed")
@@ -990,6 +1007,14 @@ class Store:
             "WHERE l.task_id = ? AND s.platform = ? AND s.object_type = ? AND s.stable_source_id = ?",
             (task_id, platform, object_type, stable_source_id),
         ).fetchone()
+        if row is None:
+            row = self._connection.execute(
+                "SELECT l.lead_id, l.content_id, l.code "
+                "FROM leads l JOIN sources s USING(source_id) "
+                "WHERE s.platform = ? AND s.object_type = ? AND s.stable_source_id = ? "
+                "ORDER BY l.lead_id LIMIT 1",
+                (platform, object_type, stable_source_id),
+            ).fetchone()
         if row is None:
             return None
         return {"lead_id": row["lead_id"], "content_id": row["content_id"], "code": row["code"]}
@@ -1479,9 +1504,9 @@ class Store:
         chosen_content = int(content_id if content_id is not None else lead["content_id"])
         row = db.execute(
             "SELECT b.batch_id FROM batches b JOIN observations o ON o.batch_id = b.batch_id "
-            "WHERE b.task_id = ? AND b.client = ? AND o.source_id = ? AND o.content_id = ? "
+            "WHERE b.client = ? AND o.source_id = ? AND o.content_id = ? "
             "ORDER BY b.created_at DESC, b.rowid DESC LIMIT 1",
-            (lead["task_id"], lead["client"], lead["source_id"], chosen_content),
+            (lead["client"], lead["source_id"], chosen_content),
         ).fetchone()
         return row["batch_id"] if row is not None else None
 
@@ -1506,9 +1531,9 @@ class Store:
         chosen_content = int(content_id if content_id is not None else lead["content_id"])
         row = db.execute(
             "SELECT 1 FROM batches b JOIN observations o ON o.batch_id = b.batch_id "
-            "WHERE b.batch_id = ? AND b.task_id = ? AND b.client = ? "
+            "WHERE b.batch_id = ? AND b.client = ? "
             "AND o.source_id = ? AND o.content_id = ? LIMIT 1",
-            (batch_id, lead["task_id"], lead["client"], lead["source_id"], chosen_content),
+            (batch_id, lead["client"], lead["source_id"], chosen_content),
         ).fetchone()
         return row is not None
 

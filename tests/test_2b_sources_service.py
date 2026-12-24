@@ -123,28 +123,18 @@ def test_bsk_real_run_judges_caches_read_skip_and_redacts(tmp_path) -> None:
 
         leads_response = client.v1_leads()
         leads = leads_response["leads"]
-        assert {lead["object_type"] for lead in leads} == {"post", "comment"}
-        post_lead = next(lead for lead in leads if lead["object_type"] == "post")
-        comment_lead = next(lead for lead in leads if lead["object_type"] == "comment")
+        # Dedup rule: one post = one lead. A fetched comment is context on the
+        # post (never a source object or a lead of its own).
+        assert [lead["object_type"] for lead in leads] == ["post"]
+        post_lead = leads[0]
         assert post_lead["platform"] == "xiaohongshu"
         assert post_lead["state"] == "pending_review"
         assert post_lead["source_url"] == "https://www.xiaohongshu.com/explore/%s" % NOTE_A
         assert post_lead["parent_source_url"] == ""
         assert post_lead["comment_locator"] is None
-        # Fix49: a comment stays an independent lead but never borrows the
-        # parent post URL as its own openable link; the parent URL is context
-        # only and the comment is located by parent id + comment id.
-        expected_comment_stable = "%s:%s" % (NOTE_A, COMMENT_A)
-        assert comment_lead["source_url"] == ""
-        assert comment_lead["parent_source_url"] == post_lead["source_url"]
-        assert comment_lead["stable_source_id"] == expected_comment_stable
-        assert comment_lead["parent_stable_source_id"] == NOTE_A
-        assert comment_lead["comment_locator"] == {
-            "parent_stable_source_id": NOTE_A,
-            "comment_id": COMMENT_A,
-            "stable_source_id": expected_comment_stable,
-        }
-        assert comment_lead["text"] == comment_text
+        context_comments = post_lead["extended"].get("comments") or []
+        assert [item["content"] for item in context_comments] == [comment_text]
+        assert context_comments[0]["by_author"] is True
         assert post_lead["claims"]["claims"]
         assert post_lead["content_revision"]
         leads_text = json.dumps(leads_response, ensure_ascii=False)

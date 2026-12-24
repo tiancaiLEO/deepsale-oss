@@ -20,8 +20,8 @@ REPLIES_PATH = REPO_ROOT / "tests" / "fixtures" / "model_replies.json"
 EXPECTED_PATH = REPO_ROOT / "tests" / "expected" / "expectations.json"
 
 APPROVED_POST = "xiaohongshu|post|SRC-POST-0001"
-REJECTED_COMMENT = "xiaohongshu|comment|SRC-CMT-0001"
-UNTOUCHED_COMMENT = "xiaohongshu|comment|SRC-CMT-0002"
+REJECTED_POST_2 = "xiaohongshu|post|SRC-POST-0006"
+UNTOUCHED_POST_2 = "xiaohongshu|post|SRC-POST-0007"
 AD = "xiaohongshu|post|SRC-POST-0003"
 JOB = "generic_jobs|job|SRC-JOB-0001"
 TIMEOUT = "xiaohongshu|post|SRC-POST-0004"
@@ -186,28 +186,30 @@ def test_seven_batch_one_observations_collapse_to_six_objects() -> None:
     assert drivers == ["sim-xhs-a", "sim-xhs-b"]
 
 
-def test_comments_share_a_parent_which_is_context_only() -> None:
+def test_every_lead_is_an_independent_post_or_job() -> None:
     inbox = _inbox()
+    assert "context_sources" not in inbox
+    expectations = _expected()["object_expectations"]
+    assert all(item["object_type"] in ("post", "job") for item in expectations)
+    assert not any(item["object_type"] == "comment" for item in expectations)
     observations = _observation_by_id()
-    comments = [item for item in _expected()["object_expectations"] if item["object_type"] == "comment"]
-    assert len(comments) == 2
-    parents = {
-        observations[obs_id]["fetch"]["parent_stable_source_id"]
-        for item in comments
+    assert all(
+        observations[obs_id]["fetch"]["parent_stable_source_id"] is None
+        for item in expectations
         for obs_id in item["observations"]
-    }
-    assert parents == {PARENT_POST}
-    assert f"xiaohongshu|post|{PARENT_POST}" not in _expectation_by_key()
-    context = inbox["context_sources"][0]
-    assert context["stable_source_id"] == PARENT_POST
-    assert context["role"] == "parent_context_only"
+    )
 
 
-def test_comment_identity_comes_from_its_own_stable_id() -> None:
-    comments = [item for item in _expected()["object_expectations"] if item["object_type"] == "comment"]
-    assert len({item["object_key"].split("|")[2] for item in comments}) == len(comments)
-    texts = {_text_by_key()[item["object_key"]] for item in comments}
-    assert len(texts) == len(comments)
+def test_independent_post_identity_comes_from_its_own_stable_id() -> None:
+    posts = [
+        item
+        for item in _expected()["object_expectations"]
+        if item["object_key"] in (REJECTED_POST_2, UNTOUCHED_POST_2)
+    ]
+    assert len(posts) == 2
+    assert len({item["object_key"].split("|")[2] for item in posts}) == len(posts)
+    texts = {_text_by_key()[item["object_key"]] for item in posts}
+    assert len(texts) == len(posts)
 
 
 def test_expectations_cover_every_observation_exactly_once() -> None:
@@ -387,7 +389,7 @@ def test_object_keys_and_lead_refs_are_unique() -> None:
 def test_review_records_only_real_decisions_and_leaves_one_untouched() -> None:
     review = _expected()["review_scenario"]
     decided = {item["object_key"]: item["decision"] for item in review["human_decisions"]}
-    assert decided == {APPROVED_POST: "pass", REJECTED_COMMENT: "reject"}
+    assert decided == {APPROVED_POST: "pass", REJECTED_POST_2: "reject"}
     for decision in review["human_decisions"]:
         assert decision["actor"] == "human"
         assert decision["decision"] in {"pass", "reject"}
@@ -395,11 +397,11 @@ def test_review_records_only_real_decisions_and_leaves_one_untouched() -> None:
         assert decision["batch_id"] == _batch(0)["batch_id"]
         assert decision["content_revision"] == "rev-1"
 
-    assert review["untouched_objects"] == [UNTOUCHED_COMMENT]
-    assert UNTOUCHED_COMMENT not in decided
+    assert review["untouched_objects"] == [UNTOUCHED_POST_2]
+    assert UNTOUCHED_POST_2 not in decided
     expected = review["expected"]
     assert expected["untouched_object_has_any_decision"] is False
-    assert expected["still_pending_without_decision"] == [UNTOUCHED_COMMENT]
+    assert expected["still_pending_without_decision"] == [UNTOUCHED_POST_2]
     assert expected["decisions_recorded"] == len(review["human_decisions"]) == 2
 
 
@@ -625,7 +627,7 @@ def test_second_batch_reuse_is_derived_from_observations_and_material() -> None:
     screened_only = repeated - reusable
 
     assert len(_batch(1)["observations"]) == 4
-    assert repeated == {APPROVED_POST, UNTOUCHED_COMMENT, AD}
+    assert repeated == {APPROVED_POST, UNTOUCHED_POST_2, AD}
     assert fresh == {NEW_POST}
     # A cheap screening is not a judgement: an object with no prior material has
     # nothing to reuse, so it costs neither a call nor a cache hit.
@@ -678,7 +680,7 @@ def test_rerun_checks_would_fail_on_the_documented_regressions() -> None:
     checks = {item["check_id"]: item["expected"] for item in expected["rerun_batch_2_checks"]["checks"]}
     refs = expected["lead_identity"]["refs"]
     assert checks["rr-number-reuse-post"] == {"lead_ref_after": "lead-ref-1", "number_reissued": False}
-    assert checks["rr-number-reuse-comment"]["lead_ref_after"] == refs[UNTOUCHED_COMMENT]
+    assert checks["rr-number-reuse-comment"]["lead_ref_after"] == refs[UNTOUCHED_POST_2]
     assert checks["rr-number-reuse-comment"]["number_reissued"] is False
     assert checks["rr-human-decision-preserved"]["decision"] == "pass"
     assert checks["rr-human-decision-preserved"]["overwritten_by_rerun"] is False

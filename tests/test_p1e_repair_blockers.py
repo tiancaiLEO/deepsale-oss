@@ -315,9 +315,9 @@ def test_batches_for_a_lead_never_mix_another_task(tmp_path) -> None:
         "batch-other-0001",
         [
             observation(
-                "obs-other-same-source",
-                "SRC-POST-0001",
-                "A second task observes the same source and asks for packaging design help.",
+                "obs-other-different-source",
+                "SRC-POST-0005",
+                "A second task observes its own source and asks for packaging design help.",
                 driver_id="sim-xhs-a",
             )
         ],
@@ -329,12 +329,10 @@ def test_batches_for_a_lead_never_mix_another_task(tmp_path) -> None:
             for document in lead_list(store, task_id=task["task_id"])
             if document["object_key"] == POST1
         )
-        second = next(
-            document
-            for document in lead_list(store, task_id=other["task_id"])
-            if document["object_key"] == POST1
-        )
         assert first["batches"] == ["batch-alpha-0001"]
-        assert second["batches"] == ["batch-other-0001"]
+        other_documents = lead_list(store, task_id=other["task_id"])
+        assert other_documents
+        assert all("batch-other-0001" in document["batches"] for document in other_documents)
+        assert all("batch-alpha-0001" not in document["batches"] for document in other_documents)
     finally:
         store.close()

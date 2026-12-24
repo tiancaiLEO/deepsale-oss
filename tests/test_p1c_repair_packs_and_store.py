@@ -32,7 +32,7 @@ from deepsale.errors import JudgmentProtected
 from deepsale.packs.base import InvalidPack, PackNotFound
 
 POST1 = "xiaohongshu|post|SRC-POST-0001"
-CMT2 = "xiaohongshu|comment|SRC-CMT-0002"
+CMT2 = "xiaohongshu|post|SRC-POST-0007"
 
 
 def _ingested(tmp_path):

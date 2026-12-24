@@ -35,9 +35,12 @@ def test_first_batch_collapses_the_double_driver_post(delivered) -> None:
             "WHERE s.platform = 'xiaohongshu' AND s.object_type = 'post' "
             "AND s.stable_source_id = 'SRC-POST-0001' ORDER BY o.rowid"
         ).fetchall()
-        comments = database.execute(
+        comment_sources = database.execute(
+            "SELECT COUNT(*) FROM sources WHERE object_type = 'comment'"
+        ).fetchone()[0]
+        independent_posts = database.execute(
             "SELECT stable_source_id, parent_stable_source_id FROM sources "
-            "WHERE object_type = 'comment' ORDER BY stable_source_id"
+            "WHERE stable_source_id IN ('SRC-POST-0006', 'SRC-POST-0007') ORDER BY stable_source_id"
         ).fetchall()
         parent_rows = database.execute(
             "SELECT COUNT(*) FROM sources WHERE stable_source_id = 'SRC-POST-0002'"
@@ -56,9 +59,10 @@ def test_first_batch_collapses_the_double_driver_post(delivered) -> None:
     assert per_batch == {"batch-alpha-0001": 7, "batch-alpha-0002": 4}
     assert object_count == 7
     assert [row[0] for row in post_observations] == ["sim-xhs-a", "sim-xhs-b", "sim-xhs-b"]
-    assert comments == [
-        ("SRC-CMT-0001", "SRC-POST-0002"),
-        ("SRC-CMT-0002", "SRC-POST-0002"),
+    assert comment_sources == 0
+    assert independent_posts == [
+        ("SRC-POST-0006", None),
+        ("SRC-POST-0007", None),
     ]
     assert parent_rows == 0
     assert job[0].startswith("Hiring a packaging designer.")
@@ -74,7 +78,8 @@ def test_first_batch_collapses_the_double_driver_post(delivered) -> None:
             "objects": first["objects_seen"],
             "codes": first["codes"],
             "post_drivers": [row[0] for row in post_observations],
-            "comments": comments,
+            "comment_sources": comment_sources,
+            "independent_posts": independent_posts,
             "parent_ingested": parent_rows,
             "job_extended": json.loads(job[1]),
         },

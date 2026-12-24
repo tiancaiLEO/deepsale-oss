@@ -373,7 +373,10 @@ def build_sample(
     if isinstance(marker, str) and marker.strip():
         positive_texts[0] = "%s [run-marker:%s]" % (positive_texts[0], marker.strip())
 
-    prefix = "OBJ-%s" % pack.name
+    # Synthetic sample ids are scoped to the task so repeated demo runs create
+    # distinct simulated posts instead of collapsing into one workspace lead.
+    task_scope = task.get("task_id") if isinstance(task.get("task_id"), str) else ""
+    prefix = "OBJ-%s%s" % (pack.name, ("-" + task_scope) if task_scope else "")
     observations = [
         _observation(
             "OBS-1",

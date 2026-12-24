@@ -999,8 +999,8 @@ def test_verify_lead_checks_time_window_author_and_comment_unsupported(tmp_path)
             time.sleep(0.02)
         assert run and run["status"] == "completed"
         leads = client.v1_leads()["leads"]
-        post = next(lead for lead in leads if lead["object_type"] == "post")
-        comment = next(lead for lead in leads if lead["object_type"] == "comment")
+        assert [lead["object_type"] for lead in leads] == ["post"]
+        post = leads[0]
 
         fake_bsk.date = recent_date(400)
         stale = client.v1_verify_lead(post["lead_code"], {})
@@ -1014,13 +1014,6 @@ def test_verify_lead_checks_time_window_author_and_comment_unsupported(tmp_path)
         assert changed["allowed"] is False
         assert changed["verification"]["status"] == "changed"
         assert changed["verification"]["reason"] == "author_changed"
-
-        comment_verify = client.v1_verify_lead(comment["lead_code"], {})
-        assert comment_verify["allowed"] is False
-        assert (
-            comment_verify["verification"]["reason"]
-            == "comment_verification_unsupported"
-        )
         assert fake_transport.calls == []
     finally:
         handle.stop()

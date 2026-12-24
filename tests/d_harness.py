@@ -22,8 +22,8 @@ from c_harness import (
 from deepsale.judge import judge_batch
 
 POST1 = "xiaohongshu|post|SRC-POST-0001"
-CMT1 = "xiaohongshu|comment|SRC-CMT-0001"
-CMT2 = "xiaohongshu|comment|SRC-CMT-0002"
+CMT1 = "xiaohongshu|post|SRC-POST-0006"
+CMT2 = "xiaohongshu|post|SRC-POST-0007"
 AD = "xiaohongshu|post|SRC-POST-0003"
 JOB = "generic_jobs|job|SRC-JOB-0001"
 TIMEOUT = "xiaohongshu|post|SRC-POST-0004"

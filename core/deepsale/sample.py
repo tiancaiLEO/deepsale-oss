@@ -52,13 +52,13 @@ _POST_TEXT = (
     "still up in the air. Looking for a design team that has done beverage "
     "packaging. Ideally we can talk in person once. Located in " + SAMPLE_CITY + "."
 )
-_COMMENT_A_TEXT = (
-    "Same question here. We are also looking for packaging design, for pet snacks, "
-    "and would like a reliable team recommendation."
+_POST_B_TEXT = (
+    "We are looking for packaging design, for pet snacks, and would like a "
+    "reliable team recommendation."
 )
-_COMMENT_B_TEXT = (
-    "Bookmarking this. We roast coffee beans and are also outsourcing packaging "
-    "design right now, so we would take a price reference."
+_POST_C_TEXT = (
+    "We roast coffee beans and are outsourcing packaging design right now, so "
+    "we would take a price reference."
 )
 _AD_TEXT = (
     "Professional packaging design studio taking new orders. Ten years of "
@@ -74,8 +74,8 @@ _TIMEOUT_TEXT = (
 )
 
 _POST_ID = "OBJ-P-0001"
-_COMMENT_A_ID = "OBJ-C-0001"
-_COMMENT_B_ID = "OBJ-C-0002"
+_POST_B_ID = "OBJ-P-0004"
+_POST_C_ID = "OBJ-P-0005"
 _AD_ID = "OBJ-P-0002"
 _JOB_ID = "OBJ-J-0001"
 _TIMEOUT_ID = "OBJ-P-0003"
@@ -198,27 +198,23 @@ def sample_batch(
             published_at=published_early,
         ),
         _observation(
-            "OBS-C1",
+            "OBS-P2",
             "sample-driver-a",
-            _COMMENT_A_ID,
-            _COMMENT_A_TEXT,
+            _POST_B_ID,
+            _POST_B_TEXT,
             now=clock,
-            object_type="comment",
-            parent_stable_source_id="OBJ-P-0009",
-            author_handle="sample_buyer_cmt_a",
-            author_display="SAMPLE BUYER COMMENT A",
+            author_handle="sample_buyer_post_a",
+            author_display="SAMPLE BUYER POST A",
             published_at=published_late,
         ),
         _observation(
-            "OBS-C2",
+            "OBS-P3",
             "sample-driver-a",
-            _COMMENT_B_ID,
-            _COMMENT_B_TEXT,
+            _POST_C_ID,
+            _POST_C_TEXT,
             now=clock,
-            object_type="comment",
-            parent_stable_source_id="OBJ-P-0009",
-            author_handle="sample_buyer_cmt_b",
-            author_display="SAMPLE BUYER COMMENT B",
+            author_handle="sample_buyer_post_b",
+            author_display="SAMPLE BUYER POST B",
             published_at=published_late,
         ),
         _observation(
@@ -311,19 +307,19 @@ def sample_replies() -> dict:
             ],
             ["budget_range", "delivery_deadline"],
         ),
-        object_key(SAMPLE_FEED, "comment", _COMMENT_A_ID): _ok(
+        object_key(SAMPLE_FEED, "post", _POST_B_ID): _ok(
             [
-                _claim("c-cmt-a-1", "buyer_identity", "third_party_buyer", "We are also looking for packaging design"),
-                _claim("c-cmt-a-2", "need_evidence", "supplier_search", "reliable team recommendation"),
-                _claim("c-cmt-a-3", "task_match", "design_packaging", "for pet snacks"),
+                _claim("c-post-b-1", "buyer_identity", "third_party_buyer", "We are looking for packaging design"),
+                _claim("c-post-b-2", "need_evidence", "supplier_search", "reliable team recommendation"),
+                _claim("c-post-b-3", "task_match", "design_packaging", "for pet snacks"),
             ],
             ["budget_range", "region"],
         ),
-        object_key(SAMPLE_FEED, "comment", _COMMENT_B_ID): _ok(
+        object_key(SAMPLE_FEED, "post", _POST_C_ID): _ok(
             [
-                _claim("c-cmt-b-1", "need_evidence", "packaging_design_outsource", "outsourcing packaging design right now"),
-                _claim("c-cmt-b-2", "buyer_identity", "third_party_buyer", "We roast coffee beans"),
-                _claim("c-cmt-b-3", "intent", "price_reference_requested", "take a price reference"),
+                _claim("c-post-c-1", "need_evidence", "packaging_design_outsource", "outsourcing packaging design right now"),
+                _claim("c-post-c-2", "buyer_identity", "third_party_buyer", "We roast coffee beans"),
+                _claim("c-post-c-3", "intent", "price_reference_requested", "take a price reference"),
             ],
             ["region"],
         ),

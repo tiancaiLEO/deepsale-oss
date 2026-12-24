@@ -550,7 +550,10 @@ def test_small_trial_service_success_ledger_cache_and_approval(tmp_path) -> None
         assert counts["posts_fetched"] == 2 and counts["comments_fetched"] == 2
         assert counts["requests_made"] == 5
         assert counts["billable_requests"] == 5 and counts["cost_cents"] == 5
-        assert counts["model_calls"] >= 2
+        # Comments are context on the post, not separate judge objects; the two
+        # identical synthetic posts may share one content-addressed verdict.
+        assert counts["model_calls"] >= 1
+        assert counts["model_calls"] + counts["cache_hits"] >= 1
         snapshot = EgressGate(context).budget.snapshot()
         assert snapshot["spent"] == 5 and snapshot["reserved"] == 0
         assert snapshot["available"] == 5
@@ -788,7 +791,11 @@ def test_small_trial_first_judge_error_stops_further_model_calls(tmp_path) -> No
             assert llm.calls == 1
             assert len(llm.requests) == 1
             assert llm.requests[0]["body"]["model"] == "test-model"
-            assert rows(handle, "SELECT COUNT(*) AS n FROM observations")[0]["n"] >= 4
+            assert rows(handle, "SELECT COUNT(*) AS n FROM observations")[0]["n"] >= 2
+            assert (
+                rows(handle, "SELECT COUNT(*) AS n FROM sources WHERE object_type = 'comment'")[0]["n"]
+                == 0
+            )
             assert EgressGate(context).budget.snapshot()["spent"] == 5
         finally:
             handle.stop()

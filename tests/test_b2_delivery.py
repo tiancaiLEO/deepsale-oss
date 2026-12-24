@@ -62,9 +62,9 @@ def test_ledgers_keep_decision_version_text_and_evidence(delivered) -> None:
     assert alpha["content_hash"] != beta["content_hash"]
     assert alpha["batches"] == ["batch-alpha-0001", "batch-alpha-0002"]
     assert beta["batches"] == ["batch-beta-0001"]
-    assert [row[1] for row in alpha["comments"]] == ["SRC-POST-0002", "SRC-POST-0002"]
-    assert len(alpha["comments"]) == 2
-    assert len(beta["comments"]) == 1
+    # No comment is ever stored as a lead; the extra buyers are independent posts.
+    assert alpha["comments"] == []
+    assert beta["comments"] == []
     assert alpha["jobs"][0][0] == "SRC-JOB-0001"
     extended = json.loads(alpha["jobs"][0][1]) if isinstance(alpha["jobs"][0][1], str) else alpha["jobs"][0][1]
     assert extended["employment_type"] == "full_time_onsite"

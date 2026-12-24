@@ -46,8 +46,8 @@
     "note": "lead_ref values are sample-local labels meaning 'the same record'. The production number format is assigned in 1B and is not asserted here.",
     "refs": {
       "xiaohongshu|post|SRC-POST-0001": "lead-ref-1",
-      "xiaohongshu|comment|SRC-CMT-0001": "lead-ref-2",
-      "xiaohongshu|comment|SRC-CMT-0002": "lead-ref-3",
+      "xiaohongshu|post|SRC-POST-0006": "lead-ref-2",
+      "xiaohongshu|post|SRC-POST-0007": "lead-ref-3",
       "xiaohongshu|post|SRC-POST-0005": "lead-ref-7"
     },
     "unlabeled": [
@@ -86,38 +86,38 @@
       "dedupe_note": "Same platform, object type and stable source id returned by two drivers collapses to one object; every observation is kept."
     },
     {
-      "object_key": "xiaohongshu|comment|SRC-CMT-0001",
-      "object_type": "comment",
+      "object_key": "xiaohongshu|post|SRC-POST-0006",
+      "object_type": "post",
       "lead_ref": "lead-ref-2",
       "batch_ids": ["batch-alpha-0001"],
       "observations": ["obs-comment-a"],
       "disposition": "pending_review",
       "material_required": true,
       "expected_transport": "ok",
-      "rationale": "A second buyer under the shared parent post describes its own outsourcing need.",
+      "rationale": "A second buyer posts its own outsourcing need (independent post, not a comment lead).",
       "evidence_quotes": ["We are also looking for packaging design", "for pet snacks"],
       "unknowns": ["budget_range", "delivery_deadline", "region"],
       "preserved_extended": {},
       "region_evidence": "structured_only",
       "lexicon_match": {"direct": ["packaging design"], "indirect": [], "exclude": []},
-      "dedupe_note": "Shares a parent post with SRC-CMT-0002 but is a different buyer with a different stable source id, so it stays a separate object."
+      "dedupe_note": "A distinct synthetic post from a different author; each post stays one independent lead."
     },
     {
-      "object_key": "xiaohongshu|comment|SRC-CMT-0002",
-      "object_type": "comment",
+      "object_key": "xiaohongshu|post|SRC-POST-0007",
+      "object_type": "post",
       "lead_ref": "lead-ref-3",
       "batch_ids": ["batch-alpha-0001", "batch-alpha-0002"],
       "observations": ["obs-comment-b", "obs2-comment-b-repeat"],
       "disposition": "pending_review",
       "material_required": true,
       "expected_transport": "ok",
-      "rationale": "Third buyer states it is outsourcing packaging design now and asks for a price reference. No reviewer touches it in this sample.",
+      "rationale": "Third buyer posts that it is outsourcing packaging design now and asks for a price reference. No reviewer touches it in this sample.",
       "evidence_quotes": ["outsourcing packaging design right now", "take a price reference"],
       "unknowns": ["region"],
       "preserved_extended": {},
       "region_evidence": "structured_only",
       "lexicon_match": {"direct": ["packaging design"], "indirect": [], "exclude": []},
-      "dedupe_note": "Same parent post as SRC-CMT-0001; identity comes from the comment's own stable source id, never from the parent or the text."
+      "dedupe_note": "A distinct synthetic post from a different author; identity comes from its own post id, never from text."
     },
     {
       "object_key": "xiaohongshu|post|SRC-POST-0003",
@@ -215,18 +215,18 @@
   "review_scenario": {
     "scenario_id": "review-5.2-row2",
     "applies_after": ["ingest-batch-1"],
-    "basis": "EXECUTION_PLAN.md#sample row 2: pass the post, reject one comment, leave the other comment untouched.",
+    "basis": "EXECUTION_PLAN.md#sample row 2: pass the first post, reject one independent post, leave the other post untouched.",
     "human_decisions": [
       {"decision_id": "act-pass-post", "object_key": "xiaohongshu|post|SRC-POST-0001", "batch_id": "batch-alpha-0001", "content_revision": "rev-1", "decision": "pass", "scope": "review_only", "actor": "human"},
-      {"decision_id": "act-reject-comment-a", "object_key": "xiaohongshu|comment|SRC-CMT-0001", "batch_id": "batch-alpha-0001", "content_revision": "rev-1", "decision": "reject", "scope": "review_only", "actor": "human", "reason_code": "human_not_actionable", "reason_text": "Comment reads as a request for a recommendation thread rather than an owned project.", "reason_source": "human"}
+      {"decision_id": "act-reject-comment-a", "object_key": "xiaohongshu|post|SRC-POST-0006", "batch_id": "batch-alpha-0001", "content_revision": "rev-1", "decision": "reject", "scope": "review_only", "actor": "human", "reason_code": "human_not_actionable", "reason_text": "Post reads as a request for a recommendation rather than an owned project.", "reason_source": "human"}
     ],
-    "untouched_objects": ["xiaohongshu|comment|SRC-CMT-0002"],
+    "untouched_objects": ["xiaohongshu|post|SRC-POST-0007"],
     "expected": {
       "pending_review": 1,
       "passed_not_pushed": 1,
       "rejected_total": 3,
       "needs_rejudge": 1,
-      "still_pending_without_decision": ["xiaohongshu|comment|SRC-CMT-0002"],
+      "still_pending_without_decision": ["xiaohongshu|post|SRC-POST-0007"],
       "decisions_recorded": 2,
       "untouched_object_has_any_decision": false,
       "outbound_tasks": 0,
@@ -244,8 +244,8 @@
       "csv_rows": ["xiaohongshu|post|SRC-POST-0001"],
       "required_columns": ["lead_ref", "batch_id", "object_type", "platform", "quote", "source_url"],
       "excluded_object_keys": [
-        "xiaohongshu|comment|SRC-CMT-0001",
-        "xiaohongshu|comment|SRC-CMT-0002",
+        "xiaohongshu|post|SRC-POST-0006",
+        "xiaohongshu|post|SRC-POST-0007",
         "xiaohongshu|post|SRC-POST-0003",
         "generic_jobs|job|SRC-JOB-0001",
         "xiaohongshu|post|SRC-POST-0004"
@@ -346,9 +346,9 @@
     "shares_counters_with": [],
     "basis": "PHASE1_TASKS.md#inventory 1D row: D means deal. Delivered only after an explicit human pass and authorization.",
     "prerequisites": [
-      {"order": 1, "kind": "human_decision", "decision_id": "act-pass-comment-b", "object_key": "xiaohongshu|comment|SRC-CMT-0002", "batch_id": "batch-alpha-0001", "content_revision": "rev-1", "decision": "pass", "scope": "review_only", "actor": "human"},
-      {"order": 2, "kind": "delivery_authorization", "authorization_id": "auth-2", "object_key": "xiaohongshu|comment|SRC-CMT-0002", "target": "exec_group_alpha", "content_revision": "rev-1", "actor": "human", "explicit": true},
-      {"order": 3, "kind": "delivery", "delivery_id": "delivery-2", "object_key": "xiaohongshu|comment|SRC-CMT-0002", "authorization_id": "auth-2", "content_revision": "rev-1", "result": "success", "outbound_dispatches": 1}
+      {"order": 1, "kind": "human_decision", "decision_id": "act-pass-comment-b", "object_key": "xiaohongshu|post|SRC-POST-0007", "batch_id": "batch-alpha-0001", "content_revision": "rev-1", "decision": "pass", "scope": "review_only", "actor": "human"},
+      {"order": 2, "kind": "delivery_authorization", "authorization_id": "auth-2", "object_key": "xiaohongshu|post|SRC-POST-0007", "target": "exec_group_alpha", "content_revision": "rev-1", "actor": "human", "explicit": true},
+      {"order": 3, "kind": "delivery", "delivery_id": "delivery-2", "object_key": "xiaohongshu|post|SRC-POST-0007", "authorization_id": "auth-2", "content_revision": "rev-1", "result": "success", "outbound_dispatches": 1}
     ],
     "steps": [
       {"step_id": "d-reply", "delivery_id": "delivery-2", "reply": "D", "expected": {"deals": 1, "contacted": 0, "not_contacted": 0, "not_interested": 0}}
@@ -403,9 +403,9 @@
     "applies_after": ["ingest-batch-2"],
     "checks": [
       {"check_id": "rr-number-reuse-post", "object_key": "xiaohongshu|post|SRC-POST-0001", "expected": {"lead_ref_after": "lead-ref-1", "number_reissued": false}},
-      {"check_id": "rr-number-reuse-comment", "object_key": "xiaohongshu|comment|SRC-CMT-0002", "expected": {"lead_ref_after": "lead-ref-3", "number_reissued": false}},
+      {"check_id": "rr-number-reuse-comment", "object_key": "xiaohongshu|post|SRC-POST-0007", "expected": {"lead_ref_after": "lead-ref-3", "number_reissued": false}},
       {"check_id": "rr-human-decision-preserved", "object_key": "xiaohongshu|post|SRC-POST-0001", "expected": {"decision": "pass", "overwritten_by_rerun": false}},
-      {"check_id": "rr-untouched-preserved", "object_key": "xiaohongshu|comment|SRC-CMT-0002", "expected": {"decision": null, "still_pending_after_rerun": true, "decision_created_by_rerun": false}},
+      {"check_id": "rr-untouched-preserved", "object_key": "xiaohongshu|post|SRC-POST-0007", "expected": {"decision": null, "still_pending_after_rerun": true, "decision_created_by_rerun": false}},
       {"check_id": "rr-reject-preserved", "object_key": "xiaohongshu|post|SRC-POST-0003", "expected": {"disposition": "rejected", "reject_record_reused": true, "duplicate_reject_rows": 0}},
       {"check_id": "rr-delivery-preserved", "object_key": "xiaohongshu|post|SRC-POST-0001", "expected": {"prior_delivery_shown": true, "silent_resend": false, "pending_review_again": false}},
       {"check_id": "rr-new-object-gets-new-identity", "object_key": "xiaohongshu|post|SRC-POST-0005", "expected": {"lead_ref": "lead-ref-7", "reuses_existing_lead_ref": false}},

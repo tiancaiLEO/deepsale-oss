@@ -57,7 +57,7 @@
     {
       "reply_id": "rep-comment-a",
       "batch_id": "batch-alpha-0001",
-      "target_object_key": "xiaohongshu|comment|SRC-CMT-0001",
+      "target_object_key": "xiaohongshu|post|SRC-POST-0006",
       "captured_at": "2026-12-13T08:57:20+08:00",
       "transport": {"outcome": "ok", "attempts": 1, "elapsed_ms": 610, "error_code": null},
       "material": {
@@ -72,7 +72,7 @@
     {
       "reply_id": "rep-comment-b",
       "batch_id": "batch-alpha-0001",
-      "target_object_key": "xiaohongshu|comment|SRC-CMT-0002",
+      "target_object_key": "xiaohongshu|post|SRC-POST-0007",
       "captured_at": "2026-12-13T08:57:30+08:00",
       "transport": {"outcome": "ok", "attempts": 1, "elapsed_ms": 655, "error_code": null},
       "material": {

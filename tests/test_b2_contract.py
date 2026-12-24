@@ -47,9 +47,10 @@ def test_one_workspace_binds_two_tasks_independently(tmp_path: Path) -> None:
     store = open_store(tmp_path / "two-tasks")
     store.bind_task("task-a", "alpha")
     store.bind_task("task-b", "alpha")
-    records = [record("o-1", "S1", "one shared source text")]
-    first = ingest(store, batch_of("batch-a"), records, task_document=task(task_id="task-a"))
-    second = ingest(store, batch_of("batch-b"), records, task_document=task(task_id="task-b"))
+    records_a = [record("o-1", "S1", "one shared source text")]
+    records_b = [record("o-b", "S2", "another source text")]
+    first = ingest(store, batch_of("batch-a"), records_a, task_document=task(task_id="task-a"))
+    second = ingest(store, batch_of("batch-b"), records_b, task_document=task(task_id="task-b"))
     assert first["new_codes"] != second["new_codes"]
     assert store.trace(first["new_codes"][0])["task_id"] == "task-a"
     assert store.trace(second["new_codes"][0])["task_id"] == "task-b"
@@ -58,12 +59,12 @@ def test_one_workspace_binds_two_tasks_independently(tmp_path: Path) -> None:
     with pytest.raises(WorkspaceMismatch):
         store.bind_task("task-a", "beta")  # a task never moves workspace
     with pytest.raises(UnknownTask):
-        ingest(store, batch_of("batch-c"), records, task_document=task(task_id="task-c"))
+        ingest(store, batch_of("batch-c"), records_a, task_document=task(task_id="task-c"))
 
     missing_client = task(task_id="task-b")
     missing_client.pop("client_id")
     with pytest.raises(WorkspaceMismatch):
-        ingest(store, batch_of("batch-d"), records, task_document=missing_client)
+        ingest(store, batch_of("batch-d"), records_a, task_document=missing_client)
 
     database = read_only(store.path)
     try:
@@ -347,7 +348,12 @@ def test_decision_belongs_to_one_task_lead(tmp_path: Path) -> None:
     first = ingest(store, batch_of("batch-a"), [record("o-a", "S1", "shared text")], task_document=task(task_id="task-a"))
     second = ingest(store, batch_of("batch-b"), [record("o-b", "S1", "shared text")], task_document=task(task_id="task-b"))
     code_a = first["new_codes"][0]
-    code_b = second["new_codes"][0]
+    # One source object is one lead per workspace: the second task reuses the
+    # same lead code instead of issuing a duplicate that points at the same post.
+    assert second["new_codes"] == []
+    assert second["reused_codes"] == [code_a]
+    assert second["objects"]["xiaohongshu|post|S1"] == code_a
+    code_b = code_a
     database = sqlite3.connect(str(store.path))
     try:
         database.execute(
@@ -358,29 +364,26 @@ def test_decision_belongs_to_one_task_lead(tmp_path: Path) -> None:
         database.commit()
     finally:
         database.close()
-    trace_a = store.trace(code_a)
-    trace_b = store.trace(code_b)
-    assert trace_a["decision"] == "approved"
-    assert trace_b["decision"] is None
-    assert trace_a["batches"] == ["batch-a"]
-    assert trace_b["batches"] == ["batch-b"]
-    assert trace_a["observations"] == ["o-a"]
-    assert trace_b["observations"] == ["o-b"]
-    assert trace_a["code"] != trace_b["code"]
+    trace = store.trace(code_a)
+    assert trace["decision"] == "approved"
+    assert trace["task_id"] == "task-b"
+    assert trace["batches"] == ["batch-a", "batch-b"]
+    assert trace["observations"] == ["o-a", "o-b"]
 
     changed = ingest(store, batch_of("batch-c"), [record("o-c", "S1", "shared text v2")], task_document=task(task_id="task-b"))
     assert changed["reused_codes"] == [code_b]
-    assert store.trace(code_b)["decision"] is None
-    assert store.trace(code_b)["content"]["revision"] == 2
-    assert store.trace(code_a)["content"]["revision"] == 1
-    assert store.trace(code_a)["decision"] == "approved"
+    trace_changed = store.trace(code_b)
+    assert trace_changed["decision"] is None
+    assert trace_changed["content"]["revision"] == 2
+    assert store._connection.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 1
+    assert store._connection.execute("SELECT COUNT(*) FROM leads").fetchone()[0] == 1
     record_b2(
         "b2_decision_scope",
         {
             "codes": [code_a, code_b],
-            "task_a": {"decision": trace_a["decision"], "batches": trace_a["batches"], "observations": trace_a["observations"]},
-            "task_b": {"decision": trace_b["decision"], "batch": trace_b["batches"], "observations": trace_b["observations"]},
-            "changed_revision": store.trace(code_b)["content"]["revision"],
+            "task_a": {"decision": trace["decision"], "batches": trace["batches"], "observations": trace["observations"]},
+            "task_b": {"decision": trace_changed["decision"], "batch": trace_changed["batches"], "observations": trace_changed["observations"]},
+            "changed_revision": trace_changed["content"]["revision"],
         },
     )
     store.close()

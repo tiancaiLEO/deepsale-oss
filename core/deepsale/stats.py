@@ -61,9 +61,8 @@ def _scope(task_id, batch_id, *, lead_column: str = "l") -> tuple[str, list]:
         params.append(str(task_id))
     if batch_id is not None:
         clauses.append(
-            "EXISTS (SELECT 1 FROM observations ob JOIN batches b ON b.batch_id = ob.batch_id "
-            "WHERE ob.batch_id = ? AND ob.source_id = %s.source_id "
-            "AND %s.task_id = b.task_id)" % (lead_column, lead_column)
+            "EXISTS (SELECT 1 FROM observations ob "
+            "WHERE ob.batch_id = ? AND ob.source_id = %s.source_id)" % lead_column
         )
         params.append(str(batch_id))
     return (" AND ".join(clauses), params)
@@ -290,9 +289,9 @@ def batches_summary(store, *, task_id=None) -> list[dict]:
         touched = int(
             store._connection.execute(
                 "SELECT COUNT(DISTINCT l.lead_id) FROM observations o "
-                "JOIN leads l ON l.source_id = o.source_id AND l.task_id = ? "
+                "JOIN leads l ON l.source_id = o.source_id "
                 "WHERE o.batch_id = ?",
-                (row["task_id"], batch_id),
+                (batch_id,),
             ).fetchone()[0]
         )
         scoped = funnel(store, batch_id=batch_id)
@@ -319,12 +318,11 @@ def batches_summary(store, *, task_id=None) -> list[dict]:
 
 
 def _batches_for_lead(store, task_id: str, source_id: int) -> list[str]:
+    del task_id
     rows = store._connection.execute(
         "SELECT o.batch_id FROM observations o "
-        "JOIN leads l ON l.source_id = o.source_id AND l.task_id = ? "
-        "JOIN batches b ON b.batch_id = o.batch_id AND b.task_id = ? "
         "WHERE o.source_id = ? ORDER BY o.rowid",
-        (task_id, task_id, source_id),
+        (source_id,),
     ).fetchall()
     seen = []
     for row in rows:

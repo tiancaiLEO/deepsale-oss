@@ -1063,8 +1063,46 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                     include_comments=include_comments,
                     comment_limit=max_comments,
                 )
-                added = []
+                # DeepSale dedup rule: one post = one lead. Comments are
+                # enrichment/context for the post only; they are attached to the
+                # post's extended material (so the judge can separate author
+                # comments from bystanders) and never become source objects or
+                # leads of their own.
+                post_records: list = []
+                comments_by_parent: dict = {}
                 for record in records_for_note:
+                    fetch = record.get("fetch") or {}
+                    if fetch.get("object_type") == "comment":
+                        parent = fetch.get("parent_stable_source_id")
+                        text = fetch.get("text") or ""
+                        if not parent or not text:
+                            continue
+                        extended = fetch.get("extended") or {}
+                        comments_by_parent.setdefault(
+                            (fetch.get("platform"), parent), []
+                        ).append(
+                            {
+                                "content": text,
+                                "author": fetch.get("author_display") or "",
+                                "author_id": fetch.get("author_handle") or "",
+                                "by_author": bool(extended.get("by_author")),
+                                "published_at": fetch.get("published_at"),
+                            }
+                        )
+                    else:
+                        post_records.append(record)
+                for record in post_records:
+                    fetch = record.get("fetch") or {}
+                    entries = comments_by_parent.get(
+                        (fetch.get("platform"), fetch.get("stable_source_id"))
+                    )
+                    if entries:
+                        extended = dict(fetch.get("extended") or {})
+                        extended["comments"] = entries
+                        fetch["extended"] = extended
+                added = []
+                comment_added = 0
+                for record in post_records:
                     fetch = record.get("fetch") or {}
                     key = "%s|%s|%s" % (
                         fetch.get("platform"),
@@ -1075,16 +1113,17 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                         continue
                     seen_objects.add(key)
                     added.append(record)
-                if added:
-                    post_added = sum(
-                        1 for rec in added if rec["fetch"]["object_type"] == "post"
+                    comment_added += len(
+                        comments_by_parent.get(
+                            (fetch.get("platform"), fetch.get("stable_source_id")), []
+                        )
                     )
-                    comment_added = len(added) - post_added
+                if added:
                     records.extend(added)
-                    counts["posts_fetched"] += post_added
+                    counts["posts_fetched"] += len(added)
                     counts["comments_fetched"] += comment_added
-                    counts["fetched_total"] += len(added)
-                    per_query[query]["fetched"] += len(added)
+                    counts["fetched_total"] += len(added) + comment_added
+                    per_query[query]["fetched"] += len(added) + comment_added
                     note_query[source_id] = query
                     fetched_notes += 1
                 refresh_driver_stats()
