@@ -108,3 +108,168 @@ test('safeSourceUrl preserves query tokens and refuses unsafe schemes', () => {
   assert.equal(client.safeSourceUrl(''), null)
   assert.equal(client.safeSourceUrl(null), null)
 })
+
+const COMMENT_ID = 'c1'.repeat(12)
+const COMMENT_STABLE = NOTE_ID + ':' + COMMENT_ID
+const COMMENT_AUTHOR = 'SYNTHETIC49_AUTHOR'
+
+function commentLead(overrides) {
+  return Object.assign(
+    {
+      lead_id: 109,
+      lead_code: 'DS-000109',
+      state: 'pending_review',
+      task_id: 'task-fix49',
+      platform: 'xiaohongshu',
+      object_type: 'comment',
+      stable_source_id: COMMENT_STABLE,
+      parent_stable_source_id: NOTE_ID,
+      author_display: COMMENT_AUTHOR,
+      text: '同求，我们也需要包装设计外包',
+      source_url: '',
+      parent_source_url: OPENABLE_URL,
+      comment_locator: {
+        parent_stable_source_id: NOTE_ID,
+        comment_id: COMMENT_ID,
+        stable_source_id: COMMENT_STABLE,
+      },
+      published_at: '2026-12-12T10:30:00+08:00',
+    },
+    overrides || {},
+  )
+}
+
+test('comment lead renders parent post context and comment locator, never 打开原帖', () => {
+  const client = loadClient()
+  const lead = commentLead()
+  const row = client.LeadRow({ lead, packs: [], busy: false, onReview: () => {} })
+  const links = linksIn(row)
+  assert.equal(links.length, 1)
+  assert.equal(links[0].props.href, OPENABLE_URL)
+  assert.equal(links[0].props.target, '_blank')
+  assert.equal(links[0].props.rel, 'noopener noreferrer')
+  assert.equal(textOf(links[0]), '打开父帖')
+  assert.equal(links[0].props.title, '在新标签页打开评论所属父帖')
+  assert.ok(!links[0].props.href.includes('comment_id='))
+  const visible = textOf(row)
+  assert.equal(visible.includes('打开原帖'), false)
+  assert.equal(visible.includes('打开评论链接'), false)
+  assert.ok(visible.includes('评论定位'))
+  assert.ok(visible.includes(NOTE_ID))
+  assert.ok(visible.includes(COMMENT_ID))
+  assert.ok(visible.includes('评论作者：' + COMMENT_AUTHOR))
+  assert.ok(visible.includes('无独立评论链接'))
+  assert.ok(visible.includes('评论'))
+  assert.equal(visible.includes(LINK_MARK), false)
+  assert.equal(visible.includes('xsec_token='), false)
+
+  const drawer = client.LeadDrawer({
+    lead,
+    packs: [],
+    busy: false,
+    onClose: () => {},
+    onReview: () => {},
+  })
+  const drawerLinks = linksIn(drawer)
+  assert.equal(drawerLinks.length, 1)
+  assert.equal(textOf(drawerLinks[0]), '打开父帖')
+  assert.equal(drawerLinks[0].props.href, OPENABLE_URL)
+  assert.ok(textOf(drawer).includes('评论定位'))
+  assert.ok(textOf(drawer).includes('评论作者：' + COMMENT_AUTHOR))
+  assert.equal(textOf(drawer).includes('打开原帖'), false)
+})
+
+test('review flow and leads table mark comments with parent id instead of 原帖', () => {
+  const client = loadClient()
+  const lead = commentLead()
+  const review = client.ReviewView({
+    data: {
+      packs: [],
+      queue: { queue: [], count: 0 },
+      leadsPending: [lead],
+      deliveries: { items: [], targets: [] },
+      status: { status: { funnel: { pending_review: 1 } } },
+    },
+    busy: false,
+    loading: false,
+    act: () => {},
+    onOpenLead: () => {},
+    scopeKey: 'scope-fix49',
+  })
+  const reviewText = textOf(review)
+  assert.ok(reviewText.includes('评论'))
+  assert.ok(reviewText.includes('父帖 ' + NOTE_ID))
+  assert.ok(reviewText.includes('作者 ' + COMMENT_AUTHOR))
+  assert.equal(reviewText.includes('打开原帖'), false)
+
+  const leadsView = client.LeadsView({
+    data: { packs: [], runs: [], leads: [lead] },
+    busy: false,
+    loading: false,
+    act: () => {},
+    onOpenLead: () => {},
+    nonce: 0,
+    scopeKey: 'scope-fix49',
+  })
+  const tableText = textOf(leadsView)
+  assert.ok(tableText.includes('评论'))
+  assert.ok(tableText.includes('评论定位'))
+  assert.ok(tableText.includes('父帖 ' + NOTE_ID))
+  assert.ok(tableText.includes('评论 ' + COMMENT_ID))
+  assert.ok(tableText.includes('作者 ' + COMMENT_AUTHOR))
+  assert.equal(tableText.includes('打开原帖'), false)
+  assert.equal(tableText.includes(LINK_MARK), false)
+  const tableLinks = linksIn(leadsView)
+  assert.equal(tableLinks.length, 1)
+  assert.equal(textOf(tableLinks[0]), '打开父帖')
+  assert.equal(tableLinks[0].props.href, OPENABLE_URL)
+  assert.equal(tableLinks[0].props.title, '在新标签页打开评论所属父帖')
+})
+
+test('comment own link, unsafe parent link and fabricated params stay honest', () => {
+  const client = loadClient()
+  const ownUrl = 'https://example.invalid/comment/SYNTHETIC49-COMMENT-1'
+  const own = commentLead({
+    lead_code: 'DS-000110',
+    source_url: ownUrl,
+    parent_source_url: '',
+  })
+  const ownRow = client.LeadRow({ lead: own, packs: [], busy: false, onReview: () => {} })
+  const ownLinks = linksIn(ownRow)
+  assert.equal(ownLinks.length, 1)
+  assert.equal(textOf(ownLinks[0]), '打开评论链接')
+  assert.equal(ownLinks[0].props.href, ownUrl)
+  assert.ok(textOf(ownRow).includes('评论定位'))
+  assert.ok(!textOf(ownRow).includes('无独立评论链接'))
+  assert.ok(!textOf(ownRow).includes('打开原帖'))
+
+  const unsafeParent = commentLead({
+    lead_code: 'DS-000111',
+    parent_source_url: 'javascript:alert(1)',
+  })
+  const unsafeRow = client.LeadRow({
+    lead: unsafeParent,
+    packs: [],
+    busy: false,
+    onReview: () => {},
+  })
+  assert.equal(linksIn(unsafeRow).length, 0)
+  assert.ok(textOf(unsafeRow).includes('父帖链接不可用'))
+  assert.ok(textOf(unsafeRow).includes('无独立评论链接'))
+  assert.ok(!textOf(unsafeRow).includes('打开原帖'))
+
+  const both = commentLead({
+    lead_code: 'DS-000112',
+    source_url: ownUrl,
+    parent_source_url: OPENABLE_URL,
+  })
+  const bothLinks = linksIn(
+    client.LeadRow({ lead: both, packs: [], busy: false, onReview: () => {} }),
+  )
+  assert.equal(bothLinks.length, 2)
+  assert.equal(textOf(bothLinks[0]), '打开评论链接')
+  assert.equal(bothLinks[0].props.href, ownUrl)
+  assert.equal(textOf(bothLinks[1]), '打开父帖')
+  assert.equal(bothLinks[1].props.href, OPENABLE_URL)
+  for (const link of bothLinks) assert.ok(!link.props.href.includes('comment_id='))
+})

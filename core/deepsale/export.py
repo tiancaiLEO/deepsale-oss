@@ -16,6 +16,8 @@ import json
 from datetime import datetime
 from pathlib import Path
 
+from .models import resolve_lead_links
+
 REQUIRED_COLUMNS = (
     "lead_ref",
     "lead_code",
@@ -25,6 +27,8 @@ REQUIRED_COLUMNS = (
     "platform",
     "quote",
     "source_url",
+    "parent_source_url",
+    "comment_locator",
 )
 _DANGEROUS = ("=", "+", "-", "@", "\t", "\r", "\n")
 # Zero-width and NUL characters are invisible to the reader but still precede a
@@ -67,6 +71,7 @@ def _items(store, *, task_id=None, object_keys=None) -> list[dict]:
     query = (
         "SELECT l.lead_id, l.code, l.task_id, l.first_batch_id, l.content_id, "
         "s.platform, s.object_type, s.stable_source_id, s.canonical_url, s.source_url, "
+        "s.parent_stable_source_id, "
         "c.revision, c.content_hash, c.text, c.city, c.extended_json, "
         "d.decision, d.scope, d.actor, d.batch_id AS decision_batch, "
         "d.reason_code, d.reason_text "
@@ -90,6 +95,13 @@ def _items(store, *, task_id=None, object_keys=None) -> list[dict]:
         if selected is not None and object_key not in selected:
             continue
         extended = json.loads(row["extended_json"])
+        links = resolve_lead_links(
+            object_type=row["object_type"],
+            stable_source_id=row["stable_source_id"],
+            parent_stable_source_id=row["parent_stable_source_id"],
+            canonical_url=row["canonical_url"],
+            source_url=row["source_url"],
+        )
         batch_id = row["decision_batch"]
         if not batch_id or not store.batch_belongs_to_lead(
             batch_id, int(row["lead_id"]), int(row["content_id"])
@@ -106,7 +118,9 @@ def _items(store, *, task_id=None, object_keys=None) -> list[dict]:
                 "object_type": row["object_type"],
                 "platform": row["platform"],
                 "quote": row["text"],
-                "source_url": row["source_url"] or row["canonical_url"],
+                "source_url": links["source_url"],
+                "parent_source_url": links["parent_source_url"],
+                "comment_locator": links["comment_locator"],
                 "city": row["city"],
                 "extended": extended,
                 "content_revision": "rev-%d" % int(row["revision"]),
@@ -137,6 +151,13 @@ def _headers(items: list[dict]) -> list[str]:
 def _cell_value(item: dict, header: str):
     if header == "extended":
         return json.dumps(item["extended"], ensure_ascii=False, sort_keys=True)
+    if header == "comment_locator":
+        locator = item.get("comment_locator")
+        return (
+            json.dumps(locator, ensure_ascii=False, sort_keys=True)
+            if locator
+            else ""
+        )
     if header in REQUIRED_COLUMNS or header == "city":
         # A canonical column is owned by the record itself; an extended field
         # with the same name may never overwrite it.
@@ -207,18 +228,41 @@ def _html_document(items: list[dict]) -> str:
         ]
         if item.get("city"):
             rows.append(("City", item["city"]))
+        locator = item.get("comment_locator")
+        if locator:
+            rows.append(
+                (
+                    "Comment locator",
+                    "parent %s / comment %s / stable %s"
+                    % (
+                        locator.get("parent_stable_source_id") or "",
+                        locator.get("comment_id") or "",
+                        locator.get("stable_source_id") or "",
+                    ),
+                )
+            )
         for key in sorted(extended):
             rows.append((key, extended[key]))
         detail = "".join(
             "<dt>%s</dt><dd>%s</dd>" % (html.escape(str(key)), html.escape(str(value)))
             for key, value in rows
         )
-        source = _safe_url(item["source_url"])
-        source_html = (
-            '<a href="%s" rel="noopener noreferrer">%s</a>'
-            % (html.escape(source, quote=True), html.escape(item["source_url"]))
-            if source
-            else html.escape(str(item["source_url"]))
+
+        def source_paragraph(label: str, url: str, css_class: str = "source") -> str:
+            if not url:
+                return ""
+            safe = _safe_url(url)
+            value = (
+                '<a href="%s" rel="noopener noreferrer">%s</a>'
+                % (html.escape(safe, quote=True), html.escape(url))
+                if safe
+                else html.escape(url)
+            )
+            return '<p class="%s">%s: %s</p>' % (css_class, label, value)
+
+        source_html = source_paragraph("Source", item.get("source_url") or "")
+        parent_html = source_paragraph(
+            "Parent post", item.get("parent_source_url") or "", "source parent"
         )
         extended_html = "".join(
             "<li><strong>%s</strong>: %s</li>"
@@ -230,8 +274,7 @@ def _html_document(items: list[dict]) -> str:
             "<h2>%s</h2>"
             "<dl>%s</dl>"
             "<blockquote>%s</blockquote>"
-            "<p class=\"source\">Source: %s</p>"
-            "%s"
+            "%s%s%s"
             "</article>"
             % (
                 html.escape(item["object_key"], quote=True),
@@ -239,6 +282,7 @@ def _html_document(items: list[dict]) -> str:
                 detail,
                 html.escape(item["quote"]),
                 source_html,
+                parent_html,
                 ("<ul class=\"extended\">%s</ul>" % extended_html) if extended_html else "",
             )
         )

@@ -2954,6 +2954,7 @@ def _rejudge_queue_items(store, state: _State) -> list:
             if name and version:
                 pack_name, pack_version = name, version
                 break
+        is_comment = lead.get("object_type") == "comment"
         enriched.append(
             {
                 "judgment_id": int(item["judgment_id"]),
@@ -2964,7 +2965,9 @@ def _rejudge_queue_items(store, state: _State) -> list:
                 "object_key": lead.get("object_key"),
                 "platform": lead.get("platform"),
                 "object_type": lead.get("object_type"),
-                "source_url": lead.get("canonical_url"),
+                "source_url": "" if is_comment else lead.get("canonical_url"),
+                "parent_source_url": lead.get("canonical_url") if is_comment else "",
+                "comment_locator": lead.get("comment_locator"),
                 "text": lead.get("text"),
                 "error_code": item.get("error_code"),
                 "attempts": item.get("attempts"),
@@ -3230,9 +3233,14 @@ def _delivery_preview(lead: dict, *, target: str | None, batch_id: str | None) -
         "object_key": lead["object_key"],
         "platform": lead["platform"],
         "object_type": lead["object_type"],
+        "stable_source_id": lead.get("stable_source_id"),
+        "parent_stable_source_id": lead.get("parent_stable_source_id"),
+        "author_display": lead.get("author_display"),
         "text": lead["text"],
         "quote": lead["quote"],
         "source_url": lead["source_url"],
+        "parent_source_url": lead.get("parent_source_url") or "",
+        "comment_locator": lead.get("comment_locator"),
         "content_revision": lead["content_revision"],
         "content_hash": lead["content_hash"],
         "batch_id": batch_id,
@@ -3369,7 +3377,12 @@ def _delivery_items(store) -> list:
             "object_key": lead["object_key"],
             "platform": lead["platform"],
             "object_type": lead["object_type"],
+            "stable_source_id": lead.get("stable_source_id"),
+            "parent_stable_source_id": lead.get("parent_stable_source_id"),
+            "author_display": lead.get("author_display"),
             "source_url": lead["source_url"],
+            "parent_source_url": lead.get("parent_source_url") or "",
+            "comment_locator": lead.get("comment_locator"),
             "text": lead["text"],
             "quote": lead["quote"],
             "content_revision": lead["content_revision"],
