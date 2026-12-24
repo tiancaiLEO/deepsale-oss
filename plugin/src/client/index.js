@@ -4635,12 +4635,15 @@ function PreferencesPanel(props) {
   })
   const renderField = (key, control) => {
     const field = fieldByKey[key]
+    const hasInlinePlaceholder = Boolean(control && control.props && control.props.placeholder)
     return h(
       'div',
       { className: 'ds-field' },
       h('span', { className: 'ds-subtitle' }, field ? field.label : key),
       control,
-      field && field.placeholder ? h('span', { className: 'ds-muted' }, field.placeholder) : null,
+      field && field.placeholder && !hasInlinePlaceholder
+        ? h('span', { className: 'ds-muted' }, field.placeholder)
+        : null,
     )
   }
   const optionsFor = (key) => {
@@ -4682,7 +4685,7 @@ function PreferencesPanel(props) {
               return h('option', { key: value, value }, item.display_name + '（' + value + '）')
             }),
           ),
-          h('button', { type: 'button', disabled: busy || loading, onClick: () => setReloadTick((value) => value + 1) }, '刷新偏好与建议'),
+          h('button', { type: 'button', className: 'btn', disabled: busy || loading, onClick: () => setReloadTick((value) => value + 1) }, '刷新偏好与建议'),
         )
       : h('div', { className: 'ds-muted' }, '暂无可选行业包。'),
     h(
@@ -4758,12 +4761,12 @@ function PreferencesPanel(props) {
             { className: 'ds-split' },
             h(
               'button',
-              { type: 'button', 'data-primary': 'true', 'data-testid': 'preferences-save', disabled: busy || !bound, onClick: save },
+              { type: 'button', className: 'btn primary', 'data-primary': 'true', 'data-testid': 'preferences-save', disabled: busy || !bound, onClick: save },
               '保存偏好（显式确认写入）',
             ),
             h(
               'button',
-              { type: 'button', 'data-testid': 'preferences-clear', disabled: busy || !bound, onClick: clear },
+              { type: 'button', className: 'btn', 'data-testid': 'preferences-clear', disabled: busy || !bound, onClick: clear },
               '清空偏好（恢复公共默认）',
             ),
           ),
@@ -4812,6 +4815,7 @@ function PreferencesPanel(props) {
               'button',
               {
                 type: 'button',
+                className: 'btn',
                 'data-testid': 'suggestions-confirm',
                 disabled: busy || !bound || !suggestions.length || !Object.keys(selected).some((key) => selected[key]),
                 onClick: confirmSuggestions,
