@@ -924,8 +924,11 @@ const STYLE = `
 #deepsale-oss-root .ds-lead-head { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; min-width: 0; }
 #deepsale-oss-root .ds-lead-code { font-size: 12.5px; font-weight: 650; color: var(--ds-text-2); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 #deepsale-oss-root .ds-lead-info { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+#deepsale-oss-root .ds-lead-links { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; min-width: 0; }
+#deepsale-oss-root .ds-comment-locator { font-size: 11.5px; line-height: 1.5; color: var(--ds-text-3); overflow-wrap: anywhere; }
 #deepsale-oss-root .ds-lead-text { font-size: 13.5px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ds-text); }
 #deepsale-oss-root .ds-lead-meta { display: flex; gap: 10px; flex-wrap: wrap; font-size: 11.5px; color: var(--ds-text-3); }
+#deepsale-oss-root .ds-table-summary .badge { margin-right: 4px; }
 #deepsale-oss-root .ds-lead-reason {
   padding: 7px 10px;
   border-radius: 8px;
@@ -1849,20 +1852,131 @@ function safeLink(lead, options) {
   if (!sourceText) return null
   const sourceHref = safeSourceUrl(sourceText)
   const label = (options && options.label) || '打开原帖'
+  const title = (options && options.title) || '在新标签页打开原帖'
+  const className = (options && options.className) || 'ds-original-link'
+  const disabledLabel = (options && options.disabledLabel) || '原帖链接不可用'
   if (sourceHref) {
     return h(
       'a',
       {
-        className: 'ds-original-link',
+        className: className,
         href: sourceHref,
         target: '_blank',
         rel: 'noopener noreferrer',
-        title: '在新标签页打开原帖',
+        title: title,
       },
       label,
     )
   }
-  return h('span', { className: 'ds-muted ds-link-disabled' }, '原帖链接不可用')
+  return h('span', { className: 'ds-muted ds-link-disabled' }, disabledLabel)
+}
+
+function isCommentLead(lead) {
+  return Boolean(
+    lead &&
+      lead.object_type !== undefined &&
+      lead.object_type !== null &&
+      String(lead.object_type) === 'comment',
+  )
+}
+
+function commentLocatorOf(lead) {
+  if (!lead) return null
+  const raw = lead.comment_locator
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const parent =
+      raw.parent_stable_source_id !== undefined && raw.parent_stable_source_id !== null
+        ? String(raw.parent_stable_source_id)
+        : lead.parent_stable_source_id
+          ? String(lead.parent_stable_source_id)
+          : ''
+    const commentId = raw.comment_id !== undefined && raw.comment_id !== null ? String(raw.comment_id) : ''
+    const stable =
+      raw.stable_source_id !== undefined && raw.stable_source_id !== null
+        ? String(raw.stable_source_id)
+        : lead.stable_source_id
+          ? String(lead.stable_source_id)
+          : ''
+    if (!parent && !commentId && !stable) return null
+    return { parent, comment_id: commentId, stable_source_id: stable }
+  }
+  if (!isCommentLead(lead)) return null
+  const parent = lead.parent_stable_source_id ? String(lead.parent_stable_source_id) : ''
+  const stable = lead.stable_source_id ? String(lead.stable_source_id) : ''
+  let commentId = ''
+  if (stable) {
+    if (parent && stable.indexOf(parent + ':') === 0) commentId = stable.slice(parent.length + 1)
+    else commentId = stable
+  }
+  if (!parent && !commentId && !stable) return null
+  return { parent, comment_id: commentId, stable_source_id: stable }
+}
+
+function commentLocatorText(lead) {
+  if (!isCommentLead(lead)) return ''
+  const locator = commentLocatorOf(lead)
+  if (!locator) return '评论线索（无独立评论链接，请在父帖评论区核对）'
+  const parts = []
+  if (locator.parent) parts.push('父帖 ' + locator.parent)
+  if (locator.comment_id) parts.push('评论 ' + locator.comment_id)
+  else if (locator.stable_source_id) parts.push('评论对象 ' + locator.stable_source_id)
+  const ownLink = lead && lead.source_url ? String(lead.source_url) : ''
+  const suffix = ownLink ? '' : '（无独立评论链接，请在父帖评论区按作者与原文核对）'
+  return '评论定位：' + parts.join(' · ') + suffix
+}
+
+function leadTypeBadge(lead) {
+  if (!isCommentLead(lead)) return null
+  return h(
+    'span',
+    { className: 'badge', 'data-testid': 'lead-type-badge-' + String((lead && lead.lead_code) || '') },
+    '评论',
+  )
+}
+
+function leadLinkArea(lead, options) {
+  if (!lead) return null
+  const opts = options || {}
+  const comment = isCommentLead(lead)
+  const directUrl = lead.source_url ? String(lead.source_url) : ''
+  const parentUrl = lead.parent_source_url ? String(lead.parent_source_url) : ''
+  const directLabel = opts.directLabel || (comment ? '打开评论链接' : '打开原帖')
+  const directTitle = opts.directTitle || (comment ? '在新标签页打开该评论的来源链接' : '在新标签页打开原帖')
+  const parentLabel = opts.parentLabel || '打开父帖'
+  const direct = directUrl ? safeLink(lead, { label: directLabel, title: directTitle }) : null
+  const parent = parentUrl
+    ? safeLink(
+        { source_url: parentUrl },
+        {
+          label: parentLabel,
+          title: '在新标签页打开评论所属父帖',
+          className: 'ds-original-link ds-parent-link',
+          disabledLabel: '父帖链接不可用',
+        },
+      )
+    : null
+  const locator = comment ? commentLocatorText(lead) : ''
+  if (!direct && !parent && !locator) return null
+  return h(
+    'div',
+    { className: 'ds-lead-links' },
+    comment
+      ? h(
+          'span',
+          { className: 'badge', 'data-testid': 'lead-type-inline-' + String(lead.lead_code || '') },
+          '评论',
+        )
+      : null,
+    direct,
+    parent,
+    locator
+      ? h(
+          'span',
+          { className: 'ds-comment-locator', 'data-testid': 'comment-locator-' + String(lead.lead_code || '') },
+          locator,
+        )
+      : null,
+  )
 }
 
 const PLATFORM_LABELS = {
@@ -2085,6 +2199,9 @@ function leadInfo(lead, packs) {
       { className: 'ds-lead-meta' },
       h('span', null, '行业包：' + packLabelForLead(lead, packs)),
       h('span', null, '来源：' + platformLabel(lead.platform)),
+      isCommentLead(lead) && lead.author_display
+        ? h('span', null, '评论作者：' + String(lead.author_display))
+        : null,
       lead.city ? h('span', null, '城市：' + String(lead.city)) : null,
       h('span', null, '发布：' + formatAge(lead.published_at)),
     ),
@@ -2098,7 +2215,7 @@ function leadInfo(lead, packs) {
       lead.delivery_count ? h('span', { className: 'badge ok' }, '本地模拟交付 ' + String(lead.delivery_count) + ' 次') : null,
       lead.feedback_code ? h('span', { className: 'badge acc' }, '回执 ' + String(lead.feedback_code)) : null,
     ),
-    safeLink(lead, { label: '打开原帖' }),
+    leadLinkArea(lead),
     decisionText
       ? h('div', { className: 'ds-lead-reason' }, '人工拒绝原因：' + decisionText)
       : lead.state === 'rejected_human'
@@ -2154,6 +2271,7 @@ function LeadRow(props) {
       { className: 'ds-lead-head' },
       h('span', { className: 'ds-lead-code' }, String(lead.lead_code || '')),
       h('span', { className: 'badge' }, packLabelForLead(lead, props.packs)),
+      leadTypeBadge(lead),
       h('span', { className: 'badge acc' }, leadStateLabel(lead.state)),
       lead.decision_actor ? h('span', { className: 'badge' }, '已人工审核') : null,
       lead.state === 'rejected_auto' ? h('span', { className: 'badge err' }, '自动拒绝') : null,
@@ -2238,6 +2356,7 @@ function LeadDrawer(props) {
             'div',
             { className: 'ds-dh2' },
             h('span', { className: 'badge' }, packLabelForLead(lead, packs)),
+            leadTypeBadge(lead),
             h('span', { className: 'badge acc' }, leadStateLabel(lead.state)),
             lead.city ? h('span', null, String(lead.city)) : null,
             h('span', null, formatAge(lead.published_at)),
@@ -3295,6 +3414,11 @@ function ReviewView(props) {
                       'span',
                       null,
                       [
+                        isCommentLead(lead) ? '评论' : '',
+                        isCommentLead(lead) && lead.parent_stable_source_id
+                          ? '父帖 ' + String(lead.parent_stable_source_id)
+                          : '',
+                        isCommentLead(lead) && lead.author_display ? '作者 ' + String(lead.author_display) : '',
                         lead.city ? String(lead.city) : '',
                         platformLabel(lead.platform),
                         formatAge(lead.published_at),
@@ -3482,13 +3606,14 @@ function PushCard(props) {
       'div',
       { className: 'ds-lead-meta' },
       h('span', null, '目标：' + targetLabel(item.status === 'awaiting_authorize' ? chooseTarget() : item.target || chooseTarget())),
-      item.source_url ? h('span', null, platformLabel(item.platform)) : null,
+      item.source_url || item.parent_source_url ? h('span', null, platformLabel(item.platform)) : null,
+      leadTypeBadge(item),
     ),
     h('div', { className: 'ds-text ds-lead-text' }, item.text || ''),
     h(
       'div',
       { className: 'ds-row' },
-      safeLink(item, { label: '打开原帖' }),
+      leadLinkArea(item),
       item.status === 'awaiting_authorize'
         ? h(
             'button',
@@ -3556,6 +3681,9 @@ function PushCard(props) {
                     content_revision: item.content_revision,
                     quote: item.quote || item.text || '',
                     source_url: item.source_url || '',
+                    parent_source_url: item.parent_source_url || '',
+                    comment_locator: item.comment_locator || null,
+                    object_type: item.object_type || 'post',
                   })
                 },
               },
@@ -3593,6 +3721,9 @@ function PushCard(props) {
                   content_revision: item.content_revision,
                   quote: item.quote || item.text || '',
                   source_url: item.source_url || '',
+                  parent_source_url: item.parent_source_url || '',
+                  comment_locator: item.comment_locator || null,
+                  object_type: item.object_type || 'post',
                 })
               },
             },
@@ -3634,7 +3765,10 @@ function PushCard(props) {
               '\n推送内容预览（原样引用）：\n' +
               confirm.quote,
           ),
-          confirm.source_url ? safeLink({ source_url: confirm.source_url }, { label: '打开原帖核对' }) : null,
+          leadLinkArea(confirm, {
+            directLabel: isCommentLead(confirm) ? '打开评论链接核对' : '打开原帖核对',
+            parentLabel: '打开父帖核对',
+          }),
           h(
             'div',
             { className: 'ds-muted' },
@@ -4060,7 +4194,7 @@ function LeadsView(props) {
                     h('th', null, '线索摘要'),
                     h('th', null, '状态'),
                     h('th', null, '来源与时间'),
-                    h('th', null, '原帖'),
+                    h('th', null, '原帖 / 评论定位'),
                   ),
                 ),
                 h(
@@ -4096,7 +4230,13 @@ function LeadsView(props) {
                           : null,
                       ),
                       h('td', null, packLabelForLead(lead, packs)),
-                      h('td', { className: 'ds-table-summary' }, String(lead.text || '')),
+                      h(
+                        'td',
+                        { className: 'ds-table-summary' },
+                        isCommentLead(lead) ? leadTypeBadge(lead) : null,
+                        isCommentLead(lead) ? ' ' : null,
+                        String(lead.text || ''),
+                      ),
                       h(
                         'td',
                         null,
@@ -4110,15 +4250,22 @@ function LeadsView(props) {
                         h(
                           'div',
                           { className: 'ds-muted' },
-                          (lead.city ? String(lead.city) + ' · ' : '') +
+                          (isCommentLead(lead) && lead.author_display
+                            ? '作者 ' + String(lead.author_display) + ' · '
+                            : '') +
+                            (lead.city ? String(lead.city) + ' · ' : '') +
                             (lead.published_at ? formatAge(lead.published_at) : '时间未知'),
                         ),
                       ),
                       h(
                         'td',
                         null,
-                        safeLink(lead, { label: '打开原帖' }) ||
-                          h('span', { className: 'ds-muted' }, '无原帖链接'),
+                        leadLinkArea(lead) ||
+                          h(
+                            'span',
+                            { className: 'ds-muted' },
+                            isCommentLead(lead) ? '无可用链接' : '无原帖链接',
+                          ),
                       ),
                     )
                   }),

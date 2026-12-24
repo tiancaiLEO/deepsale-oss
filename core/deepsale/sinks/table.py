@@ -287,6 +287,8 @@ class TableOutbox:
             "platform": lead_doc["platform"],
             "quote": content["text"],
             "source_url": lead_doc["source_url"],
+            "parent_source_url": lead_doc["parent_source_url"],
+            "comment_locator": lead_doc["comment_locator"],
             "content_revision": row["content_revision"],
             "payload_hash": row["payload_hash"],
             "target": row["target"],

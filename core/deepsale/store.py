@@ -30,7 +30,7 @@ from .errors import (
     UntrustedField,
     WorkspaceMismatch,
 )
-from .models import LeadSignal, SourceLocator, content_hash, validate_identifier
+from .models import LeadSignal, SourceLocator, content_hash, resolve_lead_links, validate_identifier
 from .workspace import WorkspaceContext, WorkspaceError, require_private_entry
 
 SCHEMA_VERSION = "2"
@@ -1359,6 +1359,18 @@ class Store:
     def _lead_document(self, row) -> dict:
         extended = json.loads(row["extended_json"])
         revision = int(row["revision"])
+        raw_source_url = (
+            row["source_url"]
+            if "source_url" in row.keys() and row["source_url"]
+            else ""
+        )
+        links = resolve_lead_links(
+            object_type=row["object_type"],
+            stable_source_id=row["stable_source_id"],
+            parent_stable_source_id=row["parent_stable_source_id"],
+            canonical_url=row["canonical_url"],
+            source_url=raw_source_url,
+        )
         return {
             "lead_id": int(row["lead_id"]),
             "code": row["code"],
@@ -1382,9 +1394,9 @@ class Store:
             "platform": row["platform"],
             "object_type": row["object_type"],
             "stable_source_id": row["stable_source_id"],
-            "source_url": (
-                row["source_url"] if "source_url" in row.keys() and row["source_url"] else row["canonical_url"]
-            ),
+            "source_url": links["source_url"],
+            "parent_source_url": links["parent_source_url"],
+            "comment_locator": links["comment_locator"],
             "canonical_url": row["canonical_url"],
             "parent_stable_source_id": row["parent_stable_source_id"],
             "author_id": row["author_id"],

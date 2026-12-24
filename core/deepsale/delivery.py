@@ -596,8 +596,9 @@ def _claim_and_validate(
                 connection, task["lead_id"], task["content_id"], task["target"]
             ):
                 raise DeliveryRefused("already_delivered")
+            lead_doc = store._lead_document(lead)
             payload = {
-                "object_key": store._lead_document(lead)["object_key"],
+                "object_key": lead_doc["object_key"],
                 "lead_ref": lead["code"],
                 "lead_code": lead["code"],
                 "batch_id": task["batch_id"]
@@ -607,7 +608,9 @@ def _claim_and_validate(
                 "object_type": lead["object_type"],
                 "platform": lead["platform"],
                 "quote": content["text"],
-                "source_url": store._lead_document(lead)["source_url"],
+                "source_url": lead_doc["source_url"],
+                "parent_source_url": lead_doc["parent_source_url"],
+                "comment_locator": lead_doc["comment_locator"],
                 "content_revision": task["content_revision"],
                 "payload_hash": task["payload_hash"],
                 "target": task["target"],
