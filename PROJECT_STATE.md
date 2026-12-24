@@ -2,8 +2,9 @@
 
 ## Current Phase
 
-### 2B-1 · UI/UX 对标老 DeepSale 插件 1:1 改造 — 已合并入 `tiancaiLEO/deepsale-oss-phase-2`（`d3998b6`），最终独立 Build / Review / UX 标签页验收均 PASS（候选 `728bc03`，0 阻断），可交付产品负责人验收（2026-12-23）
+### 2B-1 · UI/UX 对标老 DeepSale 插件 1:1 改造 — 已合并入 `tiancaiLEO/deepsale-oss-phase-2`（`d3998b6`），最终独立 Build / Review / UX 标签页验收均 PASS（候选 `728bc03`，0 阻断），可交付产品负责人验收（2026-12-23）；2026-12-24 追加热线修复 P2B-1-Fix49（`1268faf`）
 
+- **2026-12-24 链接红线修复（P2B-1-Fix49）**：产品负责人报告待审核多条线索共用同一小红书链接。根因：233 条 lead = 30 post + 203 comment；评论作为独立线索沿用父帖 `source_url`，旧前端统一渲染「打开原帖」，并非 DB 重复帖子或链接错配。Build 候选 `6fefde2` 经独立 Review **PASS（0 阻断 / 6 非阻断；全量 pytest 1224 passed, 1 skipped, exit 0）**、总控在隔离 host5 真实 Chromium **32/32 checks PASS** 后合并入主线 `1268faf`；评论改为「评论」徽标 +「打开父帖」+ 评论定位（父帖/评论/稳定对象 ID），帖子仍「打开原帖」；导出/交付/outbox 同步拆分 `parent_source_url`/`comment_locator`；不改库、不改历史 decisions、不伪造 `comment_id=` Web 参数；未 push。详见 `docs/verification/2B-1.md` §4.5。
 - **阶段定位**：排在 2B 收口之后、2C 之前；只改 UI 展示层与同步文档，后端/接口/数据库/已有 2B 真实 E2E 数据不动；验收截止到 2B 推送卡片（本地模拟），2C 真实外发不实现不测试，「已推送」仅留占位。
 - **冻结执行文档**：[`docs/2B-1_UI_EXECUTION.md`](docs/2B-1_UI_EXECUTION.md)（阶段 0–6 任务、界面映射红线、产品决定、工程管理与回滚）；验收记录：[`docs/verification/2B-1.md`](docs/verification/2B-1.md)。
 - **工程管理**：基线 `863e1d6`（`tiancaiLEO/deepsale-oss-phase-2`，标签 `p2b-1-baseline-863e1d6`）在验收合并前保持不动；特性分支 `tiancaiLEO/oss-p2b-1-ui` 建在现有 UX 工作树 `oss-p2b-ux`；最终独立验收严格在 Orca 的三个独立标签页/会话执行：**Build 标签页**（`oss-p2b-build` 独立 Build 验收）、**Review 标签页**（`oss-p2b-review` 只读独立审查）、**UX 标签页**（`oss-p2b-ux` 独立用户视角验收），总控只做协调、修复和合并，不再用总控会话内的后台子 Agent 冒充独立标签页验收；不新建工作树。失败可逐阶段回滚到上一绿色提交或基线标签；不迁移数据库；合并后可用 revert/退回基线恢复。
