@@ -510,8 +510,9 @@ test('TasksView aligns with live board: task cards, 7 metrics, keywords/reject c
   assert.equal(textOf(byTestId(tree, 'batch-meta-time')), '12-20 14:27')
   assert.ok(textOf(detail).includes('第 7 批'))
   const scheduleBtn = byTestId(tree, 'schedule-task')
-  assert.equal(scheduleBtn.props.disabled, true)
-  assert.ok(scheduleBtn.props.title.includes('2C'))
+  assert.equal(scheduleBtn.props.disabled, false)
+  assert.equal(typeof scheduleBtn.props.onClick, 'function')
+  assert.ok(scheduleBtn.props.title.includes('定时任务'))
   const primary = byTestId(tree, 'open-review-task')
   assert.equal(textOf(primary), '审核第 7 批 · 5 条')
   assert.equal(textOf(byTestId(tree, 'rerun-same')), '开跑第 8 批')
@@ -535,7 +536,7 @@ test('TasksView aligns with live board: task cards, 7 metrics, keywords/reject c
   assert.equal(textOf(byTestId(tree, 'batch-metric-feedback')), '1')
   const metricLabels = findByType(detail, 'dt').map((node) => textOf(node))
   assert.deepEqual(metricLabels, ['页面加载', '搜到的帖子', '机器判定合格', '新增或更新', '待审核', '已推送', '已回执'])
-  assert.ok(textOf(byTestId(tree, 'task-sync-note')).includes('未同步（2C 阶段接入，本批不会写入腾讯表）'))
+  assert.ok(textOf(byTestId(tree, 'task-sync-note')).includes('未同步（当前版本不写入腾讯表）'))
   assert.ok(textOf(byTestId(tree, 'batch-stop-reason')).includes('停止原因：'))
   const rejects = textOf(byTestId(tree, 'batch-reject-reasons'))
   assert.ok(rejects.includes('同行广告 ×3'))
@@ -1301,7 +1302,7 @@ test('DashboardView extras render real funnel data with human labels, deltas and
   }
   assert.ok(overview.includes('总览（从入库到归档）'))
   assert.ok(overview.includes('核对：入库'))
-  assert.ok(overview.includes('腾讯表同步与真实外发为 2C 阶段能力，2B 不伪造同步数据'))
+  assert.ok(overview.includes('腾讯表同步尚未接入，当前不伪造同步数据'))
 
   const conversionCard = byTestId(tree, 'dash-conversion')
   assert.ok(textOf(conversionCard).includes('转化（评价产品行不行看这四个）'))
@@ -1309,7 +1310,7 @@ test('DashboardView extras render real funnel data with human labels, deltas and
     findByType(conversionCard, 'div').filter((node) => String((node.props && node.props.className) || '') === 'ds-conv-card').length,
     4,
   )
-  assert.ok(textOf(conversionCard).includes('2B 回执由人工登记，A 已联系不计成交'))
+  assert.ok(textOf(conversionCard).includes('A 已联系不计成交，仅 D 计成交'))
   assert.ok(textOf(byTestId(tree, 'dash-details')).includes('明细'))
 
   assert.equal(textOf(byTestId(tree, 'dash-conv-人工通过率')), '人工通过率：63%（5/8）')
@@ -1333,7 +1334,7 @@ test('DashboardView extras render real funnel data with human labels, deltas and
   ]) {
     assert.ok(details.includes(fragment), 'detail fragment ' + fragment)
   }
-  assert.ok(details.includes('属 2C 阶段能力，当前显示 —，不伪造'))
+  assert.ok(details.includes('依赖腾讯表同步，当前显示 —，不伪造'))
 
   const packs = textOf(byTestId(tree, 'dash-packs'))
   assert.ok(packs.includes('设计'))
@@ -1370,7 +1371,7 @@ test('DashboardView extras render real funnel data with human labels, deltas and
   const kwTable = findByType(keywords, 'table')[0]
   assert.deepEqual(findByType(kwTable, 'th').map((node) => textOf(node)), ['关键词', '用了几批', '抓到', '合格', '成单'])
   assert.deepEqual(cellTexts(findByType(kwTable, 'tbody')[0].children[0]), ['AI 生图', '2', '20', '6', '—'])
-  assert.ok(textOf(keywords).includes('成单统计为 2C 阶段接入回执后启用，2B 不伪造'))
+  assert.ok(textOf(keywords).includes('成单统计来自本机 A/B/C/D 回执（仅 D 计成交），不伪造'))
 
   const compare = byTestId(tree, 'dash-batch-compare')
   const compareDetails = findByType(compare, 'details')

@@ -599,7 +599,7 @@ test('ReviewView live layout: packed pipeline, fixed 4 pack chips + 环节, comp
 
   // Header: title, subtitle and the two-stage batch pass button.
   assert.ok(textOf(byTestId(tree, 'review-tab-review')).includes('待审核'))
-  assert.ok(textOf(byTestId(tree, 'review-tab-push')).includes('3'))
+  assert.ok(textOf(byTestId(tree, 'review-tab-push')).includes('1'))
   assert.ok(textOf(byTestId(tree, 'review-tab-sent')).includes('5'))
   const batchPass = byTestId(tree, 'batch-pass')
   assert.equal(textOf(batchPass), '批量通过（不自动发卡）')
@@ -614,7 +614,7 @@ test('ReviewView live layout: packed pipeline, fixed 4 pack chips + 环节, comp
   assert.ok(textOf(byTestId(tree, 'pipeline-collect')).includes('10'))
   assert.ok(textOf(byTestId(tree, 'pipeline-audit')).includes('2'))
   assert.ok(textOf(byTestId(tree, 'pipeline-unpushed')).includes('1'))
-  assert.ok(textOf(byTestId(tree, 'pipeline-sent')).includes('1'))
+  assert.ok(textOf(byTestId(tree, 'pipeline-sent')).includes('0'))
   assert.ok(textOf(byTestId(tree, 'pipeline-contacted')).includes('1'))
   assert.ok(textOf(byTestId(tree, 'pipeline-archive')).includes('5'))
   assert.equal(byTestId(tree, 'pipeline-audit').props.className.includes('on'), true)
@@ -672,7 +672,7 @@ test('ReviewView live layout: packed pipeline, fixed 4 pack chips + 环节, comp
   assert.ok(textOf(byTestId(harness.tree, 'review-empty')).includes('这一环节还没有线索'))
   assert.ok(textOf(byTestId(harness.tree, 'review-empty')).includes('这一批没有待审线索了。通过或拒绝后，线索会进入跟进或归档。'))
   assert.ok(textOf(byTestId(harness.tree, 'pipeline-audit')).includes('2'))
-  assert.ok(textOf(byTestId(harness.tree, 'review-tab-push')).includes('3'))
+  assert.ok(textOf(byTestId(harness.tree, 'review-tab-push')).includes('1'))
   assert.equal(byTestId(harness.tree, 'batch-pass').props.disabled, true)
   byTestId(harness.tree, 'batch-pass').props.onClick()
   await flush(harness)
@@ -2821,7 +2821,7 @@ test('InsightsView groups settings, shows human mode/identity, risk recovery and
   assert.equal(textOf(byTestId(tree, 'settings-packs-list')), '设计')
   const tencentCard = byTestId(tree, 'settings-tencent-card')
   assert.ok(tencentCard)
-  assert.ok(textOf(tencentCard).includes('2C 阶段接入 · 当前未接入'))
+  assert.ok(textOf(tencentCard).includes('暂未接入 · 当前仅在本机工作区运行'))
   assert.ok(textOf(tencentCard).includes('不提供回写按钮'))
   assert.equal(
     findByType(tencentCard, 'button').some((node) => textOf(node).includes('回写')),
@@ -2841,7 +2841,7 @@ test('InsightsView groups settings, shows human mode/identity, risk recovery and
   assert.equal(text.includes('hidden.db'), false)
   assert.ok(text.includes('关键词调词与拒因对账'))
   assert.ok(text.includes('可用 · 仅本地模拟，无真实外发'))
-  assert.ok(text.includes('2C 接入'))
+  assert.ok(text.includes('当前版本未接入'))
   assert.equal(text.includes('not_implemented'), false)
   assert.equal(text.includes('ready ·'), false)
   const summary = findByType(tree, 'summary').find((node) => textOf(node).includes('关键词调词与拒因对账'))
@@ -3087,13 +3087,13 @@ test('ReviewView pipeline filters push sub-states and a 结束 tab lists rejecte
   })
   // Pipeline and tab counts come from the same real funnel numbers.
   assert.ok(textOf(byTestId(harness.tree, 'pipeline-unpushed')).includes('1'))
-  assert.ok(textOf(byTestId(harness.tree, 'pipeline-sent')).includes('1'))
+  assert.ok(textOf(byTestId(harness.tree, 'pipeline-sent')).includes('4'))
   assert.ok(textOf(byTestId(harness.tree, 'pipeline-contacted')).includes('1'))
   assert.ok(textOf(byTestId(harness.tree, 'pipeline-archive')).includes('4'))
-  assert.ok(textOf(byTestId(harness.tree, 'review-tab-push')).includes('3'))
+  assert.ok(textOf(byTestId(harness.tree, 'review-tab-push')).includes('5'))
   assert.ok(textOf(byTestId(harness.tree, 'review-tab-sent')).includes('4'))
 
-  // 已推送 pipeline click filters to delivered-without-feedback cards only.
+  // 已推送 pipeline click shows the single delivered-records panel (all delivered records).
   byTestId(harness.tree, 'pipeline-sent').props.onClick()
   await flush(harness)
   assert.equal(byTestId(harness.tree, 'review-tab-push').props['aria-selected'], 'true')
@@ -3101,30 +3101,25 @@ test('ReviewView pipeline filters push sub-states and a 结束 tab lists rejecte
   assert.equal(byTestId(harness.tree, 'pipeline-unpushed').props.className.includes('on'), false)
   assert.equal(byTestId(harness.tree, 'push-panel').props['data-push-sub'], 'sent')
   assert.equal(byTestId(harness.tree, 'push-filter-sent').props.className, 'on')
-  assert.equal(findByTestId(harness.tree, 'push-DS-SENT').length, 1)
+  assert.equal(findByTestId(harness.tree, 'delivered-records-panel').length, 1)
+  assert.equal(findByTestId(harness.tree, 'push-list').length, 0)
+  assert.equal(findByTestId(harness.tree, 'push-empty-sent').length, 0)
+  assert.equal(findByTestId(harness.tree, 'push-DS-SENT').length, 0)
   assert.equal(findByTestId(harness.tree, 'push-DS-PENDING').length, 0)
-  assert.equal(findByTestId(harness.tree, 'push-DS-CONTACTED').length, 0)
   assert.equal(findByTestId(harness.tree, 'push-DS-FB-B').length, 0)
-  // Live compact row: title/summary/status badge/next-step link, never raw original text.
-  const sentRow = byTestId(harness.tree, 'push-DS-SENT')
-  assert.equal(textOf(byTestId(harness.tree, 'push-title-DS-SENT')), '已推送待回执标题')
-  assert.equal(textOf(byTestId(harness.tree, 'push-summary-DS-SENT')), '已推送待回执摘要')
-  assert.equal(textOf(byTestId(harness.tree, 'push-status-DS-SENT')), '已推送')
-  assert.equal(textOf(byTestId(harness.tree, 'push-next-DS-SENT')), '等待回执')
-  assert.ok(textOf(sentRow).includes('设计'))
-  assert.equal(textOf(sentRow).includes('RAW-SENT-TEXT'), false)
-  assert.equal(findByType(sentRow, 'input').length, 0)
-  // Next-step click opens the drawer and stops row propagation.
-  let stopped = false
-  byTestId(harness.tree, 'push-next-DS-SENT').props.onClick({ stopPropagation: () => { stopped = true } })
-  assert.equal(stopped, true)
-  await flush(harness)
-  assert.equal(findByTestId(harness.tree, 'push-drawer').length, 1)
-  assert.equal(textOf(byTestId(harness.tree, 'push-drawer-summary-DS-SENT')), '已推送待回执摘要')
-  assert.ok(textOf(byTestId(harness.tree, 'push-drawer-hint-DS-SENT')).includes('已发出执行反馈卡，等待回执。可在下方登记 A/B/C/D，飞书卡片支持手机直点多阶段回传并随回执同步刷新；超过 14 天自动降级为本地留痕。'))
-  assert.ok(textOf(byTestId(harness.tree, 'push-drawer-channel-note-DS-SENT')).includes('通道说明：飞书卡片回调支持多阶段回传'))
-  byTestId(harness.tree, 'push-drawer-close').props.onClick()
-  await flush(harness)
+  for (const key of ['delivery-sent', 'delivery-contacted', 'delivery-b', 'delivery-d']) {
+    assert.equal(findByTestId(harness.tree, 'delivered-record-' + key).length, 1, key)
+  }
+  assert.equal(textOf(byTestId(harness.tree, 'delivered-feedback-state-delivery-sent')), '待反馈')
+  assert.equal(textOf(byTestId(harness.tree, 'delivered-feedback-state-delivery-contacted')), 'A 已联系')
+  assert.equal(textOf(byTestId(harness.tree, 'delivered-feedback-state-delivery-b')), 'B 未联系')
+  assert.equal(textOf(byTestId(harness.tree, 'delivered-feedback-state-delivery-d')), 'D 已成单')
+  const sentRecordText = textOf(byTestId(harness.tree, 'delivered-record-delivery-sent'))
+  assert.ok(sentRecordText.includes('已推送待回执标题'))
+  assert.equal(sentRecordText.includes('RAW-SENT-TEXT'), false)
+  for (const letter of ['A', 'B', 'C', 'D']) {
+    assert.ok(byTestId(harness.tree, 'delivered-feedback-' + letter + '-delivery-sent'), letter)
+  }
   assert.equal(findByTestId(harness.tree, 'push-drawer').length, 0)
 
   // 已联系 pipeline click filters to feedback A cards only.
@@ -3181,7 +3176,7 @@ test('ReviewView pipeline filters push sub-states and a 结束 tab lists rejecte
   // Clicking an empty sub-filter shows its honest empty state.
   byTestId(harness.tree, 'push-filter-sent').props.onClick()
   await flush(harness)
-  assert.equal(findByTestId(harness.tree, 'push-DS-SENT').length, 1)
+  assert.equal(findByTestId(harness.tree, 'delivered-record-delivery-sent').length, 1)
   // A second harness with zero deliveries proves the contacted empty hint.
   const emptyHarness = createHookHarness()
   const emptyClient = loadClient(null, emptyHarness.react)
@@ -4784,10 +4779,10 @@ test('Review F1: task filter scopes push cards, sub counts, pipeline and tab cou
   assert.ok(textOf(byTestId(harness.tree, 'review-task-filter')).includes('仅显示所选任务的待推送/已推送/已联系线索（当前 3 条）'))
   assert.equal(textOf(byTestId(harness.tree, 'review-tab-push')), '跟进中3')
   assert.equal(textOf(byTestId(harness.tree, 'pipeline-unpushed')), '1待推送')
-  assert.equal(textOf(byTestId(harness.tree, 'pipeline-sent')), '1已推送')
+  assert.equal(textOf(byTestId(harness.tree, 'pipeline-sent')), '2已推送')
   assert.equal(textOf(byTestId(harness.tree, 'pipeline-contacted')), '1已联系')
   assert.equal(textOf(byTestId(harness.tree, 'push-filter-unpushed')), '待推送1')
-  assert.equal(textOf(byTestId(harness.tree, 'push-filter-sent')), '已推送1')
+  assert.equal(textOf(byTestId(harness.tree, 'push-filter-sent')), '已推送2')
   assert.equal(textOf(byTestId(harness.tree, 'push-filter-contacted')), '已联系1')
   assert.equal(byTestId(harness.tree, 'push-panel').props['data-push-sub'], 'unpushed')
   assert.equal(findByTestId(harness.tree, 'push-DS-T1-PENDING').length, 1)
@@ -4796,8 +4791,9 @@ test('Review F1: task filter scopes push cards, sub counts, pipeline and tab cou
 
   byTestId(harness.tree, 'push-filter-sent').props.onClick()
   await flush(harness)
-  assert.equal(findByTestId(harness.tree, 'push-DS-T1-SENT').length, 1)
-  assert.equal(findByTestId(harness.tree, 'push-DS-T2-SENT').length, 0)
+  assert.equal(findByTestId(harness.tree, 'delivered-record-d-t1-sent').length, 1)
+  assert.equal(findByTestId(harness.tree, 'delivered-record-d-t1-contacted').length, 1)
+  assert.equal(findByTestId(harness.tree, 'delivered-record-d-t2-sent').length, 0)
   assert.equal(findByTestId(harness.tree, 'push-DS-T1-PENDING').length, 0)
 
   byTestId(harness.tree, 'push-filter-contacted').props.onClick()
@@ -4818,18 +4814,18 @@ test('Review F1: task filter scopes push cards, sub counts, pipeline and tab cou
     act: () => Promise.resolve(),
   })
   assert.equal(textOf(byTestId(pushHarness.tree, 'push-filter-unpushed')), '待推送1')
-  assert.equal(textOf(byTestId(pushHarness.tree, 'push-filter-sent')), '已推送1')
+  assert.equal(textOf(byTestId(pushHarness.tree, 'push-filter-sent')), '已推送2')
   assert.equal(textOf(byTestId(pushHarness.tree, 'push-filter-contacted')), '已联系1')
   assert.equal(findByTestId(pushHarness.tree, 'push-DS-T1-PENDING').length, 1)
   assert.equal(findByTestId(pushHarness.tree, 'push-DS-T2-PENDING').length, 0)
   byTestId(pushHarness.tree, 'push-filter-sent').props.onClick()
   pushHarness.rerender()
-  assert.equal(findByTestId(pushHarness.tree, 'push-DS-T1-SENT').length, 1)
-  assert.equal(findByTestId(pushHarness.tree, 'push-DS-T2-SENT').length, 0)
+  assert.equal(findByTestId(pushHarness.tree, 'delivered-record-d-t1-sent').length, 1)
+  assert.equal(findByTestId(pushHarness.tree, 'delivered-record-d-t2-sent').length, 0)
   pushHarness.props = Object.assign({}, pushHarness.props, { taskFilter: 'task-2' })
   pushHarness.rerender()
-  assert.equal(findByTestId(pushHarness.tree, 'push-DS-T2-SENT').length, 1)
-  assert.equal(findByTestId(pushHarness.tree, 'push-DS-T1-SENT').length, 0)
+  assert.equal(findByTestId(pushHarness.tree, 'delivered-record-d-t2-sent').length, 1)
+  assert.equal(findByTestId(pushHarness.tree, 'delivered-record-d-t1-sent').length, 0)
 })
 
 test('Review F3: archive scope mismatch fails closed with error, clears rows and never leaves loading state', async () => {
@@ -5775,7 +5771,7 @@ test('P0: PushView matches current DSH live compact rows for unpushed/sent/conta
   assert.ok(byTestId(harness.tree, 'push-pack-filter-aivideo'))
   assert.equal(textOf(byTestId(harness.tree, 'push-pack-filter-aivideo')), 'AI 视频')
   assert.equal(textOf(byTestId(harness.tree, 'push-filter-unpushed')), '待推送1')
-  assert.equal(textOf(byTestId(harness.tree, 'push-filter-sent')), '已推送1')
+  assert.equal(textOf(byTestId(harness.tree, 'push-filter-sent')), '已推送3')
   assert.equal(textOf(byTestId(harness.tree, 'push-filter-contacted')), '已联系1')
   // Choosing a pack with zero rows shows the live empty state; switching back restores rows.
   byTestId(harness.tree, 'push-pack-filter-travel').props.onClick()
@@ -5861,23 +5857,25 @@ test('P0: PushView matches current DSH live compact rows for unpushed/sent/conta
   harness.rerender()
   assert.equal(findByTestId(harness.tree, 'push-drawer').length, 0)
 
-  // 已推送 sub-state row: 已推送 badge + 等待回执; drawer exposes A/B/C/D receipt buttons.
+  // 已推送 sub-state uses the single delivered-records panel with all delivered statuses.
   byTestId(harness.tree, 'push-filter-sent').props.onClick()
   harness.rerender()
   assert.equal(byTestId(harness.tree, 'push-panel').props['data-push-sub'], 'sent')
-  assert.equal(findByTestId(harness.tree, 'push-DS-P0-SENT').length, 1)
+  assert.equal(findByTestId(harness.tree, 'delivered-records-panel').length, 1)
+  assert.equal(findByTestId(harness.tree, 'push-list').length, 0)
+  assert.equal(findByTestId(harness.tree, 'push-empty-sent').length, 0)
+  assert.equal(findByTestId(harness.tree, 'push-DS-P0-SENT').length, 0)
   assert.equal(findByTestId(harness.tree, 'push-DS-P0-PENDING').length, 0)
-  assert.equal(textOf(byTestId(harness.tree, 'push-status-DS-P0-SENT')), '已推送')
-  assert.equal(textOf(byTestId(harness.tree, 'push-next-DS-P0-SENT')), '等待回执')
-  assert.equal(findByTestId(harness.tree, 'push-drawer').length, 0)
-  byTestId(harness.tree, 'push-DS-P0-SENT').props.onClick()
-  harness.rerender()
-  assert.equal(textOf(byTestId(harness.tree, 'push-drawer-status-DS-P0-SENT')), '已推送')
-  for (const letter of ['A', 'B', 'C', 'D']) {
-    assert.ok(byTestId(harness.tree, 'feedback-' + letter + '-DS-P0-SENT'), letter)
+  for (const key of ['delivery-p0-sent', 'delivery-p0-contact', 'delivery-p0-b']) {
+    assert.equal(findByTestId(harness.tree, 'delivered-record-' + key).length, 1, key)
   }
-  byTestId(harness.tree, 'push-drawer-close').props.onClick()
-  harness.rerender()
+  assert.equal(textOf(byTestId(harness.tree, 'delivered-feedback-state-delivery-p0-sent')), '待反馈')
+  assert.equal(textOf(byTestId(harness.tree, 'delivered-feedback-state-delivery-p0-contact')), 'A 已联系')
+  assert.equal(textOf(byTestId(harness.tree, 'delivered-feedback-state-delivery-p0-b')), 'B 未联系')
+  assert.equal(findByTestId(harness.tree, 'push-drawer').length, 0)
+  for (const letter of ['A', 'B', 'C', 'D']) {
+    assert.ok(byTestId(harness.tree, 'delivered-feedback-' + letter + '-delivery-p0-sent'), letter)
+  }
 
   // 已联系 sub-state row: 已联系 badge + 已联系，跟进中; drawer shows receipt A in human label.
   byTestId(harness.tree, 'push-filter-contacted').props.onClick()
@@ -6002,7 +6000,7 @@ test('P0: ReviewView push list stays compact and task-filtered for mixed-task de
   await flush(harness)
   assert.ok(textOf(byTestId(harness.tree, 'review-task-filter')).includes('仅显示所选任务的待推送/已推送/已联系线索（当前 3 条）'))
   assert.equal(textOf(byTestId(harness.tree, 'push-filter-unpushed')), '待推送1')
-  assert.equal(textOf(byTestId(harness.tree, 'push-filter-sent')), '已推送1')
+  assert.equal(textOf(byTestId(harness.tree, 'push-filter-sent')), '已推送2')
   assert.equal(textOf(byTestId(harness.tree, 'push-filter-contacted')), '已联系1')
   assert.equal(findByTestId(harness.tree, 'push-DS-P0-T1-PENDING').length, 1)
   assert.equal(findByTestId(harness.tree, 'push-DS-P0-T2-PENDING').length, 0)
@@ -6016,9 +6014,10 @@ test('P0: ReviewView push list stays compact and task-filtered for mixed-task de
 
   byTestId(harness.tree, 'push-filter-sent').props.onClick()
   await flush(harness)
-  assert.equal(findByTestId(harness.tree, 'push-DS-P0-T1-SENT').length, 1)
-  assert.equal(findByTestId(harness.tree, 'push-DS-P0-T2-SENT').length, 0)
-  assert.equal(textOf(byTestId(harness.tree, 'push-next-DS-P0-T1-SENT')), '等待回执')
+  assert.equal(findByTestId(harness.tree, 'delivered-record-d-t1-sent').length, 1)
+  assert.equal(findByTestId(harness.tree, 'delivered-record-d-t1-contacted').length, 1)
+  assert.equal(findByTestId(harness.tree, 'delivered-record-d-t2-sent').length, 0)
+  assert.equal(textOf(byTestId(harness.tree, 'delivered-feedback-state-d-t1-sent')), '待反馈')
 
   byTestId(harness.tree, 'push-filter-contacted').props.onClick()
   await flush(harness)
@@ -6185,7 +6184,7 @@ test('Round 2 focusbar: 只看跑过的批次 reads scope=ran (read-only 4 GETs 
   assert.ok(textOf(byTestId(harness.tree, 'pipeline-audit')).includes('0'))
   assert.ok(textOf(byTestId(harness.tree, 'pipeline-archive')).includes('1'))
   assert.equal(textOf(byTestId(harness.tree, 'review-tab-review')), '待审核0')
-  assert.equal(textOf(byTestId(harness.tree, 'review-tab-push')), '跟进中2')
+  assert.equal(textOf(byTestId(harness.tree, 'review-tab-push')), '跟进中1')
   assert.equal(textOf(byTestId(harness.tree, 'review-tab-sent')), '已结束1')
   assert.equal(findByTestId(harness.tree, 'flow-lead-DS-FB-ALL').length, 0)
   assert.equal(findByTestId(harness.tree, 'review-empty').length, 1)
@@ -6465,7 +6464,7 @@ test('Round 2 focusbar live fallback: old engine without scope=ran verifies all 
   assert.ok(textOf(byTestId(harness.tree, 'pipeline-collect')).includes('8'))
   assert.ok(textOf(byTestId(harness.tree, 'pipeline-audit')).includes('2'))
   assert.ok(textOf(byTestId(harness.tree, 'pipeline-unpushed')).includes('2'))
-  assert.ok(textOf(byTestId(harness.tree, 'pipeline-sent')).includes('0'))
+  assert.ok(textOf(byTestId(harness.tree, 'pipeline-sent')).includes('1'))
   assert.ok(textOf(byTestId(harness.tree, 'pipeline-contacted')).includes('1'))
   assert.ok(textOf(byTestId(harness.tree, 'pipeline-archive')).includes('3'))
   assert.equal(textOf(byTestId(harness.tree, 'review-tab-review')), '待审核2')
@@ -7128,8 +7127,9 @@ test('Round 4 D2-01/O-02/O-03: task detail action row wraps inside card, copy-pa
       ['schedule-task', 'open-batch', 'rerun-same', 'rerun-task', 'requery-task'],
     )
     assert.equal(textOf(buttons[0]), '定时任务')
-    assert.equal(buttons[0].props.disabled, true)
-    assert.ok(String(buttons[0].props.title).includes('2C'))
+    assert.equal(buttons[0].props.disabled, false)
+    assert.equal(typeof buttons[0].props.onClick, 'function')
+    assert.ok(String(buttons[0].props.title).includes('定时任务'))
     assert.equal(textOf(buttons[1]), scenario.primary)
     assert.ok(String(buttons[1].props.className).includes('btn primary'))
     assert.equal(buttons[1].props['data-primary'], 'true')

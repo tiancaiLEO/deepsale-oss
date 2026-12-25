@@ -1606,4 +1606,51 @@ check('2C-3 LeadsView scope switch resets allStatus and filterError (2C-0 review
     code.includes('setAllStatus(null)') &&
     code.includes('setFilterError(null)'))
 
+check('2C-3 review fix: task header schedule button is real and prefills the schedule panel',
+  source.includes('const openScheduleFromTask = () => {') &&
+    source.includes('onClick: openScheduleFromTask') &&
+    source.includes('preset: schedulePreset') &&
+    !source.includes("title: '定时调度已接入工作区级「定时任务」面板（2C）") &&
+    !source.includes("'data-testid': 'schedule-task',\n                  disabled: true"))
+check('2C-3 review fix: WeCom 60020/business codes map to Chinese hints with error notices',
+  source.includes('wecom_ip_not_trusted') &&
+    source.includes('企业可信 IP 未配置（60020），请先在企微后台添加本机出口 IP 后重试') &&
+    source.includes('wecom_errcode_') &&
+    source.includes('wecom_send_') &&
+    source.includes('wecom_token_') &&
+    source.includes('feishu_ws_') &&
+    source.includes('client_missing') &&
+    source.includes("kind: 'error',"))
+check('2C-3 review fix: 已推送 sub-view uses DeliveredRecordsPanel as the single list with unified counts',
+  source.includes("sub === 'sent'\n      ? h(DeliveredRecordsPanel") &&
+    source.includes('hasAnyDelivered: allDeliveredCount > 0') &&
+    source.includes('const allDeliveredCount = deliveredEntriesOf(') &&
+    source.includes('if (entries.length === 0) {') &&
+    source.includes("'data-testid': 'push-empty-sent'"))
+check('2C-3 review fix: schedule delete two-step confirm and independent allowed_operators save',
+  source.includes("'data-testid': 'schedule-delete-confirm-box-'") &&
+    source.includes("'data-testid': 'schedule-delete-confirm-'") &&
+    source.includes("'data-testid': 'schedule-delete-cancel-'") &&
+    source.includes('const askDeleteRule = (rule) => {') &&
+    source.includes("'data-testid': 'feishu-operators-box'") &&
+    source.includes("'data-testid': 'feishu-save-operators'") &&
+    source.includes('const saveAllowedOperators = () => {'))
+check('2C-3 review fix: channel wording dedupe and narrow-screen platform badge retained',
+  source.includes('function pushSentSuccessMessage(channelLabel, suffix) {') &&
+    !source.includes('已通过飞书执行反馈卡发送执行反馈卡') &&
+    source.includes("return '飞书通道'") &&
+    source.includes('@media (max-width: 760px)') &&
+    source.includes('.row.flow.ds-push-row > .cell.ds-flow-platform') &&
+    code.includes('@media (max-width: 760px)'))
+check('2C-3 review fix: settings/dashboard stale internal stage wording cleaned',
+  !source.includes('2B 阶段') &&
+    !source.includes('2C 阶段') &&
+    !source.includes('2B 仅') &&
+    !source.includes('未接入（2B') &&
+    !code.includes('2B 阶段') &&
+    !code.includes('2C 阶段') &&
+    source.includes('暂未接入 · 当前仅在本机工作区运行') &&
+    source.includes('不预置固定模板') &&
+    source.includes('当前版本未接入'))
+
 console.log(JSON.stringify({ ok: true, tool: 'plugin_ux_regressions', checks }))

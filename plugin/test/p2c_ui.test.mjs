@@ -820,7 +820,14 @@ test('PushCard loads full intelligence preview, hides comment for non-comment pl
   assert.equal(authorizeCalls.length, 3)
   assert.equal(authorizeCalls[2].body.confirm_unverified, true)
   assert.equal(authorizeCalls[2].body.card_material_hash, 'hash-regen-0002')
-  assert.ok(notices.some((text) => String(text).includes('已通过飞书执行反馈卡发送执行反馈卡')))
+  assert.ok(
+    notices.some((text) =>
+      String(text).includes(
+        '已通过飞书通道发送执行反馈卡（本次经人工确认跳过验活），请以平台回执为准',
+      ),
+    ),
+  )
+  assert.equal(notices.some((text) => String(text).includes('执行反馈卡发送执行反馈卡')), false)
   assert.equal(findByTestId(harness.tree, 'push-verify-unverified-DS-PUSH-BOSS').length, 0)
 })
 
@@ -1074,6 +1081,11 @@ test('ReviewView delivered records list shows platform/channel/operator/time and
 
   const panel = byTestId(harness.tree, 'delivered-records-panel')
   assert.ok(panel)
+  assert.equal(findByTestId(harness.tree, 'push-list').length, 0)
+  assert.equal(findByTestId(harness.tree, 'push-empty-sent').length, 0)
+  assert.equal(textOf(byTestId(harness.tree, 'push-filter-sent')), '已推送1')
+  assert.ok(textOf(byTestId(harness.tree, 'pipeline-sent')).includes('1'))
+  assert.equal(findByTestId(harness.tree, 'delivered-record-delivery-1').length, 1)
   const record = byTestId(harness.tree, 'delivered-record-delivery-1')
   assert.ok(record)
   const recordText = textOf(record)
@@ -1119,6 +1131,12 @@ test('ReviewView delivered records list shows platform/channel/operator/time and
   assert.equal(textOf(byTestId(harness.tree, 'delivered-feedback-state-delivery-1')), 'D 已成单')
   assert.ok(textOf(byTestId(harness.tree, 'notice')).includes('D 已成单'))
   assert.ok(textOf(byTestId(harness.tree, 'pipeline-archive')).includes('1'))
+  // Even with feedback D the 已推送 count stays 1 and the single panel stays mounted (no duplicate list).
+  assert.equal(textOf(byTestId(harness.tree, 'push-filter-sent')), '已推送1')
+  assert.ok(textOf(byTestId(harness.tree, 'pipeline-sent')).includes('1'))
+  assert.equal(findByTestId(harness.tree, 'delivered-record-delivery-1').length, 1)
+  assert.equal(findByTestId(harness.tree, 'push-list').length, 0)
+  assert.equal(findByTestId(harness.tree, 'push-empty-sent').length, 0)
 })
 
 // ---------------------------------------------------------------------------
@@ -1158,6 +1176,7 @@ test('Settings push-channel wizard saves Feishu credentials without echo, contro
     wecomSecretConfigured: false,
     p2pBound: false,
     testFail: false,
+    testDetail: 'feishu_code_999',
   }
   const doc = () => ({
     ok: true,
@@ -1222,7 +1241,7 @@ test('Settings push-channel wizard saves Feishu credentials without echo, contro
     }
     if (endpoint === '/sinks/test' && method === 'POST') {
       if (state.testFail) {
-        return responseOf({ ok: false, target: body.target, status: 'failed', detail: 'feishu_code_999' })
+        return responseOf({ ok: false, target: body.target, status: 'failed', detail: state.testDetail })
       }
       return responseOf({
         ok: true,
@@ -1251,6 +1270,22 @@ test('Settings push-channel wizard saves Feishu credentials without echo, contro
   })
   await harness.settle(8)
   const tree = harness.tree
+  for (const [failure, expected] of [
+    [{ code: 'http_200', detail: 'wecom_ip_not_trusted' }, '企业可信 IP 未配置（60020），请先在企微后台添加本机出口 IP 后重试'],
+    [{ code: 'wecom_errcode_60020' }, '企业可信 IP 未配置（60020），请先在企微后台添加本机出口 IP 后重试'],
+    [{ code: 'wecom_errcode_93000' }, '企业微信接口拒绝请求（业务码 93000）'],
+    [{ code: 'wecom_send_http_500' }, '企业微信群机器人发送失败'],
+    [{ code: 'wecom_token_invalid' }, '企业微信应用鉴权失败'],
+    [{ code: 'feishu_ws_start_failed' }, '飞书长连接启动失败'],
+    [{ code: 'client_missing' }, '当前工作区未正确绑定'],
+  ]) {
+    const label = client.sinkFailureLabel(failure)
+    assert.ok(label.includes(expected), failure.code + ' -> ' + label)
+    assert.equal(label.includes('本地服务暂时不可用'), false)
+    for (const raw of ['wecom_ip_not_trusted', 'wecom_errcode_', 'wecom_send_', 'wecom_token_', 'feishu_ws_', 'client_missing']) {
+      assert.equal(label.includes(raw), false, failure.code + ' leaked ' + raw)
+    }
+  }
   assert.ok(textOf(tree).includes('推送通道设置'))
   assert.ok(textOf(tree).includes('Tier 1 · 飞书机器人（推荐 · 零域名零服务器长连接）'))
   assert.ok(textOf(byTestId(tree, 'feishu-credentials-state')).includes('App ID 未配置'))
@@ -1315,6 +1350,19 @@ test('Settings push-channel wizard saves Feishu credentials without echo, contro
   byTestId(harness.tree, 'feishu-refresh-bind').props.onClick()
   await harness.settle(8)
   assert.ok(textOf(byTestId(harness.tree, 'feishu-p2p-status')).includes('已绑定单聊'))
+  // allowed_operators can be saved independently in single-chat mode without touching the binding.
+  byTestId(harness.tree, 'feishu-allowed-operators').props.onChange({
+    target: { value: 'operator-solo\n' },
+  })
+  harness.rerender()
+  assert.ok(byTestId(harness.tree, 'feishu-operators-box'))
+  byTestId(harness.tree, 'feishu-save-operators').props.onClick()
+  await harness.settle(8)
+  const soloSave = calls
+    .filter((call) => endpointOf(call.path) === '/settings/sinks' && call.method === 'POST')
+    .pop()
+  assert.deepEqual(soloSave.body.feishu, { allowed_operators: ['operator-solo'] })
+  assert.ok(textOf(byTestId(harness.tree, 'push-channels-message')).includes('不改变当前单聊/群聊绑定'))
   byTestId(harness.tree, 'feishu-load-chats').props.onClick()
   await harness.settle(8)
   const chatSelect = byTestId(harness.tree, 'feishu-chat-select')
@@ -1380,6 +1428,22 @@ test('Settings push-channel wizard saves Feishu credentials without echo, contro
   testCalls = calls.filter((call) => endpointOf(call.path) === '/sinks/test')
   assert.deepEqual(testCalls[testCalls.length - 1].body, { actor: 'human', target: 'wecom_app' })
   assert.ok(textOf(byTestId(harness.tree, 'wecom-test-result')).includes('回执在左侧「已推送」登记'))
+  // WeCom 60020 / business-code failures map to Chinese guidance and notify exactly like Feishu.
+  state.testFail = true
+  state.testDetail = 'wecom_ip_not_trusted'
+  byTestId(harness.tree, 'wecom-test-app').props.onClick()
+  await harness.settle(8)
+  const wecomGateFailure = textOf(byTestId(harness.tree, 'wecom-test-result'))
+  assert.ok(wecomGateFailure.includes('企业可信 IP 未配置（60020）'))
+  assert.ok(wecomGateFailure.includes('添加本机出口 IP'))
+  assert.equal(wecomGateFailure.includes('wecom_ip_not_trusted'), false)
+  assert.equal(wecomGateFailure.includes('本地服务暂时不可用'), false)
+  const lastNotice = notices[notices.length - 1]
+  assert.ok(lastNotice && lastNotice.kind === 'error')
+  assert.ok(lastNotice.text.includes('企业可信 IP 未配置（60020）'))
+  assert.equal(lastNotice.text.includes('wecom_ip_not_trusted'), false)
+  state.testFail = false
+  state.testDetail = 'feishu_code_999'
 
   byTestId(harness.tree, 'wecom-mode-webhook').props.onClick()
   harness.rerender()
@@ -1616,6 +1680,19 @@ test('TasksView schedule panel loads rules, highlights risk auto-pause and suppo
   assert.ok(textOf(byTestId(harness.tree, 'schedule-message')).includes('0 自动推卡'))
   assert.equal(textOf(byTestId(harness.tree, 'schedule-message')).includes('completed'), false)
   byTestId(harness.tree, 'schedule-delete-sch-risk001').props.onClick()
+  await harness.settle(2)
+  assert.equal(
+    calls.filter((call) => endpointOf(call.path) === '/schedules/sch-risk001' && call.method === 'DELETE').length,
+    0,
+  )
+  assert.ok(byTestId(harness.tree, 'schedule-delete-confirm-box-sch-risk001'))
+  byTestId(harness.tree, 'schedule-delete-cancel-sch-risk001').props.onClick()
+  harness.rerender()
+  assert.equal(findByTestId(harness.tree, 'schedule-delete-confirm-box-sch-risk001').length, 0)
+  byTestId(harness.tree, 'schedule-delete-sch-risk001').props.onClick()
+  harness.rerender()
+  assert.ok(byTestId(harness.tree, 'schedule-delete-confirm-box-sch-risk001'))
+  byTestId(harness.tree, 'schedule-delete-confirm-sch-risk001').props.onClick()
   await harness.settle(8)
   const deleteCall = calls.find((call) => endpointOf(call.path) === '/schedules/sch-risk001' && call.method === 'DELETE')
   assert.ok(deleteCall)
@@ -1700,6 +1777,108 @@ test('QueryPlanPanel renders feedback_weighting boosts, suppresses and the works
   assert.ok(suppressedText.includes('低价模板'))
   assert.ok(suppressedText.includes('低价 模板'))
   assert.ok(textOf(byTestId(harness.tree, 'query-plan-weighting-note')).includes('仅影响本工作区搜索词排序，绝不改写行业包源文件'))
+})
+
+test('TasksView detail header 定时任务 button is a real control that prefills the schedule panel from the current task', async () => {
+  const calls = []
+  const harness = createHookHarness()
+  const client = loadClient((path, init) => {
+    const method = (init && init.method) || 'GET'
+    calls.push({ path: String(path), method })
+    if (endpointOf(path) === '/schedules' && method === 'GET') {
+      return responseOf({ ok: true, schedules: [], rules: [], count: 0, scheduler_running: true })
+    }
+    return responseOf({ ok: false, error: 'unexpected_path', detail: endpointOf(path) })
+  }, harness.react)
+  harness.mount(client.TasksView, {
+    data: {
+      packs: [{ name: 'design', version: '1.0.0', display_name: '设计' }],
+      runs: [
+        {
+          run_id: 'run-task',
+          task_id: 'task-1',
+          batch_id: 'batch-1',
+          pack: { name: 'design', version: '1.0.0' },
+          source: 'sample',
+          status: 'completed',
+          stage: 'completed',
+          goal: '找装修客户',
+          city: '杭州',
+          created_at: '2026-12-20T10:00:00+08:00',
+          counts: { pending_review: 1, leads_total: 1 },
+        },
+      ],
+      leads: [],
+      leadsPending: [],
+      readiness: {
+        sources: [{ id: 'sample', label: '离线样例', available: true }],
+        risk: {},
+      },
+    },
+    busy: false,
+    switchingClient: false,
+    act: () => Promise.resolve(),
+    loading: false,
+    nonce: 0,
+    setNotice: () => {},
+    selectedPackKey: 'design@1.0.0',
+    onSelectPackKey: () => {},
+    scopeKey: 'self-hosted/default',
+  })
+  const button = byTestId(harness.tree, 'schedule-task')
+  assert.ok(button)
+  assert.equal(button.props.disabled, false)
+  assert.equal(typeof button.props.onClick, 'function')
+  assert.ok(String(button.props.title).includes('预填'))
+  button.props.onClick()
+  await harness.settle(8)
+  await harness.settle(8)
+  assert.equal(calls.filter((call) => endpointOf(call.path) === '/schedules' && call.method === 'GET').length, 1)
+  assert.ok(byTestId(harness.tree, 'schedule-panel'))
+  assert.equal(byTestId(harness.tree, 'schedule-pack-select').props.value, 'design@1.0.0')
+  assert.equal(byTestId(harness.tree, 'schedule-goal-input').props.value, '找装修客户')
+  assert.equal(byTestId(harness.tree, 'schedule-city-input').props.value, '杭州')
+  assert.ok(textOf(byTestId(harness.tree, 'schedule-message')).includes('预填'))
+  assert.equal(sourceCode.includes("'data-testid': 'schedule-task',\n                  disabled: true"), false)
+  assert.equal(builtCode.includes("'data-testid': 'schedule-task',\n                  disabled: true"), false)
+})
+
+test('已推送 tab has one delivered-records panel and shows a concise empty state only when truly zero delivered records', async () => {
+  const awaiting = {
+    lead_code: 'DS-ONLY-PENDING',
+    lead_id: 701,
+    task_id: 'task-empty-sent',
+    status: 'awaiting_authorize',
+    delivery_ref: '',
+    title: '待推送标题',
+    summary: '待推送摘要',
+    text: '待推送正文',
+    quote: '待推送正文',
+    target: '',
+    can_authorize: true,
+    can_cancel: true,
+  }
+  const data = {
+    packs: [{ name: 'design', version: '1.0.0', display_name: '设计' }],
+    runs: [],
+    deliveries: { items: [awaiting], targets: [{ id: 'simulated_local', label: '本地模拟输出' }] },
+  }
+  const harness = createHookHarness()
+  const client = loadClient(null, harness.react)
+  harness.mount(client.PushView, {
+    data,
+    busy: false,
+    loading: false,
+    scopeKey: 'self-hosted/default',
+    act: () => Promise.resolve(),
+  })
+  byTestId(harness.tree, 'push-filter-sent').props.onClick()
+  harness.rerender()
+  assert.equal(textOf(byTestId(harness.tree, 'push-filter-sent')), '已推送0')
+  assert.equal(findByTestId(harness.tree, 'delivered-records-panel').length, 0)
+  assert.equal(findByTestId(harness.tree, 'push-list').length, 0)
+  assert.equal(findByTestId(harness.tree, 'push-empty-sent').length, 1)
+  assert.ok(textOf(byTestId(harness.tree, 'push-empty-sent')).includes('还没有推送记录'))
 })
 
 // ---------------------------------------------------------------------------
@@ -1830,4 +2009,23 @@ test('legacy 2B simulated push compatibility remains exact when no copy/hash is 
     content_revision: 'rev-push',
   })
   assert.ok(lastMessage.includes('无真实外发'))
+})
+
+test('P2 review cleanup: stale stage wording removed, narrow platform badge retained, secondary affordances present', () => {
+  for (const text of [sourceCode, builtCode]) {
+    assert.equal(text.includes('2B 阶段'), false)
+    assert.equal(text.includes('2C 阶段'), false)
+    assert.equal(text.includes('2B 仅'), false)
+    assert.equal(text.includes('未接入（2B'), false)
+    assert.equal(text.includes('已通过飞书执行反馈卡发送执行反馈卡'), false)
+    assert.ok(text.includes('暂未接入 · 当前仅在本机工作区运行'))
+    assert.ok(text.includes('不预置固定模板'))
+    assert.ok(text.includes('当前版本未接入'))
+    assert.ok(text.includes('@media (max-width: 760px)'))
+    assert.ok(text.includes('.row.flow.ds-push-row > .cell.ds-flow-platform'))
+    assert.ok(text.includes("'data-testid': 'schedule-delete-confirm-box-'"))
+    assert.ok(text.includes("'data-testid': 'feishu-save-operators'"))
+    assert.ok(text.includes('wecom_ip_not_trusted'))
+    assert.ok(text.includes('企业可信 IP 未配置（60020），请先在企微后台添加本机出口 IP 后重试'))
+  }
 })
