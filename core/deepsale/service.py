@@ -3557,6 +3557,11 @@ def scheduled_rejudge_tick(
                     real_client = build_judge_client_from_workspace(
                         context,
                         opener=getattr(state.settings, "llm_opener", None),
+                        should_stop=(
+                            stop_event.is_set
+                            if stop_event is not None
+                            else None
+                        ),
                     )
                     real_client = source_runs._ReleasingJudgeClient(
                         real_client, state.db_lock
@@ -3680,7 +3685,13 @@ def _service_scheduler_runner(
     pack = rule.get("pack") or {}
     options = dict(rule.get("options") or {})
     if source == "bsk":
-        options.setdefault("query_cooldown_s", SCHEDULED_QUERY_COOLDOWN_S)
+        try:
+            configured_cooldown = int(options.get("query_cooldown_s") or 0)
+        except (TypeError, ValueError):
+            configured_cooldown = 0
+        options["query_cooldown_s"] = max(
+            configured_cooldown, SCHEDULED_QUERY_COOLDOWN_S
+        )
     if source == "sample":
         options = {}
     payload = {

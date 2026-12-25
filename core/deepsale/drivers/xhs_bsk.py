@@ -988,21 +988,6 @@ def _rollover_usage_day(data: dict, now) -> None:
     data["real_wall_day"] = today
 
 
-def _maybe_raise_adaptive_today(data: dict, now) -> None:
-    today = _today_key(now)
-    if data.get("last_adjusted_day") == today:
-        return
-    if int(data.get("day_real_wall_hits", 0)) > 0:
-        return
-    limit = int(data.get("adaptive_daily_limit", ADAPTIVE_DAILY_MIN))
-    loads_today = int(data.get("loads_today", 0))
-    if loads_today > 0 and loads_today >= _adaptive_threshold(limit):
-        data["adaptive_daily_limit"] = min(
-            ADAPTIVE_DAILY_MAX, limit + ADAPTIVE_STEP_UP
-        )
-        data["last_adjusted_day"] = today
-
-
 def _effective_daily_limit(data: dict, config: "BskConfig") -> int:
     if getattr(config, "explicit_daily_limit", False):
         return int(config.max_daily_loads)
@@ -1395,7 +1380,6 @@ class BskUsage:
             loads += 1
             data["loads"] = loads
             data["loads_today"] = int(data["loads_today"]) + 1
-            _maybe_raise_adaptive_today(data, stamp)
             consumed["loads"] = loads
             consumed["adaptive_daily_limit"] = int(data["adaptive_daily_limit"])
             return data

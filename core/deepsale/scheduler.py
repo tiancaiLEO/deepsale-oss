@@ -840,12 +840,11 @@ class WorkspaceScheduler:
                     merged[key] = value
             # Switching cadence clears fields that no longer apply.
             if "schedule_type" in patch:
-                if patch.get("schedule_type") == "daily" and "time" not in patch:
-                    if target.get("schedule_type") != "daily":
-                        merged["time"] = None
-                if patch.get("schedule_type") == "once" and "run_at" not in patch:
-                    if target.get("schedule_type") != "once":
-                        merged["run_at"] = None
+                new_kind = patch.get("schedule_type")
+                if new_kind != "daily" and "time" not in patch:
+                    merged["time"] = None
+                if new_kind != "once" and "run_at" not in patch:
+                    merged["run_at"] = None
             was_enabled = target.get("enabled") is True
             fields = _validate_rule(merged, self.context, stamp)
             if fields["enabled"] and not was_enabled:
@@ -1022,7 +1021,7 @@ class WorkspaceScheduler:
                     target["enabled"] = False
                     target["completed"] = True
                     target["next_run_at"] = None
-                elif status == "skipped_busy":
+                elif status == "skipped_busy" and advance:
                     target["next_run_at"] = (
                         now + timedelta(seconds=60)
                     ).isoformat(timespec="seconds")
@@ -1156,6 +1155,11 @@ class WorkspaceScheduler:
     def trigger_rule(self, rule_id: str, *, now=None) -> dict:
         stamp = self._now(now)
         rule = self.get_rule(rule_id)
+        if (
+            rule.get("enabled") is not True
+            and rule.get("auto_paused_reason") == "risk_wall"
+        ):
+            raise ScheduleBlocked("risk_wall")
         return self._execute_rule(rule, stamp, trigger=True)
 
     def tick(self, now=None) -> dict:

@@ -49,7 +49,7 @@ SOURCE_DEFAULTS = {
         "max_retries": 0,
         "max_duration_s": 600,
         "refresh": False,
-        "query_cooldown_s": 0,
+        "query_cooldown_s": None,
     },
     "tikhub": {
         "max_queries": 1,
@@ -132,6 +132,9 @@ def parse_options(raw, source: str | None = None) -> dict:
             if not isinstance(value, bool):
                 raise OptionsError("%s_must_be_boolean" % key)
             validated[key] = value
+            continue
+        if key == "query_cooldown_s" and value is None:
+            validated[key] = None
             continue
         if key == "max_cost_cents":
             if (

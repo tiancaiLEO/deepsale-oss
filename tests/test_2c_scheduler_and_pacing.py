@@ -13,10 +13,12 @@ from pathlib import Path
 import pytest
 
 from deepsale import drivers as drivers_module
+from deepsale import query_planner
 from deepsale import rejudge as rejudge_module
 from deepsale import runs as runs_module
 from deepsale import scheduler as scheduler_module
 from deepsale import service as service_module
+from deepsale import source_runs
 from deepsale.drivers import xhs_bsk as bsk
 from deepsale.env_guard import EnvironmentGuard
 from deepsale.gates import EgressGate, RiskGuard
@@ -315,6 +317,80 @@ def test_2c_four_cadences_timezone_trigger_and_validation(tmp_path) -> None:
     scheduler.tick()
     assert scheduler.get_rule(paid_rule["id"])["last_status"] == "skipped_paid_source_closed"
     assert not any(call["id"] == paid_rule["id"] for call in runner.calls[before:])
+
+
+def test_2c_update_rule_cadence_switch_clears_inapplicable_fields(tmp_path) -> None:
+    context = _context(tmp_path / "switch")
+    clock = Clock(_t0())
+    scheduler = scheduler_module.WorkspaceScheduler(
+        context, clock=clock, runner=RecordingRunner()
+    )
+    daily = scheduler.create_rule(
+        _rule_payload(schedule_type="daily", time="09:30")
+    )
+    switched = scheduler.update_rule(daily["id"], {"schedule_type": "every_1h"})
+    assert switched["schedule_type"] == "every_1h"
+    assert switched["type"] == "every_1h"
+    assert switched["time"] is None
+    assert switched["run_at"] is None
+    assert switched["next_run_at"] == "2026-03-01T01:00:00+08:00"
+    once = scheduler.create_rule(
+        _rule_payload(
+            schedule_type="once",
+            run_at="2026-03-01T03:00:00+08:00",
+        )
+    )
+    switched_once = scheduler.update_rule(once["id"], {"type": "every_2h"})
+    assert switched_once["schedule_type"] == "every_2h"
+    assert switched_once["time"] is None
+    assert switched_once["run_at"] is None
+    assert switched_once["next_run_at"] == "2026-03-01T02:00:00+08:00"
+    # Switching to daily still requires the applicable time explicitly.
+    with pytest.raises(scheduler_module.ScheduleValidationError):
+        scheduler.update_rule(once["id"], {"schedule_type": "daily"})
+    # Explicitly switching to once still requires run_at.
+    with pytest.raises(scheduler_module.ScheduleValidationError):
+        scheduler.update_rule(once["id"], {"schedule_type": "once"})
+
+
+def test_2c_future_once_trigger_busy_keeps_schedule(tmp_path) -> None:
+    context = _context(tmp_path / "once-busy")
+    clock = Clock(_t0())
+    runner = RecordingRunner()
+    scheduler = scheduler_module.WorkspaceScheduler(
+        context, clock=clock, runner=runner
+    )
+    once = scheduler.create_rule(
+        _rule_payload(
+            schedule_type="once",
+            run_at="2026-03-01T03:00:00+08:00",
+        )
+    )
+    original_next = once["next_run_at"]
+    assert scheduler._trigger_lock.acquire(blocking=False) is True
+    try:
+        result = scheduler.trigger_rule(once["id"])
+        assert result["status"] == "skipped_busy"
+        assert result["triggered"] is False
+        unchanged = scheduler.get_rule(once["id"])
+        assert unchanged["next_run_at"] == original_next
+        assert unchanged["run_at"] == "2026-03-01T03:00:00+08:00"
+        assert unchanged["enabled"] is True
+        assert unchanged["completed"] is False
+        assert unchanged["last_status"] == "skipped_busy"
+        assert runner.calls == []
+        # Due tick busy still defers a once rule to now + 60s as before.
+        clock.value = datetime.fromisoformat(original_next)
+        summary = scheduler.tick()
+        assert summary["processed"][0]["status"] == "skipped_busy"
+        deferred = scheduler.get_rule(once["id"])
+        assert deferred["next_run_at"] == (
+            clock.value + timedelta(seconds=60)
+        ).isoformat(timespec="seconds")
+        assert deferred["run_at"] == "2026-03-01T03:00:00+08:00"
+        assert runner.calls == []
+    finally:
+        scheduler._trigger_lock.release()
 
 
 # ---------------------------------------------------------------------------
@@ -1008,7 +1084,7 @@ def test_2c_adaptive_daily_limit_raise_clamp_and_config_adoption(tmp_path) -> No
     usage.begin_batch(bsk.BskConfig.from_workspace(context), now=t0)
     assert usage.snapshot()["adaptive_daily_limit"] == 800
 
-    # Intra-day 90% bump happens once per day and does not repeat next day.
+    # Intra-day 90% usage never raises the ceiling; only next-day settlement does.
     context2, _ = _bsk_workspace(
         tmp_path / "intraday", max_total_loads=None
     )
@@ -1028,11 +1104,31 @@ def test_2c_adaptive_daily_limit_raise_clamp_and_config_adoption(tmp_path) -> No
     cfg2 = bsk.BskConfig.from_workspace(context2)
     usage2.consume_load(cfg2, "search", round_loads=0, now=t0)
     data = _usage_file(context2)
-    assert data["adaptive_daily_limit"] == 140
-    assert data["last_adjusted_day"] == today
+    assert data["adaptive_daily_limit"] == 120
+    assert data["last_adjusted_day"] is None
     usage2.consume_load(cfg2, "search", round_loads=1, now=t0)
     data = _usage_file(context2)
+    assert data["adaptive_daily_limit"] == 120
+    # On the next day the previous day's >=90% zero-wall result raises +20.
+    usage2.begin_batch(cfg2, now=t0 + timedelta(days=1))
+    data = _usage_file(context2)
     assert data["adaptive_daily_limit"] == 140
+    assert data["last_adjusted_day"] == today
+    # A later day cannot count that same adjusted day a second time.
+    _write_usage(
+        context2,
+        **{
+            **data,
+            "day": (t0 + timedelta(days=1)).date().isoformat(),
+            "loads_today": 126,
+            "last_adjusted_day": (t0 + timedelta(days=1)).date().isoformat(),
+            "real_wall_cooldown_until": None,
+        },
+    )
+    usage2.begin_batch(
+        bsk.BskConfig.from_workspace(context2), now=t0 + timedelta(days=2)
+    )
+    assert _usage_file(context2)["adaptive_daily_limit"] == 140
     # Existing 2B explicit caps keep their old semantics.
     explicit = _context(tmp_path / "explicit")
     home = make_bsk_home(tmp_path / "explicit")
@@ -1045,6 +1141,130 @@ def test_2c_adaptive_daily_limit_raise_clamp_and_config_adoption(tmp_path) -> No
     explicit_cfg = bsk.BskConfig.from_workspace(explicit)
     assert explicit_cfg.explicit_daily_limit is True
     assert explicit_cfg.max_daily_loads == 2
+
+
+def test_2c_manual_bsk_preserves_query_cooldown_secret(tmp_path) -> None:
+    context, _ = _bsk_workspace(
+        tmp_path / "manual-secret",
+        max_total_loads=20,
+        extra=["DEEPSALE_BSK_QUERY_COOLDOWN_S=7200"],
+    )
+    manual_settings = service_module._Settings(bsk_exec_fn=FakeBsk())
+    options = source_runs.parse_options(None, "bsk")
+    assert options["query_cooldown_s"] is None
+    driver = drivers_module.build_driver(
+        "bsk", context, settings=manual_settings, options=options
+    )
+    assert driver.query_cooldown_s == 7200
+    explicit_options = source_runs.parse_options(
+        {"query_cooldown_s": 3600}, "bsk"
+    )
+    assert explicit_options["query_cooldown_s"] == 3600
+    driver_explicit = drivers_module.build_driver(
+        "bsk", context, settings=manual_settings, options=explicit_options
+    )
+    assert driver_explicit.query_cooldown_s == 3600
+    zero_options = source_runs.parse_options({"query_cooldown_s": 0}, "bsk")
+    assert zero_options["query_cooldown_s"] == 0
+    driver_zero = drivers_module.build_driver(
+        "bsk", context, settings=manual_settings, options=zero_options
+    )
+    assert driver_zero.query_cooldown_s == 0
+    context2, _ = _bsk_workspace(
+        tmp_path / "manual-off", max_total_loads=20
+    )
+    driver_default = drivers_module.build_driver(
+        "bsk",
+        context2,
+        settings=manual_settings,
+        options=source_runs.parse_options(None, "bsk"),
+    )
+    assert driver_default.query_cooldown_s == 0
+
+
+def test_2c_scheduled_runner_forces_bsk_query_cooldown_into_driver(
+    tmp_path, monkeypatch
+) -> None:
+    fake_llm = FakeLLM(quote="想找靠谱团队做方案")
+    fake_bsk = FakeBsk()
+    context, state = _offline_state(
+        tmp_path / "scheduled-cool",
+        llm_opener=fake_llm,
+        bsk_exec_fn=fake_bsk,
+    )
+    home = make_bsk_home(tmp_path / "scheduled-cool", name="bsk-scheduled")
+    context.secrets_path.write_text(
+        "\n".join(
+            bsk_secrets_lines(home, max_total_loads=20, min_interval="0")
+            + llm_secrets_lines(base_url="http://127.0.0.1:9/v1")
+            + ["DEEPSALE_BSK_QUERY_COOLDOWN_S=30"]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def fixed_plan(*args, **kwargs):
+        return {
+            "queries": ["设计 团队"],
+            "max_queries": 1,
+            "early_stop": {},
+            "pack": {"name": "design", "version": "1.0.0"},
+        }
+
+    monkeypatch.setattr(query_planner, "build_plan", fixed_plan)
+    monkeypatch.setattr(
+        service_module,
+        "_query_planner_llm_context",
+        lambda state, llm_config=None: (False, None, None),
+    )
+    rule = {
+        "id": "sch-cooldown",
+        "pack": {"name": "design", "version": "1.0.0"},
+        "source": "bsk",
+        "goal": None,
+        "city": None,
+        "options": {
+            "max_queries": 1,
+            "max_notes": 1,
+            "include_comments": False,
+            "query_cooldown_s": None,
+        },
+    }
+    first = service_module._service_scheduler_runner(state, rule)
+    assert first["status"] == "completed"
+    assert first["run_id"]
+    assert first["counts"]["skipped_query_cooldown"] == 0
+    connection = sqlite3.connect(str(context.db_path))
+    connection.row_factory = sqlite3.Row
+    try:
+        row = connection.execute(
+            "SELECT config_json FROM runs WHERE run_id = ?",
+            (first["run_id"],),
+        ).fetchone()
+        run_options = json.loads(row["config_json"])["options"]
+        assert run_options["query_cooldown_s"] == 7200
+    finally:
+        connection.close()
+    usage_path = context.base_dir / "run" / "bsk_usage.json"
+    usage = json.loads(usage_path.read_text(encoding="utf-8"))
+    assert "设计 团队" in usage["query_last_run_at"]
+    recorded_query_at = usage["query_last_run_at"]["设计 团队"]
+    # Only open the 45s batch cooldown; the query timestamp stays within 2h.
+    usage["last_batch_at"] = (
+        datetime.now().astimezone() - timedelta(minutes=60)
+    ).isoformat(timespec="seconds")
+    usage_path.write_text(
+        json.dumps(usage, ensure_ascii=False, sort_keys=True), encoding="utf-8"
+    )
+    calls_before_second = len(fake_bsk.calls)
+    second = service_module._service_scheduler_runner(state, rule)
+    assert second["status"] == "completed"
+    assert second["run_id"] != first["run_id"]
+    assert second["counts"]["skipped_query_cooldown"] >= 1
+    assert second["counts"]["loads_used"] == first["counts"]["loads_used"]
+    assert len(fake_bsk.calls) == calls_before_second
+    usage_after = json.loads(usage_path.read_text(encoding="utf-8"))
+    assert usage_after["query_last_run_at"]["设计 团队"] == recorded_query_at
 
 
 def test_2c_real_wall_downshifts_cooldown_pauses_and_never_revives(tmp_path) -> None:
@@ -1099,6 +1319,9 @@ def test_2c_real_wall_downshifts_cooldown_pauses_and_never_revives(tmp_path) -> 
     paused = scheduler.get_rule(rule["id"])
     assert paused["enabled"] is False
     assert paused["auto_paused_reason"] == "risk_wall"
+    with pytest.raises(scheduler_module.ScheduleBlocked) as blocked_trigger:
+        scheduler.trigger_rule(rule["id"])
+    assert blocked_trigger.value.reason == "risk_wall"
 
     # Restart keeps the auto-pause; it never revives without a human.
     clock.value = t0 + timedelta(hours=1)
@@ -1148,6 +1371,9 @@ def test_2c_real_wall_downshifts_cooldown_pauses_and_never_revives(tmp_path) -> 
     assert bsk.BskUsage(context).snapshot()["real_wall_cooldown_until"] is None
     assert usage.real_wall_cooldown_remaining(t0 + timedelta(hours=7)) == 0
     clock.value = t0 + timedelta(hours=7)
+    with pytest.raises(scheduler_module.ScheduleBlocked) as still_paused:
+        restarted.trigger_rule(rule["id"])
+    assert still_paused.value.reason == "risk_wall"
     reenabled = restarted.update_rule(rule["id"], {"enabled": True})
     assert reenabled["enabled"] is True
     assert reenabled["auto_paused_reason"] is None
@@ -1457,7 +1683,9 @@ def test_2c_scheduled_rejudge_is_bounded_and_unconfigured_or_walled_costs_zero(
     assert tick2["remaining"] == 0
 
 
-def test_2c_bounded_rejudge_protection_exhaustion_and_zero_llm_calls(tmp_path) -> None:
+def test_2c_bounded_rejudge_protection_exhaustion_and_zero_llm_calls(
+    tmp_path, monkeypatch
+) -> None:
     fake_llm = FakeLLM(quote="想找靠谱团队做方案", timeout_times=100)
     context, state = _offline_state(
         tmp_path / "protected", llm_opener=fake_llm
@@ -1590,6 +1818,40 @@ def test_2c_bounded_rejudge_protection_exhaustion_and_zero_llm_calls(tmp_path) -
         + "\n",
         encoding="utf-8",
     )
+    captured_stop = {}
+    real_factory = service_module.build_judge_client_from_workspace
+
+    def capture_factory(
+        context, *, opener=None, feedback_hints=(), should_stop=None
+    ):
+        captured_stop["should_stop"] = should_stop
+        return real_factory(
+            context,
+            opener=opener,
+            feedback_hints=feedback_hints,
+            should_stop=should_stop,
+        )
+
+    monkeypatch.setattr(
+        service_module, "build_judge_client_from_workspace", capture_factory
+    )
+    stop_event = threading.Event()
+    stop_event.set()
+    calls_before_stopped_tick = fake_llm.calls
+    stopped_tick = service_module.scheduled_rejudge_tick(
+        bsk_state,
+        now=datetime.now().astimezone() + timedelta(hours=2),
+        limit=5,
+        stop_event=stop_event,
+    )
+    assert stopped_tick["processed"] == 0
+    assert stopped_tick["model_calls"] == 0
+    assert fake_llm.calls == calls_before_stopped_tick
+    assert callable(captured_stop.get("should_stop"))
+    assert captured_stop["should_stop"].__self__ is stop_event
+    assert captured_stop["should_stop"]() is True
+    stop_event.clear()
+    assert captured_stop["should_stop"]() is False
     now = datetime.now().astimezone() + timedelta(hours=2)
     calls_before_loop = fake_llm.calls
     for _ in range(6):
@@ -1598,7 +1860,7 @@ def test_2c_bounded_rejudge_protection_exhaustion_and_zero_llm_calls(tmp_path) -
             (now - timedelta(minutes=5)).isoformat(timespec="seconds"),
         )
         outcome = service_module.scheduled_rejudge_tick(
-            bsk_state, now=now, limit=5
+            bsk_state, now=now, limit=5, stop_event=stop_event
         )
         if outcome["model_calls"] == 0:
             break
