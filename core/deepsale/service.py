@@ -358,6 +358,8 @@ SIMULATED_NOTICE = (
     "本地模拟出口：仅写入本工作区记录，未向企微/飞书或任何外部通道发送，"
     "不代表真实推送成功"
 )
+_LEGACY_WECOM_WEBHOOK_ENV = "WECOM_WEBHOOK"
+_LEGACY_FEISHU_WEBHOOK_ENV = "FEISHU_WEBHOOK"
 REAL_OUTBOUND_NOTICE = "真实出口：已按工作区配置向外部通道发送；请以平台回执为准。"
 PREFERENCES_NOTICE = (
     "五项偏好全部选填，留空不增加任何限制；仅对本工作区当前行业包生效；"
@@ -1906,10 +1908,10 @@ def readiness_payload(state: _State) -> dict:
             "detail": "状态读取失败；默认不发起任何请求。",
         }
     wecom_configured = _secret_configured(
-        context, ("DEEPSALE_WECOM_WEBHOOK", "WECOM_WEBHOOK")
+        context, (sinks_config.WECOM_WEBHOOK_KEY, _LEGACY_WECOM_WEBHOOK_ENV)
     )
     feishu_configured = _secret_configured(
-        context, ("DEEPSALE_FEISHU_WEBHOOK", "FEISHU_WEBHOOK")
+        context, ("DEEPSALE_FEISHU_WEBHOOK", _LEGACY_FEISHU_WEBHOOK_ENV)
     )
     real_ready = bool(llm_ready or bsk.get("available") or tikhub.get("available"))
     return {
@@ -3414,7 +3416,10 @@ def lead_copy_payload(state: _State, raw_ref: str, payload: dict, *, regenerate:
 
 
 def settings_sinks_payload(state: _State) -> dict:
-    summary = sinks_config.sinks_summary(state.context)
+    try:
+        summary = sinks_config.sinks_summary(state.context)
+    except sinks_config.SinkConfigError:
+        raise ApiError(409, "sinks_config_abnormal") from None
     return {
         "ok": True,
         "feishu": summary["config"]["feishu"],
@@ -3468,7 +3473,10 @@ def update_sinks_payload(state: _State, payload: dict) -> dict:
         if key in payload:
             add_credential(key, payload.get(key))
 
-    existing = sinks_config.read_sinks_config(state.context)
+    try:
+        existing = sinks_config.read_sinks_config(state.context)
+    except sinks_config.SinkConfigError:
+        raise ApiError(409, "sinks_config_abnormal") from None
     next_config = {
         "feishu": dict(existing.get("feishu") or {}),
         "wecom": dict(existing.get("wecom") or {}),
@@ -3510,7 +3518,9 @@ def update_sinks_payload(state: _State, payload: dict) -> dict:
     if config_changed:
         try:
             sinks_config.write_sinks_config(state.context, next_config)
-        except (WorkspaceError, OSError, ValueError):
+        except sinks_config.SinkConfigError as error:
+            raise ApiError(400, "invalid_sinks_config", str(error)) from None
+        except (WorkspaceError, OSError):
             raise ApiError(409, "sinks_config_write_failed") from None
     if credential_updates:
         try:
@@ -3589,7 +3599,7 @@ def feishu_ws_payload(state: _State, payload: dict) -> dict:
         except FeishuWSConfigError as error:
             raise ApiError(400, str(error)) from None
         return {
-            "ok": True,
+            "ok": result.get("status") != "failed",
             **result,
             "workspaces": {workspace_id: result},
             "loop_thread_alive": bool(manager.status().get("loop_thread_alive")),
@@ -3632,7 +3642,10 @@ def sink_test_payload(state: _State, payload: dict) -> dict:
         raise ApiError(400, "field_not_allowed", ",".join(unknown[:6]))
     if "actor" in payload and payload.get("actor") != "human":
         raise ApiError(403, "unauthorized_actor")
-    config = sinks_config.read_sinks_config(state.context)
+    try:
+        config = sinks_config.read_sinks_config(state.context)
+    except sinks_config.SinkConfigError:
+        raise ApiError(409, "sinks_config_abnormal") from None
     target = _sink_test_target(payload, config)
     if target == "feishu_im":
         app_id, secret = _feishu_credentials(state)
@@ -3674,7 +3687,10 @@ def sink_test_payload(state: _State, payload: dict) -> dict:
 
 
 def _real_sink_ready(state: _State, target: str) -> tuple[bool, str]:
-    config = sinks_config.read_sinks_config(state.context)
+    try:
+        config = sinks_config.read_sinks_config(state.context)
+    except sinks_config.SinkConfigError:
+        return False, "sinks_config_abnormal"
     if target == "feishu_im":
         feishu = config.get("feishu") or {}
         app_id = sinks_config.read_credential(state.context, sinks_config.FEISHU_APP_ID_KEY)
@@ -3717,7 +3733,10 @@ def _build_real_sink(state: _State, target: str):
     ready, reason = _real_sink_ready(state, target)
     if not ready:
         raise ApiError(409, "sink_not_configured", reason)
-    config = sinks_config.read_sinks_config(state.context)
+    try:
+        config = sinks_config.read_sinks_config(state.context)
+    except sinks_config.SinkConfigError:
+        raise ApiError(409, "sinks_config_abnormal") from None
     if target == "feishu_im":
         app_id, secret = _feishu_credentials(state)
         chat_id = str((config.get("feishu") or {}).get("chat_id") or "")

@@ -159,12 +159,13 @@ def record_feedback(
     """Record one reply against one delivered message; repeats are idempotent."""
     parsed = parse_feedback(reply)
     if allowed_operators is not None:
-        if isinstance(allowed_operators, str):
-            allowed_list = [allowed_operators]
-        elif isinstance(allowed_operators, (list, tuple, set)):
-            allowed_list = [str(item) for item in allowed_operators if item]
-        else:
-            allowed_list = []
+        if not isinstance(allowed_operators, (list, tuple)):
+            raise FeedbackInvalid("allowed_operators_invalid")
+        allowed_list = []
+        for item in allowed_operators:
+            if not isinstance(item, str) or not item.strip():
+                raise FeedbackInvalid("allowed_operators_invalid")
+            allowed_list.append(item.strip())
         if allowed_list and (not isinstance(operator_id, str) or operator_id not in allowed_list):
             raise FeedbackInvalid("operator_not_allowed")
     if operator_id is not None:
@@ -242,12 +243,33 @@ def record_feedback(
                 (event_id,),
             ).fetchone()
             if processed is not None:
+                if (
+                    processed["workspace_id"] not in workspace_aliases
+                    or processed["delivery_ref"] != reference
+                ):
+                    raise FeedbackInvalid("event_id_conflict")
+                stored = connection.execute(
+                    "SELECT reply, state, operator_id, updated_at "
+                    "FROM feedback_events WHERE identity_key = ?",
+                    (identity,),
+                ).fetchone()
+                if stored is None:
+                    stored = connection.execute(
+                        "SELECT reply, state, operator_id, updated_at "
+                        "FROM feedback_events WHERE delivery_ref = ? "
+                        "AND workspace_id = ? ORDER BY event_id DESC LIMIT 1",
+                        (reference, processed["workspace_id"]),
+                    ).fetchone()
+                if stored is None:
+                    raise FeedbackInvalid("event_id_conflict")
                 return {
                     "recorded": False,
                     "duplicate": True,
                     "delivery_id": reference,
-                    "reply": parsed["reply"],
-                    "state": parsed["state"],
+                    "reply": stored["reply"],
+                    "state": stored["state"],
+                    "operator_id": stored["operator_id"],
+                    "updated_at": stored["updated_at"],
                     "event_id": event_id,
                     "duplicate_event": True,
                     "feedback_rows": int(
@@ -272,8 +294,10 @@ def record_feedback(
                     "recorded": False,
                     "duplicate": True,
                     "delivery_id": reference,
-                    "reply": parsed["reply"],
-                    "state": parsed["state"],
+                    "reply": existing["reply"],
+                    "state": existing["state"],
+                    "operator_id": existing["operator_id"],
+                    "updated_at": existing["updated_at"],
                     "event_id": event_id,
                     "feedback_rows": int(
                         connection.execute("SELECT COUNT(*) FROM feedback_events").fetchone()[0]

@@ -334,6 +334,15 @@ _RULES: tuple[Rule, ...] = (
         _skip_placeholder_secret,
     ),
     Rule(
+        "sink_env_secret_call_or_subscript",
+        "key_or_token",
+        re.compile(
+            r"['\"](?:DEEPSALE_)?(?:FEISHU_APP_SECRET|WECOM_SECRET|WECOM_WEBHOOK|FEISHU_WEBHOOK)['\"]"
+            r"\s*(?:,\s*|\]\s*[:=]\s*)['\"](?P<v>[^'\"\s]{8,})['\"]"
+        ),
+        _skip_placeholder_secret,
+    ),
+    Rule(
         "wecom_corp_id",
         "im_or_sheet_id",
         re.compile(r"(?<![A-Za-z0-9])ww[0-9a-f]{16,18}(?![A-Za-z0-9])"),
@@ -806,6 +815,50 @@ def _markers() -> list[tuple[str, str, str]]:
             "key_or_token",
             "deep_sale_wecom_webhook_env",
             _lit("DEEPSALE_", "WECOM_", "WEBHOOK", "=", "https", "://example.invalid/hook/abc"),
+        ),
+        (
+            "key_or_token",
+            "deep_sale_feishu_secret_setdefault_call",
+            _lit(
+                "os.environ.setdefault(",
+                '"',
+                "DEEPSALE_",
+                "FEISHU_",
+                "APP_",
+                "SECRET",
+                '"',
+                ", ",
+                '"',
+                "SyntheticCallValue1234",
+                '"',
+                ")",
+            ),
+        ),
+        (
+            "key_or_token",
+            "deep_sale_wecom_secret_subscript_assignment",
+            _lit(
+                'env["',
+                "DEEPSALE_",
+                "WECOM_",
+                "SECRET",
+                '"] = "',
+                "SyntheticSubscriptValue1234",
+                '"',
+            ),
+        ),
+        (
+            "key_or_token",
+            "deep_sale_wecom_webhook_subscript_assignment",
+            _lit(
+                'env["',
+                "DEEPSALE_",
+                "WECOM_",
+                "WEBHOOK",
+                '"] = "',
+                "https://example.invalid/hook/sub",
+                '"',
+            ),
         ),
         (
             "webhook",

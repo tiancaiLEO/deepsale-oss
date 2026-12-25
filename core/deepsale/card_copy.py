@@ -64,9 +64,21 @@ FORBIDDEN_MACHINE_TOKENS = (
 
 _UNSAFE_SCHEMES = ("javascript:", "data:", "file:", "vbscript:", "blob:")
 _LATIN_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9+#]{2,}")
-_SERVED_CLAIM_RE = re.compile(
-    r"(?:服务过|合作过|做过|帮过|接过)\s*[「『\"'“”]?"
-    r"([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{1,24})"
+_CLAIM_SEP = r"[\s\"'“”‘’「」『』:：,，、\-–—]*"
+_BRAND_TOKEN = r"[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{1,24}"
+_SERVED_VERB = (
+    r"(?:服务过|合作过|做过|操盘过|负责过|经手过|承接过|交付过|落地过|带过|帮过|接过)"
+)
+_SERVED_CLAIM_PATTERNS = (
+    re.compile(r"%s%s(%s)" % (_SERVED_VERB, _CLAIM_SEP, _BRAND_TOKEN)),
+    re.compile(
+        r"(?:帮|为|给|替)%s(%s)%s(?:做过|操盘过|负责过|经手过|服务过|合作过|承接过|交付过|落地过)"
+        % (_CLAIM_SEP, _BRAND_TOKEN, _CLAIM_SEP)
+    ),
+    re.compile(
+        r"(?:和|与|跟)%s(%s)%s(?:合作过|做过|服务过|操盘过|负责过|经手过|承接过)"
+        % (_CLAIM_SEP, _BRAND_TOKEN, _CLAIM_SEP)
+    ),
 )
 _MARKER_RE = re.compile(r"\[run-marker:[^\]]*\]", re.IGNORECASE)
 _JSON_FRAGMENT_RE = re.compile(r'\{\s*"[^"]+"\s*:')
@@ -273,15 +285,31 @@ def _extended_text(extended) -> str:
 
 
 def _source_text(lead: dict) -> str:
-    parts = []
     text = lead.get("text") if isinstance(lead, dict) else ""
-    if isinstance(text, str):
-        parts.append(text)
     extended = lead.get("extended") if isinstance(lead, dict) else {}
-    extra = _extended_text(extended)
-    if extra:
-        parts.append(extra)
-    return "\n".join(part for part in parts if part).strip()
+    if not isinstance(extended, dict):
+        extended = {}
+    try:
+        from types import SimpleNamespace
+
+        from .prefilter import extract_signal_parts
+
+        parts = extract_signal_parts(
+            SimpleNamespace(
+                text=text if isinstance(text, str) else "",
+                extended=extended,
+                author_display=lead.get("author_display")
+                if isinstance(lead, dict)
+                else None,
+                author_id=lead.get("author_id") if isinstance(lead, dict) else None,
+            )
+        )
+        author_text = str(parts.get("author_text") or "").strip()
+        if author_text:
+            return author_text
+    except Exception:
+        pass
+    return text.strip() if isinstance(text, str) else ""
 
 
 def _first_claim_quote(evidence: dict) -> str:
@@ -450,13 +478,9 @@ def _pack_vocabulary(pack, pack_document: dict | None = None) -> str:
     return "\n".join(part for part in parts if part)
 
 
-def _trace_corpus(source_text: str, pack, pack_document, cases: list) -> tuple[str, str]:
-    pack_text = _pack_vocabulary(pack, pack_document)
-    cases_text = "\n".join(
-        item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
-        for item in (cases or [])
-    )
-    corpus = "\n".join((source_text or "", pack_text, cases_text))
+def _trace_corpus(source_text: str) -> tuple[str, str]:
+    """SSOT §2.1⑥: only the original post itself is a traceability source."""
+    corpus = source_text if isinstance(source_text, str) else ""
     return corpus.casefold(), "".join(corpus.casefold().split())
 
 
@@ -602,7 +626,11 @@ def _fallback_first_touch(
 ) -> str:
     snippet = _snippet_from_source(source_text, 16)
     service = _strip_banned_words(service_label) if service_label else ""
-    if not service or service == "未标注":
+    if (
+        not service
+        or service == "未标注"
+        or service.casefold() not in source_text.casefold()
+    ):
         service = "这类需求"
     service = service[:10]
     if snippet:
@@ -657,7 +685,10 @@ def _validate_touch_text(
     elif comment not in ("", None):
         problems.append("comment_not_supported")
 
-    corpus, compact_corpus = _trace_corpus(source_text, pack, pack_document, cases)
+    # SSOT §2.1⑥: pack vocabulary and historical D cases never widen the
+    # traceability corpus; only the original post itself counts.
+    _ = (pack, pack_document, cases)
+    corpus, compact_corpus = _trace_corpus(source_text)
     combined = "%s\n%s" % (first_touch or "", comment or "")
     for word in _LATIN_TOKEN_RE.findall(combined):
         folded = word.casefold()
@@ -665,18 +696,21 @@ def _validate_touch_text(
             continue
         if folded not in corpus and folded not in compact_corpus:
             problems.append("untraceable_term:%s" % word)
-    for match in _SERVED_CLAIM_RE.finditer(combined):
-        brand = match.group(1).strip(" ，。,.；;、!?！？")
-        if not brand:
-            continue
-        folded = brand.casefold()
-        compact = "".join(folded.split())
-        if (
-            folded not in corpus
-            and compact not in compact_corpus
-            and folded not in _COMMON_EN_WORDS
-        ):
-            problems.append("untraceable_claim:%s" % brand)
+    for pattern in _SERVED_CLAIM_PATTERNS:
+        for match in pattern.finditer(combined):
+            brand = match.group(1).strip(
+                " ，。,.；;、!?！？:：-–—\"'“”‘’「」『』"
+            )
+            if not brand:
+                continue
+            folded = brand.casefold()
+            compact = "".join(folded.split())
+            if (
+                folded not in corpus
+                and compact not in compact_corpus
+                and folded not in _COMMON_EN_WORDS
+            ):
+                problems.append("untraceable_claim:%s" % brand)
     return problems
 
 
@@ -1003,7 +1037,9 @@ def _llm_messages(
         "第二句给同类经验不吹公司，低门槛问句结尾；严禁出现这些词：您、报价、预算、"
         "合同、定金、微信、电话、http。comment 仅在 supports_comment 为 true 时输出"
         "3-26 字自然评论，否则输出空字符串。英文工具名或品牌名、以及「服务过/合作过/"
-        "做过」后接的名称必须来自原帖、行业包或参考案例，否则不要写。"
+        "做过」等动词后接的名称必须来自原帖正文/标题/作者评论，否则不要写。"
+        "参考历史成单案例时只借鉴沟通结构与切入思路，严禁在私信或评论中冒用"
+        "原帖未提及的英文工具/技术名或具体客户品牌名。"
         "不要编造原帖没有出现的数字、公司名或案例。"
     )
     user = json.dumps(context_doc, ensure_ascii=False)

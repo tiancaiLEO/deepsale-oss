@@ -75,6 +75,23 @@ def test_record_feedback_operator_whitelist_event_id_and_multi_stage(tmp_path) -
                 allowed_operators=[ALLOWED_OPERATOR],
             )
         assert "operator_not_allowed" in str(caught.value)
+        with pytest.raises(FeedbackInvalid) as invalid_whitelist:
+            record_feedback(
+                store,
+                delivery_id=delivery_id,
+                reply="A",
+                operator_id=ALLOWED_OPERATOR,
+                allowed_operators="ou_allowed01",
+            )
+        assert "allowed_operators_invalid" in str(invalid_whitelist.value)
+        with pytest.raises(FeedbackInvalid):
+            record_feedback(
+                store,
+                delivery_id=delivery_id,
+                reply="A",
+                operator_id=ALLOWED_OPERATOR,
+                allowed_operators={"ou_allowed01": True},
+            )
         assert feedback_summary(store)["feedback_rows"] == 0
         assert scalar_count(store, "feedback_callback_events") == 0
 
@@ -102,16 +119,30 @@ def test_record_feedback_operator_whitelist_event_id_and_multi_stage(tmp_path) -
             "last_event_id": "evt-a",
         }
 
-        replay = record_feedback(
+        replay_same = record_feedback(
             store,
             delivery_id=delivery_id,
-            reply="A",
+            reply="D",
             operator_id=ALLOWED_OPERATOR,
             event_id="evt-a",
             allowed_operators=[ALLOWED_OPERATOR],
         )
-        assert replay["duplicate"] is True and replay["recorded"] is False
+        assert replay_same["duplicate"] is True and replay_same["recorded"] is False
+        assert replay_same["reply"] == "A"
+        assert replay_same["state"] == "contacted"
+        assert replay_same["operator_id"] == ALLOWED_OPERATOR
+        assert replay_same["updated_at"]
         assert feedback_summary(store)["feedback_rows"] == 1
+        assert feedback_summary(store)["deals"] == 0
+        assert feedback_summary(store)["contacted"] == 1
+        assert (
+            dict(
+                store._connection.execute(
+                    "SELECT reply, state FROM feedback_events"
+                ).fetchone()
+            )
+            == {"reply": "A", "state": "contacted"}
+        )
 
         progressed = record_feedback(
             store,
@@ -133,6 +164,59 @@ def test_record_feedback_operator_whitelist_event_id_and_multi_stage(tmp_path) -
         assert feedback_summary(store)["deals"] == 1
     finally:
         store.close()
+
+
+def test_feedback_event_id_cross_delivery_conflict_is_rejected(tmp_path) -> None:
+    handle = start_single(tmp_path / "instance", settings=settings())
+    try:
+        client = handle.client()
+        run = run_sample(client, "design", "1.0.0")
+        pending = pending_leads(client, task_id=run["task_id"])
+        refs = []
+        for item in pending:
+            client.v1_review(item["lead_code"], {"actor": "human", "decision": "pass"})
+            delivered = client.v1_authorize_delivery(
+                {
+                    "actor": "human",
+                    "confirm": True,
+                    "lead_code": item["lead_code"],
+                    "target": "simulated_local",
+                    "scope": "im_card",
+                    "content_revision": item["content_revision"],
+                }
+            )
+            refs.append(delivered["delivery_ref"])
+        first = client.v1_delivery_feedback(
+            refs[0],
+            {
+                "actor": "human",
+                "reply": "A",
+                "operator_id": ALLOWED_OPERATOR,
+                "event_id": "evt-cross-delivery",
+            },
+        )
+        assert first["feedback"]["recorded"] is True
+        status, answer = raw(
+            handle.port,
+            "POST",
+            "/api/v1/deliveries/%s/feedback" % refs[1],
+            {
+                "actor": "human",
+                "reply": "D",
+                "operator_id": ALLOWED_OPERATOR,
+                "event_id": "evt-cross-delivery",
+            },
+            credential=handle.credential(),
+        )
+        assert status == 400 and answer["error"] == "feedback_invalid"
+        assert scalar(handle, "SELECT COUNT(*) FROM feedback_events") == 1
+        assert scalar(handle, "SELECT COUNT(*) FROM feedback_callback_events") == 1
+        states = rows(handle, "SELECT delivery_ref, reply, state FROM feedback_events")
+        assert states == [
+            {"delivery_ref": refs[0], "reply": "A", "state": "contacted"}
+        ]
+    finally:
+        handle.stop()
 
 
 def scalar_count(store, table: str) -> int:

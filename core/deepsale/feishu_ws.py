@@ -352,6 +352,22 @@ class FeishuWSManager:
             # A sync fake client may be started on its own worker thread inside
             # ``_start_record_async``; never turn that into a config failure.
             record.error = type(failure).__name__
+        if record.status == "failed":
+            if loop.is_running():
+                try:
+                    cleanup = asyncio.run_coroutine_threadsafe(
+                        self._stop_record_async(record), loop
+                    )
+                    cleanup.result(timeout=2.0)
+                except Exception:
+                    pass
+            with self._lock:
+                still_active = any(
+                    item.status in ("running", "starting")
+                    for item in self._records.values()
+                )
+            if not still_active:
+                self._stop_loop()
         return self._connection_status(record)
 
     async def _start_record_async(self, record: _WorkspaceConnection) -> None:
@@ -609,6 +625,12 @@ class FeishuWSManager:
                 feishu = dict(config.get("feishu") or {})
                 if feishu.get("auto_bind_p2p", True) is False:
                     return {"bound": False, "reason": "auto_bind_disabled"}
+                current_chat_id = str(feishu.get("chat_id") or "").strip()
+                current_chat_type = str(feishu.get("chat_type") or "").strip().casefold()
+                if current_chat_id and current_chat_type != "p2p":
+                    # Never overwrite a manually selected group chat with an
+                    # ordinary p2p message.
+                    return {"bound": False, "reason": "chat_already_bound"}
                 feishu.update(
                     {
                         "chat_id": chat_id,
@@ -742,6 +764,8 @@ class FeishuWSManager:
                         reason = str(error)
                         if "operator_not_allowed" in reason:
                             message = "当前账号不在允许操作人白名单内"
+                        elif "event_id_conflict" in reason:
+                            message = "事件归属冲突，已拒绝"
                         else:
                             message = "状态变更未通过校验，已拒绝"
                         return _toast_response("error", message)

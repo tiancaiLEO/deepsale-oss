@@ -25,6 +25,9 @@ from deepsale import card_copy, source_runs
 from deepsale.feishu_ws import FeishuWSManager
 from deepsale.sinks import AMBIGUOUS, FAILED, SUCCESS
 from deepsale.sinks.config import (
+    SinkConfigError,
+    normalize_feishu_config,
+    normalize_wecom_config,
     read_sinks_config,
 )
 from deepsale.sinks.feishu import (
@@ -199,8 +202,27 @@ class _FakeWSClient:
         self._conn = None
 
 
+class _FailingWSClient:
+    instances: list["_FailingWSClient"] = []
+
+    def __init__(self, **kwargs) -> None:
+        del kwargs
+        self.disconnected = False
+        self.__class__.instances.append(self)
+
+    async def _connect(self) -> None:
+        raise ConnectionError("synthetic_connect_failure")
+
+    async def _disconnect(self) -> None:
+        self.disconnected = True
+
+
 def _ws_client_factory(**kwargs):
     return _FakeWSClient(**kwargs)
+
+
+def _failing_ws_client_factory(**kwargs):
+    return _FailingWSClient(**kwargs)
 
 
 def _configure_sinks(
@@ -1430,19 +1452,33 @@ def test_p2p_auto_bind_whitelist_group_operator_and_patch_sync(tmp_path) -> None
                 "last_event_id": "evt-A-1",
             }
         ]
-        # Same event id replay is idempotent (double click protection).
+        # Same event id replay with a different reply is idempotent and must
+        # render the stored DB state (A), never the stale/conflicting input (D).
         replay = manager.handle_card_action(
             handle.context.workspace,
             _event_for_card(
                 delivery,
-                reply="A",
+                reply="D",
                 operator=ALLOWED_OPERATOR,
                 event_id="evt-A-1",
             ),
         )
         assert replay.toast.type == "success"
+        assert replay.card.data["header"]["template"] == "orange"
+        replay_text = json.dumps(replay.card.data, ensure_ascii=False)
+        assert "**状态**：已联系" in replay_text
+        assert "**状态**：已成单" not in replay_text
         assert scalar(handle, "SELECT COUNT(*) FROM feedback_events") == 1
         assert scalar(handle, "SELECT COUNT(*) FROM feedback_callback_events") == 1
+        assert rows(
+            handle, "SELECT reply, state, operator_id FROM feedback_events"
+        ) == [
+            {
+                "reply": "A",
+                "state": "contacted",
+                "operator_id": ALLOWED_OPERATOR,
+            }
+        ]
 
         ok_d = manager.handle_card_action(
             handle.context.workspace,
@@ -1515,8 +1551,138 @@ def test_p2p_auto_bind_whitelist_group_operator_and_patch_sync(tmp_path) -> None
             "reason": None,
         }
         assert recorder.patch_calls == before_patch + 1
+
+        # A p2p message must never overwrite a manually bound group chat.
+        updated = client.v1_update_sinks(
+            {
+                "actor": "human",
+                "feishu": {
+                    "chat_id": "oc_team_group",
+                    "chat_type": "group",
+                    "auto_bind_p2p": True,
+                },
+            }
+        )
+        assert updated["feishu"]["chat_id"] == "oc_team_group"
+        manual = manager.handle_message_event(
+            handle.context.workspace,
+            {
+                "event": {
+                    "message": {
+                        "chat_id": "oc_newp2p999",
+                        "chat_type": "p2p",
+                    },
+                    "sender": {"sender_id": {"open_id": ALLOWED_OPERATOR}},
+                }
+            },
+        )
+        assert manual["bound"] is False and manual["reason"] == "chat_already_bound"
+        assert read_sinks_config(handle.context)["feishu"]["chat_id"] == "oc_team_group"
     finally:
         manager.shutdown()
+        handle.stop()
+
+
+def test_config_fail_closed_and_ws_failed_start(tmp_path) -> None:
+    assert normalize_feishu_config({"enabled": "false"})["enabled"] is False
+    assert normalize_feishu_config({"enabled": "0"})["enabled"] is False
+    assert normalize_feishu_config({"auto_bind_p2p": "false"})[
+        "auto_bind_p2p"
+    ] is False
+    assert normalize_feishu_config({"auto_bind_p2p": "1"})[
+        "auto_bind_p2p"
+    ] is True
+    assert normalize_wecom_config({"enabled": "false"})["enabled"] is False
+    for bad in (
+        {"enabled": "maybe"},
+        {"enabled": 0},
+        {"auto_bind_p2p": "nope"},
+        {"auto_bind_p2p": 1},
+    ):
+        with pytest.raises(SinkConfigError):
+            normalize_feishu_config(bad)
+    with pytest.raises(SinkConfigError):
+        normalize_wecom_config({"enabled": "maybe"})
+    for bad_operators in ("ou_allowed01", {"ou_allowed01": True}, [123], [""]):
+        with pytest.raises(SinkConfigError):
+            normalize_feishu_config({"allowed_operators": bad_operators})
+    assert normalize_feishu_config({"allowed_operators": None})[
+        "allowed_operators"
+    ] == []
+    assert normalize_feishu_config(
+        {"allowed_operators": ["ou_allowed01", "ou_allowed01"]}
+    )["allowed_operators"] == ["ou_allowed01"]
+
+    recorder = _HttpRecorder()
+    _FailingWSClient.instances.clear()
+    handle = start_single(
+        tmp_path / "instance",
+        settings=settings(
+            feishu_opener=recorder,
+            ws_client_factory=_failing_ws_client_factory,
+        ),
+    )
+    try:
+        client = handle.client()
+        _configure_sinks(client)
+        for nested in (
+            {"enabled": "maybe"},
+            {"enabled": 0},
+            {"allowed_operators": "ou_allowed01"},
+        ):
+            status, answer = raw(
+                handle.port,
+                "POST",
+                "/api/v1/settings/sinks",
+                {"actor": "human", "feishu": nested},
+                credential=handle.credential(),
+            )
+            assert status == 400 and answer["error"] == "invalid_sinks_config"
+        disabled = client.v1_update_sinks(
+            {"actor": "human", "feishu": {"enabled": "false"}}
+        )
+        assert disabled["feishu"]["enabled"] is False
+        assert read_sinks_config(handle.context)["feishu"]["enabled"] is False
+        enabled_again = client.v1_update_sinks(
+            {"actor": "human", "feishu": {"enabled": True}}
+        )
+        assert enabled_again["feishu"]["enabled"] is True
+
+        # Malformed persisted config fails closed instead of falling back to a
+        # permissive default whitelist.
+        config_path = handle.context.base_dir / "config" / "sinks.json"
+        original = config_path.read_text(encoding="utf-8")
+        broken = json.loads(original)
+        broken["feishu"]["allowed_operators"] = "ou_allowed01"
+        config_path.write_text(
+            json.dumps(broken, ensure_ascii=False), encoding="utf-8"
+        )
+        with pytest.raises(SinkConfigError):
+            read_sinks_config(handle.context)
+        status, answer = raw(
+            handle.port,
+            "GET",
+            "/api/v1/settings/sinks",
+            credential=handle.credential(),
+        )
+        assert status == 409 and answer["error"] == "sinks_config_abnormal"
+        config_path.write_text(original, encoding="utf-8")
+
+        failed = client.v1_feishu_ws({"actor": "human", "action": "start"})
+        assert failed["ok"] is False
+        assert failed["status"] == "failed"
+        assert failed["loop_thread_alive"] is False
+        status_after = client.v1_feishu_ws({"action": "status"})
+        assert status_after["running"] is False
+        assert status_after["loop_thread_alive"] is False
+        assert not any(
+            thread.name == "deepsale-feishu-ws" and thread.is_alive()
+            for thread in threading.enumerate()
+        )
+        assert all(
+            instance.disconnected for instance in _FailingWSClient.instances
+        )
+    finally:
         handle.stop()
 
 

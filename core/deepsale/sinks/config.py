@@ -45,6 +45,10 @@ WECOM_FIELDS = (
 )
 
 
+class SinkConfigError(ValueError):
+    """Raised when sink configuration is malformed; callers fail closed."""
+
+
 def default_sinks_config() -> dict:
     return {
         "feishu": {
@@ -78,15 +82,35 @@ def _text(value) -> str:
     return ""
 
 
+def _strict_bool(value, name: str, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().casefold()
+        if text in ("true", "1", "yes", "on"):
+            return True
+        if text in ("false", "0", "no", "off"):
+            return False
+    raise SinkConfigError("%s_invalid" % name)
+
+
 def normalize_feishu_config(raw) -> dict:
     base = default_sinks_config()["feishu"]
-    if not isinstance(raw, dict):
+    if raw is None:
         return base
+    if not isinstance(raw, dict):
+        raise SinkConfigError("feishu_config_invalid")
     out = dict(base)
     if "enabled" in raw:
-        out["enabled"] = bool(raw.get("enabled"))
+        out["enabled"] = _strict_bool(
+            raw.get("enabled"), "feishu_enabled", base["enabled"]
+        )
     if "auto_bind_p2p" in raw:
-        out["auto_bind_p2p"] = bool(raw.get("auto_bind_p2p"))
+        out["auto_bind_p2p"] = _strict_bool(
+            raw.get("auto_bind_p2p"), "feishu_auto_bind_p2p", base["auto_bind_p2p"]
+        )
     for key in ("chat_id", "chat_name", "bound_open_id"):
         if key in raw:
             out[key] = _text(raw.get(key))
@@ -95,14 +119,18 @@ def normalize_feishu_config(raw) -> dict:
         out["chat_type"] = chat_type if chat_type in ("p2p", "group") else ""
     if "allowed_operators" in raw:
         operators = raw.get("allowed_operators")
-        if isinstance(operators, str):
-            operators = [part.strip() for part in operators.split(",")]
-        if not isinstance(operators, (list, tuple)):
+        if operators is None:
             operators = []
+        if not isinstance(operators, (list, tuple)):
+            raise SinkConfigError("allowed_operators_invalid")
         cleaned: list[str] = []
         for item in operators:
-            text = _text(item)
-            if text and text not in cleaned:
+            if not isinstance(item, str) or not item.strip():
+                raise SinkConfigError("allowed_operators_invalid")
+            text = item.strip()
+            if any(ord(character) < 32 for character in text):
+                raise SinkConfigError("allowed_operators_invalid")
+            if text not in cleaned:
                 cleaned.append(text)
         out["allowed_operators"] = cleaned
     return out
@@ -110,11 +138,15 @@ def normalize_feishu_config(raw) -> dict:
 
 def normalize_wecom_config(raw) -> dict:
     base = default_sinks_config()["wecom"]
-    if not isinstance(raw, dict):
+    if raw is None:
         return base
+    if not isinstance(raw, dict):
+        raise SinkConfigError("wecom_config_invalid")
     out = dict(base)
     if "enabled" in raw:
-        out["enabled"] = bool(raw.get("enabled"))
+        out["enabled"] = _strict_bool(
+            raw.get("enabled"), "wecom_enabled", base["enabled"]
+        )
     if "mode" in raw:
         mode = _text(raw.get("mode")).casefold()
         if mode in ("webhook", "app"):
@@ -128,7 +160,12 @@ def normalize_wecom_config(raw) -> dict:
 
 
 def normalize_sinks_config(raw) -> dict:
-    payload = raw if isinstance(raw, dict) else {}
+    if raw is None:
+        payload = {}
+    elif isinstance(raw, dict):
+        payload = raw
+    else:
+        raise SinkConfigError("sinks_config_invalid")
     return {
         "feishu": normalize_feishu_config(payload.get("feishu")),
         "wecom": normalize_wecom_config(payload.get("wecom")),
@@ -145,9 +182,12 @@ def read_sinks_config(context) -> dict:
         owned = context.require_owned(path)
         if not owned.is_file():
             return default_sinks_config()
-        payload = json.loads(owned.read_text(encoding="utf-8"))
-    except (WorkspaceError, OSError, ValueError):
+    except (WorkspaceError, OSError):
         return default_sinks_config()
+    try:
+        payload = json.loads(owned.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        raise SinkConfigError("sinks_config_invalid") from None
     return normalize_sinks_config(payload)
 
 
@@ -293,6 +333,7 @@ __all__ = [
     "FEISHU_APP_SECRET_NAME",
     "WECOM_WEBHOOK_KEY",
     "WECOM_SECRET_NAME",
+    "SinkConfigError",
     "default_sinks_config",
     "normalize_sinks_config",
     "normalize_feishu_config",

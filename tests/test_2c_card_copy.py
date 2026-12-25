@@ -279,8 +279,82 @@ def test_llm_cache_hit_regenerate_and_deterministic_fallbacks(service) -> None:
         assert timed["generation_mode"] == "fallback"
         assert "超时" in timed["fallback_reason"]
         assert "fake-key-for-tests" not in json.dumps(timed, ensure_ascii=False)
+
+        # A pack-only English technical term (AIGC exists in design pack.json)
+        # must still fail tracing when it never appears in the original post.
+        fake.mode = "ok"
+        fake.content = {
+            "first_touch": "看到你在忙新品包装，我们用AIGC出图，想先问下你最想先解决哪块？",
+            "comment": "已私信你，方便时看下",
+            "who": "品牌方负责人本人。",
+            "what": "需要包装设计支持。",
+            "approach": "先确认需求范围。",
+            "post_summary": "对方正在寻找包装设计团队。",
+        }
+        pack_only = client.v1_lead_copy(lead["lead_code"], regenerate=True)["copy"]
+        assert pack_only["generation_mode"] == "fallback"
+        assert "合规校验" in pack_only["fallback_reason"]
     finally:
         handle.stop()
+
+
+def test_anti_hallucination_punctuation_pack_only_and_history_brand_case(
+    service,
+) -> None:
+    client = service.client()
+    run = run_sample(client, "design", "1.0.0")
+    lead = pending_leads(client, task_id=run["task_id"])[0]
+    _update_lead_platform(service, lead["lead_code"], "xiaohongshu")
+    card = client.v1_lead_copy(lead["lead_code"])["copy"]
+    source_text = lead["text"]
+    pack_document = json.loads(
+        (Path(__file__).resolve().parent.parent / "packs" / "design" / "pack.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert "AIGC" in json.dumps(pack_document, ensure_ascii=False)
+    assert "AIGC" not in source_text
+
+    block_cases = (
+        ("看到你在找团队，服务过：星际宇航，想先问下你？", "untraceable_claim"),
+        ("看到你在找团队，服务过，星际宇航，想先问下你？", "untraceable_claim"),
+        ("看到你在找团队，合作过、星际宇航，想先问下你？", "untraceable_claim"),
+        ("看到你在找团队，做过—星际宇航，想先问下你？", "untraceable_claim"),
+        ("我们帮星际宇航做过项目，想先问下你现在的需求？", "untraceable_claim"),
+        ("看到你在找团队，我们用AIGC出图，想先问下你呢？", "untraceable_term"),
+        ("看到你在找团队，我们常用Figma来做，想先问下你呢？", "untraceable_term"),
+        ("我们服务过星河品牌，想先问下你现在的需求？", "untraceable_claim"),
+    )
+    for text, expected in block_cases:
+        bad = dict(card)
+        bad["first_touch"] = text
+        if expected == "untraceable_claim":
+            cases = [
+                {
+                    "lead_code": "DS-000001",
+                    "service_label": "包装设计",
+                    "summary": "DS-000001 · 包装设计：我们服务过星河品牌",
+                }
+            ]
+        else:
+            cases = []
+        problems = card_copy.validate_card_copy_fields(
+            bad,
+            source_text=source_text,
+            pack_document=pack_document,
+            cases=cases,
+        )
+        assert any(item.startswith(expected) for item in problems), (text, problems)
+
+    # Same claim passes only when the brand actually exists in the original post.
+    traceable = dict(card)
+    traceable["first_touch"] = "看到你在找团队，服务过：星际宇航，想先问下你？"
+    problems = card_copy.validate_card_copy_fields(
+        traceable,
+        source_text=source_text + "\n星际宇航",
+        cases=[],
+    )
+    assert not any(item.startswith("untraceable_claim") for item in problems)
 
 
 def test_history_d_cases_are_same_workspace_and_same_pack_only(tmp_path) -> None:
