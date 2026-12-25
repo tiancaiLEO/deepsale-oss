@@ -64,13 +64,20 @@ FORBIDDEN_MACHINE_TOKENS = (
 
 _UNSAFE_SCHEMES = ("javascript:", "data:", "file:", "vbscript:", "blob:")
 _LATIN_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9+#]{2,}")
-_CLAIM_SEP = r"[\s\"'“”‘’「」『』:：,，、\-–—]*"
-_BRAND_TOKEN = r"[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{1,24}"
+_ZERO_WIDTH_RE = re.compile(
+    r"[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\u180e]"
+)
+_CLAIM_SEP = r"[^\u4e00-\u9fffA-Za-z0-9]*"
+_CLAIM_LEAD_IN = r"(?:比如|例如|像|如)"
+_BRAND_TOKEN = r"[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,31}"
 _SERVED_VERB = (
     r"(?:服务过|合作过|做过|操盘过|负责过|经手过|承接过|交付过|落地过|带过|帮过|接过)"
 )
 _SERVED_CLAIM_PATTERNS = (
-    re.compile(r"%s%s(%s)" % (_SERVED_VERB, _CLAIM_SEP, _BRAND_TOKEN)),
+    re.compile(
+        r"%s%s(?:%s%s)?(%s)"
+        % (_SERVED_VERB, _CLAIM_SEP, _CLAIM_LEAD_IN, _CLAIM_SEP, _BRAND_TOKEN)
+    ),
     re.compile(
         r"(?:帮|为|给|替)%s(%s)%s(?:做过|操盘过|负责过|经手过|服务过|合作过|承接过|交付过|落地过)"
         % (_CLAIM_SEP, _BRAND_TOKEN, _CLAIM_SEP)
@@ -79,6 +86,48 @@ _SERVED_CLAIM_PATTERNS = (
         r"(?:和|与|跟)%s(%s)%s(?:合作过|做过|服务过|操盘过|负责过|经手过|承接过)"
         % (_CLAIM_SEP, _BRAND_TOKEN, _CLAIM_SEP)
     ),
+)
+_NON_BRAND_PHRASES = frozenset(
+    {
+        "类似项目",
+        "同类项目",
+        "同类需求",
+        "类似需求",
+        "同类客户",
+        "很多客户",
+        "不少客户",
+        "类似案例",
+        "同类案例",
+        "相关项目",
+        "这类项目",
+        "这种项目",
+        "这类客户",
+        "这类需求",
+        "这种需求",
+        "同类服务",
+        "类似服务",
+        "相关客户",
+        "一些客户",
+        "几个客户",
+        "类似方案",
+        "同类方案",
+        "相关案例",
+        "这类案例",
+        "这种案例",
+        "聊聊",
+        "聊聊看",
+        "聊聊吧",
+        "聊一聊",
+        "沟通",
+        "沟通下",
+        "沟通一下",
+        "交流",
+        "交流一下",
+    }
+)
+_BRAND_STRIP_CHARS = (
+    " \t\r\n\"'`“”‘’「」『』:：,，、;；!?！？()（）[]【】{}<>《》"
+    "*#/\\|—–-._~。"
 )
 _MARKER_RE = re.compile(r"\[run-marker:[^\]]*\]", re.IGNORECASE)
 _JSON_FRAGMENT_RE = re.compile(r'\{\s*"[^"]+"\s*:')
@@ -211,10 +260,16 @@ MATERIAL_FIELDS = (
 IDENTITY_FIELDS = ("lead_id", "content_revision", "content_hash")
 
 
+def _strip_zero_width(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    return _ZERO_WIDTH_RE.sub("", value)
+
+
 def _clean_text(value, limit: int | None = None) -> str:
     if not isinstance(value, str):
         return ""
-    text = _MARKER_RE.sub(" ", value.replace("\x00", " "))
+    text = _MARKER_RE.sub(" ", _strip_zero_width(value).replace("\x00", " "))
     text = re.sub(r"\s+", " ", text).strip()
     for token in FORBIDDEN_MACHINE_TOKENS:
         text = re.sub(re.escape(token), "", text, flags=re.IGNORECASE)
@@ -665,19 +720,25 @@ def _validate_touch_text(
     cases: list,
 ) -> list[str]:
     problems: list[str] = []
-    if not isinstance(first_touch, str) or not (8 <= len(first_touch.strip()) <= 62):
+    if isinstance(first_touch, str):
+        first_touch = _strip_zero_width(first_touch).strip()
+    else:
+        first_touch = ""
+    if not (8 <= len(first_touch) <= 62):
         problems.append("first_touch_length_invalid")
     else:
-        first_touch = first_touch.strip()
         if _contains_banned(first_touch):
             problems.append("banned_word_in_first_touch")
         if _has_machine_fields(first_touch):
             problems.append("machine_field_in_first_touch")
     if supports_comment:
-        if not isinstance(comment, str) or not (3 <= len(comment.strip()) <= 26):
+        if isinstance(comment, str):
+            comment = _strip_zero_width(comment).strip()
+        else:
+            comment = ""
+        if not (3 <= len(comment) <= 26):
             problems.append("comment_length_invalid")
         else:
-            comment = comment.strip()
             if _contains_banned(comment):
                 problems.append("banned_word_in_comment")
             if _has_machine_fields(comment):
@@ -689,7 +750,7 @@ def _validate_touch_text(
     # traceability corpus; only the original post itself counts.
     _ = (pack, pack_document, cases)
     corpus, compact_corpus = _trace_corpus(source_text)
-    combined = "%s\n%s" % (first_touch or "", comment or "")
+    combined = _strip_zero_width("%s\n%s" % (first_touch or "", comment or ""))
     for word in _LATIN_TOKEN_RE.findall(combined):
         folded = word.casefold()
         if folded in _COMMON_EN_WORDS:
@@ -698,13 +759,13 @@ def _validate_touch_text(
             problems.append("untraceable_term:%s" % word)
     for pattern in _SERVED_CLAIM_PATTERNS:
         for match in pattern.finditer(combined):
-            brand = match.group(1).strip(
-                " ，。,.；;、!?！？:：-–—\"'“”‘’「」『』"
-            )
+            brand = match.group(1).strip(_BRAND_STRIP_CHARS)
             if not brand:
                 continue
             folded = brand.casefold()
             compact = "".join(folded.split())
+            if folded in _NON_BRAND_PHRASES or compact in _NON_BRAND_PHRASES:
+                continue
             if (
                 folded not in corpus
                 and compact not in compact_corpus

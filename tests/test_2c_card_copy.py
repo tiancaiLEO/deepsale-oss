@@ -320,6 +320,19 @@ def test_anti_hallucination_punctuation_pack_only_and_history_brand_case(
         ("看到你在找团队，服务过，星际宇航，想先问下你？", "untraceable_claim"),
         ("看到你在找团队，合作过、星际宇航，想先问下你？", "untraceable_claim"),
         ("看到你在找团队，做过—星际宇航，想先问下你？", "untraceable_claim"),
+        (
+            "看到你在找团队，服务过（比如星际宇航），想先问下你？",
+            "untraceable_claim",
+        ),
+        ("看到你在找团队，合作过【星际宇航】，想先问下你？", "untraceable_claim"),
+        ("看到你在找团队，做过(星际宇航)，想先问下你？", "untraceable_claim"),
+        ("看到你在找团队，操盘过；星际宇航，想先问下你？", "untraceable_claim"),
+        ("看到你在找团队，负责过**星际宇航**，想先问下你？", "untraceable_claim"),
+        ("看到你在找团队，经手过/星际宇航，想先问下你？", "untraceable_claim"),
+        (
+            "看到你在找团队，服务过\u200b星际宇航，想先问下你？",
+            "untraceable_claim",
+        ),
         ("我们帮星际宇航做过项目，想先问下你现在的需求？", "untraceable_claim"),
         ("看到你在找团队，我们用AIGC出图，想先问下你呢？", "untraceable_term"),
         ("看到你在找团队，我们常用Figma来做，想先问下你呢？", "untraceable_term"),
@@ -355,6 +368,18 @@ def test_anti_hallucination_punctuation_pack_only_and_history_brand_case(
         cases=[],
     )
     assert not any(item.startswith("untraceable_claim") for item in problems)
+
+    # Generic non-brand phrases and conversational closers are not hallucinated
+    # client brands and must not be false positives.
+    positive = dict(card)
+    positive["first_touch"] = "我们服务过类似项目，聊聊看"
+    problems = card_copy.validate_card_copy_fields(
+        positive,
+        source_text=source_text,
+        pack_document=pack_document,
+        cases=[],
+    )
+    assert problems == [], problems
 
 
 def test_history_d_cases_are_same_workspace_and_same_pack_only(tmp_path) -> None:

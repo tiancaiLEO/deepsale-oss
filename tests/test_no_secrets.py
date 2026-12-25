@@ -199,6 +199,17 @@ def _skip_placeholder_secret(match: re.Match[str], _text: str) -> bool:
     return match.group("v").strip().lower().startswith(_PLACEHOLDER_VALUE_PREFIXES)
 
 
+_NON_SECRET_SINK_TOKENS = frozenset(
+    {"wecom_webhook", "wecom_app", "feishu_im", "feishu", "wecom"}
+)
+
+
+def _skip_call_or_subscript(match: re.Match[str], text: str) -> bool:
+    if match.group("v").strip().lower() in _NON_SECRET_SINK_TOKENS:
+        return True
+    return _skip_placeholder_secret(match, text)
+
+
 def _skip_allowed_email(match: re.Match[str], _text: str) -> bool:
     local = match.group(1).lower()
     domain = match.group(2).lower()
@@ -338,9 +349,10 @@ _RULES: tuple[Rule, ...] = (
         "key_or_token",
         re.compile(
             r"['\"](?:DEEPSALE_)?(?:FEISHU_APP_SECRET|WECOM_SECRET|WECOM_WEBHOOK|FEISHU_WEBHOOK)['\"]"
-            r"\s*(?:,\s*|\]\s*[:=]\s*)['\"](?P<v>[^'\"\s]{8,})['\"]"
+            r"\s*(?:,\s*|\]\s*[:=]\s*)['\"](?P<v>[^'\"\s]{8,})['\"](?!\s*:)",
+            re.IGNORECASE,
         ),
-        _skip_placeholder_secret,
+        _skip_call_or_subscript,
     ),
     Rule(
         "wecom_corp_id",
@@ -857,6 +869,35 @@ def _markers() -> list[tuple[str, str, str]]:
                 "WEBHOOK",
                 '"] = "',
                 "https://example.invalid/hook/sub",
+                '"',
+            ),
+        ),
+        (
+            "key_or_token",
+            "lowercase_feishu_app_secret_call",
+            _lit(
+                "os.environ.setdefault(",
+                '"',
+                "feishu_",
+                "app_",
+                "secret",
+                '"',
+                ", ",
+                '"',
+                "SyntheticLowerFeishu1234",
+                '"',
+                ")",
+            ),
+        ),
+        (
+            "key_or_token",
+            "lowercase_wecom_secret_subscript",
+            _lit(
+                'env["',
+                "wecom_",
+                "secret",
+                '"] = "',
+                "SyntheticLowerWecom1234",
                 '"',
             ),
         ),
