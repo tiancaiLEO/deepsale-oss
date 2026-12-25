@@ -2,6 +2,12 @@
 
 ## Current Phase
 
+### Phase 2C APPROVED & READY FOR ISOLATED EXECUTION（2026-12-25）
+
+- **2B / 2B-1 全面收尾完成（基线 `e841753` 已合并 `main` 并推送 `origin/main`）**：代码、UI/UX 对标改造、1,249 项守护测试、246 项五条不变量红队专项、86 项 Node、73 项 UX 回归与 122 项真宿主 E2E 全部收口归档；TikHub 上游 HTTP 400 外部阻塞已如实记录并暂搁置，不阻塞 2C。
+- **2C 唯一施工与验收真相源（SSOT）已定稿并获产品负责人批准**：[`docs/2C_EXECUTION.md`](docs/2C_EXECUTION.md)（`phase2_design.md`、`PHASE2_TASKS.md`、`EXECUTION_PLAN.md` 已同步去重为精简索引，零重复、零冲突）。锁定开源四维解耦与物理隔离铁律（用户/凭据、行业包、平台、多客户卡片全解耦），按 `2C-0 → 2C-4` 顺序交付：① `2C-0` 清理 2B 小债（`N4`/`R3-P3-01`）；② `2C-1` 推送前 LLM 高价值情报卡（`card_copy.py`）、飞书零域名长连接主线（`sinks/feishu.py` + `feishu_ws.py`，单聊默认 + 群聊操作人留痕/可选白名单 + 多阶段 A→D 原地刷新兼容平台 30 天/14 天时效）、企微保留口子（`sinks/wecom.py`）、发前验活与 C/D 反馈回流 `query_planner.py` + 飞书凭据/ID 隐私扫描扩展；③ `2C-2` 工作区内嵌 `scheduler.py` + 自适应 BSK 频控（120–800）+ `needs_rejudge` 有界补判；④ `2C-3` 侧栏 2C 接线、全链路显式「平台」展示与开源 3 步配置向导；⑤ `2C-4` 独立审查、干净副本复验与隔离真 DSH 双示范包（`design` + `travel`）①→⑦ 真飞书收卡验收。
+- **2C 独立工程管理与分工**：新建独立顶层工作树 `deepsale-oss-phase-2c`（分支 `tiancaiLEO/deepsale-oss-phase-2c`），其下挂 3 个不含 `.local-context.md` 的隔离子工作树：`oss-p2c-build`（主力施工）、`oss-p2c-review`（上下文隔离只读红队审查）、`oss-p2c-ux`（用户视角界面与真机验收）；由独立 `DeepSale-OSS-PHASE-2C` 总控会话推进，主力施工/测试委派 DSH 或 Claude Code（`DeepSeek V4.1 Flash 1214 · Vercel AI Gateway`，`effort=high`）。本地隔离飞书测试应用前置权限（5 项最小 Bot 权限 + 长连接事件/回调 + 零外部共享）已就绪，凭据严格保存在 gitignored 本地隔离文件，绝不入库。
+
 ### Phase 2B & 2B-1 ACCEPTED, MERGED TO `main`, AND PUSHED TO GITHUB（2026-12-25）
 
 - **总控最终独立验收与收口（提交 `823d5f9` + 本次文档回执，已确认旧污染提交 `b821a0a` 非祖先）**：产品负责人已完成界面人工验收，并裁定 TikHub 上游 HTTP 400 外部阻塞暂搁置（另行排查上游，不阻断 2B 收口），授权总控完成全面独立 Review 后直接合入 `main` 并推送 GitHub。总控在干净隔离副本（`tree 79f28af357bb3fafbec49e0aae8dfedb04f75be7`，无 `.local-context.md`）上完成全量独立复验，全部门禁通过且 0 阻断：

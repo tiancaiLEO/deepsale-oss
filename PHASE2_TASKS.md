@@ -17,9 +17,9 @@
 | **2. 后台异步抓取与随时停止** | `POST /api/v1/runs`（异步启动后台跑批立即返回 `run_id`，防止真抓+真判超时）；`GET /api/v1/runs` 与 `GET /api/v1/runs/{run_id}`（实时阶段与计数）；`POST /api/v1/runs/{run_id}/stop`（写 `stop.flag` 优雅停止）；`drivers/xhs_bsk.py`、`drivers/xhs_tikhub.py`、`env_guard.py`、`query_planner.py` | **「任务」视图运行条**：实时阶段进度（`抓取中 → 预筛 → 判官中 → 完成/已停止/熔断`）+ 已抓/预筛/已判计数 + **「立即停止」按钮**（刷新页面不丢状态） | **2A** 异步运行框架与 UI → **2B** 接真 BSK / TikHub |
 | **3. 预筛、真判官与待重判救回** | `llm_judge.py`（纯 stdlib 调 OpenAI 兼容 API，读工作区 `secrets.env`，复用 1C 证据核验与缓存）；`GET /api/v1/rejudge/queue`；`POST /api/v1/rejudge/run`（复用 1C `rejudge.apply`，只重判技术失败项） | **「待审核」顶部提示条**：有超时/解析失败项时显示「N 条待重判」+ **「一键重试判定」按钮** | **2A** 接口与 UI 按钮 → **2B** 接 Magpie `DeepSeek V4.1 Flash` 真判官 |
 | **4. 侧栏人工审核与拒因采集** | 复用 1E `GET /api/v1/leads`、`POST /api/v1/leads/{code}/review`（强制 `actor="human"`，记录 `reject_reason` 供调词与标错校准） | **「待审核」视图**：线索编号、平台标签、原帖链接、原文引用证据、未知项、**「通过（进入待推送）」按钮**、**「拒绝」按钮 + 快捷拒因标签**（同行广告/全职求职/非目标城市/过期/预算不符/自定义） | **2A** 完整交付 |
-| **5. 待推送确认与真实发卡** | `GET /api/v1/deliveries`（待推送/已推送/失败/待核对列表）；`POST /api/v1/deliveries/authorize`（生成或校验待推送单）；`POST /api/v1/deliveries/{id}/execute`（挂载 1D 单领防重发 + 实时 `material_hash` + `sinks/wecom.py` / `sinks/feishu.py`）；`POST /api/v1/deliveries/{id}/cancel`；`GET /api/v1/leads/{code}/copy`（生成只读话术） | **「待推送」视图**：列出已通过线索及对话 `deepsale_push` 建的待确认单；每条支持选出口目标（企微/飞书）、预览/一键生成话术、**「确认推送执行卡」按钮（含二次确认弹窗）**、**「取消」按钮**；发送明确失败显示 **「重试」按钮**，状态不明显示「待核对（禁止盲发）」 | **2A** 队列/弹窗/取消骨架 → **2C** 接真企微/飞书发卡 → **2D** 接话术与对话建单 |
-| **6. 线索库、本地导出与回执漏斗** | 复用 1E `POST /api/v1/export`（落盘工作区 `exports/*.csv` 与 `*.html`）+ `GET /api/v1/funnel`；新增 `POST /api/v1/deliveries/{id}/feedback`（复用 1D `feedback.py` 防重与防否定成单） | **「线索库」视图**：按状态/任务/行业包筛选；**「导出 CSV / HTML」按钮**（返回本机路径并可复制）；已推送线索卡片提供 **A（已联系）/ B（未联系）/ C（不感兴趣）/ D（已成单）快捷回执按钮**（Webhook 用户无需回调也能闭环漏斗） | **2A** 线索库/导出/快捷回执与漏斗联动 |
-| **7. 定时自动跑批与拒因调词迭代** | `scheduler.py` + `GET/POST/PATCH/DELETE /api/v1/schedules` + `POST /api/v1/schedules/{id}/trigger`（每 1h/2h/每日、与手动跑批互斥、重启仅恢复本工作区、零写宿主机计划任务）；`GET /api/v1/diagnose`（拒因直方图与调词建议） | **「设置 → 定时任务」面板**：新建/启停/删除定时规则（1h / 2h / 每日）、**「立即试跑一次」按钮**、最近执行记录与下次运行时间；**「看板」视图**：展示漏斗 + 拒因分布与换词建议 | **2C** 定时任务全落地 → **2D** 诊断工具联动 |
+| **5. 待推送加工、确认与真实发卡** | `GET /api/v1/deliveries`；`GET/POST /api/v1/leads/{code}/copy`（`card_copy.py` LLM 高价值情报卡加工）；`POST /api/v1/deliveries/authorize`；`POST /api/v1/deliveries/{id}/execute`（单领防重发 + 发前验活 + 飞书长连接主线 / 企微保留口子）；`POST /api/v1/deliveries/{id}/cancel` | **「待推送」与「已推送」视图**：预览/重生成完整情报卡（含来源平台/价值标/建议打法/话术）、选飞书或企微目标、二次确认真推、取消/重试；「已推送」展示真实发卡与多阶段 A/B/C/D 状态 | **2A** 骨架 → **2C** 全落地（见 `docs/2C_EXECUTION.md`） → **2D** 接对话建单 |
+| **6. 线索库、本地导出与多阶段回执漏斗** | `POST /api/v1/export` + `GET /api/v1/funnel`；侧栏按钮与 `feishu_ws.py` 回调共用 `feedback.py`（多阶段 A→B/C/D + 操作人留痕/白名单），回流 `feedback_profile.py` 与 `query_planner.py` | **「线索库」视图**：含平台标签筛选、导出 CSV/HTML、飞书卡片直点或侧栏登记 A/B/C/D，联动看板漏斗与调词 | **2A** 骨架 → **2C** 全落地（见 `docs/2C_EXECUTION.md`） |
+| **7. 定时自动跑批、补判队列与反馈调词迭代** | `scheduler.py` + `/api/v1/schedules`（工作区内嵌，自适应 BSK 频控节奏，定时补判 `needs_rejudge`，零写宿主机计划任务）；`query_planner.py` 消费 C/D 反馈；`GET /api/v1/diagnose` | **「设置 → 定时任务」面板**（新建/启停/删除/立即试跑）与 **「看板 / 调词」视图**（漏斗 + 拒因与反馈加权依据） | **2C** 全落地（见 `docs/2C_EXECUTION.md`） → **2D** 对话诊断联动 |
 | **8. 行业包 5 步孵化与人控转正** | `packs` 版本生命周期（`draft/trial/active`）；`POST /api/v1/packs/{pack}/eval` & `deepsale pack eval`；`POST /api/v1/packs/{pack}/promote`（仅限显式 `actor="human"` + 指定 `workspace` + `version`） | **「行业包 / 孵化」面板**：查看版本状态（`trial`/`active`）、**「查看评测对比」按钮**、**「确认转正此版本」按钮**（不点或刷新永不自动转正） | **2E** 全落地 |
 
 ---
@@ -34,8 +34,8 @@
 | `xhs_detail_comments`、`cover_ocr`、`env_guard`、`discovery_route` | **2B** | 抽出只读 `drivers/xhs_bsk.py`（独立 `BSK_HOME`、仅读公开页与首屏评论、0 写操作）+ `env_guard.py`（按工作区 2 次熔断、支持 `POST /api/v1/risk/resume` 人工恢复、Windows 无黑窗）+ 可选封面 OCR 降级 |
 | `early_stop`、`query_adapt`、`query_memory`、`query_pool`、`query_regen`、`query_stats`、`topic_seeds` | **2B** | **7 合 1 精简**为单一轻量 `query_planner.py`（首轮拆词 + 按拒因直方图改写表达 + 词表对账 + 早停），彻底消除全局活动行业耦合 |
 | `providers.tikhub` | **2B** | 抽出只读 `drivers/xhs_tikhub.py`（App V2 只读搜索/详情/评论），强制挂接 1C `EgressGate` + `BudgetLedger`（默认锁闭 0 费、用户自配 Key+预算开闸放量、重试计入、重启可对账），经同一 `XiaohongshuAdapter` 输出同构 `LeadSignal` |
-| `wecom_app`、`wecom_merged_card`、`wecom_text` + 飞书适配 + `scheduler` | **2C** | 抽出脱敏可配置的 `sinks/wecom.py` 与 `sinks/feishu.py`（挂接 1D `delivery.py` 单领授权链，凭据只读本工作区 `secrets.env`，无配置不阻断本地闭环）；落地按工作区隔离的 `scheduler.py`（`interval` 1h/2h、`daily`、`once`，与手动跑批互斥锁、重启只恢复本工作区，不注册宿主机 Windows 计划任务） |
-| `plugin/preset/cordis.patch.yml`、`plugin/src/node/agent.js`（8 工具）+ `exec_analysis`/`llm_copy` 轻量语义 | **2D** | 脱敏交付「深潜销售」Preset + 8 个核心工具（`deepsale_run`、`deepsale_status`、`deepsale_leads`、`deepsale_review`、`deepsale_push` 仅建待确认单、`deepsale_stop`、`deepsale_diagnose`、`deepsale_copy`），全部经 `ops.js` 走同连接 HMAC 挑战访问同一引擎 |
+| `exec_analysis`、`llm_copy`、`wecom_merged_card`、`wecom_app`、`wecom_text` + 飞书长连接 + `scheduler` + `risk_guard` 频控 | **2C** | 抽出零硬编码 `card_copy.py`（高价值情报卡）、`sinks/feishu.py` + `feishu_ws.py`（首选零域名长连接主线）、`sinks/wecom.py`（保留口子）、`scheduler.py`（工作区内嵌 + 自适应 BSK 节奏）；全部细则与开源四维解耦唯一见 [`docs/2C_EXECUTION.md`](docs/2C_EXECUTION.md) |
+| `plugin/preset/cordis.patch.yml`、`plugin/src/node/agent.js`（8 工具） | **2D** | 脱敏交付「深潜销售」Preset + 8 个核心工具（`deepsale_run`、`deepsale_status`、`deepsale_leads`、`deepsale_review`、`deepsale_push` 仅建待确认单、`deepsale_stop`、`deepsale_diagnose`、`deepsale_copy` 复用 2C `card_copy.py`），全部经 `ops.js` 走同连接 HMAC 挑战访问同一引擎 |
 | `experiment`（1,863 行） | **不迁（砍掉）** | 历史离线脚本不迁入；评测与前后对比由 2E 的 `deepsale pack eval` 轻量实现替代 |
 
 ---
@@ -86,17 +86,16 @@
   7. 客户端切换隔离、风险墙、空/错误/加载态不回归；
   8. 构建零差异、受影响前端测试更新后通过、后端测试零回归、隐私与防硬编码通过；改动仅限前端展示/前端测试/同步文档，独立 Review PASS 后才允许合并。
 
-### 2C · 真实企微 / 飞书推卡 + 工作区定时任务（每 1–2 小时）+ 双示范包 ①→⑦ 全跑通
-- **施工内容**：
-  1. 实现 `sinks/wecom.py`（企业微信应用/Webhook 卡片）与 `sinks/feishu.py`（飞书交互卡片/Webhook），接入 `POST /api/v1/deliveries/{id}/execute` 与 `POST /api/v1/sinks/test`（连通测试绝不发业务线索卡），严格挂载 1D `delivery.py` 的人工授权、实时 `material_hash` 防篡改、单领防双击重发及 A/B/C/D 回执记录（凭据只读工作区 `secrets.env`）。
-  2. 实现工作区隔离的 `scheduler.py` 与 `/api/v1/schedules`（列表/创建/启停/删除/立即试跑）+ 侧栏定时面板：支持设置 **每 1 小时 / 每 2 小时 / 每日** 定时跑批、手动与定时互斥锁（防撞批）、环境熔断自动暂停上报、进程重启仅恢复本工作区已启用的定时任务（**严禁写宿主机 Windows 计划任务**）。
-  3. 在隔离真 DSH 沙箱中，用 **`design` 和 `travel` 两个示范包**双双执行完整手动闭环（抓取 → 判官 → 侧栏待审核 → 点通过进待推送 → 点「推送」让测试企微/飞书真收卡 → 登记回执更新漏斗），并实测定时任务按周期自动触发跑批（测试中可用短间隔验证触发后再配置 1h/2h 持久化核验）。
-- **验收与退回条件**：未点审核/未点推送 0 发卡；双击推送严格 1 张卡；跨客户定时与推送零串台；测试企微或飞书真实收到带编号、原帖链接与原文证据的执行卡；Webhook 模式下侧栏快捷回执与漏斗精确同步；定时任务重启不丢配置且不干扰宿主机私有定时任务；**`design` 与 `travel` 两包均跑通 ①→⑦**。
+### 2C · 飞书交互卡主线（含企微口子）+ LLM 情报卡 + 反馈调词闭环 + 工作区定时 + 双包 ①→⑦
+
+> **唯一施工与验收真相源（SSOT）**：[`docs/2C_EXECUTION.md`](docs/2C_EXECUTION.md)（含完整目标边界、不做清单、情报卡与通道规格、`2C-0` 至 `2C-4` 分包任务及逐项 DONE；为避免多文档冲突，本处不再重复展开细则）。
+
+- **分包总览**：`2C-0` 清理 2B 小债（`N4`/`R3-P3-01`） → `2C-1` 情报卡加工 + 飞书长连接主线/企微保留口子 + 发前验活 + 反馈回流调词 + 四维解耦反例 → `2C-2` 工作区定时 + 自适应 BSK 节奏 + `needs_rejudge` 补判 → `2C-3` 侧栏 2C 接线、多平台「平台」展示与开源配置向导 → `2C-4` 独立审查、干净副本复验与隔离真 DSH 双示范包（`design` + `travel`）①→⑦ 真飞书收卡验收。
 
 ### 2D · 「深潜销售」对话 Preset + 8 个核心工具（双入口打通同一引擎）
 - **施工内容**：
   1. 脱敏交付 `plugin/preset/`（「深潜销售」Preset）与 `plugin/src/node/agent.js` 8 个核心工具（`deepsale_run`、`deepsale_status`、`deepsale_leads`、`deepsale_review`、`deepsale_push` 仅建待确认单不直接发卡、`deepsale_stop`、`deepsale_diagnose`、`deepsale_copy`），全部复用 `ops.js` 同连接 HMAC 挑战与引擎接口。
-  2. 补齐引擎侧只读诊断（`GET /api/v1/diagnose`：按拒因分布与漏斗给出换词建议）与只读话术建议（`GET /api/v1/leads/{code}/copy`：基于原文证据生成跟进话术，绝不自动发送），并在侧栏「待推送」接入话术预览按钮、在「看板」接入拒因诊断。
+  2. 补齐引擎侧只读诊断（`GET /api/v1/diagnose`：按拒因分布与漏斗给出换词建议）并在对话侧复用 2C 已落地的 `card_copy.py` / `GET /api/v1/leads/{code}/copy` 话术建议（绝不自动发送），在「看板」接入拒因诊断。
 - **验收与退回条件**：人在环红线压测——`deepsale_push` / 对话工具绝不能绕过人工确认直接发卡（仅建待确认单出现在侧栏「待推送」）；在「深潜销售」对话框提需求起批、停批、查状态、看诊断、写话术，与侧栏看到完全一致的批次、编号与漏斗数字。
 
 ### 2E · 行业包 5 步孵化 SOP + 第 3 个全新行业包跑通 ①→⑦
