@@ -55,6 +55,10 @@ const GET_ROUTES = [
   /^\/api\/v1\/runs\/run-[0-9a-f]{6,32}(?:\?|$)/,
   /^\/api\/v1\/rejudge\/queue(?:\?|$)/,
   /^\/api\/v1\/deliveries(?:\?|$)/,
+  /^\/api\/v1\/leads\/[^/]+\/copy(?:\?|$)/,
+  /^\/api\/v1\/settings\/sinks(?:\?|$)/,
+  /^\/api\/v1\/sinks\/feishu\/chats(?:\?|$)/,
+  /^\/api\/v1\/schedules(?:\?|$)/,
 ]
 const POST_ROUTES = [
   /^\/api\/v1\/batches\/run$/,
@@ -71,7 +75,26 @@ const POST_ROUTES = [
   /^\/api\/v1\/settings\/test-llm$/,
   /^\/api\/v1\/settings\/sources$/,
   /^\/api\/v1\/leads\/[^/]+\/verify$/,
+  /^\/api\/v1\/leads\/[^/]+\/copy$/,
+  /^\/api\/v1\/settings\/sinks$/,
+  /^\/api\/v1\/sinks\/feishu\/ws$/,
+  /^\/api\/v1\/sinks\/test$/,
+  /^\/api\/v1\/schedules$/,
+  /^\/api\/v1\/schedules\/[A-Za-z0-9][A-Za-z0-9._:-]{0,96}$/,
+  /^\/api\/v1\/schedules\/[A-Za-z0-9][A-Za-z0-9._:-]{0,96}\/trigger$/,
 ]
+const PATCH_ROUTES = [
+  /^\/api\/v1\/schedules\/[A-Za-z0-9][A-Za-z0-9._:-]{0,96}$/,
+]
+const DELETE_ROUTES = [
+  /^\/api\/v1\/schedules\/[A-Za-z0-9][A-Za-z0-9._:-]{0,96}$/,
+]
+const ROUTES_BY_METHOD = {
+  GET: GET_ROUTES,
+  POST: POST_ROUTES,
+  PATCH: PATCH_ROUTES,
+  DELETE: DELETE_ROUTES,
+}
 const PROOF = /^[0-9a-f]{64}$/
 
 /** The most recent transport facts, for tests and diagnostics only. */
@@ -544,8 +567,8 @@ async function openVerified(target) {
 /** One authenticated console call, on the connection that was just verified. */
 export async function call(path, options = {}) {
   const method = String(options.method || 'GET').toUpperCase()
-  if (method !== 'GET' && method !== 'POST') return failure(405, 'method_not_allowed')
-  const allowed = method === 'GET' ? GET_ROUTES : POST_ROUTES
+  const allowed = ROUTES_BY_METHOD[method]
+  if (!allowed) return failure(405, 'method_not_allowed')
   if (!allowed.some((pattern) => pattern.test(path))) {
     return failure(403, 'route_not_allowed', 'only the read routes and the approved writes are proxied')
   }
@@ -769,6 +792,61 @@ export function cancelDelivery(deliveryId, payload) {
 
 export function deliveryFeedback(deliveryId, payload) {
   return call('/api/v1/deliveries/' + encodeURIComponent(String(deliveryId)) + '/feedback', {
+    method: 'POST',
+    body: payload || {},
+  })
+}
+
+export function leadCopy(leadRef, payload) {
+  return call('/api/v1/leads/' + encodeURIComponent(String(leadRef)) + '/copy', {
+    method: 'POST',
+    body: payload || {},
+  })
+}
+
+export function settingsSinks() {
+  return call('/api/v1/settings/sinks')
+}
+
+export function saveSinks(payload) {
+  return call('/api/v1/settings/sinks', { method: 'POST', body: payload || {} })
+}
+
+export function feishuChats() {
+  return call('/api/v1/sinks/feishu/chats')
+}
+
+export function feishuWs(payload) {
+  return call('/api/v1/sinks/feishu/ws', { method: 'POST', body: payload || {} })
+}
+
+export function testSink(payload) {
+  return call('/api/v1/sinks/test', { method: 'POST', body: payload || {} })
+}
+
+export function schedules() {
+  return call('/api/v1/schedules')
+}
+
+export function createSchedule(payload) {
+  return call('/api/v1/schedules', { method: 'POST', body: payload || {} })
+}
+
+export function updateSchedule(scheduleId, payload) {
+  return call('/api/v1/schedules/' + encodeURIComponent(String(scheduleId)), {
+    method: 'PATCH',
+    body: payload || {},
+  })
+}
+
+export function deleteSchedule(scheduleId) {
+  return call('/api/v1/schedules/' + encodeURIComponent(String(scheduleId)), {
+    method: 'DELETE',
+  })
+}
+
+export function triggerSchedule(scheduleId, payload) {
+  return call('/api/v1/schedules/' + encodeURIComponent(String(scheduleId)) + '/trigger', {
     method: 'POST',
     body: payload || {},
   })

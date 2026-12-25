@@ -4490,7 +4490,7 @@ def _feedback_record(store, delivery: dict) -> dict | None:
         "delivery-%d" % int(delivery["delivery_id"])
     )
     row = store._connection.execute(
-        "SELECT reply, state, recorded_at, updated_at FROM feedback_events "
+        "SELECT reply, state, recorded_at, updated_at, operator_id, source FROM feedback_events "
         "WHERE delivery_ref = ? ORDER BY event_id DESC LIMIT 1",
         (reference,),
     ).fetchone()
@@ -4501,6 +4501,8 @@ def _feedback_record(store, delivery: dict) -> dict | None:
         "state": row["state"],
         "recorded_at": row["recorded_at"],
         "updated_at": row["updated_at"],
+        "operator_id": row["operator_id"] if "operator_id" in row.keys() else None,
+        "source": row["source"] if "source" in row.keys() else None,
     }
 
 

@@ -1485,6 +1485,146 @@ async function scenarioSecurity(root) {
   return { closing: closing.stats, omitting: omitting.stats }
 }
 
+async function scenarioTwoC(root) {
+  rmSync(root, { recursive: true, force: true })
+  mkdirSync(root, { recursive: true })
+  const files = engineFiles(root, 'self-hosted', 'default')
+  const engine = spawnEngine(root)
+  const record = await waitForService(files)
+  files.workspace = record.workspace
+  files.client = record.client
+  useEnv(clientEnv(files))
+  try {
+    const run = await ops.runBatch({ marker: 'E2E2C-' + Date.now().toString(36).toUpperCase() })
+    const leads = await ops.leads({ batch_id: run.ok ? run.body.batch_id : '' })
+    const target = leads.ok
+      ? leads.body.leads.find((lead) => lead.state === 'pending_review')
+      : null
+    check('2c: sample batch yields a pending-review lead for copy', Boolean(run.ok && target), target && target.lead_code)
+    if (target) {
+      const reviewed = await ops.reviewLead(target.lead_code, {
+        actor: 'human',
+        scope: 'review_only',
+        decision: 'pass',
+      })
+      check('2c: review pass succeeds before copy preview', reviewed.ok === true, reviewed.ok ? null : reviewed)
+      const copy = await ops.call('/api/v1/leads/' + encodeURIComponent(target.lead_code) + '/copy')
+      check(
+        '2c: intelligence copy GET returns platform, touch label and material hash',
+        copy.ok &&
+          copy.body.copy &&
+          typeof copy.body.copy.material_hash === 'string' &&
+          copy.body.copy.material_hash.length === 64 &&
+          copy.body.copy.platform &&
+          copy.body.copy.platform_label &&
+          typeof copy.body.copy.supports_comment === 'boolean' &&
+          typeof copy.body.copy.first_touch_label === 'string',
+        copy.ok ? Object.keys(copy.body.copy || {}) : copy,
+      )
+      const regenerated = await ops.leadCopy(target.lead_code, { actor: 'human', regenerate: true })
+      check(
+        '2c: intelligence copy POST regenerate returns a material hash',
+        regenerated.ok &&
+          regenerated.body.copy &&
+          typeof regenerated.body.copy.material_hash === 'string' &&
+          regenerated.body.copy.material_hash.length === 64,
+        regenerated.ok ? regenerated.body.regenerated : regenerated,
+      )
+    }
+    const sinksDoc = await ops.settingsSinks()
+    check(
+      '2c: settings/sinks GET answers masked credential summary only',
+      sinksDoc.ok &&
+        sinksDoc.body.credentials &&
+        typeof sinksDoc.body.credentials.feishu === 'object' &&
+        typeof sinksDoc.body.credentials.wecom === 'object',
+      sinksDoc.ok ? Object.keys(sinksDoc.body) : sinksDoc,
+    )
+    const listed = await ops.schedules()
+    check(
+      '2c: schedules GET lists rules and scheduler state',
+      listed.ok && Array.isArray(listed.body.rules) && typeof listed.body.scheduler_running === 'boolean',
+      listed.ok ? listed.body.count : listed,
+    )
+    const created = await ops.createSchedule({
+      actor: 'human',
+      schedule_type: 'every_1h',
+      timezone: '+08:00',
+      pack: { name: 'design', version: '1.0.0' },
+      source: 'sample',
+      enabled: true,
+    })
+    const scheduleId = created.ok && created.body.schedule ? created.body.schedule.id : ''
+    check(
+      '2c: schedule POST creates a workspace rule',
+      created.ok && /^sch-[0-9a-f]+$/.test(scheduleId),
+      created.ok ? scheduleId : created,
+    )
+    if (scheduleId) {
+      const patched = await ops.updateSchedule(scheduleId, { actor: 'human', enabled: false })
+      check(
+        '2c: schedule PATCH disables the rule through the verified proxy',
+        patched.ok && patched.body.schedule && patched.body.schedule.enabled === false,
+        patched.ok ? patched.body.schedule.enabled : patched,
+      )
+      const proxy = serviceModule.createProxyHandler({ ops, env: clientEnv(files) })
+      const proxyPatch = await invokeProxy(proxy, {
+        url: '/deepsale/api/v1/schedules/' + scheduleId,
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ actor: 'human', enabled: true }),
+      })
+      check(
+        '2c: proxy PATCH schedule rule succeeds and re-enables it',
+        proxyPatch.status === 200 &&
+          proxyPatch.json &&
+          proxyPatch.json.ok === true &&
+          proxyPatch.json.schedule &&
+          proxyPatch.json.schedule.enabled === true,
+        proxyPatch.status,
+      )
+      const refusedPatch = await invokeProxy(proxy, {
+        url: '/deepsale/api/v1/status',
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      })
+      check(
+        '2c: proxy refuses non-schedule PATCH before any engine call',
+        refusedPatch.status === 403 && refusedPatch.json && refusedPatch.json.error === 'route_not_allowed',
+        refusedPatch.status,
+      )
+      const triggered = await ops.triggerSchedule(scheduleId, { actor: 'human' })
+      check(
+        '2c: schedule trigger POST runs once without auto push',
+        triggered.ok && typeof triggered.body.triggered === 'boolean',
+        triggered.ok ? triggered.body.triggered : triggered,
+      )
+      const proxyDelete = await invokeProxy(proxy, {
+        url: '/deepsale/api/v1/schedules/' + scheduleId,
+        method: 'DELETE',
+      })
+      check(
+        '2c: proxy DELETE schedule rule succeeds',
+        proxyDelete.status === 200 &&
+          proxyDelete.json &&
+          proxyDelete.json.ok === true &&
+          proxyDelete.json.deleted === true,
+        proxyDelete.status,
+      )
+      const after = await ops.schedules()
+      check(
+        '2c: deleted schedule rule is gone',
+        after.ok && after.body.rules.every((rule) => rule.id !== scheduleId),
+        after.ok ? after.body.count : after,
+      )
+    }
+    return { schedule_id: scheduleId, batch: run.ok ? run.body.batch_id : null }
+  } finally {
+    await shutdownEngine(engine, files)
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2)
   let root = null
@@ -1505,13 +1645,14 @@ async function main() {
   const agency = await scenarioAgency(join(root, 'agency'))
   const security = await scenarioSecurity(join(root, 'security'))
   const twoA = await scenarioTwoA(join(root, 'two-a'))
+  const twoC = await scenarioTwoC(join(root, 'two-c'))
 
   const summary = {
     schema: 'deepsale.p1e.host-e2e/1',
     generated_at: new Date().toISOString(),
     runner: 'plugin/scripts/e2e-host.mjs',
     engine: { implementation: 'core/deepsale/service.py', transport: '127.0.0.1 dynamic port' },
-    scenarios: { single, agency, security, two_a: twoA },
+    scenarios: { single, agency, security, two_a: twoA, two_c: twoC },
     checks: results,
     failures,
     ok: failures === 0,

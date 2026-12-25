@@ -396,7 +396,7 @@ test('LeadDrawer review actions: pass, reject with optional free-text reason, no
     anchors[0].props.href,
     'https://www.xiaohongshu.com/explore/abc123?xsec_token=TOK1&xsec_source=pc_search',
   )
-  assert.equal(textOf(anchors[0]), '打开原帖')
+  assert.equal(textOf(anchors[0]), '打开小红书原文')
   const visible = textOutsideDetails(tree)
   assert.equal(visible.includes('TOK1'), false)
   assert.equal(visible.includes('machine-hidden-value'), false)
@@ -491,7 +491,7 @@ test('LeadDrawer live layout: 原帖摘要 first (no raw text), source has only 
   // Exactly one original-post anchor; token stays in href, visible label is plain.
   const anchors = findByType(drawer, 'a')
   assert.equal(anchors.length, 1)
-  assert.equal(textOf(anchors[0]), '打开原帖')
+  assert.equal(textOf(anchors[0]), '打开小红书原文')
   assert.equal(anchors[0].props.target, '_blank')
   assert.equal(anchors[0].props.rel, 'noopener noreferrer')
 
@@ -965,8 +965,9 @@ test('LeadDrawer approved lead exposes a real push-card entry that respects busy
   assert.ok(textOf(button).includes('去推送执行卡'))
   assert.ok(button.props.className.includes('primary'))
   const drawerText = textOf(harness.tree)
-  assert.ok(drawerText.includes('不会自动外发'))
-  assert.ok(drawerText.includes('2C 阶段接入'))
+  assert.ok(drawerText.includes('本地模拟不会真实外发'))
+  assert.ok(drawerText.includes('绝不会自动推卡'))
+  assert.equal(drawerText.includes('2C 阶段接入'), false)
   assert.equal(drawerText.includes('已推送 · 2C 阶段接入'), false)
   button.props.onClick()
   assert.equal(calls.length, 1)
@@ -1000,9 +1001,9 @@ test('LeadDrawer approved lead exposes a real push-card entry that respects busy
   })
   assert.equal(findByTestId(deliveredHarness.tree, 'drawer-goto-push-DS-APP-PUSH').length, 0)
   const deliveredText = textOf(deliveredHarness.tree)
-  assert.ok(deliveredText.includes('已在本地模拟出口完成模拟交付'))
-  assert.ok(deliveredText.includes('不会发生任何真实外发'))
-  assert.ok(deliveredText.includes('2C 阶段接入'))
+  assert.ok(deliveredText.includes('已推送执行反馈卡，等待回执'))
+  assert.ok(deliveredText.includes('本地模拟通道不会真实外发'))
+  assert.equal(deliveredText.includes('2C 阶段接入'), false)
 
   // Feedback B -> archived badge, no push entry, honest note.
   const archivedHarness = createHookHarness()
@@ -1018,7 +1019,7 @@ test('LeadDrawer approved lead exposes a real push-card entry that respects busy
   const archivedText = textOf(archivedHarness.tree)
   assert.ok(archivedText.includes('已归档'))
   assert.ok(archivedText.includes('已记录回执：B 未联系'))
-  assert.ok(archivedText.includes('2C 阶段接入'))
+  assert.equal(archivedText.includes('2C 阶段接入'), false)
   assert.equal(archivedText.includes('去推送执行卡'), false)
 
   // Pending-review lead never shows the push entry.
@@ -1994,6 +1995,7 @@ test('LeadsView compact library: 6-column rows, focusbar, pack chips, include ch
   assert.deepEqual(findByType(harness.tree, 'th').map((node) => textOf(node)), [
     '编号',
     '包',
+    '平台',
     '标题',
     '摘要',
     '状态',
@@ -2826,7 +2828,7 @@ test('InsightsView groups settings, shows human mode/identity, risk recovery and
     false,
   )
   assert.ok(textOf(byTestId(tree, 'settings-run-card')).includes('每批最多加载 12 页'))
-  assert.ok(textOf(byTestId(tree, 'settings-run-card')).includes('2B 仅本机只读跑批、人工审核与本地模拟交付'))
+  assert.ok(textOf(byTestId(tree, 'settings-run-card')).includes('飞书/企微为真实通道'))
   assert.ok(text.includes('本机自托管'))
   assert.ok(text.includes('self-hosted/default'))
   assert.equal(textOf(byTestId(tree, 'settings-identity')), 'self-hosted/default')
@@ -2905,8 +2907,8 @@ test('ReviewView push/ended tabs use live empty states and honest 2B archive row
   await flush(harness)
   assert.equal(findByTestId(harness.tree, 'push-empty-sent').length, 1)
   const emptySent = textOf(byTestId(harness.tree, 'push-empty-sent'))
-  assert.ok(emptySent.includes('还没有推送记录。审核通过后，推送执行卡会出现在这里；回执记录在下方手动登记。'))
-  assert.ok(emptySent.includes('2B 阶段：推送与回执为本地模拟，不真实外发、不会自动回传'))
+  assert.ok(emptySent.includes('还没有推送记录。审核通过后，推送执行卡会出现在这里；回执状态与多阶段跟进记录会同步展示。'))
+  assert.equal(emptySent.includes('2B 阶段'), false)
   byTestId(harness.tree, 'push-filter-contacted').props.onClick()
   await flush(harness)
   assert.equal(findByTestId(harness.tree, 'push-empty-contacted').length, 1)
@@ -3119,8 +3121,8 @@ test('ReviewView pipeline filters push sub-states and a 结束 tab lists rejecte
   await flush(harness)
   assert.equal(findByTestId(harness.tree, 'push-drawer').length, 1)
   assert.equal(textOf(byTestId(harness.tree, 'push-drawer-summary-DS-SENT')), '已推送待回执摘要')
-  assert.ok(textOf(byTestId(harness.tree, 'push-drawer-hint-DS-SENT')).includes('已发出本地模拟执行卡，等待回执。回执可在下方手动登记 A/B/C/D；2B 阶段不会从企微自动回传。'))
-  assert.ok(textOf(byTestId(harness.tree, 'push-drawer-2b-note-DS-SENT')).includes('2B 阶段边界'))
+  assert.ok(textOf(byTestId(harness.tree, 'push-drawer-hint-DS-SENT')).includes('已发出执行反馈卡，等待回执。可在下方登记 A/B/C/D，飞书卡片支持手机直点多阶段回传并随回执同步刷新；超过 14 天自动降级为本地留痕。'))
+  assert.ok(textOf(byTestId(harness.tree, 'push-drawer-channel-note-DS-SENT')).includes('通道说明：飞书卡片回调支持多阶段回传'))
   byTestId(harness.tree, 'push-drawer-close').props.onClick()
   await flush(harness)
   assert.equal(findByTestId(harness.tree, 'push-drawer').length, 0)
@@ -3168,8 +3170,8 @@ test('ReviewView pipeline filters push sub-states and a 结束 tab lists rejecte
   const pendingDrawer = byTestId(harness.tree, 'push-drawer')
   assert.ok(textOf(pendingDrawer).includes('推送执行卡'))
   assert.ok(textOf(pendingDrawer).includes('取消/撤出待推送'))
-  assert.ok(textOf(pendingDrawer).includes('已通过，停在「待推送」。2B 阶段点「推送执行卡」只写入本工作区本地模拟交付记录，不会真实发企微/飞书；本地模拟完成后进入「已推送」。'))
-  assert.ok(textOf(byTestId(harness.tree, 'push-drawer-2b-note-DS-PENDING')).includes('2C 阶段接入'))
+  assert.ok(textOf(pendingDrawer).includes('已通过，停在「待推送」。可在上方查看完整情报卡预览并点「重新生成话术」'))
+  assert.ok(textOf(byTestId(harness.tree, 'push-drawer-channel-note-DS-PENDING')).includes('飞书/企微为真实通道'))
   assert.equal(textOf(byTestId(harness.tree, 'push-drawer-summary-DS-PENDING')), '待推送证据摘要')
   assert.equal(textOutsideDetails(pendingDrawer).includes('RAW-PENDING-TEXT'), false)
   byTestId(harness.tree, 'push-drawer-close').props.onClick()
@@ -3800,6 +3802,7 @@ test('InsightsView clears budget draft and LLM result on scope switch and blocks
   }
   harness.mount(client.InsightsView, baseProps)
   await harness.settle(2)
+  fetchCalls.length = 0
   byTestId(harness.tree, 'tikhub-budget-input').props.onChange({ target: { value: '9.99' } })
   harness.rerender()
   assert.equal(byTestId(harness.tree, 'tikhub-budget-input').props.value, '9.99')

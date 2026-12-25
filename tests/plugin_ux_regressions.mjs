@@ -386,7 +386,7 @@ check('D6 panelPackKey rejects stale/foreign selection and keeps exact controlle
     exports.packKeyOf({ name: 'travel', version: '2.0.0' }) === 'travel@2.0.0')
 
 // D7: natural-language hint in both target inputs.
-const splitHint = '提示：直接用自然语言描述目标客户与诉求；真实跑批前会自动结合当前行业包与目标城市消化生成小红书买家检索词（可用「词」锁定精确词）。'
+const splitHint = '提示：直接用自然语言描述目标客户与诉求；真实跑批前会自动结合当前行业包与目标城市消化生成买家检索词（可用「词」锁定精确词）。'
 check('D7 TasksView target split hint visible', textOf(tasksTree).includes(splitHint))
 check('D7 QueryPlanPanel target split hint visible', textOf(plansTree).includes(splitHint))
 const plannedRunsTree = render(exports.TasksView, {
@@ -1550,5 +1550,60 @@ check('R5 D5-02 archive machine note counts pack-filtered auto rejects',
   source.includes("packFilter !== 'all'\n      ? archivePackFiltered.filter((lead) => lead && lead.state === 'rejected_auto').length") &&
     !source.includes("packFilter !== 'all'\n      ? archiveBaseRows.filter((lead) => lead && lead.state === 'rejected_auto').length") &&
     code.includes("packFilter !== 'all'\n      ? archivePackFiltered.filter((lead) => lead && lead.state === 'rejected_auto').length"))
+
+// Phase 2C-3: dynamic platform display, real push intelligence card, delivered
+// multi-stage sync, Feishu 3-step wizard, WeCom gate, schedules and feedback weights.
+check('2C-3 platform display is data-driven and never hardcodes the original-link label',
+  typeof exports.platformDisplayLabel === 'function' &&
+    exports.platformDisplayLabel('boss') === 'BOSS直聘' &&
+    exports.platformDisplayLabel('boss_zhipin') === 'BOSS直聘' &&
+    exports.platformDisplayLabel('custom_forum') === 'custom_forum' &&
+    exports.platformDisplayLabel('') === '未知平台' &&
+    exports.platformDisplayLabel('x', '显式平台') === '显式平台' &&
+    !source.includes('打开小红书原文') &&
+    !code.includes('打开小红书原文') &&
+    source.includes("'data-testid': 'lead-drawer-platform-'") &&
+    source.includes("'data-testid': 'lead-platform-'") &&
+    source.includes("'data-testid': 'push-card-platform-'") &&
+    source.includes("'data-testid': 'delivered-platform-'"))
+check('2C-3 push intelligence preview, regenerate, target/verify confirm and delivered multi-stage sync are present',
+  source.includes("'data-testid': 'push-copy-preview-'") &&
+    source.includes("'data-testid': 'push-regenerate-'") &&
+    source.includes("'data-testid': 'push-verify-unverified-'") &&
+    source.includes('push-verify-confirm-') &&
+    source.includes("'data-testid': 'delivered-records-panel'") &&
+    source.includes("'data-testid': 'delivered-feedback-'") &&
+    source.includes('本地状态已更新；飞书卡片超过主动更新时效已自动降级留痕') &&
+    source.includes('仍确认推送（跳过本次验活）') &&
+    source.includes('原帖已失效或不可访问，已阻断发送（不会发卡）'))
+check('2C-3 settings exposes Feishu 3-step zero-domain wizard, permissions and WeCom dual-tier gates',
+  source.includes("'data-testid': 'feishu-wizard'") &&
+    source.includes("'data-testid': 'feishu-save-credentials'") &&
+    source.includes("'data-testid': 'feishu-ws-start'") &&
+    source.includes("'data-testid': 'feishu-refresh-bind'") &&
+    source.includes("'data-testid': 'feishu-load-chats'") &&
+    source.includes("'data-testid': 'feishu-allowed-operators'") &&
+    source.includes("'data-testid': 'feishu-test-card'") &&
+    source.includes('im:message:p2p_msg:readonly') &&
+    source.includes('im.message.receive_v1') &&
+    source.includes('需在企微后台配置企业可信 IP（否则易触发 60020）') &&
+    source.includes('按钮自动回传需公网 HTTPS 回调域名（归后续版本，当前可在侧栏登记回执）') &&
+    source.includes('在飞书中给机器人发一句「你好」即可自动绑定单聊，无需手抄 ID'))
+check('2C-3 schedule panel and feedback-weighting display are wired with honest copy',
+  source.includes("'data-testid': 'schedule-panel'") &&
+    source.includes("'data-testid': 'schedule-load'") &&
+    source.includes("'data-testid': 'schedule-create'") &&
+    source.includes("'data-testid': 'schedule-risk-paused-'") &&
+    source.includes('仅工作区进程内调度，不写 Windows 计划任务；定时严禁自动推卡') &&
+    source.includes("'data-testid': 'query-plan-feedback-weighting'") &&
+    source.includes('仅影响本工作区搜索词排序，绝不改写行业包源文件') &&
+    source.includes("'data-testid': 'query-plan-preferred'") &&
+    source.includes("'data-testid': 'query-plan-suppressed'") &&
+    code.includes("'data-testid': 'query-plan-feedback-weighting'"))
+check('2C-3 LeadsView scope switch resets allStatus and filterError (2C-0 review closeout)',
+  source.includes('setAllStatus(null)') &&
+    source.includes('setFilterError(null)') &&
+    code.includes('setAllStatus(null)') &&
+    code.includes('setFilterError(null)'))
 
 console.log(JSON.stringify({ ok: true, tool: 'plugin_ux_regressions', checks }))

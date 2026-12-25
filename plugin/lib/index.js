@@ -18,6 +18,9 @@ export const inject = ['webServer', 'commands']
 export const ROUTE_PREFIX = '/deepsale'
 export const PLUGIN_VERSION = '0.1.0'
 const MAX_PROXY_BODY = 65536
+// PATCH/DELETE are only ever forwarded to one explicitly approved schedule rule
+// route; every other path is refused before ops is consulted.
+const SCHEDULE_WRITE_PATH = /^\/api\/v1\/schedules\/[A-Za-z0-9][A-Za-z0-9._:-]{0,96}$/
 
 function sendJson(res, status, payload) {
   const data = Buffer.from(JSON.stringify(payload), 'utf8')
@@ -114,17 +117,21 @@ export function createProxyHandler(deps = {}) {
       return sendJson(res, 404, { ok: false, error: 'unknown_path' })
     }
     const forwarded = pathname.slice(ROUTE_PREFIX.length) + (url.search || '')
-    if (req.method !== 'GET' && req.method !== 'POST') {
+    if (req.method !== 'GET' && req.method !== 'POST' && req.method !== 'PATCH' && req.method !== 'DELETE') {
       return sendJson(res, 405, { ok: false, error: 'method_not_allowed' })
     }
     if (forwarded === '/api/v1/shutdown' || forwarded.startsWith('/api/v1/shutdown?') || !forwarded.startsWith('/api/v1/')) {
+      return sendJson(res, 403, { ok: false, error: 'route_not_allowed' })
+    }
+    const apiPath = pathname.slice(ROUTE_PREFIX.length)
+    if ((req.method === 'PATCH' || req.method === 'DELETE') && !SCHEDULE_WRITE_PATH.test(apiPath)) {
       return sendJson(res, 403, { ok: false, error: 'route_not_allowed' })
     }
     const target = typeof client.resolveConnection === 'function' ? client.resolveConnection(deps.env) : null
     const mismatch = identityHeaderMismatch(req, target)
     if (mismatch) return sendJson(res, 403, { ok: false, error: mismatch.code, detail: mismatch.detail })
     let body
-    if (req.method === 'POST') {
+    if (req.method === 'POST' || req.method === 'PATCH') {
       const read = await readBody(req)
       if (read.error) return sendJson(res, 400, { ok: false, error: read.error })
       body = read.value

@@ -477,7 +477,7 @@ test('TasksView aligns with live board: task cards, 7 metrics, keywords/reject c
 
   // Header, readiness bar (no BrowserSkill), honest schedule banner.
   assert.ok(findByType(tree, 'h1').some((node) => textOf(node) === '任务'))
-  assert.ok(textOf(tree).includes('采集小红书买家需求，按批次查看进度和审核线索。'))
+  assert.ok(textOf(tree).includes('采集目标平台买家需求，按批次查看进度和审核线索。'))
   const readiness = byTestId(tree, 'task-readiness-bar')
   assert.ok(readiness)
   assert.ok(textOf(byTestId(tree, 'task-source-sample')).includes('离线样例：可用'))
@@ -487,8 +487,8 @@ test('TasksView aligns with live board: task cards, 7 metrics, keywords/reject c
   recheck.props.onClick()
   assert.equal(refreshes, 1)
   const schedule = textOf(byTestId(tree, 'schedule-banner'))
-  assert.ok(schedule.includes('定时跑批（2C 阶段接入）'))
-  assert.ok(schedule.includes('2B 仅支持手动跑批'))
+  assert.ok(schedule.includes('定时任务（工作区级 · 进程内调度）'))
+  assert.ok(schedule.includes('定时严禁自动推卡'))
   assert.equal(textOf(tree).includes('BrowserSkill'), false)
   assert.equal(textOf(tree).includes('正常抓取'), false)
 
@@ -678,7 +678,7 @@ test('TasksView empty state keeps composer, readiness, schedule banner and revie
   const tree = harness.tree
   assert.ok(findByType(tree, 'h1').some((node) => textOf(node) === '任务'))
   assert.ok(byTestId(tree, 'task-readiness-bar'))
-  assert.ok(textOf(byTestId(tree, 'schedule-banner')).includes('2C 阶段接入'))
+  assert.ok(textOf(byTestId(tree, 'schedule-banner')).includes('定时严禁自动推卡'))
   assert.ok(byTestId(tree, 'start-run'))
   assert.ok(byTestId(tree, 'goal-input'))
   assert.ok(textOf(byTestId(tree, 'source-hint')).includes('未访问任何真实平台'))

@@ -226,6 +226,113 @@ function feedbackLabel(entry) {
   return reply || '已登记'
 }
 
+const FOLLOW_BADGE_LABELS = {
+  pending: '待反馈',
+  A: 'A 已联系',
+  B: 'B 未联系',
+  C: 'C 不感兴趣',
+  D: 'D 已成单',
+}
+
+function feedbackFollowBadge(feedback) {
+  const entry = feedback && typeof feedback === 'object' ? feedback : null
+  if (!entry) return { code: 'pending', label: FOLLOW_BADGE_LABELS.pending, tone: 'warn' }
+  const reply = String(entry.reply || '').trim().toUpperCase()
+  const state = String(entry.state || '').trim()
+  const code = FOLLOW_BADGE_LABELS[reply]
+    ? reply
+    : FEEDBACK_STATE_TO_CODE[state] || ''
+  if (!code) return { code: 'pending', label: FOLLOW_BADGE_LABELS.pending, tone: 'warn' }
+  const tone = code === 'D' ? 'ok' : code === 'C' ? 'err' : code === 'A' ? 'acc' : ''
+  return { code, label: FOLLOW_BADGE_LABELS[code], tone }
+}
+
+function feedbackNoticeText(letter, doc) {
+  const state = doc && doc.feedback && typeof doc.feedback === 'object' ? doc.feedback.state : ''
+  const label = feedbackLabel({ reply: letter, state }) || FEEDBACK_LABELS[letter] || String(letter || '')
+  let text = '已登记回执 ' + label + '；A 不计入成交，仅 D 计为成交。'
+  const sync = doc && doc.card_sync && typeof doc.card_sync === 'object' ? doc.card_sync : null
+  if (sync && sync.degraded) {
+    text += ' 本地状态已更新；飞书卡片超过主动更新时效已自动降级留痕'
+  } else if (sync && sync.synced) {
+    text += ' 飞书卡片已同步更新。'
+  }
+  return text
+}
+
+function deliveryChannelLabel(target, record) {
+  const raw = target === undefined || target === null ? '' : String(target).trim()
+  const entry = record && typeof record === 'object' ? record : {}
+  if (raw === 'feishu_im') {
+    const chatType = String(entry.chat_type || entry.chatType || '').trim().toLowerCase()
+    if (chatType === 'p2p') return '飞书单聊'
+    if (chatType === 'group') return '飞书群聊'
+    return '飞书执行反馈卡'
+  }
+  if (raw === 'wecom_webhook') return '企业微信群机器人'
+  if (raw === 'wecom_app') return '企业微信自建应用'
+  if (raw === 'simulated_local' || raw === 'simulated_im_card') return '本地模拟通道'
+  const fallback = String(entry.target_label || '').trim()
+  return fallback || '未记录通道'
+}
+
+const SCHEDULE_STATUS_LABELS = {
+  completed: '已完成',
+  ok: '已完成',
+  failed: '运行失败',
+  stopped: '已停止',
+  running: '运行中',
+  skipped_busy: '已有运行中批次，本次跳过',
+  skipped_risk_wall: '风控熔断已暂停',
+  risk_wall: '风控熔断已暂停',
+  skipped_cooldown: '冷却中，本次跳过',
+  cooldown: '冷却中，本次跳过',
+  skipped_paid_source_closed: '付费源未开闸，本次跳过',
+  paid_source_not_enabled: '付费源未开闸，本次跳过',
+  missed_while_offline: '离线期间错过，已按规则不补跑',
+}
+
+function scheduleStatusLabel(status) {
+  const key = status === undefined || status === null ? '' : String(status).trim()
+  if (!key) return '尚未运行'
+  return SCHEDULE_STATUS_LABELS[key] || '状态已更新'
+}
+
+const SCHEDULE_CADENCE_LABELS = {
+  every_1h: '每 1 小时',
+  every_2h: '每 2 小时',
+  daily: '每日',
+  once: '仅一次',
+}
+
+function scheduleCadenceLabel(rule) {
+  const item = rule && typeof rule === 'object' ? rule : {}
+  const kind = String(item.schedule_type || item.type || '').trim()
+  const label = SCHEDULE_CADENCE_LABELS[kind] || '周期未明'
+  if (kind === 'daily') return label + ' ' + (item.time ? String(item.time) : '—')
+  if (kind === 'once') return label + (item.run_at ? ' · ' + formatAge(item.run_at) : '')
+  return label
+}
+
+function sinkFailureLabel(failure) {
+  const code = failure && typeof failure === 'object' ? String(failure.code || failure.error || '').trim() : ''
+  const detail = failure && typeof failure === 'object' ? String(failure.detail || '').trim() : ''
+  const raw = detail || code
+  if (ERROR_LABELS[raw]) return ERROR_LABELS[raw]
+  if (/^feishu_code_(\d+)$/i.test(raw)) {
+    return '飞书接口拒绝发送（业务码 ' + raw.replace(/^feishu_code_/i, '') + '）；请检查应用权限与会话绑定'
+  }
+  if (/^feishu_token_code_(\d+)$/i.test(raw)) {
+    return '飞书应用鉴权被拒绝（业务码 ' + raw.replace(/^feishu_token_code_/i, '') + '）；请检查 App ID 与 App Secret'
+  }
+  if (/^feishu_http_(\d+)$/i.test(raw)) {
+    return '飞书接口网络请求失败（HTTP ' + raw.replace(/^feishu_http_/i, '') + '）'
+  }
+  if (/timeout/i.test(raw)) return '通道请求超时，请稍后重试'
+  if (/http_(\d+)/i.test(raw)) return '通道接口请求失败（HTTP ' + raw.replace(/^.*http_/i, '') + '）'
+  return code ? errorLabelForCode(code) : '操作未完成，请稍后重试'
+}
+
 const FEEDBACK_STATE_TO_CODE = {
   contacted: 'A',
   not_contacted: 'B',
@@ -1586,10 +1693,12 @@ const STYLE = `
 #deepsale-oss-root .ds-leads-table td:nth-child(1) { width: 104px; }
 #deepsale-oss-root .ds-leads-table th:nth-child(2),
 #deepsale-oss-root .ds-leads-table td:nth-child(2) { width: 76px; }
-#deepsale-oss-root .ds-leads-table th:nth-child(5),
-#deepsale-oss-root .ds-leads-table td:nth-child(5) { width: 88px; }
+#deepsale-oss-root .ds-leads-table th:nth-child(3),
+#deepsale-oss-root .ds-leads-table td:nth-child(3) { width: 86px; }
 #deepsale-oss-root .ds-leads-table th:nth-child(6),
-#deepsale-oss-root .ds-leads-table td:nth-child(6) { width: 98px; }
+#deepsale-oss-root .ds-leads-table td:nth-child(6) { width: 86px; }
+#deepsale-oss-root .ds-leads-table th:nth-child(7),
+#deepsale-oss-root .ds-leads-table td:nth-child(7) { width: 98px; }
 #deepsale-oss-root .ds-leads-table tbody tr { height: 46px; }
 #deepsale-oss-root .ds-leads-table .ds-lib-title-text {
   display: block;
@@ -1960,8 +2069,8 @@ const STYLE = `
 @container dsroot (max-width: 900px) {
   #deepsale-oss-root .ds-pref-grid { grid-template-columns: minmax(0, 1fr); }
   #deepsale-oss-root .ds-conv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  #deepsale-oss-root .ds-leads-table th:nth-child(4),
-  #deepsale-oss-root .ds-leads-table td:nth-child(4) { display: none; }
+#deepsale-oss-root .ds-leads-table th:nth-child(5),
+#deepsale-oss-root .ds-leads-table td:nth-child(5) { display: none; }
   #deepsale-oss-root .ds-leads-table th,
   #deepsale-oss-root .ds-leads-table td { padding-left: 8px; padding-right: 8px; }
 }
@@ -2090,13 +2199,28 @@ const STYLE = `
   #deepsale-oss-root .ds-push-row > .cell { display: none; }
   #deepsale-oss-root .ds-push-row > .chev { padding-left: 0; }
 }
-@media (max-width: 560px) {
-  #deepsale-oss-root .row.flow.ds-push-row { display: flex; flex-wrap: wrap; gap: 4px 10px; padding: 9px 4px; }
-  #deepsale-oss-root .ds-push-row > .cell { display: none; }
-  #deepsale-oss-root .ds-push-row .ds-flow-copy { flex: 1 1 100%; order: 3; }
-  #deepsale-oss-root .ds-push-row .ds-flow-statuses { margin-left: auto; }
-  #deepsale-oss-root .ds-push-row > .chev { padding-left: 0; }
-}
+  @media (max-width: 560px) {
+    #deepsale-oss-root .row.flow.ds-push-row { display: flex; flex-wrap: wrap; gap: 4px 10px; padding: 9px 4px; }
+    #deepsale-oss-root .ds-push-row > .cell { display: none; }
+    #deepsale-oss-root .ds-push-row .ds-flow-copy { flex: 1 1 100%; order: 3; }
+    #deepsale-oss-root .ds-push-row .ds-flow-statuses { margin-left: auto; }
+    #deepsale-oss-root .ds-push-row > .chev { padding-left: 0; }
+  }
+  #deepsale-oss-root .ds-copy-preview { padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+  #deepsale-oss-root .ds-copy-kv { display: flex; flex-direction: column; gap: 4px; }
+  #deepsale-oss-root .ds-copy-row { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 8px; align-items: start; }
+  #deepsale-oss-root .ds-copy-row dt { color: var(--ds-text-3); font-size: 12px; }
+  #deepsale-oss-root .ds-copy-row dd { margin: 0; word-break: break-word; }
+  #deepsale-oss-root .ds-delivered-panel { padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+  #deepsale-oss-root .ds-delivered-record { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px; border: 1px solid var(--ds-line-soft); border-radius: 8px; }
+  #deepsale-oss-root .ds-delivered-record .ds-flow-copy { flex: 1 1 260px; display: flex; flex-direction: column; gap: 2px; }
+  #deepsale-oss-root .ds-delivered-record .ds-flow-statuses { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+  #deepsale-oss-root .ds-delivered-record .ds-feedback-row { flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  #deepsale-oss-root .ds-flow-platform .badge { font-size: 10.5px; padding: 1px 6px; white-space: nowrap; }
+  #deepsale-oss-root .ds-lib-platform-text { font-size: 11.5px; color: var(--ds-text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: inline-block; max-width: 100%; }
+  #deepsale-oss-root .ds-schedule-panel { display: flex; flex-direction: column; gap: 8px; padding: 12px; }
+  #deepsale-oss-root .ds-schedule-rule { display: flex; flex-direction: column; gap: 6px; padding: 10px; }
+  #deepsale-oss-root .ds-sink-tier { display: flex; flex-direction: column; gap: 8px; padding: 12px; }
 
 `
 function requestError(code, detail, status) {
@@ -2191,6 +2315,53 @@ const ERROR_LABELS = {
   payload_hash_changed: '交付内容已变化，请重新确认授权',
   feedback_invalid: '回执信息无效，请刷新后重试',
   feedback_requires_simulated_delivery: '仅本地模拟交付可填写回执',
+  feedback_requires_registered_target: '当前交付通道不支持登记回执',
+  reply_missing: '请选择要登记的回执状态',
+  unsupported_feedback_reply: '回执内容无法识别，请从 A/B/C/D 中选择',
+  negated_deal_reply: '回执视为未成单，请确认后选择对应状态',
+  operator_not_allowed: '当前账号不在允许操作人白名单内，无法修改状态',
+  delivery_missing: '未找到对应交付记录，请刷新后重试',
+  verification_required: '原帖暂时无法完成发前验活，需要人工显式确认后才能推送',
+  source_unavailable: '原帖已失效或不可访问，已阻断发送（不会发卡）',
+  card_material_hash_required: '推送前需要先加载并确认情报卡预览',
+  card_material_changed: '确认的情报卡与当前待发情报卡不一致，请重新预览确认',
+  card_copy_unavailable: '情报卡生成暂不可用，请稍后重试',
+  card_copy_invalid: '情报卡内容未通过合规校验，请重新生成话术',
+  invalid_regenerate: '重新生成参数无效，请刷新后重试',
+  feishu_not_configured: '请先填写并保存飞书应用凭据',
+  feishu_chat_not_bound: '尚未绑定接收会话，请启动长连接后给机器人发一句「你好」或选择群聊',
+  feishu_credentials_missing: '飞书应用凭据未配置完整，请先填写并保存',
+  feishu_sink_disabled: '飞书通道未启用，请保存配置并启用',
+  feishu_chat_id_missing: '尚未绑定飞书接收会话',
+  feishu_ws_start_failed: '飞书长连接启动失败，请检查应用凭据、权限与长连接订阅配置',
+  wecom_sink_disabled: '企业微信通道未启用，请保存配置并启用',
+  wecom_webhook_missing: '企业微信 Webhook 未配置',
+  wecom_app_credentials_missing: '企业微信自建应用凭据不完整（需 CorpID、AgentID 与 Secret）',
+  sink_not_configured: '推送通道尚未配置完成，请到设置页完成配置',
+  invalid_sink: '连通测试目标无效，请重新选择',
+  invalid_sinks_config: '推送通道配置无效，请检查输入内容',
+  invalid_feishu_config: '飞书通道配置格式无效',
+  invalid_wecom_config: '企业微信通道配置格式无效',
+  invalid_credentials: '凭据格式无效，请重新填写',
+  invalid_credential_value: '凭据内容无效，请重新填写',
+  invalid_ws_action: '长连接操作无效，请刷新后重试',
+  sinks_config_abnormal: '推送通道配置状态异常，已拒绝读取或写入',
+  sinks_config_write_failed: '推送通道配置保存失败，请检查工作区权限后重试',
+  secrets_write_failed: '凭据保存失败，请检查工作区权限后重试',
+  schedule_not_found: '未找到该定时规则，请刷新定时任务列表',
+  invalid_schedule: '定时规则参数无效，请检查周期、时间和时区',
+  schedule_limit_reached: '定时规则数量已达上限，请先删除不再需要的规则',
+  invalid_schedule_type: '定时周期无效，请重新选择',
+  invalid_daily_time: '每日运行时间格式无效（需 HH:MM）',
+  invalid_timezone: '时区格式无效，请使用如 +08:00 的偏移格式',
+  invalid_run_at: '仅一次运行时间格式无效，请重新填写',
+  run_at_in_past: '仅一次的运行时间必须晚于当前时间',
+  risk_walled: '当前处于风控熔断状态，请先在设置中人工解除熔断后再启用或试跑',
+  risk_wall: '当前处于风控熔断状态，请先在设置中人工解除熔断后再启用或试跑',
+  paid_source_not_enabled: '付费源尚未开闸，定时规则不能使用付费源；请先在设置中开闸并设置预算',
+  paid_source_budget_required: '付费源预算不足或异常，定时规则不能使用付费源',
+  schedules_state_abnormal: '定时任务状态异常，已拒绝写入，请检查工作区状态',
+  schedule_blocked: '当前条件不允许该定时操作，请检查风控或付费源状态',
   invalid_delivery_id: '交付记录标识无效，请刷新后重试',
   invalid_execute: '执行参数无效，请刷新后重试',
   invalid_lead_id: '线索标识无效，请刷新后重试',
@@ -2297,7 +2468,7 @@ function errorText(error) {
 
 const RUN_ERROR_LABELS = [
   [/daemon_not_running/i, '本机 BSK 守护进程未运行，真实抓取无法启动；请先启动本机 BSK 守护进程并确认浏览器已连接后重试'],
-  [/browser_offline/i, '本机浏览器离线或未连接；请打开已登录小红书的浏览器后重试'],
+  [/browser_offline/i, '本机浏览器离线或未连接；请打开已登录目标平台的浏览器后重试'],
   [/cli_argument_error/i, '本机 BSK 命令参数异常；请检查插件与 BSK 版本是否匹配'],
   [/circuit_open/i, '已触发风控熔断；需在设置中由人工解除后再重试'],
   [/budget_exhausted/i, '预算已耗尽，已安全停止，未超支'],
@@ -2742,7 +2913,9 @@ function leadLinkArea(lead, options) {
 
 const PLATFORM_LABELS = {
   xiaohongshu: '小红书',
+  boss: 'BOSS直聘',
   boss_zhipin: 'BOSS直聘',
+  zhihu: '知乎',
 }
 
 const LEAD_STATE_LABELS = {
@@ -2754,9 +2927,17 @@ const LEAD_STATE_LABELS = {
   rejected_human: '人工拒绝',
 }
 
+function platformDisplayLabel(platform, explicitLabel) {
+  const explicit = typeof explicitLabel === 'string' ? explicitLabel.trim() : ''
+  if (explicit) return explicit
+  const raw = platform === undefined || platform === null ? '' : String(platform).trim()
+  if (!raw) return '未知平台'
+  const key = raw.toLowerCase()
+  return PLATFORM_LABELS[key] || raw
+}
+
 function platformLabel(value) {
-  const key = value === undefined || value === null ? '' : String(value)
-  return PLATFORM_LABELS[key] || '其他来源'
+  return platformDisplayLabel(value)
 }
 
 function archivedFeedbackCode(lead) {
@@ -3191,11 +3372,11 @@ function leadInfo(lead, packs) {
     'div',
     { className: 'ds-lead-info' },
     h('div', { className: 'ds-lead-text' }, lead.text || ''),
-    h(
-      'div',
-      { className: 'ds-lead-meta' },
-      h('span', null, '行业包：' + packLabelForLead(lead, packs)),
-      h('span', null, '来源：' + platformLabel(lead.platform)),
+      h(
+        'div',
+        { className: 'ds-lead-meta' },
+        h('span', null, '行业包：' + packLabelForLead(lead, packs)),
+        h('span', null, '来源平台：' + platformDisplayLabel(lead.platform, lead.platform_label)),
       isCommentLead(lead) && lead.author_display
         ? h('span', null, '评论作者：' + displayAuthorName(lead.author_display))
         : null,
@@ -3442,6 +3623,7 @@ function LeadDrawer(props) {
   const comment = isCommentLead(lead)
   const author = displayAuthorName(lead.author_display)
   const nextAction = leadNextAction(lead)
+  const platformName = platformDisplayLabel(lead.platform, lead.platform_label)
   return h(
     'div',
     { className: 'ds-drawer-layer', 'data-testid': 'lead-drawer-layer' },
@@ -3505,6 +3687,11 @@ function LeadDrawer(props) {
           { className: 'sec' },
           h('h4', null, '来源'),
           h(
+            'div',
+            { className: 'ds-muted', 'data-testid': 'lead-drawer-platform-' + code },
+            '平台：' + platformName,
+          ),
+          h(
             'dl',
             { className: 'kv' },
             h('dt', null, '作者'),
@@ -3518,7 +3705,16 @@ function LeadDrawer(props) {
             h('dt', null, '评分'),
             h('dd', null, score.score > 0 ? String(score.score) + ' · ' + score.verdict : '未评分'),
             h('dt', null, '原帖'),
-            h('dd', null, leadLinkArea(lead) || '—'),
+            h(
+              'dd',
+              null,
+              leadLinkArea(lead, {
+                directLabel: comment ? '打开评论链接' : '打开' + platformName + '原文',
+                directTitle: comment ? '在新标签页打开该评论的来源链接' : '在新标签页打开' + platformName + '原文',
+                disabledLabel: '原文链接不可用',
+              }) ||
+                h('span', { className: 'ds-muted ds-link-disabled' }, '原文链接不可用'),
+            ),
           ),
         ),
         h(
@@ -3565,7 +3761,7 @@ function LeadDrawer(props) {
                         'data-primary': 'true',
                         'data-testid': 'drawer-goto-push-' + code,
                         disabled: busy,
-                        title: '跳到「线索处理 → 跟进中 → 待推送」并定位这条线索的推送执行卡（仅本地模拟，不会真实外发）',
+                        title: '跳到「线索处理 → 跟进中 → 待推送」并定位这条线索的情报卡与推送确认（真实通道需二次确认，本地模拟不会真实外发）',
                         onClick: () => {
                           if (busy) return
                           if (typeof props.onGotoPush === 'function') props.onGotoPush(lead)
@@ -3587,13 +3783,13 @@ function LeadDrawer(props) {
             ? h(
                 'div',
                 { className: 'note' },
-                lead.feedback_code
-                  ? '已记录回执：' +
-                      (FEEDBACK_LABELS[String(lead.feedback_code).toUpperCase()] || String(lead.feedback_code)) +
-                      '（本工作区本地模拟交付回执；真实企微 / 飞书回执自动回传将在 2C 阶段接入）'
-                  : Number(lead.delivery_count || 0) > 0
-                    ? '已在本地模拟出口完成模拟交付，等待回执；当前不会发生任何真实外发，真实企业微信 / 飞书 IM 外发将在 2C 阶段接入。'
-                    : '已通过，停在「待推送」；点上方「去推送执行卡」到「线索处理 → 跟进中 → 待推送」确认本地模拟交付，不会自动外发；真实企业微信 / 飞书 IM 外发将在 2C 阶段接入。',
+            lead.feedback_code
+              ? '已记录回执：' +
+                  (FEEDBACK_LABELS[String(lead.feedback_code).toUpperCase()] || String(lead.feedback_code)) +
+                  '（本工作区执行反馈回执；飞书卡片支持手机直点 A/B/C/D 自动回传，侧栏同样可改，A 不计成交、仅 D 计成交）'
+              : Number(lead.delivery_count || 0) > 0
+                ? '已推送执行反馈卡，等待回执；本地模拟通道不会真实外发，飞书/企微真实通道请以平台回执为准。可在「线索处理 → 跟进中 → 已推送」查看多阶段跟进状态。'
+                : '已通过，停在「待推送」；点上方「去推送执行卡」到「线索处理 → 跟进中 → 待推送」预览情报卡并显式二次确认后推送（飞书/企微为真实通道，本地模拟不会真实外发；绝不会自动推卡）。',
               )
             : null,
         ),
@@ -3884,6 +4080,502 @@ function RunDiagnostics(props) {
   )
 }
 
+function SchedulePanel(props) {
+  const packs = Array.isArray(props.packs) ? props.packs : []
+  const readiness = props.readiness && typeof props.readiness === 'object' ? props.readiness : {}
+  const scopeKey = String(props.scopeKey || '')
+  const scopeRef = React.useRef ? React.useRef(scopeKey) : { current: scopeKey }
+  scopeRef.current = scopeKey
+  const lastScopeRef = React.useRef ? React.useRef(scopeKey) : { current: scopeKey }
+  const inFlightRef = React.useRef ? React.useRef(false) : { current: false }
+  const [loaded, setLoaded] = React.useState(false)
+  const [loading, setLoading] = React.useState(false)
+  const [localBusy, setLocalBusy] = React.useState(false)
+  const [error, setError] = React.useState('')
+  const [rules, setRules] = React.useState([])
+  const [schedulerRunning, setSchedulerRunning] = React.useState(false)
+  const [message, setMessage] = React.useState('')
+  const [messageTone, setMessageTone] = React.useState('info')
+  const [localPackKey, setLocalPackKey] = React.useState('')
+  const [goal, setGoal] = React.useState('')
+  const [city, setCity] = React.useState('')
+  const [cadence, setCadence] = React.useState('every_1h')
+  const [time, setTime] = React.useState('09:00')
+  const [runAt, setRunAt] = React.useState('')
+  const [timezone, setTimezone] = React.useState('+08:00')
+  const busy = Boolean(props.busy) || Boolean(props.switchingClient) || localBusy
+  const packKey = panelPackKey(packs, props.selectedPackKey, localPackKey)
+  const selectedPack = packs.find((entry) => packKeyOf(entry) === packKey) || null
+  const riskWalled = riskWallActive(readiness.risk)
+  const announce = (tone, text) => {
+    setMessageTone(tone)
+    setMessage(text)
+    if (typeof props.setNotice === 'function') props.setNotice({ kind: tone === 'error' ? 'error' : 'info', text })
+  }
+  React.useEffect(() => {
+    if (lastScopeRef.current === scopeKey) return
+    lastScopeRef.current = scopeKey
+    inFlightRef.current = false
+    setLoaded(false)
+    setLoading(false)
+    setLocalBusy(false)
+    setError('')
+    setRules([])
+    setSchedulerRunning(false)
+    setMessage('')
+    setMessageTone('info')
+    setLocalPackKey('')
+    setGoal('')
+    setCity('')
+    setCadence('every_1h')
+    setTime('09:00')
+    setRunAt('')
+    setTimezone('+08:00')
+  }, [scopeKey])
+  const loadSchedules = () => {
+    if (props.busy || props.switchingClient || loading) return
+    const requestScope = scopeKey
+    setLoading(true)
+    setError('')
+    Promise.resolve()
+      .then(() => requestJson(API + '/schedules'))
+      .then((doc) => {
+        if (scopeRef.current !== requestScope) return
+        if (requestScope && !responseScopeMatches(requestScope, doc)) return
+        const list = Array.isArray(doc.rules) ? doc.rules : Array.isArray(doc.schedules) ? doc.schedules : []
+        setRules(list)
+        setSchedulerRunning(Boolean(doc.scheduler_running))
+        setLoaded(true)
+        setError('')
+      })
+      .catch((failure) => {
+        if (scopeRef.current !== requestScope) return
+        setError('定时任务读取失败：' + errorText(failure))
+      })
+      .then(() => {
+        if (scopeRef.current !== requestScope) return
+        setLoading(false)
+      })
+  }
+  const runScheduleAction = (operation, onDoc, describe, onError) => {
+    if (props.busy || props.switchingClient || inFlightRef.current) return
+    const requestScope = scopeKey
+    inFlightRef.current = true
+    setLocalBusy(true)
+    setMessage('')
+    Promise.resolve()
+      .then(operation)
+      .then((doc) => {
+        if (scopeRef.current !== requestScope) return null
+        if (requestScope && doc && !responseScopeMatches(requestScope, doc)) return null
+        if (onDoc) onDoc(doc)
+        announce('info', describe(doc))
+        return doc
+      })
+      .catch((failure) => {
+        if (scopeRef.current !== requestScope) return
+        if (onError) onError(failure)
+        announce('error', '操作失败：' + errorText(failure))
+      })
+      .then(() => {
+        if (scopeRef.current !== requestScope) return
+        inFlightRef.current = false
+        setLocalBusy(false)
+      })
+  }
+  const replaceRule = (doc, fallback) => {
+    const rule = doc && (doc.schedule || doc.rule) ? doc.schedule || doc.rule : fallback
+    if (!rule || !rule.id) return
+    setRules((previous) => {
+      const exists = previous.some((item) => item && item.id === rule.id)
+      if (!exists) return previous.concat([rule])
+      return previous.map((item) => (item && item.id === rule.id ? Object.assign({}, item, rule) : item))
+    })
+  }
+  const createRule = () => {
+    if (busy || props.switchingClient) return
+    if (!selectedPack) {
+      announce('error', '请先选择行业包后再新建定时规则。')
+      return
+    }
+    if (cadence === 'daily' && !time.trim()) {
+      announce('error', '请填写每日运行时间（HH:MM）。')
+      return
+    }
+    if (cadence === 'once' && !runAt.trim()) {
+      announce('error', '请填写仅一次运行的时间。')
+      return
+    }
+    const body = {
+      actor: 'human',
+      schedule_type: cadence,
+      timezone: timezone.trim() || '+08:00',
+      pack: { name: selectedPack.name, version: selectedPack.version },
+      source: defaultRunSource(readiness),
+      enabled: true,
+    }
+    if (goal.trim()) body.goal = goal.trim()
+    if (city.trim()) body.city = city.trim()
+    if (cadence === 'daily') body.time = time.trim()
+    if (cadence === 'once') body.run_at = runAt.trim()
+    runScheduleAction(
+      () => requestJson(API + '/schedules', { method: 'POST', body }),
+      (doc) => {
+        replaceRule(doc)
+        setGoal('')
+        setCity('')
+      },
+      (doc) => (doc && doc.notice ? String(doc.notice) : '定时规则已保存至本工作区；定时严禁自动推卡。'),
+    )
+  }
+  const toggleRule = (rule) => {
+    if (busy || props.switchingClient || !rule || !rule.id) return
+    const nextEnabled = rule.enabled !== true
+    runScheduleAction(
+      () =>
+        requestJson(API + '/schedules/' + encodeURIComponent(rule.id), {
+          method: 'PATCH',
+          body: { actor: 'human', enabled: nextEnabled },
+        }),
+      (doc) => replaceRule(doc, Object.assign({}, rule, { enabled: nextEnabled })),
+      (doc) =>
+        nextEnabled
+          ? '已启用定时规则（仅工作区进程内调度，严禁自动推卡）。'
+          : '已停用定时规则（不会自动调度，已产生的运行记录保持不变）。',
+    )
+  }
+  const triggerRule = (rule) => {
+    if (busy || props.switchingClient || !rule || !rule.id) return
+    runScheduleAction(
+      () =>
+        requestJson(API + '/schedules/' + encodeURIComponent(rule.id) + '/trigger', {
+          method: 'POST',
+          body: { actor: 'human' },
+        }),
+      (doc) => replaceRule(doc, rule),
+      (doc) => {
+        if (doc && doc.triggered) return '已立即试跑一次：' + scheduleStatusLabel(doc.status) + '（仅只读采集/补判，0 自动推卡）。'
+        return (
+          '本次立即试跑未创建新任务：' +
+          scheduleStatusLabel(doc && doc.status) +
+          '（受工作区互斥锁、风控熔断、冷却或付费源门禁约束，0 自动推卡）。'
+        )
+      },
+    )
+  }
+  const deleteRule = (rule) => {
+    if (busy || props.switchingClient || !rule || !rule.id) return
+    const ruleId = rule.id
+    runScheduleAction(
+      () =>
+        requestJson(API + '/schedules/' + encodeURIComponent(ruleId), {
+          method: 'DELETE',
+        }),
+      () => setRules((previous) => previous.filter((item) => !item || item.id !== ruleId)),
+      (doc) => (doc && doc.notice ? String(doc.notice) : '规则已删除；已产生的运行记录保持不变。'),
+    )
+  }
+  const cdOptions = [
+    ['every_1h', '每 1 小时'],
+    ['every_2h', '每 2 小时'],
+    ['daily', '每日 HH:MM'],
+    ['once', '仅一次'],
+  ]
+  return h(
+    'div',
+    { className: 'ds-card ds-schedule-panel', 'data-testid': 'schedule-panel' },
+    h('div', { className: 'ds-title' }, '定时任务（工作区级 · 进程内调度）'),
+    h(
+      'div',
+      { className: 'ds-muted' },
+      '仅工作区进程内调度，不写 Windows 计划任务；定时严禁自动推卡（只读采集与有界补判，不自动授权或外发）。',
+    ),
+    h(
+      'div',
+      { className: 'ds-row' },
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'btn',
+          'data-testid': 'schedule-load',
+          disabled: busy || loading,
+          onClick: loadSchedules,
+        },
+        loading ? '读取中…' : loaded ? '刷新定时规则' : '打开定时任务面板',
+      ),
+      loaded
+        ? h(
+            'span',
+            { className: 'ds-muted', 'data-testid': 'schedule-runtime-state' },
+            '调度器：' + (schedulerRunning ? '运行中' : '未运行') + ' · 时区默认 +08:00',
+          )
+        : null,
+    ),
+    error
+      ? h(
+          'div',
+          { className: 'ds-error', role: 'alert', 'data-testid': 'schedule-error' },
+          error,
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'btn mini',
+              style: { marginLeft: 8 },
+              'data-testid': 'schedule-retry',
+              disabled: busy || loading,
+              onClick: loadSchedules,
+            },
+            '重试',
+          ),
+        )
+      : null,
+    loaded
+      ? h(
+          'div',
+          { className: 'ds-col' },
+          rules.length
+            ? h(
+                'div',
+                { className: 'ds-col ds-schedule-list', 'data-testid': 'schedule-list' },
+                rules.map((rule) => {
+                  const ruleId = String((rule && rule.id) || '')
+                  const packLabel = rule && rule.pack ? packDisplay(rule.pack, packs) : '未记录行业包'
+                  const autoPaused =
+                    rule &&
+                    (rule.auto_paused_reason === 'risk_wall' ||
+                      rule.auto_paused_reason === 'risk_walled' ||
+                      rule.auto_paused_reason === 'wall' ||
+                      (rule.paused_at && rule.enabled === false && rule.auto_paused_reason))
+                  const enabled = rule && rule.enabled === true
+                  return h(
+                    'div',
+                    {
+                      key: ruleId,
+                      className: 'ds-card ds-schedule-rule' + (autoPaused ? ' ds-schedule-paused' : ''),
+                      'data-testid': 'schedule-rule-' + ruleId,
+                    },
+                    h(
+                      'div',
+                      { className: 'ds-row' },
+                      h('b', null, packLabel + (rule && rule.goal ? ' · ' + String(rule.goal) : '')),
+                      h('span', { className: 'badge ' + (enabled ? 'ok' : autoPaused ? 'err' : '') }, enabled ? '已启用' : autoPaused ? '风控自动暂停' : '已停用'),
+                    ),
+                    h(
+                      'div',
+                      { className: 'ds-lead-meta' },
+                      h('span', null, '周期：' + scheduleCadenceLabel(rule)),
+                      h('span', null, '时区：' + String((rule && rule.timezone) || '+08:00')),
+                      h('span', { 'data-testid': 'schedule-next-' + ruleId }, '下次运行：' + (rule && rule.next_run_at ? formatAge(rule.next_run_at) : '—')),
+                      h('span', { 'data-testid': 'schedule-last-' + ruleId }, '上次运行：' + scheduleStatusLabel(rule && rule.last_status)),
+                      rule && rule.city ? h('span', null, '城市：' + String(rule.city)) : null,
+                    ),
+                    autoPaused
+                      ? h(
+                          'div',
+                          { className: 'ds-warn', 'data-testid': 'schedule-risk-paused-' + ruleId },
+                          '因真实安全验证墙已自动暂停本规则（不会自动复活）。请先在「设置 → 抓取来源与安全状态」人工解除熔断，再手动点「启用」。',
+                        )
+                      : null,
+                    h(
+                      'div',
+                      { className: 'ds-rowbtns' },
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'btn mini',
+                          'data-testid': 'schedule-toggle-' + ruleId,
+                          disabled: busy,
+                          onClick: () => toggleRule(rule),
+                        },
+                        enabled ? '停用' : '启用',
+                      ),
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'btn mini',
+                          'data-testid': 'schedule-trigger-' + ruleId,
+                          disabled: busy,
+                          onClick: () => triggerRule(rule),
+                        },
+                        '立即试跑一次',
+                      ),
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'btn danger mini',
+                          'data-testid': 'schedule-delete-' + ruleId,
+                          disabled: busy,
+                          onClick: () => deleteRule(rule),
+                        },
+                        '删除',
+                      ),
+                    ),
+                  )
+                }),
+              )
+            : h(
+                'div',
+                { className: 'ds-muted', 'data-testid': 'schedule-empty' },
+                '暂无定时规则。可在下方新建规则（每 1 小时 / 每 2 小时 / 每日 HH:MM / 仅一次，默认时区 +08:00）。',
+              ),
+          h(
+            'div',
+            { className: 'ds-card', 'data-testid': 'schedule-create-form' },
+            h('div', { className: 'ds-subtitle' }, '新建定时规则'),
+            h(
+              'div',
+              { className: 'ds-row' },
+              h(
+                'label',
+                { className: 'ds-field' },
+                h('span', { className: 'ds-label' }, '行业包'),
+                packs.length
+                  ? h(
+                      'select',
+                      {
+                        'data-testid': 'schedule-pack-select',
+                        className: 'ds-long-select',
+                        value: packKey,
+                        disabled: busy,
+                        onChange: (event) => setLocalPackKey(event.target.value),
+                      },
+                      packs.map((entry) =>
+                        h(
+                          'option',
+                          { key: packKeyOf(entry), value: packKeyOf(entry) },
+                          String(entry.display_name || entry.name) + '（' + entry.name + '@' + entry.version + '）',
+                        ),
+                      ),
+                    )
+                  : h('span', { className: 'ds-muted' }, '当前无可用行业包'),
+              ),
+              h(
+                'label',
+                { className: 'ds-field' },
+                h('span', { className: 'ds-label' }, '任务需求'),
+                h('input', {
+                  value: goal,
+                  'data-testid': 'schedule-goal-input',
+                  placeholder: '例如：找近期准备装修的业主（选填）',
+                  disabled: busy,
+                  onChange: (event) => setGoal(event.target.value),
+                }),
+              ),
+              h(
+                'label',
+                { className: 'ds-field' },
+                h('span', { className: 'ds-label' }, '城市（选填）'),
+                h('input', {
+                  value: city,
+                  'data-testid': 'schedule-city-input',
+                  placeholder: '例如：杭州',
+                  disabled: busy,
+                  onChange: (event) => setCity(event.target.value),
+                }),
+              ),
+            ),
+            h(
+              'div',
+              { className: 'ds-row' },
+              h(
+                'label',
+                { className: 'ds-field' },
+                h('span', { className: 'ds-label' }, '周期'),
+                h(
+                  'select',
+                  {
+                    'data-testid': 'schedule-cadence',
+                    value: cadence,
+                    disabled: busy,
+                    onChange: (event) => setCadence(event.target.value),
+                  },
+                  cdOptions.map(([value, label]) => h('option', { key: value, value }, label)),
+                ),
+              ),
+              cadence === 'daily'
+                ? h(
+                    'label',
+                    { className: 'ds-field' },
+                    h('span', { className: 'ds-label' }, '每日时间（HH:MM）'),
+                    h('input', {
+                      type: 'time',
+                      value: time,
+                      'data-testid': 'schedule-time-input',
+                      disabled: busy,
+                      onChange: (event) => setTime(event.target.value),
+                    }),
+                  )
+                : null,
+              cadence === 'once'
+                ? h(
+                    'label',
+                    { className: 'ds-field' },
+                    h('span', { className: 'ds-label' }, '仅一次运行时间'),
+                    h('input', {
+                      type: 'datetime-local',
+                      value: runAt,
+                      'data-testid': 'schedule-run-at-input',
+                      disabled: busy,
+                      onChange: (event) => setRunAt(event.target.value),
+                    }),
+                  )
+                : null,
+              h(
+                'label',
+                { className: 'ds-field' },
+                h('span', { className: 'ds-label' }, '时区（默认 +08:00）'),
+                h('input', {
+                  value: timezone,
+                  'data-testid': 'schedule-timezone-input',
+                  placeholder: '+08:00',
+                  disabled: busy,
+                  onChange: (event) => setTimezone(event.target.value),
+                }),
+              ),
+            ),
+            h(
+              'div',
+              { className: 'ds-note', 'data-testid': 'schedule-create-note' },
+              '仅工作区进程内调度，不写 Windows 计划任务；定时严禁自动推卡。与手动跑批共享工作区互斥锁，重启仅恢复本户已启用规则且不补发关机期间错过的历史批次。',
+            ),
+            h(
+              'div',
+              { className: 'ds-rowbtns' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn primary',
+                  'data-primary': 'true',
+                  'data-testid': 'schedule-create',
+                  disabled: busy || !selectedPack,
+                  onClick: createRule,
+                },
+                '新建定时规则',
+              ),
+            ),
+          ),
+        )
+      : null,
+    message
+      ? h(
+          'div',
+          {
+            className: messageTone === 'error' ? 'ds-error' : 'ds-notice',
+            role: 'status',
+            'data-testid': 'schedule-message',
+          },
+          message,
+        )
+      : null,
+  )
+}
+
 function TasksView(props) {
   const data = props.data
   const packs = data.packs || []
@@ -4041,7 +4733,7 @@ function TasksView(props) {
   }
   const showComposer = runs.length === 0 || creating
   const goalSplitHint =
-    '提示：直接用自然语言描述目标客户与诉求；真实跑批前会自动结合当前行业包与目标城市消化生成小红书买家检索词（可用「词」锁定精确词）。'
+    '提示：直接用自然语言描述目标客户与诉求；真实跑批前会自动结合当前行业包与目标城市消化生成买家检索词（可用「词」锁定精确词）。'
 
   const beginNewTask = () => {
     setEditingTask(false)
@@ -4476,8 +5168,8 @@ function TasksView(props) {
   const scheduleBanner = h(
     'div',
     { className: 'ds-schedule-banner', 'data-testid': 'schedule-banner', role: 'note' },
-    h('strong', null, '定时跑批（2C 阶段接入）'),
-    h('span', null, '2B 仅支持手动跑批，不会自动调度或后台执行；请在右侧新建或沿用需求跑批。'),
+    h('strong', null, '定时任务（工作区级 · 进程内调度）'),
+    h('span', null, '仅工作区进程内调度，不写 Windows 计划任务；定时严禁自动推卡，可在下方「定时任务」面板新建、启停或立即试跑。'),
   )
 
   const detail = selectedGroup && selectedRun
@@ -4600,7 +5292,7 @@ function TasksView(props) {
                   className: 'btn',
                   'data-testid': 'schedule-task',
                   disabled: true,
-                  title: '定时调度为 2C 阶段能力；2B 仅支持手动跑批',
+                     title: '定时调度已接入工作区级「定时任务」面板（2C）；请到下方面板新建规则，定时严禁自动推卡',
                 },
                 '定时任务',
               ),
@@ -4977,7 +5669,7 @@ function TasksView(props) {
       { className: 'ds-col' },
       h(ViewHead, {
         title: '任务',
-        meta: '采集小红书买家需求，按批次查看进度和审核线索。',
+        meta: '采集目标平台买家需求，按批次查看进度和审核线索。',
         right: props.onOpenReview
           ? h(
               'button',
@@ -4988,6 +5680,15 @@ function TasksView(props) {
       }),
       readinessNode,
       scheduleBanner,
+      h(SchedulePanel, {
+        packs,
+        readiness,
+        selectedPackKey: props.selectedPackKey,
+        scopeKey: props.scopeKey,
+        busy: props.busy,
+        switchingClient: props.switchingClient,
+        setNotice: props.setNotice,
+      }),
       composer,
     )
   }
@@ -4997,7 +5698,7 @@ function TasksView(props) {
     { className: 'ds-col' },
     h(ViewHead, {
       title: '任务',
-      meta: '采集小红书买家需求，按批次查看进度和审核线索。',
+      meta: '采集目标平台买家需求，按批次查看进度和审核线索。',
       right: h(
         'button',
         {
@@ -5018,6 +5719,15 @@ function TasksView(props) {
     }),
     readinessNode,
     scheduleBanner,
+    h(SchedulePanel, {
+      packs,
+      readiness,
+      selectedPackKey: props.selectedPackKey,
+      scopeKey: props.scopeKey,
+      busy: props.busy,
+      switchingClient: props.switchingClient,
+      setNotice: props.setNotice,
+    }),
     activeBanner,
     h(
       'div',
@@ -6958,16 +7668,119 @@ function pushCardPreview(item) {
   return { title: titleText, summary, original: rawText }
 }
 
+function deliveryTargetOptions(deliveries) {
+  const source = deliveries && typeof deliveries === 'object' ? deliveries : {}
+  const list = []
+  const push = (entry) => {
+    if (!entry || typeof entry !== 'object') return
+    const id = String(entry.id || '').trim()
+    if (!id || list.some((item) => item.id === id)) return
+    list.push({ id, label: String(entry.label || id) })
+  }
+  ;(Array.isArray(source.targets) ? source.targets : []).forEach(push)
+  ;(Array.isArray(source.real_targets) ? source.real_targets : []).forEach(push)
+  if (!list.length) list.push({ id: 'simulated_local', label: '本地模拟出口（无真实外发）' })
+  return list
+}
+
+function targetIsSimulated(targetId) {
+  const id = targetId === undefined || targetId === null ? '' : String(targetId).trim()
+  return !id || id === 'simulated_local' || id === 'simulated_im_card'
+}
+
+function pushTargetReadiness(targetId, sinksDoc) {
+  if (targetIsSimulated(targetId)) {
+    return { ready: true, note: '本地模拟通道：仅写入本工作区记录，不向飞书/企微或任何外部通道发送。' }
+  }
+  const id = String(targetId || '').trim()
+  if (!sinksDoc || typeof sinksDoc !== 'object') {
+    return { ready: true, note: '真实通道：发送前会按工作区配置与发前验活门禁校验，并由人工二次确认。' }
+  }
+  const credentials = sinksDoc.credentials && typeof sinksDoc.credentials === 'object' ? sinksDoc.credentials : {}
+  if (id === 'feishu_im') {
+    const feishu = sinksDoc.feishu && typeof sinksDoc.feishu === 'object' ? sinksDoc.feishu : {}
+    const cred = credentials.feishu && typeof credentials.feishu === 'object' ? credentials.feishu : {}
+    const configured = Boolean(cred.configured || (cred.app_id_configured && cred.app_secret_configured))
+    if (!configured) {
+      return { ready: false, note: '飞书尚未配置：请到「设置 → 推送通道设置」完成 3 步向导（填应用凭据 → 绑定会话 → 发送测试卡片）。' }
+    }
+    if (!String(feishu.chat_id || '').trim()) {
+      return { ready: false, note: '飞书应用已配置，但尚未绑定接收会话：请在「设置 → 推送通道设置」启动长连接并给机器人发一句「你好」自动绑定单聊，或选择群聊。' }
+    }
+    if (feishu.enabled === false) {
+      return { ready: false, note: '飞书通道尚未启用：请到「设置 → 推送通道设置」保存凭据并启用。' }
+    }
+    return { ready: true, note: '真实通道：飞书通道已配置并绑定会话，可发送真实执行反馈卡。' }
+  }
+  if (id === 'wecom_webhook') {
+    const wecom = sinksDoc.wecom && typeof sinksDoc.wecom === 'object' ? sinksDoc.wecom : {}
+    const cred = credentials.wecom && typeof credentials.wecom === 'object' ? credentials.wecom : {}
+    if (!cred.webhook_configured) {
+      return { ready: false, note: '企业微信 Webhook 尚未配置：请到「设置 → 推送通道设置」选择群机器人 Webhook 档保存 Webhook。' }
+    }
+    if (wecom.enabled === false) {
+      return { ready: false, note: '企业微信通道尚未启用：请到「设置 → 推送通道设置」保存并启用。' }
+    }
+    return { ready: true, note: '真实通道：企业微信群机器人已配置，可发送 Markdown 执行卡。' }
+  }
+  if (id === 'wecom_app') {
+    const wecom = sinksDoc.wecom && typeof sinksDoc.wecom === 'object' ? sinksDoc.wecom : {}
+    const cred = credentials.wecom && typeof credentials.wecom === 'object' ? credentials.wecom : {}
+    if (!String(wecom.corp_id || '').trim() || !String(wecom.agent_id || '').trim() || !cred.secret_configured) {
+      return { ready: false, note: '企业微信自建应用凭据不完整：请到「设置 → 推送通道设置」填写 CorpID、AgentID 与 Secret。' }
+    }
+    if (wecom.enabled === false) {
+      return { ready: false, note: '企业微信通道尚未启用：请到「设置 → 推送通道设置」保存并启用。' }
+    }
+    return { ready: true, note: '真实通道：企业微信自建应用已配置；请确认企业可信 IP 已生效。' }
+  }
+  return { ready: true, note: '真实通道：发送前会按工作区配置与发前验活门禁校验。' }
+}
+
+function sourceUnavailableText(detail) {
+  const raw = String(detail || '').trim().toLowerCase()
+  if (raw.includes('deleted') || raw.includes('removed') || raw.includes('missing')) {
+    return '原帖已删除或失效，已阻断发送（不会发卡）。'
+  }
+  if (raw.includes('expired')) return '原帖已过期，已阻断发送（不会发卡）。'
+  if (raw.includes('changed') || raw.includes('mutated')) return '原帖内容已变化，请重新核对后再推送（不会发卡）。'
+  return '发前验活判定原帖已失效或不可访问，已阻断发送（不会发卡）。'
+}
+
 function PushCard(props) {
-  const item = props.item
-  const targets = props.targets || []
-  const [target, setTarget] = React.useState(targets.length ? targets[0].id : 'simulated_local')
+  const item = props.item || {}
+  const targetOptions =
+    Array.isArray(props.targets) && props.targets.length ? props.targets : deliveryTargetOptions(null)
+  const scopeKey = String(props.scopeKey || '')
+  const code = String(item.lead_code || '')
+  const isAwaiting = item.status === 'awaiting_authorize'
+  const pickInitialTarget = () => {
+    if (targetOptions.length === 1) return targetOptions[0].id
+    const simulated = targetOptions.find((entry) => targetIsSimulated(entry.id))
+    if (simulated) return simulated.id
+    return targetOptions[0] ? targetOptions[0].id : 'simulated_local'
+  }
+  const [target, setTarget] = React.useState(pickInitialTarget)
   const [confirm, setConfirm] = React.useState(null)
   const [feedbackBusy, setFeedbackBusy] = React.useState(false)
-  const scopeKey = String(props.scopeKey || '')
+  const [copy, setCopy] = React.useState(null)
+  const [copyBusy, setCopyBusy] = React.useState(false)
+  const [copyNotice, setCopyNotice] = React.useState('')
+  const [copyError, setCopyError] = React.useState('')
+  const [copyRequested, setCopyRequested] = React.useState(false)
+  const [sinksDoc, setSinksDoc] = React.useState(null)
+  const sinksRequestedRef = React.useRef ? React.useRef(false) : { current: false }
+  const [actionError, setActionError] = React.useState('')
+  const [verifyAsk, setVerifyAsk] = React.useState(null)
+  const [localBusy, setLocalBusy] = React.useState(false)
   const focus = Boolean(props.focus)
   const cardRef = React.useRef ? React.useRef(null) : { current: null }
-  const busy = Boolean(props.busy) || Boolean(props.switchingClient) || feedbackBusy
+  const copySeqRef = React.useRef ? React.useRef(0) : { current: 0 }
+  const scopeRef = React.useRef ? React.useRef(scopeKey) : { current: scopeKey }
+  scopeRef.current = scopeKey
+  const busy = Boolean(props.busy) || Boolean(props.switchingClient) || feedbackBusy || localBusy
+  const hasRealTarget = targetOptions.some((entry) => !targetIsSimulated(entry.id))
+  const previewTrigger = Boolean(props.previewOpen) || copyRequested
   React.useEffect(() => {
     if (!focus) return undefined
     const node = cardRef.current
@@ -6986,22 +7799,100 @@ function PushCard(props) {
       }
     }
     return undefined
-  }, [focus, item.lead_code])
-  const statusLabel = DELIVERY_STATUS_LABELS[item.status] || '状态未明'
-  const chooseTarget = () => {
-    if (!targets.some((entry) => entry.id === target)) return targets.length ? targets[0].id : 'simulated_local'
-    return target
-  }
-  const targetLabel = (id) => {
-    const found = targets.find((entry) => entry.id === id)
-    if (found) return found.label
-    if (id === item.target && item.target_label) return item.target_label
-    if (!id || id === 'simulated_local') return '本地模拟出口'
-    return String(id)
-  }
+  }, [focus, code])
   React.useEffect(() => {
     setConfirm(null)
+    setVerifyAsk(null)
+    setActionError('')
+    setCopy(null)
+    setCopyError('')
+    setCopyNotice('')
+    setCopyRequested(false)
+    setCopyBusy(false)
+    setSinksDoc(null)
+    sinksRequestedRef.current = false
+    copySeqRef.current += 1
   }, [scopeKey, item.lead_code, item.content_revision, item.target, item.task_ref, item.status, item.text, item.quote])
+  React.useEffect(() => {
+    if (!isAwaiting || !code || !previewTrigger) return undefined
+    let cancelled = false
+    const requestScope = scopeKey
+    const seq = copySeqRef.current + 1
+    copySeqRef.current = seq
+    setCopyBusy(true)
+    setCopyError('')
+    setCopyNotice('')
+    Promise.resolve()
+      .then(() =>
+        requestJson(
+          API +
+            '/leads/' +
+            encodeURIComponent(code) +
+            '/copy' +
+            withQuery('', { task_id: item.task_id || '' }),
+        ),
+      )
+      .then((doc) => {
+        if (cancelled || copySeqRef.current !== seq || scopeRef.current !== requestScope) return
+        if (requestScope && !responseScopeMatches(requestScope, doc)) return
+        const card = doc && (doc.copy || doc.card || (doc.material_hash || doc.value_headline ? doc : null))
+        setCopy(card || null)
+        if (!card) setCopyError('情报卡预览尚未返回，可稍后重试。')
+      })
+      .catch((failure) => {
+        if (cancelled || copySeqRef.current !== seq || scopeRef.current !== requestScope) return
+        setCopy(null)
+        setCopyError('情报卡预览加载失败：' + errorText(failure))
+      })
+      .then(() => {
+        if (cancelled || copySeqRef.current !== seq || scopeRef.current !== requestScope) return
+        setCopyBusy(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [scopeKey, code, item.content_revision, item.task_id, isAwaiting, previewTrigger])
+  React.useEffect(() => {
+    if (!hasRealTarget || sinksDoc || sinksRequestedRef.current) return undefined
+    let cancelled = false
+    const requestScope = scopeKey
+    sinksRequestedRef.current = true
+    Promise.resolve()
+      .then(() => requestJson(API + '/settings/sinks'))
+      .then((doc) => {
+        if (cancelled || scopeRef.current !== requestScope) return
+        if (requestScope && !responseScopeMatches(requestScope, doc)) return
+        setSinksDoc(doc && typeof doc === 'object' ? doc : null)
+      })
+      .catch(() => {
+        sinksRequestedRef.current = false
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [hasRealTarget, sinksDoc, scopeKey])
+  const statusLabel = DELIVERY_STATUS_LABELS[item.status] || '状态未明'
+  const chooseTarget = () => {
+    if (targetOptions.some((entry) => entry.id === target)) return target
+    if (targetOptions.length === 1) return targetOptions[0].id
+    const simulated = targetOptions.find((entry) => targetIsSimulated(entry.id))
+    if (simulated) return simulated.id
+    return targetOptions[0] ? targetOptions[0].id : 'simulated_local'
+  }
+  const targetLabel = (id) => {
+    const found = targetOptions.find((entry) => entry.id === id)
+    if (found) return found.label
+    if (id === item.target && item.target_label) return item.target_label
+    if (targetIsSimulated(id)) return id === 'simulated_im_card' ? '本地模拟通道' : '本地模拟出口'
+    return deliveryChannelLabel(id, item)
+  }
+  const targetReadiness = pushTargetReadiness(chooseTarget(), sinksDoc)
+  const chosenTargetId = isAwaiting ? chooseTarget() : item.target || chooseTarget()
+  const chosenSimulated = targetIsSimulated(chosenTargetId)
+  const platformName = platformDisplayLabel(
+    item.platform,
+    (copy && copy.platform_label) || item.platform_label,
+  )
   const authorizeConfirmValid = Boolean(
     confirm &&
       confirm.scope === scopeKey &&
@@ -7021,47 +7912,251 @@ function PushCard(props) {
       confirm.content_revision === item.content_revision &&
       confirm.quote === (item.quote || item.text || ''),
   )
-  const authorize = () => {
+  const verifyAskValid = Boolean(
+    verifyAsk &&
+      verifyAsk.scope === scopeKey &&
+      verifyAsk.lead_code === item.lead_code &&
+      verifyAsk.target === chooseTarget() &&
+      verifyAsk.content_revision === item.content_revision,
+  )
+  const regenerateCopy = () => {
+    if (busy || copyBusy || !code) return
+    const requestScope = scopeKey
+    const seq = copySeqRef.current + 1
+    copySeqRef.current = seq
+    setCopyBusy(true)
+    setCopyError('')
+    setCopyNotice('')
+    setConfirm(null)
+    setVerifyAsk(null)
+    setActionError('')
+    Promise.resolve()
+      .then(() =>
+        requestJson(API + '/leads/' + encodeURIComponent(code) + '/copy', {
+          method: 'POST',
+          body: { actor: 'human', regenerate: true, task_id: item.task_id || undefined },
+        }),
+      )
+      .then((doc) => {
+        if (copySeqRef.current !== seq || scopeRef.current !== requestScope) return
+        if (requestScope && !responseScopeMatches(requestScope, doc)) return
+        const card = doc && (doc.copy || doc.card || (doc.material_hash || doc.value_headline ? doc : null))
+        if (!card) {
+          setCopyError('重新生成未返回有效情报卡，请稍后重试。')
+          return
+        }
+        setCopy(card)
+        setCopyNotice('已重新生成话术，请重新核对后再确认推送（原确认已失效）。')
+      })
+      .catch((failure) => {
+        if (copySeqRef.current !== seq || scopeRef.current !== requestScope) return
+        setCopyError('重新生成话术失败：' + errorText(failure))
+      })
+      .then(() => {
+        if (copySeqRef.current !== seq || scopeRef.current !== requestScope) return
+        setCopyBusy(false)
+      })
+  }
+  const openAuthorizeConfirm = () => {
+    if (busy || !targetOptions.length) return
+    const chosen = chooseTarget()
+    const info = pushTargetReadiness(chosen, sinksDoc)
+    if (!info.ready) {
+      setActionError(info.note)
+      return
+    }
+    setActionError('')
+    setVerifyAsk(null)
+    setConfirm({
+      scope: scopeKey,
+      mode: 'authorize',
+      lead_code: item.lead_code,
+      target: chosen,
+      target_label: targetLabel(chosen),
+      content_revision: item.content_revision,
+      quote: item.quote || item.text || '',
+      source_url: item.source_url || '',
+      parent_source_url: item.parent_source_url || '',
+      comment_locator: item.comment_locator || null,
+      object_type: item.object_type || 'post',
+      card_material_hash: copy && copy.material_hash ? String(copy.material_hash) : item.card_material_hash || '',
+      payload_hash: item.payload_hash ? String(item.payload_hash) : '',
+    })
+  }
+  const authorize = (extra) => {
     if (busy || !authorizeConfirmValid || !confirm) return
+    const snap = confirm
+    const chosen = snap.target
+    const real = !targetIsSimulated(chosen)
     const body = {
       actor: 'human',
       confirm: true,
       lead_code: item.lead_code,
-      target: confirm.target,
+      target: chosen,
       scope: 'im_card',
-      content_revision: confirm.content_revision,
+      content_revision: snap.content_revision,
     }
-    props.act(
-      () => requestJson(API + '/deliveries/authorize', { method: 'POST', body }),
-      (doc) =>
-        doc.status === 'delivered'
-          ? '模拟交付完成（本地模拟出口，无真实外发）'
-          : '已记录本地模拟结果（无真实外发）',
-    ).then(() => setConfirm(null))
+    if (snap.card_material_hash) body.card_material_hash = snap.card_material_hash
+    if (snap.payload_hash) body.payload_hash = snap.payload_hash
+    if (extra && extra.confirm_unverified === true) body.confirm_unverified = true
+    const describe = (doc) => {
+      if (doc && doc.real_outbound) {
+        return (
+          '已通过' +
+          deliveryChannelLabel(chosen, item) +
+          '发送执行反馈卡，请以平台回执为准；可在「已推送」查看多阶段跟进状态'
+        )
+      }
+      if (doc && doc.status === 'already_delivered') {
+        return '该线索已完成本地模拟交付，本次未重复发送（无真实外发）'
+      }
+      if (doc && doc.status === 'delivered') return '模拟交付完成（本地模拟出口，无真实外发）'
+      return '已记录本地模拟结果（无真实外发）'
+    }
+    if (!real) {
+      setActionError('')
+      props
+        .act(
+          () => requestJson(API + '/deliveries/authorize', { method: 'POST', body }),
+          describe,
+        )
+        .then(() => setConfirm(null))
+      return
+    }
+    const requestScope = scopeKey
+    setLocalBusy(true)
+    setActionError('')
+    setVerifyAsk(null)
+    Promise.resolve()
+      .then(() => requestJson(API + '/deliveries/authorize', { method: 'POST', body }))
+      .then((doc) => {
+        if (scopeRef.current !== requestScope) return null
+        setConfirm(null)
+        setVerifyAsk(null)
+        if (typeof props.act === 'function') {
+          return Promise.resolve(props.act(() => Promise.resolve(doc), describe))
+        }
+        if (typeof props.setNotice === 'function') props.setNotice({ kind: 'info', text: describe(doc) })
+        return null
+      })
+      .catch((failure) => {
+        if (scopeRef.current !== requestScope) return
+        const errorCode = failure && failure.code ? String(failure.code) : ''
+        if (errorCode === 'verification_required') {
+          setConfirm(null)
+          setVerifyAsk({
+            scope: scopeKey,
+            lead_code: item.lead_code,
+            target: chosen,
+            content_revision: snap.content_revision,
+            base_body: body,
+          })
+          return
+        }
+        if (errorCode === 'source_unavailable') {
+          setConfirm(null)
+          setActionError(sourceUnavailableText(failure.detail))
+          return
+        }
+        if (errorCode === 'card_material_changed') {
+          setConfirm(null)
+          setActionError('确认的情报卡与当前待发情报卡不一致；请重新加载或点「重新生成话术」后再确认推送。')
+          return
+        }
+        if (errorCode === 'sink_not_configured') {
+          setActionError('推送通道尚未配置完成：请到「设置 → 推送通道设置」完成配置后重试。')
+          return
+        }
+        setActionError('推送失败：' + errorText(failure))
+      })
+      .then(() => {
+        if (scopeRef.current === requestScope) setLocalBusy(false)
+      })
+  }
+  const confirmUnverified = () => {
+    if (!verifyAsk || busy) return
+    const ask = verifyAsk
+    if (
+      ask.scope !== scopeKey ||
+      ask.lead_code !== item.lead_code ||
+      ask.target !== chooseTarget() ||
+      ask.content_revision !== item.content_revision
+    ) {
+      setVerifyAsk(null)
+      return
+    }
+    const body = Object.assign({}, ask.base_body || {}, { confirm_unverified: true })
+    const requestScope = scopeKey
+    setLocalBusy(true)
+    setActionError('')
+    const describe = (doc) =>
+      doc && doc.real_outbound
+        ? '已通过' +
+          deliveryChannelLabel(ask.target, item) +
+          '发送执行反馈卡（本次经人工确认跳过验活），请以平台回执为准'
+        : '已记录本次推送结果（无真实外发）'
+    Promise.resolve()
+      .then(() => requestJson(API + '/deliveries/authorize', { method: 'POST', body }))
+      .then((doc) => {
+        if (scopeRef.current !== requestScope) return null
+        setVerifyAsk(null)
+        setConfirm(null)
+        if (typeof props.act === 'function') {
+          return Promise.resolve(props.act(() => Promise.resolve(doc), describe))
+        }
+        if (typeof props.setNotice === 'function') props.setNotice({ kind: 'info', text: describe(doc) })
+        return null
+      })
+      .catch((failure) => {
+        if (scopeRef.current !== requestScope) return
+        const errorCode = failure && failure.code ? String(failure.code) : ''
+        if (errorCode === 'source_unavailable') {
+          setVerifyAsk(null)
+          setActionError(sourceUnavailableText(failure.detail))
+          return
+        }
+        if (errorCode === 'verification_required') {
+          setActionError('仍需人工确认后才能推送，请重新核对目标与情报卡。')
+          return
+        }
+        setActionError('推送失败：' + errorText(failure))
+      })
+      .then(() => {
+        if (scopeRef.current === requestScope) setLocalBusy(false)
+      })
   }
   const executePending = () => {
     if (busy || !item.task_ref || !executeConfirmValid || !confirm) return
     const snap = confirm
-    props.act(
-      () =>
-        requestJson(API + '/deliveries/' + encodeURIComponent(item.task_ref) + '/execute', {
-          method: 'POST',
-          body: {
-            actor: 'human',
-            confirm: true,
-            target: snap.target,
-            content_revision: snap.content_revision,
-          },
-        }),
-      (doc) =>
-        doc.status === 'delivered'
-          ? '模拟交付完成（本地模拟出口，无真实外发）'
-          : doc.status === 'suppressed'
-            ? '本地模拟未重复执行：该任务已交付或状态已变化（无真实外发）'
-            : doc.status === 'refused'
-              ? '本地模拟执行被拒绝：授权、内容或目标状态不满足（无真实外发）'
-              : '本地模拟执行未完成，请刷新查看最新状态（无真实外发）',
-    ).then(() => setConfirm(null))
+    const body = {
+      actor: 'human',
+      confirm: true,
+      target: snap.target,
+      content_revision: snap.content_revision,
+    }
+    if (snap.card_material_hash) body.card_material_hash = snap.card_material_hash
+    if (snap.payload_hash) body.payload_hash = snap.payload_hash
+    props
+      .act(
+        () =>
+          requestJson(API + '/deliveries/' + encodeURIComponent(item.task_ref) + '/execute', {
+            method: 'POST',
+            body,
+          }),
+        (doc) =>
+          doc && doc.real_outbound
+            ? '已通过' +
+              deliveryChannelLabel(snap.target, item) +
+              '发送执行反馈卡，请以平台回执为准；可在「已推送」查看多阶段跟进状态'
+            : doc.status === 'delivered'
+              ? '模拟交付完成（本地模拟出口，无真实外发）'
+              : doc.status === 'suppressed'
+                ? '本地模拟未重复执行：该任务已交付或状态已变化（无真实外发）'
+                : doc.status === 'refused'
+                  ? '本地模拟执行被拒绝：授权、内容或目标状态不满足（无真实外发）'
+                  : '本地模拟执行未完成，请刷新查看最新状态（无真实外发）',
+      )
+      .then(() => setConfirm(null))
   }
   const cancel = () => {
     if (busy || !item.task_ref) return
@@ -7088,20 +8183,21 @@ function PushCard(props) {
   const feedback = (letter) => {
     if (busy || !item.delivery_ref) return
     setFeedbackBusy(true)
-    props.act(
-      () =>
-        requestJson(API + '/deliveries/' + encodeURIComponent(item.delivery_ref) + '/feedback', {
-          method: 'POST',
-          body: { actor: 'human', reply: letter },
-        }),
-      (doc) => {
-        const label =
-          feedbackLabel({ reply: letter, state: doc.feedback && doc.feedback.state }) ||
-          FEEDBACK_LABELS[letter] ||
-          letter
-        return '已登记回执 ' + label + '；A 不计入成交，仅 D 计为成交。'
-      },
-    ).then(() => setFeedbackBusy(false))
+    props
+      .act(
+        () =>
+          requestJson(API + '/deliveries/' + encodeURIComponent(item.delivery_ref) + '/feedback', {
+            method: 'POST',
+            body: {
+              actor: 'human',
+              reply: letter,
+              source: 'sidebar',
+              operator_id: '本机侧栏操作人',
+            },
+          }),
+        (doc) => feedbackNoticeText(letter, doc),
+      )
+      .then(() => setFeedbackBusy(false))
   }
   const embedded = Boolean(props.embedded)
   const preview = pushCardPreview(item)
@@ -7113,6 +8209,151 @@ function PushCard(props) {
         : item.status === 'revoked'
           ? ''
           : 'warn'
+  const channelBadgeText = chosenSimulated
+    ? '本地模拟出口 · 无真实外发'
+    : '真实通道 · ' + deliveryChannelLabel(chosenTargetId, item)
+  const metaNode = h(
+    'div',
+    { className: 'ds-lead-meta' },
+    h('span', null, '目标：' + targetLabel(chosenTargetId)),
+    h('span', { 'data-testid': 'push-card-platform-' + code }, '来源平台：' + platformName),
+    leadTypeBadge(item),
+  )
+  const copyPreviewNode = (() => {
+    if (!isAwaiting) return null
+    if (!previewTrigger && !copy && !copyBusy && !copyError) {
+      return h(
+        'div',
+        { className: 'ds-row' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'btn mini',
+            'data-testid': 'push-load-copy-' + code,
+            disabled: busy || copyBusy,
+            onClick: () => setCopyRequested(true),
+          },
+          '加载情报卡预览',
+        ),
+      )
+    }
+    if (copyBusy && !copy) {
+      return h('div', { className: 'ds-muted', 'data-testid': 'push-copy-loading-' + code }, '正在生成情报卡预览…')
+    }
+    if (!copy) {
+      return h(
+        'div',
+        { className: 'ds-col', 'data-testid': 'push-copy-error-box-' + code },
+        copyError
+          ? h('div', { className: 'ds-warn', 'data-testid': 'push-copy-error-' + code }, copyError)
+          : null,
+        h(
+          'div',
+          { className: 'ds-row' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'btn mini',
+              'data-testid': 'push-retry-copy-' + code,
+              disabled: busy || copyBusy,
+              onClick: () => setCopyRequested(true),
+            },
+            '重新加载情报卡预览',
+          ),
+        ),
+      )
+    }
+    const copyPlatform = platformDisplayLabel(copy.platform || item.platform, copy.platform_label || item.platform_label)
+    const firstTouchLabel = String(copy.first_touch_label || '首触达话术')
+    const sourceHref = safeSourceUrl(copy.source_url || item.source_url || '')
+    const sourceLabel = String(copy.source_link_label || '').trim() || '打开' + copyPlatform + '原文'
+    const sourceNode = sourceHref
+      ? h(
+          'a',
+          {
+            className: 'ds-original-link',
+            href: sourceHref,
+            target: '_blank',
+            rel: 'noopener noreferrer',
+            title: '在新标签页' + sourceLabel,
+            'data-testid': 'push-copy-source-' + code,
+          },
+          sourceLabel,
+        )
+      : h(
+          'span',
+          { className: 'ds-muted ds-link-disabled', 'data-testid': 'push-copy-source-' + code },
+          '原文链接不可用',
+        )
+    const fallbackReason = String(copy.fallback_reason || '').trim()
+    const fallbackText =
+      copy.generation_mode === 'fallback'
+        ? '本次话术由本地模板兜底生成（未调用模型或未通过校验），可直接使用或点「重新生成话术」重试。' +
+          (/[\u4e00-\u9fff]/.test(fallbackReason) && !/[A-Za-z_]{8,}/.test(fallbackReason) ? '（' + fallbackReason + '）' : '')
+        : ''
+    const row = (label, value, testid) =>
+      h(
+        'div',
+        { className: 'ds-copy-row' },
+        h('dt', null, label),
+        h('dd', { 'data-testid': testid || undefined }, value === undefined || value === null || String(value).trim() === '' ? '—' : String(value)),
+      )
+    return h(
+      'div',
+      { className: 'ds-card ds-copy-preview', 'data-testid': 'push-copy-preview-' + code },
+      h(
+        'div',
+        { className: 'ds-row' },
+        h('b', { 'data-testid': 'push-copy-headline-' + code }, String(copy.value_headline || '')),
+        h('span', { className: 'badge acc', 'data-testid': 'push-copy-platform-badge-' + code }, '来源平台：' + copyPlatform),
+      ),
+      h(
+        'div',
+        { className: 'ds-muted', 'data-testid': 'push-copy-summary-' + code },
+        String(copy.post_summary || preview.summary || '—'),
+      ),
+      h(
+        'dl',
+        { className: 'kv ds-copy-kv' },
+        row('平台', copyPlatform, 'push-copy-platform-' + code),
+        row('服务', copy.service_label || '未标注', 'push-copy-service-' + code),
+        row('谁', copy.who || '', 'push-copy-who-' + code),
+        row('要什么', copy.what || '', 'push-copy-what-' + code),
+        row('建议打法', copy.approach || '', 'push-copy-approach-' + code),
+        row(firstTouchLabel, copy.first_touch || '', 'push-copy-first-touch-' + code),
+        copy.supports_comment === true
+          ? row(String(copy.comment_label || '评论'), copy.comment || '', 'push-copy-comment-' + code)
+          : null,
+        h('div', { className: 'ds-copy-row' }, h('dt', null, '原文'), h('dd', null, sourceNode)),
+      ),
+      fallbackText
+        ? h('div', { className: 'ds-muted', 'data-testid': 'push-copy-fallback-note-' + code }, fallbackText)
+        : null,
+      h(
+        'div',
+        { className: 'ds-rowbtns' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'btn mini',
+            'data-testid': 'push-regenerate-' + code,
+            disabled: busy || copyBusy,
+            onClick: regenerateCopy,
+          },
+          copyBusy ? '生成中…' : '重新生成话术',
+        ),
+      ),
+      copyNotice
+        ? h('div', { className: 'ds-notice', 'data-testid': 'push-copy-notice-' + code }, copyNotice)
+        : null,
+      copyError
+        ? h('div', { className: 'ds-warn', 'data-testid': 'push-copy-refresh-error-' + code }, copyError)
+        : null,
+    )
+  })()
   const headNodes = embedded
     ? []
     : [
@@ -7121,18 +8362,12 @@ function PushCard(props) {
           { className: 'ds-lead-head' },
           h('span', { className: 'ds-lead-code' }, String(item.lead_code || '')),
           h('span', { className: 'badge ' + statusTone }, statusLabel),
-          h('span', { className: 'badge acc' }, '本地模拟出口 · 无真实外发'),
+          h('span', { className: 'badge ' + (chosenSimulated ? 'acc' : 'warn') }, channelBadgeText),
           item.feedback
             ? h('span', { className: 'badge' }, '回执 ' + feedbackLabel(item.feedback))
             : null,
         ),
-        h(
-          'div',
-          { className: 'ds-lead-meta' },
-          h('span', null, '目标：' + targetLabel(item.status === 'awaiting_authorize' ? chooseTarget() : item.target || chooseTarget())),
-          item.source_url || item.parent_source_url ? h('span', null, platformLabel(item.platform)) : null,
-          leadTypeBadge(item),
-        ),
+        metaNode,
         h(
           'div',
           { className: 'ds-push-preview', 'data-testid': 'push-preview-' + item.lead_code },
@@ -7145,18 +8380,21 @@ function PushCard(props) {
             },
             preview.title,
           ),
-          h(
-            'div',
-            {
-              className: 'ds-push-summary',
-              title: preview.summary,
-              'data-testid': 'push-summary-' + item.lead_code,
-            },
-            preview.summary,
-          ),
+          preview.summary
+            ? h(
+                'div',
+                {
+                  className: 'ds-push-summary',
+                  title: preview.summary,
+                  'data-testid': 'push-summary-' + item.lead_code,
+                },
+                preview.summary,
+              )
+            : null,
         ),
       ]
   const tailNodes = [
+    ...(embedded ? [metaNode, copyPreviewNode] : [copyPreviewNode]),
     h(
       'div',
       { className: 'ds-row' },
@@ -7179,11 +8417,11 @@ function PushCard(props) {
       ? h(
           'div',
           { className: 'ds-col' },
-          targets.length > 1
+          targetOptions.length > 1
             ? h(
                 'div',
                 { className: 'ds-row' },
-                h('span', { className: 'ds-label' }, '模拟出口目标'),
+                h('span', { className: 'ds-label' }, '推送目标'),
                 h(
                   'select',
                   {
@@ -7194,10 +8432,27 @@ function PushCard(props) {
                       if (busy) return
                       setTarget(event.target.value)
                       setConfirm(null)
+                      setVerifyAsk(null)
+                      setActionError('')
                     },
                   },
-                  targets.map((entry) => h('option', { key: entry.id, value: entry.id }, entry.label)),
+                  targetOptions.map((entry) => h('option', { key: entry.id, value: entry.id }, entry.label)),
                 ),
+              )
+            : null,
+          h(
+            'div',
+            {
+              className: targetReadiness.ready ? 'ds-muted' : 'ds-warn',
+              'data-testid': 'push-target-hint-' + item.lead_code,
+            },
+            targetReadiness.note,
+          ),
+          actionError
+            ? h(
+                'div',
+                { className: 'ds-error', role: 'alert', 'data-testid': 'push-action-error-' + item.lead_code },
+                actionError,
               )
             : null,
           h(
@@ -7210,31 +8465,21 @@ function PushCard(props) {
                 className: 'btn primary',
                 'data-primary': 'true',
                 'data-testid': 'push-confirm-open-' + item.lead_code,
-                disabled: busy || !targets.length,
-                onClick: () => {
-                  if (busy) return
-                  setConfirm({
-                    scope: scopeKey,
-                    mode: 'authorize',
-                    lead_code: item.lead_code,
-                    target: chooseTarget(),
-                    target_label: targetLabel(chooseTarget()),
-                    content_revision: item.content_revision,
-                    quote: item.quote || item.text || '',
-                    source_url: item.source_url || '',
-                    parent_source_url: item.parent_source_url || '',
-                    comment_locator: item.comment_locator || null,
-                    object_type: item.object_type || 'post',
-                  })
-                },
+                disabled: busy || !targetOptions.length || !targetReadiness.ready,
+                title: targetReadiness.ready ? '' : targetReadiness.note,
+                onClick: openAuthorizeConfirm,
               },
-              embedded ? '推送执行卡' : '确认授权并本地模拟',
+              embedded
+                ? '推送执行卡'
+                : chosenSimulated
+                  ? '确认授权并本地模拟'
+                  : '确认推送执行卡（二次确认）',
             ),
           ),
           h(
             'div',
             { className: 'ds-note' },
-            '普通通过仅进入待推送；未授权前不会创建交付记录。取消/撤出待推送仅本地记录，不会发生任何外发。',
+            '普通通过仅进入待推送；未授权前不会创建交付记录。取消/撤出待推送仅本地记录，不会发生任何外发。真实通道（飞书/企微）需人工二次确认并经过发前验活门禁。',
           ),
         )
       : null,
@@ -7252,6 +8497,8 @@ function PushCard(props) {
               disabled: busy || !item.task_ref,
               onClick: () => {
                 if (busy) return
+                setActionError('')
+                setVerifyAsk(null)
                 setConfirm({
                   scope: scopeKey,
                   mode: 'execute',
@@ -7265,10 +8512,18 @@ function PushCard(props) {
                   parent_source_url: item.parent_source_url || '',
                   comment_locator: item.comment_locator || null,
                   object_type: item.object_type || 'post',
+                  card_material_hash: copy && copy.material_hash ? String(copy.material_hash) : item.card_material_hash || '',
+                  payload_hash: item.payload_hash ? String(item.payload_hash) : '',
                 })
               },
             },
-            item.status === 'failed' ? '确认重试本地模拟' : '确认执行本地模拟',
+            item.status === 'failed'
+              ? targetIsSimulated(item.target)
+                ? '确认重试本地模拟'
+                : '确认重试真实推送'
+              : targetIsSimulated(item.target)
+                ? '确认执行本地模拟'
+                : '确认执行真实推送',
           ),
           item.can_cancel
             ? h(
@@ -7285,6 +8540,9 @@ function PushCard(props) {
             : null,
         )
       : null,
+    actionError && item.status !== 'awaiting_authorize'
+      ? h('div', { className: 'ds-error', role: 'alert', 'data-testid': 'push-action-error-' + item.lead_code }, actionError)
+      : null,
     authorizeConfirmValid || executeConfirmValid
       ? h(
           'div',
@@ -7293,27 +8551,43 @@ function PushCard(props) {
             'div',
             { className: 'ds-subtitle' },
             executeConfirmValid
-              ? '二次确认：执行/重试待推送任务（仅本地模拟出口，无真实外发）'
-              : '二次确认：仅本地模拟出口，无真实外发',
+              ? targetIsSimulated(confirm.target)
+                ? '二次确认：执行/重试待推送任务（仅本地模拟出口，无真实外发）'
+                : '二次确认：执行/重试待推送任务（真实通道，将真实外发）'
+              : targetIsSimulated(confirm.target)
+                ? '二次确认：仅本地模拟出口，无真实外发'
+                : '二次确认：真实通道推送（将按工作区配置真实外发，请核对目标、情报卡与版本）',
           ),
           h(
             'div',
             { className: 'ds-evidence', 'data-testid': 'push-confirm-summary-' + item.lead_code },
             '实际目标：' +
               confirm.target_label +
+              '\n来源平台：' +
+              platformName +
               '\n内容版本：' +
               String(confirm.content_revision || '当前版本') +
+              (confirm.card_material_hash
+                ? '\n情报卡校验：' + String(confirm.card_material_hash).slice(0, 12) + '…'
+                : '') +
               '\n摘要预览：\n' +
               (preview.summary || preview.title),
           ),
           leadLinkArea(confirm, {
-            directLabel: isCommentLead(confirm) ? '打开评论链接核对' : '打开原帖核对',
+            directLabel: isCommentLead(confirm)
+              ? '打开评论链接核对'
+              : '打开' + platformName + '原文核对',
             parentLabel: '打开父帖核对',
+            disabledLabel: '原文链接不可用',
           }),
           h(
             'div',
             { className: 'ds-muted' },
-            '将按以上实际目标、内容与版本写入本工作区模拟交付记录；不会调用企微/飞书或任何外部服务，也不代表真实推送成功。切换目标或内容版本会使本确认失效，必须重新核对。',
+            targetIsSimulated(confirm.target)
+              ? '将按以上实际目标、内容与版本写入本工作区模拟交付记录；不会调用企微/飞书或任何外部服务，也不代表真实推送成功。切换目标或内容版本会使本确认失效，必须重新核对。'
+              : '真实通道：确认后将按本工作区配置向' +
+                  deliveryChannelLabel(confirm.target, item) +
+                  '发送执行反馈卡；受发前验活与人工二次确认门禁约束，原帖失效会被阻断不发卡。切换目标或内容版本会使本确认失效，必须重新核对。',
           ),
           h(
             'div',
@@ -7328,9 +8602,15 @@ function PushCard(props) {
                   ? 'push-execute-confirm-final-' + item.lead_code
                   : 'push-confirm-final-' + item.lead_code,
                 disabled: busy,
-                onClick: executeConfirmValid ? executePending : authorize,
+                onClick: executeConfirmValid ? executePending : () => authorize(),
               },
-              '我已核对目标、内容与版本，确认模拟推送',
+              executeConfirmValid
+                ? targetIsSimulated(confirm.target)
+                  ? '我已核对目标、内容与版本，确认模拟推送'
+                  : '我已核对目标、情报卡与版本，确认真实推送'
+                : targetIsSimulated(confirm.target)
+                  ? '我已核对目标、内容与版本，确认模拟推送'
+                  : '我已核对目标、情报卡与版本，确认真实推送',
             ),
             h(
               'button',
@@ -7346,12 +8626,51 @@ function PushCard(props) {
           ),
         )
       : null,
+    verifyAskValid
+      ? h(
+          'div',
+          { className: 'ds-confirm', 'data-testid': 'push-verify-unverified-' + item.lead_code },
+          h('div', { className: 'ds-subtitle' }, '发前验活未能确认原帖状态'),
+          h(
+            'div',
+            { className: 'ds-evidence', 'data-testid': 'push-verify-reason-' + item.lead_code },
+            '原帖暂时无法完成验活（可能处于冷却、离线、平台不支持或风控限制）。系统不会自动绕过验活，也不会暗开付费源或突破冷却。你可以人工确认后跳过本次验活并继续推送，或取消本次推送。',
+          ),
+          h(
+            'div',
+            { className: 'ds-rowbtns' },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'btn primary',
+                'data-primary': 'true',
+                'data-testid': 'push-verify-confirm-' + item.lead_code,
+                disabled: busy,
+                onClick: confirmUnverified,
+              },
+              '仍确认推送（跳过本次验活）',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'btn ghost',
+                'data-testid': 'push-verify-cancel-' + item.lead_code,
+                disabled: busy,
+                onClick: () => setVerifyAsk(null),
+              },
+              '取消',
+            ),
+          ),
+        )
+      : null,
     item.status === 'needs_reconcile'
       ? h(
           'div',
           { className: 'ds-banner' },
           h('span', { className: 'badge err' }, '待核对（暂停执行）'),
-          h('span', null, '上次模拟结果不确定，不自动重发；可先核对后撤销授权。'),
+          h('span', null, '上次发送结果不确定，不自动重发；可先核对后撤销授权。'),
           item.can_cancel
             ? h(
                 'button',
@@ -7374,8 +8693,14 @@ function PushCard(props) {
           h(
             'div',
             { className: 'ds-lead-meta' },
-            h('span', null, '本地模拟交付（无真实外发）'),
-            h('span', null, item.delivery_ref ? '已有模拟交付记录' : ''),
+            h(
+              'span',
+              null,
+              targetIsSimulated(item.target)
+                ? '本地模拟交付（无真实外发）'
+                : '已推送至 ' + deliveryChannelLabel(item.target, item),
+            ),
+            h('span', null, item.delivery_ref ? '已有交付记录' : ''),
           ),
           h(
             'div',
@@ -7386,11 +8711,11 @@ function PushCard(props) {
             h('button', { type: 'button', className: 'btn mini', 'data-testid': 'feedback-C-' + item.lead_code, disabled: busy, onClick: () => feedback('C') }, 'C 不感兴趣'),
             h('button', { type: 'button', className: 'btn mini', 'data-testid': 'feedback-D-' + item.lead_code, disabled: busy, onClick: () => feedback('D') }, 'D 已成单'),
           ),
-          h('div', { className: 'ds-note' }, '回执口径：A 已联系不计成交；B 未联系；C 不感兴趣；仅 D 已成单计为成交。'),
+          h('div', { className: 'ds-note' }, '回执口径：A 已联系不计成交；B 未联系；C 不感兴趣；仅 D 已成单计为成交。支持多阶段改点（如先 A 后 D/C），飞书卡片超过 14 天后自动降级为本地留痕。'),
         )
       : null,
     item.status === 'revoked' || item.status === 'blocked'
-      ? h('div', { className: 'ds-note' }, '该待推送授权已撤销或被阻断，不会再执行本地模拟出口。')
+      ? h('div', { className: 'ds-note' }, '该待推送授权已撤销或被阻断，不会再执行发送。')
       : null,
     h(
       'details',
@@ -7412,7 +8737,7 @@ function PushCard(props) {
         h('div', null, '任务编号：' + String(item.task_id || '—')),
         h('div', null, '批次编号：' + String(item.batch_id || '—')),
         h('div', null, '内容版本：' + String(item.content_revision || '—')),
-        h('div', null, '模拟目标：' + String(item.target || '—')),
+        h('div', null, '推送目标：' + String(item.target || '—')),
         item.delivery_ref ? h('div', null, '交付记录：' + String(item.delivery_ref)) : null,
         item.authorization_id ? h('div', null, '授权记录：' + String(item.authorization_id)) : null,
         item.last_error ? h('div', null, '最近错误：' + String(item.last_error)) : null,
@@ -7426,6 +8751,7 @@ function PushCard(props) {
         className: 'ds-lead ds-push-card ds-push-embedded',
         'data-testid': 'push-detail-' + item.lead_code,
       },
+      headNodes,
       tailNodes,
     )
   }
@@ -7443,7 +8769,6 @@ function PushCard(props) {
     tailNodes,
   )
 }
-
 const PUSH_SUB_LABELS = { unpushed: '待推送', sent: '已推送', contacted: '已联系' }
 const PUSH_SUB_TONE = { unpushed: 'acc', sent: 'ok', contacted: 'ok' }
 const PUSH_SUB_NEXT = { unpushed: '推送执行卡', sent: '等待回执', contacted: '已联系，跟进中' }
@@ -7454,7 +8779,7 @@ const PUSH_SUB_EMPTY = {
   },
   sent: {
     title: '这一环节还没有线索',
-    hint: '还没有推送记录。审核通过后，推送执行卡会出现在这里；回执记录在下方手动登记。（2B 阶段：推送与回执为本地模拟，不真实外发、不会自动回传）',
+    hint: '还没有推送记录。审核通过后，推送执行卡会出现在这里；回执状态与多阶段跟进记录会同步展示。',
   },
   contacted: {
     title: '这一环节还没有线索',
@@ -7497,6 +8822,7 @@ function PushRow(props) {
   const code = String(item.lead_code || '')
   const preview = pushCardPreview(item)
   const pack = pushItemPack(item, props.runs || [], props.packs || [])
+  const platformName = platformDisplayLabel(item.platform, item.platform_label)
   const focus = Boolean(props.focus)
   const rowRef = React.useRef ? React.useRef(null) : { current: null }
   React.useEffect(() => {
@@ -7543,6 +8869,11 @@ function PushRow(props) {
       { className: 'cell' },
       h('span', { className: 'packdot', 'data-pack': pack.key }),
       h('span', { className: 'packname' }, pack.label),
+    ),
+    h(
+      'span',
+      { className: 'cell ds-flow-platform', 'data-testid': 'push-row-platform-' + code },
+      h('span', { className: 'badge' }, platformName),
     ),
     h(
       'span',
@@ -7674,6 +9005,7 @@ function PushDrawer(props) {
   const packLabel = pushItemPack(item, runs, packs).label
   const feedbackCode = deliveryFeedbackCode(item)
   const targetList = Array.isArray(props.targets) ? props.targets : []
+  const platformName = platformDisplayLabel(item.platform, item.platform_label)
   const nextText = PUSH_SUB_NEXT[sub] || ''
   const createdText = item.created_at || item.delivered_at || item.observed_at || ''
   const scoreInfo = leadScoreInfo(item)
@@ -7683,6 +9015,7 @@ function PushDrawer(props) {
   }
   const localCard = h(PushCard, {
     embedded: true,
+    previewOpen: true,
     item,
     targets: targetList,
     busy: props.busy,
@@ -7699,12 +9032,12 @@ function PushDrawer(props) {
           h(
             'div',
             { className: 'ds-note' },
-            '已通过，停在「待推送」。2B 阶段点「推送执行卡」只写入本工作区本地模拟交付记录，不会真实发企微/飞书；本地模拟完成后进入「已推送」。',
+            '已通过，停在「待推送」。可在上方查看完整情报卡预览并点「重新生成话术」，再选择推送目标二次确认后推送；本地模拟通道仅写入本工作区记录，不会真实外发。',
           ),
           h(
             'div',
-            { className: 'ds-note', 'data-testid': 'push-drawer-2b-note-' + code },
-            '2B 阶段说明：当前「推送执行卡」仅写入本工作区本地模拟交付记录，不会调用企微/飞书或任何外部服务；真实企微/飞书外发与回执自动回传在 2C 阶段接入。',
+            { className: 'ds-note', 'data-testid': 'push-drawer-channel-note-' + code },
+            '通道说明：飞书/企微为真实通道，受发前验活与人工二次确认门禁约束，绝不自动推卡；本地模拟通道仅用于离线验收与回退，不代表真实推送成功。',
           ),
         )
       : sub === 'sent'
@@ -7714,18 +9047,18 @@ function PushDrawer(props) {
             h(
               'div',
               { className: 'ds-hintbox', 'data-testid': 'push-drawer-hint-' + code },
-              '已发出本地模拟执行卡，等待回执。回执可在下方手动登记 A/B/C/D；2B 阶段不会从企微自动回传。',
+              '已发出执行反馈卡，等待回执。可在下方登记 A/B/C/D，飞书卡片支持手机直点多阶段回传并随回执同步刷新；超过 14 天自动降级为本地留痕。',
             ),
             localCard,
             h(
               'div',
               { className: 'ds-note' },
-              '执行卡已发出（本地模拟，无真实外发）。回执由人在下方登记 A/B/C/D；这里只显示结果。',
+              '执行反馈卡已发出；回执由人在下方登记 A/B/C/D，支持先点 A 再改点 D/C。真实通道请以平台回执为准。',
             ),
             h(
               'div',
-              { className: 'ds-note', 'data-testid': 'push-drawer-2b-note-' + code },
-              '2B 阶段边界：企微/飞书外发与自动回传尚未接入；下方 A/B/C/D 为本工作区本地模拟回执登记。',
+              { className: 'ds-note', 'data-testid': 'push-drawer-channel-note-' + code },
+              '通道说明：飞书卡片回调支持多阶段回传与操作人留痕（群聊可配置允许操作人白名单）；本地模拟通道仅登记本工作区回执，无外部回传。',
             ),
           )
         : sub === 'contacted'
@@ -7741,12 +9074,12 @@ function PushDrawer(props) {
               h(
                 'div',
                 { className: 'ds-note' },
-                '执行卡已发出（本地模拟，无真实外发）。回执由人在下方登记 A/B/C/D；这里只显示结果。',
+                '执行反馈卡已发出；回执由人在下方登记 A/B/C/D，支持多阶段改点。真实通道请以平台回执为准。',
               ),
               h(
                 'div',
-                { className: 'ds-note', 'data-testid': 'push-drawer-2b-note-' + code },
-                '2B 阶段边界：企微/飞书外发与自动回传尚未接入；下方 A/B/C/D 为本工作区本地模拟回执登记。',
+                { className: 'ds-note', 'data-testid': 'push-drawer-channel-note-' + code },
+                '通道说明：下方 A/B/C/D 回执会同步更新本工作区漏斗与线索状态；飞书卡片超过 14 天后自动降级为本地留痕。',
               ),
             )
           : localCard
@@ -7809,6 +9142,11 @@ function PushDrawer(props) {
           { className: 'sec' },
           h('h4', null, '来源'),
           h(
+            'div',
+            { className: 'ds-muted', 'data-testid': 'push-drawer-platform-' + code },
+            '平台：' + platformName,
+          ),
+          h(
             'dl',
             { className: 'kv' },
             h('dt', null, '作者'),
@@ -7818,7 +9156,14 @@ function PushDrawer(props) {
             h('dt', null, '评分'),
             h('dd', null, scoreText),
             h('dt', null, '原帖'),
-            h('dd', null, leadLinkArea(item) || '—'),
+            h(
+              'dd',
+              null,
+              leadLinkArea(item, {
+                directLabel: isCommentLead(item) ? '打开评论链接' : '打开' + platformName + '原文',
+                disabledLabel: '原文链接不可用',
+              }) || '—',
+            ),
           ),
         ),
         h('div', { className: 'sec' }, h('h4', null, '流转进度'), h(PushTimeline, { item })),
@@ -7834,6 +9179,256 @@ function PushDrawer(props) {
   )
 }
 
+function deliveredEntriesOf(deliveries, taskFilter, packFilter, runs, packs) {
+  const source = deliveries && typeof deliveries === 'object' ? deliveries : {}
+  const items = Array.isArray(source.items)
+    ? source.items
+    : Array.isArray(source.deliveries)
+      ? source.deliveries
+      : []
+  const records = Array.isArray(source.delivery_records) ? source.delivery_records : []
+  const entries = []
+  const seen = {}
+  items
+    .filter((item) => item && item.status === 'delivered')
+    .forEach((item) => {
+      const key = String(item.delivery_ref || item.lead_code || item.lead_id || '')
+      if (!key || seen[key]) return
+      seen[key] = true
+      entries.push({ key, item, record: null })
+    })
+  records.forEach((record) => {
+    if (!record || typeof record !== 'object') return
+    const ref = String(record.delivery_ref || '')
+    const code = String(record.lead_code || '')
+    let entry = ref ? entries.find((candidate) => String(candidate.item.delivery_ref || '') === ref) : null
+    if (!entry && code) {
+      entry = entries.find(
+        (candidate) => String(candidate.item.lead_code || '') === code && !candidate.record,
+      )
+    }
+    const fallbackItem =
+      items.find(
+        (item) =>
+          item &&
+          ((ref && String(item.delivery_ref || '') === ref) ||
+            (code && String(item.lead_code || '') === code)),
+      ) || {}
+    if (entry) {
+      entry.record = record
+      if (!entry.item || !entry.item.lead_code) entry.item = fallbackItem
+    } else {
+      const key = ref || code || String(record.delivery_id || entries.length)
+      if (seen[key]) return
+      seen[key] = true
+      entries.push({ key, item: fallbackItem, record })
+    }
+  })
+  return entries
+    .map((entry) => {
+      const item = entry.item && typeof entry.item === 'object' ? entry.item : {}
+      const record = entry.record && typeof entry.record === 'object' ? entry.record : {}
+      const merged = Object.assign({}, item, {
+        lead_code: item.lead_code || record.lead_code || '',
+        platform: item.platform || record.platform || '',
+        platform_label: item.platform_label || record.platform_label || '',
+        target: record.target || item.target || '',
+        target_label: record.target_label || item.target_label || '',
+        delivery_ref: record.delivery_ref || item.delivery_ref || '',
+        delivered_at: record.delivered_at || item.delivered_at || '',
+        feedback: record.feedback || item.feedback || null,
+        chat_type: record.chat_type || item.chat_type || '',
+      })
+      return { key: entry.key, item: merged, record }
+    })
+    .filter((entry) => {
+      if (!entry.item.lead_code && !entry.item.delivery_ref) return false
+      if (taskFilter && String(entry.item.task_id || entry.record.task_id || '') !== taskFilter) return false
+      if (packFilter && packFilter !== 'all') {
+        if (pushItemPack(entry.item, runs, packs).key !== String(packFilter)) return false
+      }
+      return true
+    })
+}
+
+function DeliveredRecordsPanel(props) {
+  const deliveries = props.deliveries || { items: [] }
+  const runs = props.runs || []
+  const packs = props.packs || []
+  const scopeKey = String(props.scopeKey || '')
+  const scopeRef = React.useRef ? React.useRef(scopeKey) : { current: scopeKey }
+  scopeRef.current = scopeKey
+  const busy = Boolean(props.busy) || Boolean(props.switchingClient) || Boolean(props.localBusy)
+  const entries = deliveredEntriesOf(
+    deliveries,
+    String(props.taskFilter || ''),
+    String(props.packFilter || 'all'),
+    runs,
+    packs,
+  )
+  const hasFeishuEntry = entries.some((entry) => String(entry.item.target || '') === 'feishu_im')
+  const [feishuChatType, setFeishuChatType] = React.useState('')
+  React.useEffect(() => {
+    if (!hasFeishuEntry) return undefined
+    let cancelled = false
+    const requestScope = scopeKey
+    Promise.resolve()
+      .then(() => requestJson(API + '/settings/sinks'))
+      .then((doc) => {
+        if (cancelled || scopeRef.current !== requestScope) return
+        if (requestScope && !responseScopeMatches(requestScope, doc)) return
+        const config = doc && doc.config && typeof doc.config === 'object' ? doc.config : {}
+        const feishu =
+          doc && doc.feishu && typeof doc.feishu === 'object' ? doc.feishu : config.feishu || {}
+        setFeishuChatType(String(feishu.chat_type || '').trim().toLowerCase())
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [scopeKey, hasFeishuEntry])
+  return h(
+    'div',
+    { className: 'ds-card ds-delivered-panel', 'data-testid': 'delivered-records-panel' },
+    h(
+      'div',
+      { className: 'ds-title' },
+      '已推送记录 · 多阶段跟进（共 ' + entries.length + ' 条）',
+    ),
+    h(
+      'div',
+      { className: 'ds-muted' },
+      '全部已交付执行反馈卡都会列在这里；支持先点 A 再改点 D/C，状态、操作人与更新时间实时同步；飞书卡片超过 14 天自动降级留痕。',
+    ),
+    entries.length
+      ? h(
+          'div',
+          { className: 'ds-col ds-delivered-list' },
+          entries.map((entry) => {
+            const item = entry.item
+            const record = entry.record || {}
+            const key = String(entry.key || item.lead_code || '')
+            const code = String(item.lead_code || record.lead_code || '')
+            const feedback = item.feedback && typeof item.feedback === 'object' ? item.feedback : null
+            const badge = feedbackFollowBadge(feedback)
+            const preview = pushCardPreview(item)
+            const platformName = platformDisplayLabel(item.platform, item.platform_label)
+            const channelRecord = Object.assign({}, record, {
+              chat_type:
+                record.chat_type ||
+                item.chat_type ||
+                (String(item.target || '') === 'feishu_im' ? feishuChatType : ''),
+            })
+            const channel = deliveryChannelLabel(item.target, channelRecord)
+            const deliveredAt = formatAge(item.delivered_at || record.delivered_at || '')
+            const deliveryRef = String(item.delivery_ref || record.delivery_ref || '')
+            const operatorId =
+              feedback && feedback.operator_id !== undefined && feedback.operator_id !== null
+                ? String(feedback.operator_id).trim()
+                : ''
+            const updatedAt = feedback
+              ? formatAge(feedback.updated_at || feedback.recorded_at || '')
+              : ''
+            const sendFeedback = (letter) => {
+              if (busy || !deliveryRef || typeof props.act !== 'function') return
+              props.act(
+                () =>
+                  requestJson(API + '/deliveries/' + encodeURIComponent(deliveryRef) + '/feedback', {
+                    method: 'POST',
+                    body: {
+                      actor: 'human',
+                      reply: letter,
+                      source: 'sidebar',
+                      operator_id: '本机侧栏操作人',
+                    },
+                  }),
+                (doc) => feedbackNoticeText(letter, doc),
+              )
+            }
+            return h(
+              'div',
+              {
+                key: scopeKey + ':' + key,
+                className: 'row flow ds-delivered-record',
+                'data-testid': 'delivered-record-' + key,
+                'data-feedback': badge.code,
+              },
+              h('span', { className: 'ds-flow-code' }, code || key),
+              h(
+                'span',
+                { className: 'cell ds-delivered-platform', 'data-testid': 'delivered-platform-' + key },
+                '来源平台：' + platformName,
+              ),
+              h(
+                'span',
+                { className: 't ds-flow-copy' },
+                h('b', { title: preview.title, 'data-testid': 'delivered-title-' + key }, preview.title),
+                preview.summary
+                  ? h(
+                      'span',
+                      { className: 'ds-flow-summary', title: preview.summary, 'data-testid': 'delivered-summary-' + key },
+                      preview.summary,
+                    )
+                  : null,
+              ),
+              h(
+                'span',
+                { className: 'ds-flow-statuses' },
+                h(
+                  'span',
+                  { className: 'badge ' + badge.tone, 'data-testid': 'delivered-feedback-state-' + key },
+                  badge.label,
+                ),
+                h(
+                  'span',
+                  { className: 'ds-muted', 'data-testid': 'delivered-channel-' + key },
+                  '通道：' + channel,
+                ),
+                h(
+                  'span',
+                  { className: 'ds-muted', 'data-testid': 'delivered-time-' + key },
+                  '推送时间：' + (deliveredAt || '—'),
+                ),
+                h(
+                  'span',
+                  { className: 'ds-muted', 'data-testid': 'delivered-operator-' + key },
+                  '操作人：' + (operatorId || '—'),
+                ),
+                h(
+                  'span',
+                  { className: 'ds-muted', 'data-testid': 'delivered-updated-' + key },
+                  '更新时间：' + (updatedAt || '—'),
+                ),
+              ),
+              h(
+                'div',
+                { className: 'ds-feedback-row' },
+                ['A', 'B', 'C', 'D'].map((letter) =>
+                  h(
+                    'button',
+                    {
+                      key: letter,
+                      type: 'button',
+                      className: 'btn mini',
+                      'data-testid': 'delivered-feedback-' + letter + '-' + key,
+                      disabled: busy || !deliveryRef,
+                      onClick: () => sendFeedback(letter),
+                    },
+                    FEEDBACK_LABELS[letter],
+                  ),
+                ),
+              ),
+            )
+          }),
+        )
+      : h(
+          'div',
+          { className: 'ds-muted', 'data-testid': 'delivered-records-empty' },
+          props.loading ? '载入中…' : '暂无已推送记录；在「待推送」确认推送后会出现在这里。',
+        ),
+  )
+}
+
 function PushView(props) {
   const data = props.data || {}
   const deliveries = data.deliveries || { items: [], targets: [] }
@@ -7841,6 +9436,7 @@ function PushView(props) {
   const taskFilter = String(props.taskFilter || '')
   const runs = props.runs || data.runs || []
   const packs = data.packs || []
+  const targetOptions = deliveryTargetOptions(deliveries)
   const items = taskFilter
     ? allItems.filter((item) => String((item && item.task_id) || '') === taskFilter)
     : allItems
@@ -7956,6 +9552,20 @@ function PushView(props) {
           '共 ' + packFiltered.length + ' 条 · 已显示前 200 条',
         )
       : null,
+    sub === 'sent'
+      ? h(DeliveredRecordsPanel, {
+          deliveries,
+          runs,
+          packs,
+          taskFilter,
+          packFilter,
+          busy: props.busy,
+          switchingClient: props.switchingClient,
+          act: props.act,
+          scopeKey: scopeKey,
+          loading: props.loading,
+        })
+      : null,
     shownRows.length
       ? h(
           'div',
@@ -7984,7 +9594,7 @@ function PushView(props) {
           sub,
           runs,
           packs,
-          targets: deliveries.targets || [],
+          targets: targetOptions,
           busy: props.busy,
           switchingClient: props.switchingClient,
           act: props.act,
@@ -8090,6 +9700,8 @@ function LeadsView(props) {
     setRangeError('')
     setExported([])
     setView(null)
+    setAllStatus(null)
+    setFilterError(null)
     setVisibleLimit(LIBRARY_PAGE_SIZE)
   }, [scopeKey])
 
@@ -8325,6 +9937,8 @@ function LeadsView(props) {
       lead.author_display,
       displayAuthorName(lead.author_display),
       packShortLabelForLead(lead, packs),
+      platformDisplayLabel(lead.platform, lead.platform_label),
+      String(lead.platform || ''),
       badge.label,
       rejectReasonLabel(lead),
       stamp.day === '—' ? '' : stamp.day,
@@ -8541,6 +10155,7 @@ function LeadsView(props) {
     const stamp = leadLibraryStamp(lead)
     const packName = packShortLabelForLead(lead, packs)
     const packTitle = packLabelForLead(lead, packs)
+    const platformName = platformDisplayLabel(lead.platform, lead.platform_label)
     return h(
       'tr',
       {
@@ -8573,6 +10188,15 @@ function LeadsView(props) {
         'td',
         { className: 'ds-lib-pack' },
         h('span', { className: 'ds-lib-pack-chip', title: packTitle }, packName),
+      ),
+      h(
+        'td',
+        { className: 'ds-lib-platform' },
+        h(
+          'span',
+          { className: 'ds-lib-platform-text', title: '来源平台：' + platformName, 'data-testid': 'lead-platform-' + code },
+          platformName,
+        ),
       ),
       h(
         'td',
@@ -8822,7 +10446,7 @@ function LeadsView(props) {
                         h(
                           'tr',
                           null,
-                          ['编号', '包', '标题', '摘要', '状态', '入库时间'].map((label, index) =>
+                          ['编号', '包', '平台', '标题', '摘要', '状态', '入库时间'].map((label, index) =>
                             h('th', { key: label, className: 'ds-lib-col-' + index }, label),
                           ),
                         ),
@@ -10293,7 +11917,7 @@ function QueryPlanPanel(props) {
     h(
       'div',
       { className: 'ds-muted', 'data-testid': 'query-plan-split-hint' },
-      '提示：直接用自然语言描述目标客户与诉求；真实跑批前会自动结合当前行业包与目标城市消化生成小红书买家检索词（可用「词」锁定精确词）。',
+      '提示：直接用自然语言描述目标客户与诉求；真实跑批前会自动结合当前行业包与目标城市消化生成买家检索词（可用「词」锁定精确词）。',
     ),
     h(
       'div',
@@ -10363,6 +11987,977 @@ function QueryPlanPanel(props) {
               String(((visiblePlan.word_audit && visiblePlan.word_audit.removed) || []).length) +
               ' 个',
           ),
+          (() => {
+            const weighting =
+              visiblePlan.feedback_weighting && typeof visiblePlan.feedback_weighting === 'object'
+                ? visiblePlan.feedback_weighting
+                : {}
+            const preferred = Array.isArray(weighting.preferred_services)
+              ? weighting.preferred_services.filter((item) => typeof item === 'string' && item.trim())
+              : []
+            const suppressed = Array.isArray(weighting.suppressed_services)
+              ? weighting.suppressed_services.filter((item) => typeof item === 'string' && item.trim())
+              : []
+            const boosted = Array.isArray(weighting.boosted_queries)
+              ? weighting.boosted_queries.filter((item) => typeof item === 'string' && item.trim())
+              : []
+            const demoted = Array.isArray(weighting.demoted_queries)
+              ? weighting.demoted_queries.filter((item) => typeof item === 'string' && item.trim())
+              : []
+            return h(
+              'div',
+              { className: 'ds-card ds-feedback-weighting', 'data-testid': 'query-plan-feedback-weighting' },
+              h('div', { className: 'ds-subtitle' }, '反馈调词加权（来自本工作区执行反馈）'),
+              h(
+                'div',
+                { className: 'ds-muted', 'data-testid': 'query-plan-preferred' },
+                '正向提权服务（来自 D 已成单反馈）：' +
+                  (preferred.length ? preferred.join('、') : '暂无') +
+                  '；提权命中的查询：' +
+                  (boosted.length ? boosted.join(' ｜ ') : '暂无'),
+              ),
+              h(
+                'div',
+                { className: 'ds-muted', 'data-testid': 'query-plan-suppressed' },
+                '负向降权服务（来自持续 C 不感兴趣反馈）：' +
+                  (suppressed.length ? suppressed.join('、') : '暂无') +
+                  '；降权命中的查询：' +
+                  (demoted.length ? demoted.join(' ｜ ') : '暂无'),
+              ),
+              h(
+                'div',
+                { className: 'ds-muted', 'data-testid': 'query-plan-weighting-note' },
+                '说明：仅影响本工作区搜索词排序，绝不改写行业包源文件。',
+              ),
+            )
+          })(),
+        )
+      : null,
+  )
+}
+
+function PushChannelsSettings(props) {
+  const scopeKey = String(props.scopeKey || '')
+  const scopeRef = React.useRef ? React.useRef(scopeKey) : { current: scopeKey }
+  scopeRef.current = scopeKey
+  const lastScopeRef = React.useRef ? React.useRef(scopeKey) : { current: scopeKey }
+  const inFlightRef = React.useRef ? React.useRef(false) : { current: false }
+  const [sinksDoc, setSinksDoc] = React.useState(null)
+  const [loading, setLoading] = React.useState(false)
+  const [loadError, setLoadError] = React.useState('')
+  const [localBusy, setLocalBusy] = React.useState(false)
+  const [message, setMessage] = React.useState('')
+  const [messageTone, setMessageTone] = React.useState('info')
+  const [loadTick, setLoadTick] = React.useState(0)
+  const [feishuAppId, setFeishuAppId] = React.useState('')
+  const [feishuAppSecret, setFeishuAppSecret] = React.useState('')
+  const [feishuChats, setFeishuChats] = React.useState([])
+  const [feishuChatsNote, setFeishuChatsNote] = React.useState('')
+  const [selectedChatId, setSelectedChatId] = React.useState('')
+  const [allowedOperators, setAllowedOperators] = React.useState('')
+  const [wsStatus, setWsStatus] = React.useState(null)
+  const [feishuTestResult, setFeishuTestResult] = React.useState(null)
+  const [wecomMode, setWecomMode] = React.useState('webhook')
+  const [wecomWebhook, setWecomWebhook] = React.useState('')
+  const [wecomCorpId, setWecomCorpId] = React.useState('')
+  const [wecomAgentId, setWecomAgentId] = React.useState('')
+  const [wecomSecret, setWecomSecret] = React.useState('')
+  const [wecomTouser, setWecomTouser] = React.useState('@all')
+  const [wecomTestResult, setWecomTestResult] = React.useState(null)
+  const busy = Boolean(props.busy) || Boolean(props.switchingClient) || localBusy
+  const applyDoc = (doc) => {
+    if (!doc || typeof doc !== 'object') return
+    setSinksDoc(doc)
+    const config = doc.config && typeof doc.config === 'object' ? doc.config : {}
+    const feishu = doc.feishu && typeof doc.feishu === 'object' ? doc.feishu : config.feishu || {}
+    const wecom = doc.wecom && typeof doc.wecom === 'object' ? doc.wecom : config.wecom || {}
+    setAllowedOperators(
+      Array.isArray(feishu.allowed_operators) ? feishu.allowed_operators.join('\n') : '',
+    )
+    setSelectedChatId(String(feishu.chat_id || ''))
+    setWecomMode(String(wecom.mode || 'webhook') === 'app' ? 'app' : 'webhook')
+    setWecomCorpId(String(wecom.corp_id || ''))
+    setWecomAgentId(String(wecom.agent_id || ''))
+    setWecomTouser(String(wecom.touser || '@all'))
+  }
+  React.useEffect(() => {
+    if (lastScopeRef.current === scopeKey) return
+    lastScopeRef.current = scopeKey
+    inFlightRef.current = false
+    setSinksDoc(null)
+    setLoadError('')
+    setMessage('')
+    setMessageTone('info')
+    setLocalBusy(false)
+    setFeishuAppId('')
+    setFeishuAppSecret('')
+    setFeishuChats([])
+    setFeishuChatsNote('')
+    setSelectedChatId('')
+    setAllowedOperators('')
+    setWsStatus(null)
+    setFeishuTestResult(null)
+    setWecomMode('webhook')
+    setWecomWebhook('')
+    setWecomCorpId('')
+    setWecomAgentId('')
+    setWecomSecret('')
+    setWecomTouser('@all')
+    setWecomTestResult(null)
+  }, [scopeKey])
+  React.useEffect(() => {
+    if (props.switchingClient) return undefined
+    let cancelled = false
+    const requestScope = scopeKey
+    setLoading(true)
+    setLoadError('')
+    Promise.resolve()
+      .then(() => requestJson(API + '/settings/sinks'))
+      .then((doc) => {
+        if (cancelled || scopeRef.current !== requestScope) return
+        if (requestScope && !responseScopeMatches(requestScope, doc)) return
+        applyDoc(doc)
+      })
+      .catch((failure) => {
+        if (cancelled || scopeRef.current !== requestScope) return
+        setLoadError('推送通道配置读取失败：' + errorText(failure))
+      })
+      .then(() => {
+        if (cancelled || scopeRef.current !== requestScope) return
+        setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [scopeKey, loadTick, props.switchingClient])
+  const runAction = (operation, onDoc, onError) => {
+    if (props.busy || props.switchingClient || inFlightRef.current) return
+    const requestScope = scopeKey
+    inFlightRef.current = true
+    setLocalBusy(true)
+    setMessage('')
+    setMessageTone('info')
+    Promise.resolve()
+      .then(operation)
+      .then((doc) => {
+        if (scopeRef.current !== requestScope) return null
+        if (requestScope && doc && !responseScopeMatches(requestScope, doc)) return null
+        if (onDoc) onDoc(doc)
+        return doc
+      })
+      .catch((failure) => {
+        if (scopeRef.current !== requestScope) return
+        if (onError) onError(failure)
+        setMessageTone('error')
+        setMessage('操作失败：' + sinkFailureLabel(failure))
+      })
+      .then(() => {
+        if (scopeRef.current !== requestScope) return
+        inFlightRef.current = false
+        setLocalBusy(false)
+      })
+  }
+  const credentialsOf = () => {
+    const credentials = sinksDoc && sinksDoc.credentials && typeof sinksDoc.credentials === 'object' ? sinksDoc.credentials : {}
+    return {
+      feishu: credentials.feishu && typeof credentials.feishu === 'object' ? credentials.feishu : {},
+      wecom: credentials.wecom && typeof credentials.wecom === 'object' ? credentials.wecom : {},
+    }
+  }
+  const feishuConfigOf = () => {
+    const doc = sinksDoc && typeof sinksDoc === 'object' ? sinksDoc : {}
+    const config = doc.config && typeof doc.config === 'object' ? doc.config : {}
+    return doc.feishu && typeof doc.feishu === 'object' ? doc.feishu : config.feishu || {}
+  }
+  const wecomConfigOf = () => {
+    const doc = sinksDoc && typeof sinksDoc === 'object' ? sinksDoc : {}
+    const config = doc.config && typeof doc.config === 'object' ? doc.config : {}
+    return doc.wecom && typeof doc.wecom === 'object' ? doc.wecom : config.wecom || {}
+  }
+  const creds = credentialsOf()
+  const feishuConfig = feishuConfigOf()
+  const wecomConfig = wecomConfigOf()
+  const wsInfo = (() => {
+    if (!wsStatus) return { label: '未启动', tone: 'warn', running: false }
+    const status = String(wsStatus.status || '').toLowerCase()
+    if (wsStatus.running === true || status === 'running' || status === 'starting') {
+      if (status === 'starting') return { label: '正在连接…', tone: 'warn', running: true }
+      return { label: '已连接', tone: 'ok', running: true }
+    }
+    if (status === 'failed' || (wsStatus.error && !wsStatus.running)) return { label: '连接失败', tone: 'err', running: false }
+    return { label: '未启动', tone: 'warn', running: false }
+  })()
+  const p2pStatusText = () => {
+    const chatId = String(feishuConfig.chat_id || '').trim()
+    const chatType = String(feishuConfig.chat_type || '').trim().toLowerCase()
+    if (chatId && (chatType === 'p2p' || !chatType)) return '已绑定单聊，接收会话已就绪'
+    if (chatId) return '当前绑定群聊：' + String(feishuConfig.chat_name || '已选择群聊')
+    return '尚未绑定单聊：请先在飞书中给机器人发一句「你好」'
+  }
+  const saveFeishuCredentials = () => {
+    if (busy || props.switchingClient) return
+    const credentials = {}
+    if (feishuAppId.trim()) credentials.DEEPSALE_FEISHU_APP_ID = feishuAppId.trim()
+    if (feishuAppSecret.trim()) credentials['DEEPSALE_FEISHU_APP_SECRET'] = feishuAppSecret.trim()
+    const hasInput = Object.keys(credentials).length > 0
+    if (!hasInput && !creds.feishu.configured) {
+      setMessageTone('error')
+      setMessage('请先填写飞书 App ID 与 App Secret。')
+      return
+    }
+    const body = {
+      actor: 'human',
+      confirm: true,
+      feishu: { enabled: true, auto_bind_p2p: true },
+    }
+    if (hasInput) body.credentials = credentials
+    runAction(
+      () =>
+        requestJson(API + '/settings/sinks', {
+          method: 'POST',
+          body,
+        }),
+      (doc) => {
+        applyDoc(doc)
+        setFeishuAppId('')
+        setFeishuAppSecret('')
+        setMessageTone('info')
+        setMessage(
+          hasInput
+            ? '飞书应用凭据已保存（仅存本工作区 secrets.env，不回显明文）；请继续第 2 步启动长连接并绑定会话。'
+            : '未填写新凭据，已保留既有 App ID / App Secret（不回显明文）并保存启用配置。',
+        )
+      },
+    )
+  }
+  const wsAction = (action) => {
+    if (busy || props.switchingClient) return
+    runAction(
+      () =>
+        requestJson(API + '/sinks/feishu/ws', {
+          method: 'POST',
+          body: { actor: 'human', action },
+        }),
+      (doc) => {
+        setWsStatus(doc)
+        const running = Boolean(doc && doc.running)
+        setMessageTone(running || action === 'stop' ? 'info' : doc && doc.status === 'failed' ? 'error' : 'info')
+        if (running) setMessage('飞书长连接已启动（零域名、零公网回调），已连接。')
+        else if (action === 'stop') setMessage('已停止本工作区飞书长连接。')
+        else if (action === 'status') setMessage('已刷新长连接状态：' + (running ? '已连接' : '未启动'))
+        else setMessage('已提交长连接启动请求，请稍后刷新状态。')
+      },
+      (failure) => {
+        setWsStatus({ status: 'failed', running: false, error: failure && failure.code })
+      },
+    )
+  }
+  const refreshBind = () => {
+    if (busy || props.switchingClient) return
+    runAction(
+      () => requestJson(API + '/settings/sinks'),
+      (doc) => {
+        applyDoc(doc)
+        const feishu = doc.feishu && typeof doc.feishu === 'object' ? doc.feishu : {}
+        const chatId = String(feishu.chat_id || '').trim()
+        const chatType = String(feishu.chat_type || '').trim().toLowerCase()
+        setMessageTone('info')
+        setMessage(
+          chatId && (chatType === 'p2p' || !chatType)
+            ? '已刷新绑定状态：已绑定单聊，接收会话已就绪。'
+            : chatId
+              ? '已刷新绑定状态：当前绑定群聊。'
+              : '已刷新绑定状态：尚未绑定单聊，请先给机器人发一句「你好」。',
+        )
+      },
+    )
+  }
+  const switchToP2p = () => {
+    if (busy || props.switchingClient) return
+    runAction(
+      () =>
+        requestJson(API + '/settings/sinks', {
+          method: 'POST',
+          body: {
+            actor: 'human',
+            confirm: true,
+            feishu: {
+              enabled: true,
+              chat_id: '',
+              chat_type: '',
+              chat_name: '',
+              bound_open_id: '',
+              auto_bind_p2p: true,
+            },
+          },
+        }),
+      (doc) => {
+        applyDoc(doc)
+        setSelectedChatId('')
+        setMessageTone('info')
+        setMessage('已切换为单聊自动绑定模式：请在飞书中给机器人发一句「你好」即可自动绑定单聊。')
+      },
+    )
+  }
+  const loadChats = () => {
+    if (busy || props.switchingClient) return
+    runAction(
+      () => requestJson(API + '/sinks/feishu/chats'),
+      (doc) => {
+        const chats = Array.isArray(doc && doc.chats) ? doc.chats : []
+        setFeishuChats(chats)
+        if (chats.length) {
+          const nextChatId = String(chats[0].chat_id || '')
+          setSelectedChatId(nextChatId)
+          setFeishuChatsNote('已拉取 ' + chats.length + ' 个群聊，请选择目标群聊并保存。')
+          setMessageTone('info')
+          setMessage('已拉取机器人所在群列表。')
+        } else {
+          setFeishuChatsNote('机器人暂未加入任何群聊；可先把机器人拉进群后重试。')
+          setMessageTone('info')
+          setMessage('机器人暂未加入任何群聊。')
+        }
+      },
+      (failure) => {
+        setFeishuChats([])
+        setFeishuChatsNote('拉取群列表失败：' + sinkFailureLabel(failure))
+      },
+    )
+  }
+  const saveFeishuGroup = () => {
+    if (busy || props.switchingClient) return
+    const selectedChat = feishuChats.find((chat) => String(chat && chat.chat_id) === selectedChatId) || null
+    if (!selectedChat) {
+      setMessageTone('error')
+      setMessage('请先拉取群列表并选择要绑定的群聊。')
+      return
+    }
+    const operators = allowedOperators
+      .split(/\r?\n/)
+      .map((value) => value.trim())
+      .filter(Boolean)
+    runAction(
+      () =>
+        requestJson(API + '/settings/sinks', {
+          method: 'POST',
+          body: {
+            actor: 'human',
+            confirm: true,
+            feishu: {
+              enabled: true,
+              chat_id: String(selectedChat.chat_id || ''),
+              chat_type: 'group',
+              chat_name: String(selectedChat.name || '群聊'),
+              allowed_operators: operators,
+              auto_bind_p2p: true,
+            },
+          },
+        }),
+      (doc) => {
+        applyDoc(doc)
+        setMessageTone('info')
+        setMessage(
+          operators.length
+            ? '已在群聊模式下保存绑定与允许操作人白名单（仅白名单负责人可改状态）。'
+            : '已在群聊模式下保存绑定（允许操作人留空，全群均可认领点击）。',
+        )
+      },
+    )
+  }
+  const testFeishuCard = () => {
+    if (busy || props.switchingClient) return
+    setFeishuTestResult(null)
+    runAction(
+      () =>
+        requestJson(API + '/sinks/test', {
+          method: 'POST',
+          body: { actor: 'human', target: 'feishu_im' },
+        }),
+      (doc) => {
+        setFeishuTestResult(doc)
+        setMessageTone('info')
+        setMessage('飞书测试卡片已发送成功（仅发纯连通测试卡片，不含任何业务线索）。')
+      },
+      (failure) => {
+        setFeishuTestResult({
+          ok: false,
+          target: 'feishu_im',
+          error: failure && failure.code,
+          detail: failure && failure.detail,
+        })
+      },
+    )
+  }
+  const saveWecomWebhook = () => {
+    if (busy || props.switchingClient) return
+    const value = wecomWebhook.trim()
+    if (!value && !creds.wecom.webhook_configured) {
+      setMessageTone('error')
+      setMessage('请先填写企业微信群机器人 Webhook。')
+      return
+    }
+    const credentials = {}
+    if (value) credentials['DEEPSALE_WECOM_WEBHOOK'] = value
+    runAction(
+      () =>
+        requestJson(API + '/settings/sinks', {
+          method: 'POST',
+          body: {
+            actor: 'human',
+            confirm: true,
+            credentials,
+            wecom: { enabled: true, mode: 'webhook' },
+          },
+        }),
+      (doc) => {
+        applyDoc(doc)
+        setWecomWebhook('')
+        setMessageTone('info')
+        setMessage('企业微信群机器人 Webhook 已保存（不回显明文）；可点「发送测试消息」验证连通，回执在左侧「已推送」登记。')
+      },
+    )
+  }
+  const saveWecomApp = () => {
+    if (busy || props.switchingClient) return
+    if (!wecomCorpId.trim() || !wecomAgentId.trim()) {
+      setMessageTone('error')
+      setMessage('请完整填写 CorpID、AgentID 与 Secret 后再保存企业微信自建应用配置。')
+      return
+    }
+    const secretInput = wecomSecret.trim()
+    if (!secretInput && !creds.wecom.secret_configured) {
+      setMessageTone('error')
+      setMessage('请填写企业微信自建应用 Secret（已配置时可留空保留原值）。')
+      return
+    }
+    const credentials = {}
+    if (secretInput) credentials['DEEPSALE_WECOM_SECRET'] = secretInput
+    runAction(
+      () =>
+        requestJson(API + '/settings/sinks', {
+          method: 'POST',
+          body: {
+            actor: 'human',
+            confirm: true,
+            credentials,
+            wecom: {
+              enabled: true,
+              mode: 'app',
+              corp_id: wecomCorpId.trim(),
+              agent_id: wecomAgentId.trim(),
+              touser: wecomTouser.trim() || '@all',
+            },
+          },
+        }),
+      (doc) => {
+        applyDoc(doc)
+        setWecomSecret('')
+        setMessageTone('info')
+        setMessage('企业微信自建应用配置已保存（不回显 Secret）；请先确认企业可信 IP 已配置，再发送测试消息验证连通。')
+      },
+    )
+  }
+  const testWecom = (target) => {
+    if (busy || props.switchingClient) return
+    setWecomTestResult(null)
+    const label = target === 'wecom_app' ? '企业微信自建应用' : '企业微信群机器人'
+    runAction(
+      () =>
+        requestJson(API + '/sinks/test', {
+          method: 'POST',
+          body: { actor: 'human', target },
+        }),
+      (doc) => {
+        setWecomTestResult(doc)
+        setMessageTone('info')
+        setMessage(label + '测试消息已发送成功（仅发纯连通测试消息，不含任何业务线索）；回执在左侧「已推送」登记。')
+      },
+      (failure) => {
+        setWecomTestResult({
+          ok: false,
+          target,
+          error: failure && failure.code,
+          detail: failure && failure.detail,
+        })
+      },
+    )
+  }
+  const feishuStateText =
+    (creds.feishu.app_id_configured ? 'App ID 已配置（' + String(creds.feishu.app_id_masked || '已脱敏') + '）' : 'App ID 未配置') +
+    ' · ' +
+    (creds.feishu.app_secret_configured ? 'App Secret 已配置（' + String(creds.feishu.app_secret_masked || '已脱敏') + '）' : 'App Secret 未配置')
+  return h(
+    'div',
+    { className: 'sgroup', 'data-testid': 'settings-push-channels-card' },
+    h('h3', null, '推送通道设置'),
+    h(
+      'div',
+      { className: 'ds-muted' },
+      '凭据仅保存在本工作区 secrets.env（chmod 600），保存后只显示脱敏状态，绝不回显明文 Secret；真实外发仍受人工二次确认与发前验活门禁约束。',
+    ),
+    loading ? h('div', { className: 'ds-muted', 'data-testid': 'sinks-loading' }, '正在读取推送通道配置…') : null,
+    loadError
+      ? h(
+          'div',
+          { className: 'ds-error', role: 'alert', 'data-testid': 'sinks-load-error' },
+          loadError,
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'btn mini',
+              style: { marginLeft: 8 },
+              'data-testid': 'sinks-reload',
+              disabled: busy,
+              onClick: () => setLoadTick((value) => value + 1),
+            },
+            '重试',
+          ),
+        )
+      : null,
+    h(
+      'div',
+      { className: 'ds-card ds-sink-tier', 'data-testid': 'feishu-wizard' },
+      h('div', { className: 'ds-title' }, 'Tier 1 · 飞书机器人（推荐 · 零域名零服务器长连接）'),
+      h(
+        'div',
+        { className: 'ds-subtitle' },
+        '第 1 步：填入应用凭据（自建应用）',
+      ),
+      h(
+        'div',
+        { className: 'ds-muted', 'data-testid': 'feishu-credentials-state' },
+        feishuStateText,
+      ),
+      h(
+        'div',
+        { className: 'ds-row' },
+        h('input', {
+          value: feishuAppId,
+          'data-testid': 'feishu-app-id',
+          placeholder: creds.feishu.app_id_configured ? '已配置（留空保存不覆盖）' : '飞书 App ID',
+          disabled: busy,
+          onChange: (event) => setFeishuAppId(event.target.value),
+        }),
+        h('input', {
+          type: 'password',
+          value: feishuAppSecret,
+          'data-testid': 'feishu-app-secret',
+          placeholder: creds.feishu.app_secret_configured ? '已配置（留空保存不覆盖）' : '飞书 App Secret',
+          disabled: busy,
+          onChange: (event) => setFeishuAppSecret(event.target.value),
+        }),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'btn primary',
+            'data-primary': 'true',
+            'data-testid': 'feishu-save-credentials',
+            disabled: busy,
+            onClick: saveFeishuCredentials,
+          },
+          '保存应用凭据',
+        ),
+      ),
+      h(
+        'details',
+        { className: 'ds-more', 'data-testid': 'feishu-permissions-guide' },
+        h('summary', null, '查看简明中文权限清单（5 项最小 Bot 权限 + 长连接订阅）'),
+        h(
+          'div',
+          { className: 'ds-muted' },
+          '5 项最小 Bot 权限：im:message、im:message:send_as_bot、im:message:readonly、im:chat:readonly、im:message:p2p_msg:readonly；长连接订阅事件：card.action.trigger（卡片按钮回调）与 im.message.receive_v1（接收单聊「你好」自动绑定）。在飞书开放平台为自建应用开通后发布版本即可，无需公网域名或服务器。',
+        ),
+      ),
+      h(
+        'div',
+        { className: 'ds-subtitle', style: { marginTop: '12px' } },
+        '第 2 步：启动长连接并绑定接收会话（单聊默认 / 群聊可选）',
+      ),
+      h(
+        'div',
+        { className: 'ds-row' },
+        h(
+          'span',
+          { className: 'ds-chip ' + (wsInfo.tone === 'ok' ? 'ds-chip-ok' : wsInfo.tone === 'err' ? 'ds-chip-bad' : 'ds-chip-warn'), 'data-testid': 'feishu-ws-status' },
+          '长连接：' + wsInfo.label,
+        ),
+        wsStatus && wsStatus.error && wsInfo.tone === 'err'
+          ? h(
+              'span',
+              { className: 'ds-muted', 'data-testid': 'feishu-ws-error' },
+              '连接失败：' +
+                sinkFailureLabel({ code: wsStatus.error }) +
+                '；请检查应用凭据、权限与长连接订阅后重试',
+            )
+          : null,
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'btn',
+            'data-testid': 'feishu-ws-start',
+            disabled: busy || wsInfo.running,
+            onClick: () => wsAction('start'),
+          },
+          '启动长连接',
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'btn ghost',
+            'data-testid': 'feishu-ws-stop',
+            disabled: busy || !wsInfo.running,
+            onClick: () => wsAction('stop'),
+          },
+          '停止长连接',
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'btn mini',
+            'data-testid': 'feishu-ws-refresh',
+            disabled: busy,
+            onClick: () => wsAction('status'),
+          },
+          '刷新长连接状态',
+        ),
+      ),
+      h(
+        'div',
+        { className: 'ds-card', 'data-testid': 'feishu-p2p-box' },
+        h('div', { className: 'ds-subtitle' }, '单聊模式（推荐）'),
+        h(
+          'div',
+          { className: 'ds-muted' },
+          '在飞书中给机器人发一句「你好」即可自动绑定单聊，无需手抄 ID。',
+        ),
+        h(
+          'div',
+          { className: 'ds-row' },
+          h(
+            'span',
+            { className: 'ds-muted', 'data-testid': 'feishu-p2p-status' },
+            p2pStatusText(),
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'btn mini',
+              'data-testid': 'feishu-refresh-bind',
+              disabled: busy,
+              onClick: refreshBind,
+            },
+            '刷新绑定状态',
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'btn mini',
+              'data-testid': 'feishu-use-p2p',
+              disabled: busy,
+              onClick: switchToP2p,
+            },
+            '切换为单聊自动绑定',
+          ),
+        ),
+      ),
+      h(
+        'div',
+        { className: 'ds-card', 'data-testid': 'feishu-group-box' },
+        h('div', { className: 'ds-subtitle' }, '团队群聊模式（可选）'),
+        h(
+          'div',
+          { className: 'ds-row' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'btn mini',
+              'data-testid': 'feishu-load-chats',
+              disabled: busy,
+              onClick: loadChats,
+            },
+            '拉取机器人所在群',
+          ),
+          feishuChats.length
+            ? h(
+                'select',
+                {
+                  'data-testid': 'feishu-chat-select',
+                  value: selectedChatId,
+                  disabled: busy,
+                  onChange: (event) => setSelectedChatId(event.target.value),
+                },
+                feishuChats.map((chat) =>
+                  h(
+                    'option',
+                    { key: String(chat.chat_id || ''), value: String(chat.chat_id || '') },
+                    String(chat.name || '未命名群聊') +
+                      (chat.chat_type === 'group' || chat.chat_mode === 'group' ? '（群聊）' : ''),
+                  ),
+                ),
+              )
+            : null,
+        ),
+        feishuChatsNote
+          ? h('div', { className: 'ds-muted', 'data-testid': 'feishu-chats-note' }, feishuChatsNote)
+          : null,
+        h(
+          'div',
+          { className: 'ds-col' },
+          h(
+            'label',
+            { className: 'ds-label' },
+            '允许操作人白名单（allowed_operators，每行一个 open_id；留空表示全群均可点击认领，配置后仅白名单负责人可改状态）',
+          ),
+          h('textarea', {
+            value: allowedOperators,
+            'data-testid': 'feishu-allowed-operators',
+            placeholder: '每行一个操作人 open_id；留空表示不限制',
+            disabled: busy,
+            onChange: (event) => setAllowedOperators(event.target.value),
+          }),
+        ),
+        h(
+          'div',
+          { className: 'ds-rowbtns' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'btn',
+              'data-testid': 'feishu-save-group',
+              disabled: busy || !selectedChatId,
+              onClick: saveFeishuGroup,
+            },
+            '保存群聊绑定与白名单',
+          ),
+        ),
+      ),
+      h(
+        'div',
+        { className: 'ds-card', 'data-testid': 'feishu-test-box' },
+        h('div', { className: 'ds-subtitle' }, '第 3 步：发送测试卡片'),
+        h(
+          'div',
+          { className: 'ds-muted' },
+          '仅发纯连通测试卡片，不含任何业务线索。',
+        ),
+        h(
+          'div',
+          { className: 'ds-rowbtns' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'btn primary',
+              'data-primary': 'true',
+              'data-testid': 'feishu-test-card',
+              disabled: busy,
+              onClick: testFeishuCard,
+            },
+            '发送飞书测试卡片',
+          ),
+        ),
+        feishuTestResult
+          ? h(
+              'div',
+              { className: feishuTestResult.ok ? 'ds-notice' : 'ds-error', 'data-testid': 'feishu-test-result' },
+              feishuTestResult.ok
+                ? '飞书测试卡片发送成功：仅发纯连通测试卡片，不含任何业务线索'
+                : '飞书测试卡片发送失败：' + sinkFailureLabel(feishuTestResult),
+            )
+          : null,
+      ),
+    ),
+    h(
+      'div',
+      { className: 'ds-card ds-sink-tier', 'data-testid': 'wecom-settings' },
+      h('div', { className: 'ds-title' }, 'Tier 2 · 企业微信（保留口子 · 前置透明）'),
+      h(
+        'div',
+        { className: 'ds-row' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: wecomMode === 'webhook' ? 'btn primary' : 'btn',
+            'aria-pressed': wecomMode === 'webhook' ? 'true' : 'false',
+            'data-testid': 'wecom-mode-webhook',
+            disabled: busy,
+            onClick: () => setWecomMode('webhook'),
+          },
+          '群机器人 Webhook（零域名开箱）',
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: wecomMode === 'app' ? 'btn primary' : 'btn',
+            'aria-pressed': wecomMode === 'app' ? 'true' : 'false',
+            'data-testid': 'wecom-mode-app',
+            disabled: busy,
+            onClick: () => setWecomMode('app'),
+          },
+          '自建应用（需企业可信 IP）',
+        ),
+      ),
+      h(
+        'div',
+        { className: 'ds-muted', 'data-testid': 'wecom-credentials-state' },
+        'Webhook ' +
+          (creds.wecom.webhook_configured ? '已配置（' + String(creds.wecom.webhook_masked || '已脱敏') + '）' : '未配置') +
+          ' · Secret ' +
+          (creds.wecom.secret_configured ? '已配置（' + String(creds.wecom.secret_masked || '已脱敏') + '）' : '未配置'),
+      ),
+      wecomMode === 'webhook'
+        ? h(
+            'div',
+            { className: 'ds-col', 'data-testid': 'wecom-webhook-box' },
+            h(
+              'div',
+              { className: 'ds-row' },
+              h('input', {
+                type: 'password',
+                value: wecomWebhook,
+                'data-testid': 'wecom-webhook-input',
+                placeholder: creds.wecom.webhook_configured ? '已配置（留空保存不覆盖）' : '企业微信群机器人 Webhook',
+                disabled: busy,
+                onChange: (event) => setWecomWebhook(event.target.value),
+              }),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn primary',
+                  'data-primary': 'true',
+                  'data-testid': 'wecom-save-webhook',
+                  disabled: busy,
+                  onClick: saveWecomWebhook,
+                },
+                '保存 Webhook',
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn',
+                  'data-testid': 'wecom-test-webhook',
+                  disabled: busy,
+                  onClick: () => testWecom('wecom_webhook'),
+                },
+                '发送测试消息',
+              ),
+            ),
+            h(
+              'div',
+              { className: 'ds-muted' },
+              '零域名开箱：贴入群机器人 Webhook 即可推 Markdown 执行卡，回执在左侧「已推送」登记。仅发纯连通测试消息，不含任何业务线索。',
+            ),
+            wecomTestResult && wecomTestResult.target !== 'wecom_app'
+              ? h(
+                  'div',
+                  { className: wecomTestResult.ok ? 'ds-notice' : 'ds-error', 'data-testid': 'wecom-test-result' },
+                  wecomTestResult.ok
+                    ? '企业微信群机器人测试消息发送成功：纯连通测试，不含任何业务线索；回执在左侧「已推送」登记'
+                    : '企业微信群机器人测试消息发送失败：' + sinkFailureLabel(wecomTestResult),
+                )
+              : null,
+          )
+        : h(
+            'div',
+            { className: 'ds-col', 'data-testid': 'wecom-app-box' },
+            h(
+              'div',
+              { className: 'ds-warn', 'data-testid': 'wecom-app-gate' },
+              '前置门槛：需在企微后台配置企业可信 IP（否则易触发 60020）；按钮自动回传需公网 HTTPS 回调域名（归后续版本，当前可在侧栏登记回执）。',
+            ),
+            h(
+              'div',
+              { className: 'ds-row' },
+              h('input', {
+                value: wecomCorpId,
+                'data-testid': 'wecom-corp-id',
+                placeholder: 'CorpID',
+                disabled: busy,
+                onChange: (event) => setWecomCorpId(event.target.value),
+              }),
+              h('input', {
+                value: wecomAgentId,
+                'data-testid': 'wecom-agent-id',
+                placeholder: 'AgentID',
+                disabled: busy,
+                onChange: (event) => setWecomAgentId(event.target.value),
+              }),
+              h('input', {
+                type: 'password',
+                value: wecomSecret,
+                'data-testid': 'wecom-secret',
+                placeholder: creds.wecom.secret_configured ? '已配置（留空保存不覆盖）' : 'Secret',
+                disabled: busy,
+                onChange: (event) => setWecomSecret(event.target.value),
+              }),
+              h('input', {
+                value: wecomTouser,
+                'data-testid': 'wecom-touser',
+                placeholder: '接收人（touser），默认 @all',
+                disabled: busy,
+                onChange: (event) => setWecomTouser(event.target.value),
+              }),
+            ),
+            h(
+              'div',
+              { className: 'ds-rowbtns' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn primary',
+                  'data-primary': 'true',
+                  'data-testid': 'wecom-save-app',
+                  disabled: busy,
+                  onClick: saveWecomApp,
+                },
+                '保存自建应用配置',
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn',
+                  'data-testid': 'wecom-test-app',
+                  disabled: busy,
+                  onClick: () => testWecom('wecom_app'),
+                },
+                '发送测试消息',
+              ),
+            ),
+            wecomTestResult && wecomTestResult.target === 'wecom_app'
+              ? h(
+                  'div',
+                  { className: wecomTestResult.ok ? 'ds-notice' : 'ds-error', 'data-testid': 'wecom-test-result' },
+                  wecomTestResult.ok
+                    ? '企业微信自建应用测试消息发送成功：纯连通测试，不含任何业务线索；回执在左侧「已推送」登记'
+                    : '企业微信自建应用测试消息发送失败：' + sinkFailureLabel(wecomTestResult),
+                )
+              : null,
+          ),
+    ),
+    message
+      ? h(
+          'div',
+          {
+            className: messageTone === 'error' ? 'ds-error' : 'ds-notice',
+            role: 'status',
+            'data-testid': 'push-channels-message',
+          },
+          message,
         )
       : null,
   )
@@ -10610,6 +13205,12 @@ function InsightsView(props) {
     h(
       'div',
       { className: 'ds-settings' },
+      h(PushChannelsSettings, {
+        scopeKey: props.scopeKey !== undefined ? String(props.scopeKey || '') : scopeKey,
+        busy: Boolean(props.busy),
+        switchingClient: Boolean(props.switchingClient),
+        setNotice: props.setNotice,
+      }),
       h(
         'div',
         { className: 'sgroup' },
@@ -10746,7 +13347,7 @@ function InsightsView(props) {
           h(
             'div',
             { className: 'ds-setting-value' },
-            h('span', { className: 'ds-muted' }, '2B 仅本机只读跑批、人工审核与本地模拟交付；真实外发与回执自动回传为 2C 阶段能力。'),
+            h('span', { className: 'ds-muted' }, '本机只读跑批、人工审核、情报卡预览与人工二次确认后推送；飞书/企微为真实通道，本地模拟通道仅用于离线验收。'),
           ),
         ),
       ),
@@ -11795,5 +14396,14 @@ module.exports = {
   tuningActionLabel,
   applyModeLabel,
   riskWallActive,
+  platformDisplayLabel,
+  platformLabel,
+  feedbackFollowBadge,
+  deliveryTargetOptions,
+  pushTargetReadiness,
+  sinkFailureLabel,
+  scheduleStatusLabel,
+  PushChannelsSettings,
+  SchedulePanel,
 }
 return module.exports}})
