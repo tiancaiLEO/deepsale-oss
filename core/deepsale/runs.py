@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 
 from . import sample
 from .evidence import SEMANTIC_CLASSIFICATIONS
-from .packs.base import IndustryPack
+from .packs.base import IndustryPack, focus_shapes_document
 
 SAMPLE_PLATFORM = "sample_feed"
 SAMPLE_DRIVER = "sample-driver"
@@ -150,6 +150,7 @@ def pack_snapshot(pack: IndustryPack) -> dict:
             key: list(value) for key, value in pack.service_search_seeds.items()
         },
         "service_focus_notes": dict(pack.service_focus_notes),
+        "service_focus_shapes": focus_shapes_document(pack.service_focus_shapes),
     }
 
 

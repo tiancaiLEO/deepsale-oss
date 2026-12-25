@@ -9,9 +9,10 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from deepsale import demand, llm_judge, query_planner, source_runs
+from deepsale import demand, llm_judge, query_planner, runs, source_runs
 from deepsale.judge import decide_disposition
 from deepsale.models import LeadSignal, SourceLocator
+from deepsale.packs.base import IndustryPack, InvalidPack
 from deepsale.packs.registry import PackRegistry
 from deepsale.prefilter import evaluate_declarative_rules, prefilter_list_item
 from deepsale.prompt_builder import build_judge_system_prompt, build_judge_user_prompt
@@ -176,6 +177,96 @@ def test_service_focus_aligns_ai_image_direction_and_generic_goal_stays_pack_lev
         pack, {"goal": "品牌VI 外包 需求"}, max_queries=4
     )
     assert not any("AI" in query for query in generic_queries)
+
+
+def test_design_pack_service_focus_shapes_match_shape_and_reject_unrelated(tmp_path) -> None:
+    pack = _pack(_context(tmp_path))
+    focus = demand.service_focus(pack, GOAL)
+    assert focus.focus_shapes
+    assert focus.matches_query("ai 电商 摄影 合作")
+    assert focus.matches_query("求 AI 商品图 外包")
+    assert not focus.matches_query("杭州 UI设计 外包 比价")
+    assert not focus.matches_query("品牌VI 外包 求推荐")
+
+
+def test_synthetic_non_design_pack_uses_its_own_focus_shapes(tmp_path) -> None:
+    context = _context(tmp_path)
+    payload = {
+        "name": "synthetic_niche",
+        "version": "1.0.0",
+        "service_taxonomy": {"演示方向": ["方向触发词"]},
+        "service_focus_shapes": {
+            "演示方向": [
+                {"all_of": ["orbit"], "any_of": ["scan", "probe"]},
+                {"all_of": [], "any_of": ["beacon"]},
+            ]
+        },
+    }
+    directory = context.base_dir / "packs" / "synthetic_niche"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "pack.json").write_text(
+        json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+    )
+    pack = PackRegistry(context).load("synthetic_niche", "1.0.0")
+    focus = demand.service_focus(pack, "需要方向触发词服务")
+    assert focus.categories == ("演示方向",)
+    assert focus.focus_shapes
+    assert focus.matches_query("orbit scan 合作")
+    assert focus.matches_query("beacon 合作")
+    assert not focus.matches_query("orbit only 合作")
+    assert not focus.matches_query("unrelated request")
+
+
+def test_service_focus_shapes_validation_and_fingerprint(tmp_path) -> None:
+    malformed = (
+        "not-a-mapping",
+        {"cat": "not-a-list"},
+        {"cat": ["not-a-rule"]},
+        {"cat": [{"all_of": "ai", "any_of": ["x"]}]},
+        {"cat": [{"all_of": ["ai"], "any_of": ["x"], "extra": ["y"]}]},
+        {"cat": [{"all_of": [], "any_of": []}]},
+        {"cat": [{"all_of": [1], "any_of": ["x"]}]},
+        {"": [{"all_of": ["ai"]}]},
+    )
+    for shapes in malformed:
+        try:
+            IndustryPack(
+                name="synthetic_niche",
+                version="1.0.0",
+                service_focus_shapes=shapes,
+            )
+        except InvalidPack:
+            continue
+        raise AssertionError("expected InvalidPack for %r" % (shapes,))
+
+    pack = _pack(_context(tmp_path))
+    original = pack.rules_fingerprint
+    changed = replace(
+        pack,
+        service_focus_shapes={
+            **dict(pack.service_focus_shapes),
+            "AI商业视觉": (
+                {"all_of": ("ai",), "any_of": ("换装", "商品图")},
+            ),
+        },
+    )
+    assert changed.rules_fingerprint != original
+    snapshot = runs.pack_snapshot(pack)
+    assert snapshot["service_focus_shapes"] == {
+        "AI商业视觉": [
+            {
+                "all_of": ["ai"],
+                "any_of": [
+                    "生图", "出图", "模特", "换装", "商品图", "主图", "详情页",
+                    "场景图", "白底图", "上身图", "产品图", "电商", "视觉",
+                    "图像", "图片", "绘图", "摄影", "商配", "海报", "kv", "设计",
+                ],
+            }
+        ]
+    }
+    restored = runs.pack_from_snapshot(snapshot)
+    assert restored.service_focus_shapes == pack.service_focus_shapes
+    assert demand.service_focus(restored, GOAL).matches_query("ai 电商 摄影 合作")
 
 
 def test_plan_filters_off_target_llm_queries_and_keeps_focused_seeds(tmp_path) -> None:

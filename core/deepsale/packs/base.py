@@ -137,6 +137,62 @@ def _boundary_examples(value) -> tuple[Mapping[str, str], ...]:
     return tuple(out)
 
 
+def _focus_shape_tokens(value, name: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)):
+        raise InvalidPack("%s must be a list or tuple of strings" % name)
+    out: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise InvalidPack("%s must contain strings" % name)
+        token = item.strip()
+        if token and token not in out:
+            out.append(token)
+    return tuple(out)
+
+
+def _focus_shapes(value) -> Mapping[str, tuple[Mapping[str, tuple[str, ...]], ...]]:
+    if value is None:
+        return MappingProxyType({})
+    if not isinstance(value, Mapping):
+        raise InvalidPack("service_focus_shapes must be an object")
+    normalized: dict[str, tuple[Mapping[str, tuple[str, ...]], ...]] = {}
+    for raw_key, raw_rules in value.items():
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            raise InvalidPack("service_focus_shapes keys must be non-empty strings")
+        key = raw_key.strip()
+        if not isinstance(raw_rules, (list, tuple)):
+            raise InvalidPack("service_focus_shapes.%s must be a list" % key)
+        rules = []
+        for index, raw_rule in enumerate(raw_rules):
+            label = "service_focus_shapes.%s[%d]" % (key, index)
+            if not isinstance(raw_rule, Mapping):
+                raise InvalidPack("%s must be an object" % label)
+            unknown = [item for item in raw_rule if item not in ("all_of", "any_of")]
+            if unknown:
+                raise InvalidPack("%s only allows all_of and any_of" % label)
+            all_of = _focus_shape_tokens(raw_rule.get("all_of"), label + ".all_of")
+            any_of = _focus_shape_tokens(raw_rule.get("any_of"), label + ".any_of")
+            if not all_of and not any_of:
+                raise InvalidPack("%s must declare all_of or any_of" % label)
+            rules.append(
+                MappingProxyType({"all_of": all_of, "any_of": any_of})
+            )
+        normalized[key] = tuple(rules)
+    return MappingProxyType(normalized)
+
+
+def focus_shapes_document(shapes) -> dict:
+    return {
+        key: [
+            {"all_of": list(rule["all_of"]), "any_of": list(rule["any_of"])}
+            for rule in rules
+        ]
+        for key, rules in shapes.items()
+    }
+
+
 @dataclass(frozen=True)
 class DeclarativeRule:
     """One declarative hard gate evaluated by the prefilter and/or judge.
@@ -334,6 +390,9 @@ class IndustryPack:
     search_seeds: tuple[str, ...] = ()
     service_search_seeds: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     service_focus_notes: Mapping[str, str] = field(default_factory=dict)
+    service_focus_shapes: Mapping[str, tuple[Mapping[str, tuple[str, ...]], ...]] = field(
+        default_factory=dict
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -395,6 +454,11 @@ class IndustryPack:
             "service_focus_notes",
             _text_mapping(self.service_focus_notes, "service_focus_notes"),
         )
+        object.__setattr__(
+            self,
+            "service_focus_shapes",
+            _focus_shapes(self.service_focus_shapes),
+        )
 
     @property
     def rules_fingerprint(self) -> str:
@@ -435,6 +499,7 @@ class IndustryPack:
                 key: list(value) for key, value in self.service_search_seeds.items()
             },
             "service_focus_notes": dict(self.service_focus_notes),
+            "service_focus_shapes": focus_shapes_document(self.service_focus_shapes),
         }
         payload = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -493,4 +558,5 @@ class IndustryPack:
             search_seeds=payload.get("search_seeds"),
             service_search_seeds=payload.get("service_search_seeds"),
             service_focus_notes=payload.get("service_focus_notes"),
+            service_focus_shapes=payload.get("service_focus_shapes"),
         )

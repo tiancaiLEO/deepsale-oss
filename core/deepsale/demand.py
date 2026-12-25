@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from collections.abc import Mapping
+from types import MappingProxyType
 
 _WS_RE = re.compile(r"[\s　]+")
 _CN_NUMBERS = {
@@ -39,31 +40,6 @@ _UNIT_DAYS = {
     "个月": 30.0,
     "月": 30.0,
 }
-_FOCUS_IMAGE_TERMS = (
-    "生图",
-    "出图",
-    "模特",
-    "换装",
-    "商品图",
-    "主图",
-    "详情页",
-    "场景图",
-    "白底图",
-    "上身图",
-    "产品图",
-    "电商",
-    "视觉",
-    "图像",
-    "图片",
-    "绘图",
-    "摄影",
-    "商配",
-    "海报",
-    "kv",
-    "设计",
-)
-
-
 def _cn_number(text: str) -> int | None:
     if not text:
         return None
@@ -178,6 +154,7 @@ class ServiceFocus:
     seeded_categories: tuple[str, ...] = ()
     seed_terms: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
+    focus_shapes: tuple = ()
 
     @property
     def seeded(self) -> bool:
@@ -201,8 +178,15 @@ class ServiceFocus:
         aliases = [normalize_for_match(term) for term in self.category_terms]
         if any(term and term in folded for term in aliases):
             return True
-        if "ai" in folded and any(word in folded for word in _FOCUS_IMAGE_TERMS):
-            return True
+        for rule in self.focus_shapes:
+            all_of = _shape_terms(_rule_part(rule, "all_of"))
+            any_of = _shape_terms(_rule_part(rule, "any_of"))
+            if not all_of and not any_of:
+                continue
+            if all(term in folded for term in all_of) and (
+                not any_of or any(term in folded for term in any_of)
+            ):
+                return True
         return False
 
     def text_matches(self, text) -> bool:
@@ -288,6 +272,19 @@ def service_focus(pack, goal) -> ServiceFocus:
             note = note_mapping.get(category)
             if isinstance(note, str) and note.strip() and note.strip() not in notes:
                 notes.append(note.strip())
+    shape_mapping = getattr(pack, "service_focus_shapes", None)
+    focus_shapes: list = []
+    if isinstance(shape_mapping, Mapping):
+        for category in categories:
+            raw_rules = shape_mapping.get(category)
+            if not isinstance(raw_rules, (list, tuple)):
+                continue
+            for raw_rule in raw_rules:
+                rule = _normalize_shape_rule(raw_rule)
+                if rule is None:
+                    continue
+                if rule not in focus_shapes:
+                    focus_shapes.append(rule)
     return ServiceFocus(
         categories=tuple(categories),
         matched_terms=tuple(matched_terms),
@@ -295,4 +292,36 @@ def service_focus(pack, goal) -> ServiceFocus:
         seeded_categories=tuple(seeded_categories),
         seed_terms=tuple(seed_terms),
         notes=tuple(notes),
+        focus_shapes=tuple(focus_shapes),
     )
+
+
+def _rule_part(rule, name: str):
+    if isinstance(rule, Mapping):
+        return rule.get(name)
+    return getattr(rule, name, None)
+
+
+def _shape_terms(value) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)):
+        return ()
+    out: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        needle = normalize_for_match(item)
+        if needle and needle not in out:
+            out.append(needle)
+    return tuple(out)
+
+
+def _normalize_shape_rule(rule):
+    if not isinstance(rule, Mapping):
+        all_of = _shape_terms(getattr(rule, "all_of", None))
+        any_of = _shape_terms(getattr(rule, "any_of", None))
+    else:
+        all_of = _shape_terms(rule.get("all_of"))
+        any_of = _shape_terms(rule.get("any_of"))
+    if not all_of and not any_of:
+        return None
+    return MappingProxyType({"all_of": all_of, "any_of": any_of})

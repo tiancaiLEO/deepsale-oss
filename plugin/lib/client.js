@@ -8066,7 +8066,8 @@ function LeadsView(props) {
   const [includeRejected, setIncludeRejected] = React.useState(true)
   const [packFilter, setPackFilter] = React.useState('all')
   const [search, setSearch] = React.useState('')
-  const [view, setView] = React.useState(null)
+  const [rawView, setView] = React.useState(null)
+  const view = rawView && rawView.scopeKey === scopeKey ? rawView : null
   const [loading, setLoading] = React.useState(false)
   const [filterError, setFilterError] = React.useState(null)
   const [rangeError, setRangeError] = React.useState('')
@@ -8088,6 +8089,7 @@ function LeadsView(props) {
     setScopeMode('all')
     setRangeError('')
     setExported([])
+    setView(null)
     setVisibleLimit(LIBRARY_PAGE_SIZE)
   }, [scopeKey])
 
@@ -8102,14 +8104,21 @@ function LeadsView(props) {
     setLoading(true)
     setFilterError(null)
     setAppendError('')
-    setVisibleLimit(LIBRARY_PAGE_SIZE)
-    setView(null)
     const run = async () => {
       try {
         const statusRaw = await requestJson(API + '/status' + withQuery('', scopeQuery))
         if (cancelled) return
         if (requestScope && !responseScopeMatches(requestScope, statusRaw)) {
-          setView({ mode: 'empty', leads: [], library: null, rawCount: 0, truncated: false, ranStatus: null })
+          setView({
+            scopeKey: requestScope,
+            mode: 'empty',
+            leads: [],
+            library: null,
+            rawCount: 0,
+            truncated: false,
+            ranStatus: null,
+          })
+          setVisibleLimit(LIBRARY_PAGE_SIZE)
           setLoading(false)
           return
         }
@@ -8180,6 +8189,7 @@ function LeadsView(props) {
             // 未截断且全部 lead 的 batches 都命中 runs 批次（ran == 全量）：接受本次
             // scope=ran 响应为合法 ran 视图，不再二次过滤或把全量冒充 ran。
             setView({
+              scopeKey: requestScope,
               mode: 'fallback',
               leads: allRows,
               library: null,
@@ -8191,6 +8201,7 @@ function LeadsView(props) {
                   : { funnel: deriveRanFunnel(allRows) },
               derivedRan: true,
             })
+            setVisibleLimit(LIBRARY_PAGE_SIZE)
             setRangeError('')
             setLoading(false)
             return
@@ -8218,7 +8229,16 @@ function LeadsView(props) {
         )
         if (cancelled) return
         if (requestScope && !responseScopeMatches(requestScope, leadsRaw)) {
-          setView({ mode: 'empty', leads: [], library: null, rawCount: 0, truncated: false, ranStatus: null })
+          setView({
+            scopeKey: requestScope,
+            mode: 'empty',
+            leads: [],
+            library: null,
+            rawCount: 0,
+            truncated: false,
+            ranStatus: null,
+          })
+          setVisibleLimit(LIBRARY_PAGE_SIZE)
           setLoading(false)
           return
         }
@@ -8226,6 +8246,7 @@ function LeadsView(props) {
         const library =
           leadsRaw && leadsRaw.library && typeof leadsRaw.library === 'object' ? leadsRaw.library : null
         setView({
+          scopeKey: requestScope,
           mode: library ? 'library' : 'fallback',
           leads: rows,
           library,
@@ -8234,6 +8255,7 @@ function LeadsView(props) {
           ranStatus: needRan ? fetchedStatus : null,
           derivedRan: false,
         })
+        setVisibleLimit(LIBRARY_PAGE_SIZE)
         if (needRan) setRangeError('')
         setLoading(false)
       } catch (failure) {
@@ -8474,7 +8496,7 @@ function LeadsView(props) {
           return
         }
         setView((previous) => {
-          if (!previous) return previous
+          if (!previous || previous.scopeKey !== requestScope) return previous
           const seen = {}
           ;(previous.leads || []).forEach((lead) => {
             seen[String((lead && (lead.lead_code || lead.lead_id)) || '')] = true
@@ -8487,6 +8509,7 @@ function LeadsView(props) {
             return true
           })
           return Object.assign({}, previous, {
+            scopeKey: requestScope,
             leads: (previous.leads || []).concat(appended),
             library: doc.library,
             rawCount: (previous.leads || []).length + appended.length,
@@ -8745,9 +8768,21 @@ function LeadsView(props) {
               '重试',
             ),
           )
-        : loading
+        : !view && loading
           ? h('div', { className: 'ds-muted', 'data-testid': 'leads-loading' }, '载入线索中…')
           : [
+              view && loading
+                ? h(
+                    'div',
+                    {
+                      key: 'refreshing',
+                      className: 'ds-muted ds-lib-refreshing',
+                      'data-testid': 'leads-refreshing',
+                      role: 'status',
+                    },
+                    '正在刷新筛选结果…',
+                  )
+                : null,
               h(
                 'div',
                 { key: 'summary', className: 'libsum ds-lib-summary-row', 'data-testid': 'leads-summary' },

@@ -2537,6 +2537,147 @@ test('LeadsView ignores a response that belongs to another workspace/client scop
   assert.match(text, /暂无线索/)
 })
 
+test('LeadsView keeps old rows mounted while a filter refetch is pending, then swaps rows', async () => {
+  const calls = []
+  const baseFetch = leadsFetch(calls, { leads: LIBRARY_LEADS })
+  let resolveHeld = null
+  let holdLeads = false
+  const fetchImpl = (path, init) => {
+    const url = new URL(path, 'http://local.invalid')
+    if (holdLeads && url.pathname === '/deepsale/api/v1/leads') {
+      holdLeads = false
+      calls.push({ path, init, url })
+      return new Promise((resolve) => {
+        resolveHeld = resolve
+      })
+    }
+    return baseFetch(path, init)
+  }
+  const harness = createHookHarness()
+  const client = loadClient(fetchImpl, harness.react)
+  const props = leadsProps({ data: { packs: LIBRARY_PACKS, runs: [], leads: LIBRARY_LEADS } })
+  harness.mount(client.LeadsView, props)
+  await harness.settle(8)
+  await flush(harness)
+  assert.equal(visibleLeadRowIds(harness.tree).length, 5)
+
+  holdLeads = true
+  byTestId(harness.tree, 'leads-include-pending').props.onChange({ target: { checked: false } })
+  harness.rerender()
+  await harness.settle(8)
+  harness.rerender()
+
+  // While the refetch is pending the table and old rows stay mounted; no
+  // full-card loading placeholder replaces them.
+  assert.equal(findByTestId(harness.tree, 'leads-loading').length, 0)
+  assert.equal(findByTestId(harness.tree, 'leads-refreshing').length, 1)
+  assert.match(textOf(byTestId(harness.tree, 'leads-refreshing')), /正在刷新筛选结果/)
+  assert.equal(findByType(harness.tree, 'table').length, 1)
+  assert.ok(visibleLeadRowIds(harness.tree).length > 0)
+  assert.equal(findByTestId(harness.tree, 'lead-row-LIB-C').length, 1)
+
+  // Once the response arrives the rows swap to the new payload and the hint clears.
+  assert.equal(typeof resolveHeld, 'function')
+  resolveHeld({
+    ok: true,
+    status: 200,
+    json: () =>
+      Promise.resolve({
+        ok: true,
+        workspace: 'agency/client_alpha',
+        client: 'client_alpha',
+        leads: [LIBRARY_LEADS[2]],
+      }),
+  })
+  await flush(harness)
+  await harness.settle(4)
+  assert.equal(findByTestId(harness.tree, 'leads-refreshing').length, 0)
+  assert.deepEqual(visibleLeadRowIds(harness.tree), ['lead-row-LIB-C'])
+})
+
+test('LeadsView clears client A rows immediately when switching to client B before B responds', async () => {
+  const calls = []
+  let mode = 'A'
+  let resolveB = null
+  const fetchImpl = (path, init) => {
+    const url = new URL(path, 'http://local.invalid')
+    calls.push({ path, init, url })
+    if (url.pathname === '/deepsale/api/v1/status') {
+      return responseOf({
+        ok: true,
+        workspace: mode === 'A' ? 'agency/client_alpha' : 'agency/client_beta',
+        client: mode === 'A' ? 'client_alpha' : 'client_beta',
+        status: { funnel: { total_leads: 5 } },
+      })
+    }
+    if (url.pathname === '/deepsale/api/v1/leads') {
+      if (mode === 'B') {
+        return new Promise((resolve) => {
+          resolveB = resolve
+        })
+      }
+      return responseOf({
+        ok: true,
+        workspace: 'agency/client_alpha',
+        client: 'client_alpha',
+        leads: LIBRARY_LEADS,
+      })
+    }
+    return responseOf({ ok: true })
+  }
+  const harness = createHookHarness()
+  const client = loadClient(fetchImpl, harness.react)
+  const props = leadsProps({ data: { packs: LIBRARY_PACKS, runs: [], leads: LIBRARY_LEADS } })
+  harness.mount(client.LeadsView, props)
+  await harness.settle(8)
+  await flush(harness)
+  assert.equal(findByTestId(harness.tree, 'lead-row-LIB-A').length, 1)
+  assert.equal(findByTestId(harness.tree, 'lead-row-LIB-B').length, 1)
+
+  mode = 'B'
+  harness.props = Object.assign({}, props, { scopeKey: 'agency/client_beta::client_beta' })
+  harness.rerender()
+  await harness.settle(8)
+  harness.rerender()
+
+  // Client B has not answered yet: every old client A row is already gone.
+  assert.equal(typeof resolveB, 'function')
+  assert.deepEqual(visibleLeadRowIds(harness.tree), [])
+  for (const code of ['LIB-A', 'LIB-B', 'LIB-C', 'LIB-D', 'LIB-E']) {
+    assert.equal(findByTestId(harness.tree, 'lead-row-' + code).length, 0)
+  }
+  const text = textOf(harness.tree)
+  for (const title of ['杭州口腔诊所装修设计', '旅行社合作推广', 'AI 视频剪辑需求', '自动拒绝线索']) {
+    assert.equal(text.includes(title), false)
+  }
+
+  resolveB({
+    ok: true,
+    status: 200,
+    json: () =>
+      Promise.resolve({
+        ok: true,
+        workspace: 'agency/client_beta',
+        client: 'client_beta',
+        leads: [
+          {
+            lead_id: 201,
+            lead_code: 'LIB-BETA',
+            state: 'approved',
+            pack_name: 'design',
+            pack_version: '1.0.0',
+            title: '客户 B 的线索',
+            summary: '仅属于客户 B',
+            created_at: '2026-12-20T08:00:00+08:00',
+          },
+        ],
+      }),
+  })
+  await flush(harness)
+  assert.deepEqual(visibleLeadRowIds(harness.tree), ['lead-row-LIB-BETA'])
+  assert.equal(findByTestId(harness.tree, 'lead-row-LIB-A').length, 0)
+})
+
 test('DashboardView renders funnel/KPIs/runs counts with missing values as dash and hides internal IDs', () => {
   const client = loadClient()
   const tree = client.DashboardView({
