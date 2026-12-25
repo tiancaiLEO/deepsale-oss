@@ -49,6 +49,7 @@ SOURCE_DEFAULTS = {
         "max_retries": 0,
         "max_duration_s": 600,
         "refresh": False,
+        "query_cooldown_s": 0,
     },
     "tikhub": {
         "max_queries": 1,
@@ -80,6 +81,7 @@ SOURCE_BOUNDS = {
         "max_requests": (1, 300),
         "max_retries": (0, 0),
         "max_duration_s": (30, 1200),
+        "query_cooldown_s": (0, 7 * 86400),
     },
     "tikhub": {
         "max_queries": (1, 2),
@@ -861,7 +863,12 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
             for key in ("requests_made", "billable_requests", "cost_cents"):
                 if key in stats:
                     counts[key] = int(stats.get(key) or 0)
-            for key in ("loads_used", "searches_made", "details_made"):
+            for key in (
+                "loads_used",
+                "searches_made",
+                "details_made",
+                "skipped_query_cooldown",
+            ):
                 if key in stats:
                     counts[key] = int(stats.get(key) or 0)
             for key in (
@@ -890,6 +897,7 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
             notes = []
             search_failed = False
             notes_skipped = False
+            query_cooldown_skipped = False
             for page in range(1, max_pages + 1):
                 if checkpoint():
                     stopped_reason = "stopped"
@@ -927,12 +935,22 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                 if int(getattr(driver, "requests_made", 0) or 0) > requests_before:
                     if query not in executed_queries:
                         executed_queries.append(query)
+                if getattr(driver, "last_search_status", None) == "skipped_query_cooldown":
+                    query_cooldown_skipped = True
+                    break
                 if page_notes:
                     notes.extend(page_notes)
                 elif page > 1:
                     break
             if search_failed or stopped_reason or circuit_reason:
                 break
+            if query_cooldown_skipped:
+                counts["skipped_query_cooldown"] = int(
+                    counts.get("skipped_query_cooldown", 0) or 0
+                ) + 1
+                refresh_driver_stats()
+                _update_run(state, run_id, counts=counts)
+                continue
             counts["queries_done"] += 1
             refresh_driver_stats()
             if not notes:

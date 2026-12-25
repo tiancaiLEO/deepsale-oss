@@ -22,11 +22,27 @@ STATE_FILENAME = "env_guard.json"
 DEFAULT_THRESHOLD = 2
 DEFAULT_COOLDOWN_S = 60
 _SAFE_CODE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+TRUE_WALL_CODES = frozenset(
+    {
+        "captcha_required",
+        "login_required",
+        "rate_limited",
+        "restricted_page",
+        "access_restricted",
+        "risk_wall",
+        "risk_limited",
+        "account_restricted",
+    }
+)
 
 
 def _safe_code(value) -> str:
     text = str(value or "").strip()
     return text if _SAFE_CODE.match(text) else "environment_error"
+
+
+def is_true_wall_code(code) -> bool:
+    return _safe_code(code) in TRUE_WALL_CODES
 
 
 def _parse_time(value) -> datetime | None:
@@ -188,6 +204,22 @@ class EnvironmentGuard:
         reason = "human_required:%s" % normalized
         if not risk.get("walled"):
             self.risk.mark_wall(reason)
+        if normalized in TRUE_WALL_CODES:
+            # Adaptive BSK pacing reacts only to a real safety wall. A
+            # minute-level environment jitter never reaches this branch and
+            # therefore never shrinks the daily limit or sets a 6-hour cooldown.
+            try:
+                from .drivers import record_real_wall_usage
+
+                record_real_wall_usage(self.context, normalized, now=now)
+            except Exception:
+                pass
+            try:
+                from .scheduler import pause_for_risk_wall
+
+                pause_for_risk_wall(self.context, reason=reason, now=now)
+            except Exception:
+                pass
         return outcome
 
     def reset(self) -> None:
@@ -200,6 +232,12 @@ class EnvironmentGuard:
             return data
 
         self._update(mutate)
+        try:
+            from .drivers import clear_human_wall_cooldowns
+
+            clear_human_wall_cooldowns(self.context)
+        except Exception:
+            pass
 
     def status(self) -> dict:
         try:

@@ -22,10 +22,72 @@ from .evidence import MaterialInvalid, build_evidence_packet
 from .judge import decide_disposition
 from .timeval import compute
 
+MAX_AUTO_REJUDGE_ATTEMPTS = 5
+DEFAULT_MAX_REJUDGE_PER_TICK = 5
+
 
 def queue(store) -> list[dict]:
     """Select only technical failures that are not yet protected."""
     return store.queue_needs_rejudge()
+
+
+def _parse_retry_time(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    return parsed
+
+
+def is_due(item: dict, now: datetime, *, max_attempts: int = MAX_AUTO_REJUDGE_ATTEMPTS) -> bool:
+    """A queued technical failure is eligible for automatic bounded retry."""
+    if not isinstance(item, dict):
+        return False
+    if bool(item.get("auto_rejudge_exhausted")):
+        return False
+    try:
+        failures = int(item.get("failure_count") or 0)
+    except (TypeError, ValueError):
+        failures = max_attempts
+    if failures >= max(1, int(max_attempts)):
+        return False
+    raw_next = item.get("next_retry_at")
+    if raw_next is None or (isinstance(raw_next, str) and not raw_next.strip()):
+        return True
+    if not isinstance(now, datetime):
+        return False
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    parsed = _parse_retry_time(raw_next)
+    if parsed is None:
+        # A malformed retry timestamp must not create an unbounded retry loop.
+        return False
+    return parsed <= now
+
+
+def due_items(
+    store,
+    *,
+    now: datetime,
+    max_attempts: int = MAX_AUTO_REJUDGE_ATTEMPTS,
+    limit: int | None = None,
+) -> list[dict]:
+    items = [
+        item
+        for item in queue(store)
+        if is_due(item, now, max_attempts=max_attempts)
+    ]
+    if limit is not None:
+        bound = max(0, int(limit))
+        items = items[:bound]
+    return items
 
 
 def _outcome(judgment_id: int, status: str, *, model_calls: int = 0, **extra) -> dict:
@@ -59,6 +121,7 @@ def _refresh_failure(
                 else None
             ),
             expected_claim_id=claim_id,
+            exhausted=(int(previous_failures or 0) + 1) >= MAX_AUTO_REJUDGE_ATTEMPTS,
         )
     except JudgmentProtected as protected:
         return (
@@ -68,7 +131,15 @@ def _refresh_failure(
     return None, attempts
 
 
-def apply(store, item: dict, spec, judge_client, *, claim_id: str | None = None) -> dict:
+def apply(
+    store,
+    item: dict,
+    spec,
+    judge_client,
+    *,
+    claim_id: str | None = None,
+    now=None,
+) -> dict:
     """Re-run the judge and evidence check for one queued failure, then write back."""
     judgment_id = item["judgment_id"]
     lead_id = item["lead_id"]
@@ -99,7 +170,11 @@ def apply(store, item: dict, spec, judge_client, *, claim_id: str | None = None)
     if transport.get("outcome") != "ok":
         error_code = transport.get("error_code") or "JUDGE_ERROR"
         failure_reason = "transport: %s" % transport.get("outcome")
-        failure_at = datetime.now().astimezone()
+        failure_at = (
+            now if isinstance(now, datetime) else datetime.now().astimezone()
+        )
+        if failure_at.tzinfo is None:
+            failure_at = failure_at.replace(tzinfo=datetime.now().astimezone().tzinfo)
         protected, attempts = _refresh_failure(
             store,
             judgment_id,
@@ -119,12 +194,20 @@ def apply(store, item: dict, spec, judge_client, *, claim_id: str | None = None)
             error_code=error_code,
             failure_reason=failure_reason,
             attempts=attempts,
+            auto_rejudge_exhausted=(
+                int(item.get("failure_count") or 0) + 1
+            )
+            >= MAX_AUTO_REJUDGE_ATTEMPTS,
         )
     try:
         packet = build_evidence_packet(signal, reply.get("material"))
     except MaterialInvalid as failure:
         failure_reason = str(failure)
-        failure_at = datetime.now().astimezone()
+        failure_at = (
+            now if isinstance(now, datetime) else datetime.now().astimezone()
+        )
+        if failure_at.tzinfo is None:
+            failure_at = failure_at.replace(tzinfo=datetime.now().astimezone().tzinfo)
         protected, attempts = _refresh_failure(
             store,
             judgment_id,
@@ -144,6 +227,10 @@ def apply(store, item: dict, spec, judge_client, *, claim_id: str | None = None)
             error_code="MATERIAL_UNVERIFIABLE",
             failure_reason=failure_reason,
             attempts=attempts,
+            auto_rejudge_exhausted=(
+                int(item.get("failure_count") or 0) + 1
+            )
+            >= MAX_AUTO_REJUDGE_ATTEMPTS,
         )
     timeval_status = compute(
         signal.published_at,

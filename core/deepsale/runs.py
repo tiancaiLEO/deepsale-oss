@@ -95,6 +95,7 @@ def initial_counts(observations: int = 0) -> dict:
         "empty_searches": 0,
         "duplicates_skipped": 0,
         "skipped_reads": 0,
+        "skipped_query_cooldown": 0,
         "early_stopped": False,
         "circuit_open": False,
         "budget_exhausted": False,

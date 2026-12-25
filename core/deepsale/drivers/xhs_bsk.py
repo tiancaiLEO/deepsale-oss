@@ -337,13 +337,37 @@ _MAX_LINK_READS_BOUNDS = (1, 60)
 _DEFAULT_BATCH_INTERVAL_S = 45
 _MIN_BATCH_INTERVAL_S = _DEFAULT_BATCH_INTERVAL_S
 _DEFAULT_MIN_INTERVAL_S = 3.0
+_PAGE_INTERVAL_MIN_S = 2.5
+_PAGE_INTERVAL_MAX_S = 4.5
 _MAX_DAILY_LOADS_DEFAULT = 120
 _MAX_DAILY_LOADS_BOUNDS = (1, 800)
+ADAPTIVE_DAILY_MIN = 120
+ADAPTIVE_DAILY_MAX = 800
+ADAPTIVE_STEP_UP = 20
+ADAPTIVE_STEP_DOWN = 40
+ADAPTIVE_USE_RATIO_NUM = 9
+ADAPTIVE_USE_RATIO_DEN = 10
+REAL_WALL_COOLDOWN_S = 6 * 3600
+QUERY_COOLDOWN_DEFAULT_S = 2 * 3600
+TRUE_WALL_CODES = frozenset(
+    {
+        "captcha_required",
+        "login_required",
+        "rate_limited",
+        "restricted_page",
+        "access_restricted",
+        "risk_wall",
+        "risk_limited",
+        "account_restricted",
+    }
+)
 _MAX_ROUND_LOADS_DEFAULT = 25
 _MAX_ROUND_LOADS_BOUNDS = (1, 30)
 _MAX_SEARCH_CANDIDATES = 20
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _MAX_TRACKED_READS = 500
+_MAX_TRACKED_QUERIES = 500
+_MAX_QUERY_COOLDOWN_S = 7 * 86400
 _USAGE_FILENAME = "bsk_usage.json"
 _OWNER_FILENAME = ".deepsale-owner.json"
 _LOGIN_STATUSES = frozenset(
@@ -581,6 +605,9 @@ class BskConfig:
     max_link_reads: int = _MAX_LINK_READS_DEFAULT
     max_settle_steps: int = _MAX_SETTLE_STEPS_DEFAULT
     settle_delay_s: float = _SETTLE_DELAY_DEFAULT_S
+    query_cooldown_s: int = 0
+    uses_adaptive_daily: bool = True
+    explicit_daily_limit: bool = False
 
     def __repr__(self) -> str:
         return "BskConfig(configured=True, ocr=%r, max_total_loads=%d)" % (
@@ -666,6 +693,7 @@ class BskConfig:
         ocr = (read("DEEPSALE_BSK_OCR") or "").strip().casefold() in ("1", "true", "yes", "on")
         max_daily_loads = _MAX_DAILY_LOADS_DEFAULT
         raw_daily = read("DEEPSALE_BSK_MAX_DAILY_LOADS")
+        explicit_daily_limit = raw_daily is not None
         if raw_daily is not None:
             try:
                 max_daily_loads = int(raw_daily)
@@ -695,6 +723,17 @@ class BskConfig:
                 raise BskConfigError("invalid_max_total_loads")
         else:
             max_total_loads = max_daily_loads
+        uses_adaptive_daily = raw_daily is None and raw_cap is None
+        if uses_adaptive_daily:
+            # Neither cap was configured explicitly: follow the persisted
+            # workspace adaptive limit (default 120, clamped to 120..800).
+            try:
+                adaptive = BskUsage(context).adaptive_daily_limit()
+            except Exception:
+                adaptive = _MAX_DAILY_LOADS_DEFAULT
+            adaptive = max(ADAPTIVE_DAILY_MIN, min(ADAPTIVE_DAILY_MAX, int(adaptive)))
+            max_daily_loads = adaptive
+            max_total_loads = adaptive
         min_batch_interval_s = _MIN_BATCH_INTERVAL_S
         raw_batch = read("DEEPSALE_BSK_MIN_BATCH_INTERVAL_S")
         if raw_batch is not None:
@@ -733,6 +772,15 @@ class BskConfig:
                 raise BskConfigError("invalid_settle_delay") from None
             if not (0 <= settle_delay_s <= 2.0):
                 raise BskConfigError("invalid_settle_delay")
+        query_cooldown_s = 0
+        raw_query_cooldown = read("DEEPSALE_BSK_QUERY_COOLDOWN_S")
+        if raw_query_cooldown is not None:
+            try:
+                query_cooldown_s = int(raw_query_cooldown)
+            except ValueError:
+                raise BskConfigError("invalid_query_cooldown") from None
+            if not (0 <= query_cooldown_s <= _MAX_QUERY_COOLDOWN_S):
+                raise BskConfigError("invalid_query_cooldown")
         return cls(
             home=resolved_home,
             browser=browser,
@@ -750,6 +798,9 @@ class BskConfig:
             max_link_reads=max_link_reads,
             max_settle_steps=max_settle_steps,
             settle_delay_s=settle_delay_s,
+            query_cooldown_s=query_cooldown_s,
+            uses_adaptive_daily=uses_adaptive_daily,
+            explicit_daily_limit=explicit_daily_limit,
         )
 
 
@@ -765,6 +816,23 @@ def _now_local(now=None) -> datetime:
 
 def _today_key(now=None) -> str:
     return _now_local(now).date().isoformat()
+
+
+def _normalize_query_key(query) -> str:
+    if not isinstance(query, str):
+        return ""
+    return " ".join(query.strip().casefold().split())
+
+
+def _safe_wall_code(value) -> str:
+    text = str(value or "").strip()
+    return text if _SAFE_ID.match(text) else "risk_wall"
+
+
+def _adaptive_threshold(limit: int) -> int:
+    return (
+        int(limit) * ADAPTIVE_USE_RATIO_NUM + ADAPTIVE_USE_RATIO_DEN - 1
+    ) // ADAPTIVE_USE_RATIO_DEN
 
 
 def _scope_fingerprint(config: BskConfig) -> str:
@@ -886,6 +954,65 @@ def _parse_time(value) -> datetime | None:
     return parsed
 
 
+def _rollover_usage_day(data: dict, now) -> None:
+    """Settle the previous running day and reset today's counters.
+
+    A completed day with zero real verification walls and at least 90% of its
+    adaptive ceiling used raises the persisted ceiling by 20 (capped at 800).
+    """
+    today = _today_key(now)
+    previous = data.get("day")
+    if previous is None:
+        data["day"] = today
+        data["loads_today"] = 0
+        data["real_wall_day"] = today
+        return
+    if previous == today:
+        return
+    limit = int(data.get("adaptive_daily_limit", ADAPTIVE_DAILY_MIN))
+    hits = int(data.get("day_real_wall_hits", 0))
+    loads_previous = int(data.get("loads_today", 0))
+    if (
+        hits == 0
+        and data.get("last_adjusted_day") != previous
+        and loads_previous > 0
+        and loads_previous >= _adaptive_threshold(limit)
+    ):
+        data["adaptive_daily_limit"] = min(
+            ADAPTIVE_DAILY_MAX, limit + ADAPTIVE_STEP_UP
+        )
+        data["last_adjusted_day"] = previous
+    data["day"] = today
+    data["loads_today"] = 0
+    data["day_real_wall_hits"] = 0
+    data["real_wall_day"] = today
+
+
+def _maybe_raise_adaptive_today(data: dict, now) -> None:
+    today = _today_key(now)
+    if data.get("last_adjusted_day") == today:
+        return
+    if int(data.get("day_real_wall_hits", 0)) > 0:
+        return
+    limit = int(data.get("adaptive_daily_limit", ADAPTIVE_DAILY_MIN))
+    loads_today = int(data.get("loads_today", 0))
+    if loads_today > 0 and loads_today >= _adaptive_threshold(limit):
+        data["adaptive_daily_limit"] = min(
+            ADAPTIVE_DAILY_MAX, limit + ADAPTIVE_STEP_UP
+        )
+        data["last_adjusted_day"] = today
+
+
+def _effective_daily_limit(data: dict, config: "BskConfig") -> int:
+    if getattr(config, "explicit_daily_limit", False):
+        return int(config.max_daily_loads)
+    if getattr(config, "explicit_total_cap", False):
+        return int(config.max_daily_loads)
+    if getattr(config, "uses_adaptive_daily", True):
+        return int(data.get("adaptive_daily_limit", config.max_daily_loads))
+    return int(config.max_daily_loads)
+
+
 class BskUsage:
     """Persisted workspace-scoped load counter, batch clock and read ledger."""
 
@@ -977,6 +1104,55 @@ class BskUsage:
             login_status = "not_checked"
         elif not isinstance(login_status, str) or login_status not in _LOGIN_STATUSES:
             raise ValueError("usage_login_status_invalid")
+        raw_adaptive = raw.get("adaptive_daily_limit", ADAPTIVE_DAILY_MIN)
+        if isinstance(raw_adaptive, bool) or not isinstance(raw_adaptive, int):
+            raise ValueError("usage_adaptive_limit_invalid")
+        adaptive_daily_limit = max(
+            ADAPTIVE_DAILY_MIN, min(ADAPTIVE_DAILY_MAX, raw_adaptive)
+        )
+        raw_wall_hits = raw.get("day_real_wall_hits", 0)
+        if (
+            isinstance(raw_wall_hits, bool)
+            or not isinstance(raw_wall_hits, int)
+            or raw_wall_hits < 0
+        ):
+            raise ValueError("usage_real_wall_hits_invalid")
+
+        def _optional_day(key: str) -> str | None:
+            value = raw.get(key)
+            if value is None:
+                return None
+            if not isinstance(value, str) or not _DAY_RE.match(value):
+                raise ValueError("usage_day_invalid")
+            try:
+                date.fromisoformat(value)
+            except ValueError:
+                raise ValueError("usage_day_invalid") from None
+            return value
+
+        last_adjusted_day = _optional_day("last_adjusted_day")
+        real_wall_day = _optional_day("real_wall_day")
+        real_wall_cooldown_until = raw.get("real_wall_cooldown_until")
+        if real_wall_cooldown_until is not None and (
+            not isinstance(real_wall_cooldown_until, str)
+            or _parse_time(real_wall_cooldown_until) is None
+        ):
+            raise ValueError("usage_real_wall_cooldown_invalid")
+        raw_queries = raw.get("query_last_run_at", {})
+        if not isinstance(raw_queries, dict):
+            raise ValueError("usage_query_cooldown_invalid")
+        query_last_run_at: dict[str, str] = {}
+        for key, value in raw_queries.items():
+            normalized_key = _normalize_query_key(key)
+            if not normalized_key:
+                raise ValueError("usage_query_cooldown_invalid")
+            if not isinstance(value, str) or _parse_time(value) is None:
+                raise ValueError("usage_query_cooldown_invalid")
+            query_last_run_at[normalized_key] = value
+        if len(query_last_run_at) > _MAX_TRACKED_QUERIES:
+            query_last_run_at = dict(
+                list(query_last_run_at.items())[-_MAX_TRACKED_QUERIES:]
+            )
         return {
             "loads": loads,
             "day": day,
@@ -985,6 +1161,12 @@ class BskUsage:
             "read_notes": cleaned,
             "session": session,
             "login_status": login_status,
+            "adaptive_daily_limit": adaptive_daily_limit,
+            "day_real_wall_hits": raw_wall_hits,
+            "last_adjusted_day": last_adjusted_day,
+            "real_wall_day": real_wall_day,
+            "real_wall_cooldown_until": real_wall_cooldown_until,
+            "query_last_run_at": query_last_run_at,
         }
 
     def _data(self) -> dict:
@@ -1016,8 +1198,16 @@ class BskUsage:
         except (StateError, WorkspaceError, OSError):
             raise BskBlocked("usage_state_abnormal") from None
 
-    def snapshot(self) -> dict:
+    def snapshot(self, now=None) -> dict:
         data = self._data()
+        if now is None:
+            effective_hits = int(data["day_real_wall_hits"])
+        else:
+            effective_hits = (
+                int(data["day_real_wall_hits"])
+                if data.get("day") == _today_key(now)
+                else 0
+            )
         return {
             "loads": data["loads"],
             "day": data["day"],
@@ -1025,10 +1215,19 @@ class BskUsage:
             "last_batch_at": data["last_batch_at"],
             "read_count": len(data["read_notes"]),
             "login_status": data["login_status"],
+            "adaptive_daily_limit": data["adaptive_daily_limit"],
+            "day_real_wall_hits": effective_hits,
+            "last_adjusted_day": data["last_adjusted_day"],
+            "real_wall_day": data["real_wall_day"],
+            "real_wall_cooldown_until": data["real_wall_cooldown_until"],
+            "query_count": len(data["query_last_run_at"]),
         }
 
     def loads(self) -> int:
         return int(self._data()["loads"])
+
+    def adaptive_daily_limit(self) -> int:
+        return int(self._data()["adaptive_daily_limit"])
 
     def loads_today(self, now=None) -> int:
         data = self._data()
@@ -1041,6 +1240,84 @@ class BskUsage:
 
     def remaining_daily(self, max_daily_loads: int, now=None) -> int:
         return max(0, int(max_daily_loads) - self.loads_today(now))
+
+    def real_wall_cooldown_remaining(self, now=None) -> int:
+        data = self._data()
+        until = _parse_time(data.get("real_wall_cooldown_until"))
+        if until is None:
+            return 0
+        remaining = (until - _now_local(now)).total_seconds()
+        return max(0, int(math.ceil(remaining))) if remaining > 0 else 0
+
+    def clear_real_wall_cooldown(self) -> None:
+        def mutate(data: dict) -> dict:
+            data["real_wall_cooldown_until"] = None
+            return data
+
+        self._update(mutate)
+
+    def query_cooldown_remaining(self, query: str, cooldown_s: int, now=None) -> int:
+        try:
+            cooldown = max(0, int(cooldown_s))
+        except (TypeError, ValueError):
+            cooldown = 0
+        if cooldown <= 0:
+            return 0
+        key = _normalize_query_key(query)
+        if not key:
+            return 0
+        data = self._data()
+        last = _parse_time(data["query_last_run_at"].get(key))
+        if last is None:
+            return 0
+        remaining = float(cooldown) - (_now_local(now) - last).total_seconds()
+        return max(0, int(math.ceil(remaining))) if remaining > 0 else 0
+
+    def record_query_run(self, query: str, now=None) -> None:
+        key = _normalize_query_key(query)
+        if not key:
+            return
+        stamp = _now_local(now).isoformat(timespec="seconds")
+
+        def mutate(data: dict) -> dict:
+            queries = dict(data["query_last_run_at"])
+            queries[key] = stamp
+            if len(queries) > _MAX_TRACKED_QUERIES:
+                queries = dict(list(queries.items())[-_MAX_TRACKED_QUERIES:])
+            data["query_last_run_at"] = queries
+            return data
+
+        self._update(mutate)
+
+    def record_real_wall(self, code: str, now=None) -> dict:
+        stamp = _now_local(now)
+        outcome = {
+            "adaptive_daily_limit": ADAPTIVE_DAILY_MIN,
+            "day_real_wall_hits": 0,
+            "real_wall_cooldown_until": None,
+        }
+
+        def mutate(data: dict) -> dict:
+            _rollover_usage_day(data, stamp)
+            limit = max(
+                ADAPTIVE_DAILY_MIN,
+                int(data["adaptive_daily_limit"]) - ADAPTIVE_STEP_DOWN,
+            )
+            data["adaptive_daily_limit"] = limit
+            data["day_real_wall_hits"] = int(data.get("day_real_wall_hits", 0)) + 1
+            data["real_wall_day"] = _today_key(stamp)
+            data["last_adjusted_day"] = _today_key(stamp)
+            data["real_wall_cooldown_until"] = (
+                stamp + timedelta(seconds=REAL_WALL_COOLDOWN_S)
+            ).isoformat(timespec="seconds")
+            outcome["adaptive_daily_limit"] = limit
+            outcome["day_real_wall_hits"] = data["day_real_wall_hits"]
+            outcome["real_wall_cooldown_until"] = data["real_wall_cooldown_until"]
+            outcome["code"] = _safe_wall_code(code)
+            return data
+
+        self._update(mutate)
+        return outcome
 
     def seen(self, note_id: str) -> bool:
         return isinstance(note_id, str) and note_id in self._data()["read_notes"]
@@ -1101,26 +1378,26 @@ class BskUsage:
         now=None,
     ) -> int:
         del kind
-        today = _today_key(now)
+        stamp = _now_local(now)
         consumed = {"loads": 0}
 
         def mutate(data: dict) -> dict:
             if int(round_loads) >= int(config.max_round_loads):
                 raise BskBlocked("load_limit_reached")
+            _rollover_usage_day(data, stamp)
             loads = data["loads"]
-            if data.get("day") != today:
-                data["day"] = today
-                data["loads_today"] = 0
             if config.explicit_total_cap:
                 if loads >= int(config.max_total_loads):
                     raise BskBlocked("load_limit_reached")
             else:
-                if int(data["loads_today"]) >= int(config.max_daily_loads):
+                if int(data["loads_today"]) >= _effective_daily_limit(data, config):
                     raise BskBlocked("load_limit_reached")
             loads += 1
             data["loads"] = loads
             data["loads_today"] = int(data["loads_today"]) + 1
+            _maybe_raise_adaptive_today(data, stamp)
             consumed["loads"] = loads
+            consumed["adaptive_daily_limit"] = int(data["adaptive_daily_limit"])
             return data
 
         self._update(mutate)
@@ -1137,19 +1414,16 @@ class BskUsage:
 
     def begin_batch(self, config: BskConfig, now=None) -> dict:
         stamp = _now_local(now)
-        today = stamp.date().isoformat()
         outcome = {"started": False}
 
         def mutate(data: dict) -> dict:
             loads = data["loads"]
-            if data.get("day") != today:
-                data["day"] = today
-                data["loads_today"] = 0
+            _rollover_usage_day(data, stamp)
             if config.explicit_total_cap:
                 if loads >= int(config.max_total_loads):
                     raise BskBlocked("load_limit_reached")
             else:
-                if int(data["loads_today"]) >= int(config.max_daily_loads):
+                if int(data["loads_today"]) >= _effective_daily_limit(data, config):
                     raise BskBlocked("load_limit_reached")
             last = _parse_time(data.get("last_batch_at"))
             if last is not None:
@@ -1175,7 +1449,7 @@ class BskUsage:
                 if data.get("day") == _today_key(now)
                 else 0
             )
-            if effective_today >= int(config.max_daily_loads):
+            if effective_today >= _effective_daily_limit(data, config):
                 raise BskBlocked("load_limit_reached")
         last = _parse_time(data.get("last_batch_at"))
         if last is not None:
@@ -1218,11 +1492,24 @@ def bsk_status(context) -> dict:
     login_status = "not_checked"
     total_loads = 0
     loads_today = 0
+    adaptive_limit = int(config.max_daily_loads)
+    day_real_wall_hits = 0
+    last_adjusted_day = None
+    real_wall_cooldown_until = None
+    real_wall_cooldown_remaining = 0
+    query_count = 0
     try:
         total_loads = usage.loads()
         loads_today = usage.loads_today(now)
         batch_remaining = usage.batch_cooldown_remaining(config.min_batch_interval_s, now)
-        login_status = usage.snapshot().get("login_status") or "not_checked"
+        snapshot = usage.snapshot(now)
+        login_status = snapshot.get("login_status") or "not_checked"
+        adaptive_limit = int(snapshot.get("adaptive_daily_limit") or config.max_daily_loads)
+        day_real_wall_hits = int(snapshot.get("day_real_wall_hits") or 0)
+        last_adjusted_day = snapshot.get("last_adjusted_day")
+        real_wall_cooldown_until = snapshot.get("real_wall_cooldown_until")
+        real_wall_cooldown_remaining = usage.real_wall_cooldown_remaining(now)
+        query_count = int(snapshot.get("query_count") or 0)
     except BskBlocked:
         total_loads = 0
         loads_today = 0
@@ -1234,7 +1521,11 @@ def bsk_status(context) -> dict:
         remaining_loads = max(0, max_total_for_view - used)
     else:
         used = loads_today
-        max_total_for_view = int(config.max_daily_loads)
+        max_total_for_view = (
+            int(adaptive_limit)
+            if getattr(config, "uses_adaptive_daily", False)
+            else int(config.max_daily_loads)
+        )
         remaining_loads = max(0, max_total_for_view - used)
     cooldown_remaining = env_status.get("cooldown_remaining_s", 0)
     status = "ready"
@@ -1251,6 +1542,9 @@ def bsk_status(context) -> dict:
     elif cooldown_remaining > 0:
         status = "cooldown"
         reason = "cooldown_active"
+    elif real_wall_cooldown_remaining > 0:
+        status = "cooldown"
+        reason = "real_wall_cooldown"
     elif remaining_loads <= 0:
         status = "load_cap_reached"
         reason = "load_limit_reached"
@@ -1295,6 +1589,19 @@ def bsk_status(context) -> dict:
             "retry": False,
             "min_batch_interval_s": config.min_batch_interval_s,
             "max_daily_loads": config.max_daily_loads,
+            "adaptive_daily_limit": adaptive_limit,
+            "day_real_wall_hits": day_real_wall_hits,
+            "last_adjusted_day": last_adjusted_day,
+            "real_wall_cooldown_until": real_wall_cooldown_until,
+            "real_wall_cooldown_remaining_s": real_wall_cooldown_remaining,
+            "query_cooldown_s": config.query_cooldown_s,
+            "tracked_queries": query_count,
+            "page_interval_range_s": [
+                _PAGE_INTERVAL_MIN_S,
+                _PAGE_INTERVAL_MAX_S,
+            ],
+            "real_wall_cooldown_s": REAL_WALL_COOLDOWN_S,
+            "query_cooldown_default_s": QUERY_COOLDOWN_DEFAULT_S,
             "loads_today": loads_today,
             "max_round_loads": config.max_round_loads,
             "explicit_total_cap": config.explicit_total_cap,
@@ -1742,13 +2049,15 @@ class BskCliRunner:
         exec_fn=None,
         clock=None,
         sleep_fn=None,
+        rng_fn=None,
     ) -> None:
         self.context = context
         self.config = config
         self._exec = exec_fn or _default_exec
         self._clock = clock or time.monotonic
         self._sleep = sleep_fn or time.sleep
-        self._allow_jitter = clock is None and sleep_fn is None
+        self._rng = rng_fn
+        self._allow_jitter = rng_fn is not None or (clock is None and sleep_fn is None)
         self._last_call: float | None = self._clock()
         self.before_exec = None
         bsk_bin = config.bsk_bin
@@ -1765,7 +2074,11 @@ class BskCliRunner:
         if interval <= 0 or self._last_call is None:
             return
         if self._allow_jitter:
-            interval = random.uniform(max(0.5, interval - 0.5), interval + 1.5)
+            if abs(interval - _DEFAULT_MIN_INTERVAL_S) < 1e-9:
+                low, high = _PAGE_INTERVAL_MIN_S, _PAGE_INTERVAL_MAX_S
+            else:
+                low, high = max(0.5, interval - 0.5), interval + 1.5
+            interval = (self._rng or random.uniform)(low, high)
         remaining = interval - (self._clock() - self._last_call)
         if remaining > 0:
             self._sleep(min(remaining, interval))
@@ -2559,6 +2872,8 @@ class BskDriver:
         now_fn=None,
         ocr_fn=None,
         should_stop=None,
+        rng_fn=None,
+        query_cooldown_s: int | None = None,
         max_requests: int | None = None,
         max_searches: int = _MAX_SEARCHES_DEFAULT,
         max_details: int = _MAX_DETAILS_DEFAULT,
@@ -2572,6 +2887,7 @@ class BskDriver:
             exec_fn=exec_fn,
             clock=clock,
             sleep_fn=sleep_fn,
+            rng_fn=rng_fn,
         )
         self.env_guard = env_guard or EnvironmentGuard(
             context, cooldown_s=self.config.cooldown_s
@@ -2592,6 +2908,17 @@ class BskDriver:
             _MAX_COMMENTS_BOUNDS[0], min(_MAX_COMMENTS_BOUNDS[1], int(max_comments))
         )
         self._now_fn = now_fn
+        if query_cooldown_s is None:
+            query_cooldown_s = getattr(self.config, "query_cooldown_s", 0)
+        if (
+            isinstance(query_cooldown_s, bool)
+            or not isinstance(query_cooldown_s, int)
+            or not (0 <= query_cooldown_s <= _MAX_QUERY_COOLDOWN_S)
+        ):
+            raise BskConfigError("invalid_query_cooldown")
+        self.query_cooldown_s = int(query_cooldown_s)
+        self.skipped_query_cooldown = 0
+        self.last_search_status: str | None = None
         self.requests_made = 0
         self.searches_made = 0
         self.details_made = 0
@@ -2657,6 +2984,7 @@ class BskDriver:
             "loads_today": self.usage.loads_today(self._now()),
             "page_loads": self.page_loads,
             "loads_remaining": remaining,
+            "skipped_query_cooldown": self.skipped_query_cooldown,
         }
 
     def candidate_id(self, note) -> str | None:
@@ -2687,6 +3015,13 @@ class BskDriver:
             raise BskBlocked("risk_state_abnormal")
         if env_status.get("cooldown_remaining_s", 0) > 0:
             raise BskBlocked("cooldown_active")
+        try:
+            if self.usage.real_wall_cooldown_remaining(self._now()) > 0:
+                raise BskBlocked("real_wall_cooldown")
+        except BskBlocked:
+            raise
+        except Exception:
+            raise BskBlocked("usage_state_abnormal") from None
         if self.max_requests is not None and self.requests_made >= int(self.max_requests):
             raise BskBlocked("request_limit_reached")
 
@@ -4021,9 +4356,26 @@ class BskDriver:
             raise BskBlocked("keyword_invalid") from None
         if self.searches_made >= self.max_searches:
             raise BskBlocked("search_limit_reached")
+        query_key = _normalize_query_key(keyword)
+        if self.query_cooldown_s > 0:
+            remaining = self.usage.query_cooldown_remaining(
+                query_key, self.query_cooldown_s, self._now()
+            )
+            if remaining > 0:
+                self.skipped_query_cooldown += 1
+                self.last_search_status = "skipped_query_cooldown"
+                return []
+        self.last_search_status = None
         new_batch_preflight = not self._batch_started
         self._ensure_browser_lease()
         self._check_batch_gate()
+        if self.query_cooldown_s > 0:
+            try:
+                self.usage.record_query_run(query_key, self._now())
+            except BskBlocked:
+                raise
+            except Exception:
+                raise BskBlocked("usage_state_abnormal") from None
         self.searches_made += 1
         self._search_keyword = keyword
         self._search_url = url
@@ -4737,6 +5089,7 @@ def build_source(
     max_searches=None,
     max_details=None,
     max_comments=None,
+    query_cooldown_s=None,
     transport=None,
     max_retries=0,
     retry_backoff_s=0.0,
@@ -4751,6 +5104,8 @@ def build_source(
         kwargs["max_details"] = max_details
     if max_comments is not None:
         kwargs["max_comments"] = max_comments
+    if query_cooldown_s is not None:
+        kwargs["query_cooldown_s"] = query_cooldown_s
     return BskDriver(
         context,
         config,
@@ -4760,6 +5115,33 @@ def build_source(
         max_requests=max_requests,
         **kwargs,
     )
+
+
+def record_workspace_real_wall(context, code: str, *, now=None) -> dict:
+    """Persist adaptive limit drop and 6h real-wall cooldown for one workspace."""
+    try:
+        return BskUsage(context).record_real_wall(code, now=now)
+    except Exception:
+        return {}
+
+
+def clear_wall_cooldown(context) -> int:
+    """Explicit human resume clears the real-wall cooldown only."""
+    try:
+        usage = BskUsage(context)
+        if usage.snapshot().get("real_wall_cooldown_until") is None:
+            return 0
+        usage.clear_real_wall_cooldown()
+        return 1
+    except Exception:
+        return 0
+
+
+def real_wall_cooldown_remaining(context, now=None) -> int:
+    try:
+        return BskUsage(context).real_wall_cooldown_remaining(now)
+    except Exception:
+        return 0
 
 
 def verify_source(

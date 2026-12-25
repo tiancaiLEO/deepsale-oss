@@ -141,6 +141,8 @@ def build_driver(
             extra_kwargs["max_details"] = options.get("max_notes")
         if options.get("max_comments") is not None:
             extra_kwargs["max_comments"] = options.get("max_comments")
+        if options.get("query_cooldown_s") is not None:
+            extra_kwargs["query_cooldown_s"] = options.get("query_cooldown_s")
     try:
         return module.build_source(
             context,
@@ -241,6 +243,57 @@ def reconcile_source_state(context) -> dict:
     return {"reconciled_cents": total}
 
 
+def clear_human_wall_cooldowns(context) -> int:
+    """Clear source-side cooldowns only on an explicit human resume."""
+    total = 0
+    for source in REAL_SOURCES:
+        try:
+            module = _module(source)
+        except DriverBuildError:
+            continue
+        clearer = getattr(module, "clear_wall_cooldown", None)
+        if callable(clearer):
+            try:
+                total += int(clearer(context) or 0)
+            except Exception:
+                continue
+    return total
+
+
+def record_real_wall_usage(context, code: str, *, now=None) -> int:
+    """Record one real safety wall against every configured source's pacing."""
+    total = 0
+    for source in REAL_SOURCES:
+        try:
+            module = _module(source)
+        except DriverBuildError:
+            continue
+        recorder = getattr(module, "record_workspace_real_wall", None)
+        if callable(recorder):
+            try:
+                result = recorder(context, code, now=now)
+                if isinstance(result, dict) and result:
+                    total += 1
+            except Exception:
+                continue
+    return total
+
+
+def real_wall_cooldown_remaining(source: str, context, now=None) -> int:
+    """Read-only generic query for a source's real-wall cooldown."""
+    try:
+        module = _module(source)
+    except DriverBuildError:
+        return 0
+    reader = getattr(module, "real_wall_cooldown_remaining", None)
+    if not callable(reader):
+        return 0
+    try:
+        return max(0, int(reader(context, now=now) or 0))
+    except Exception:
+        return 0
+
+
 __all__ = [
     "DriverBuildError",
     "FetchDriver",
@@ -249,6 +302,9 @@ __all__ = [
     "StaticDriver",
     "build_driver",
     "candidate_id",
+    "clear_human_wall_cooldowns",
+    "record_real_wall_usage",
+    "real_wall_cooldown_remaining",
     "driver_stats",
     "reconcile_source_state",
     "safe_source_error_reason",

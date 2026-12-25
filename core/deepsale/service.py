@@ -42,6 +42,7 @@ from . import runs as runs_module
 from . import drivers as drivers_module
 from . import card_copy
 from . import query_planner
+from . import scheduler as scheduler_module
 from . import sample, stats
 from . import source_runs
 from .env_guard import EnvironmentGuard
@@ -155,6 +156,7 @@ API_READ_ROUTES = frozenset(
         "/api/v1/query-plan",
         "/api/v1/settings/sinks",
         "/api/v1/sinks/feishu/chats",
+        "/api/v1/schedules",
     )
 )
 API_RUN_ROUTE = "/api/v1/batches/run"
@@ -180,6 +182,9 @@ API_SETTINGS_SINKS_ROUTE = "/api/v1/settings/sinks"
 API_SINKS_FEISHU_CHATS_ROUTE = "/api/v1/sinks/feishu/chats"
 API_SINKS_FEISHU_WS_ROUTE = "/api/v1/sinks/feishu/ws"
 API_SINKS_TEST_ROUTE = "/api/v1/sinks/test"
+API_SCHEDULES_ROUTE = "/api/v1/schedules"
+API_SCHEDULE_DETAIL_ROUTE = re.compile(r"^/api/v1/schedules/([^/]+)$")
+API_SCHEDULE_TRIGGER_ROUTE = re.compile(r"^/api/v1/schedules/([^/]+)/trigger$")
 API_LEAD_COPY_ROUTE = re.compile(r"^/api/v1/leads/([^/]+)/copy$")
 API_VERIFY_ROUTE = re.compile(r"^/api/v1/leads/([^/]+)/verify$")
 MAX_LIMIT = 500
@@ -320,6 +325,8 @@ SINKS_WS_FIELDS = frozenset(
         "client_id",
     }
 )
+SCHEDULE_WRITE_FIELDS = scheduler_module.WRITE_FIELDS
+SCHEDULE_PAYLOAD_FIELDS = frozenset(scheduler_module.WRITE_FIELDS)
 PREFERENCE_FIELDS = frozenset(
     {
         "actor",
@@ -409,6 +416,14 @@ def _status_for(error) -> tuple[int, str]:
     code = getattr(error, "code", None) or type(error).__name__
     if isinstance(error, ApiError):
         return error.status, error.code
+    if isinstance(error, scheduler_module.ScheduleNotFound):
+        return 404, code
+    if isinstance(error, scheduler_module.ScheduleBlocked):
+        return 409, error.reason
+    if isinstance(error, scheduler_module.ScheduleValidationError):
+        return 400, "invalid_schedule"
+    if isinstance(error, scheduler_module.ScheduleStateError):
+        return 409, code
     if isinstance(error, FeedbackCalibrationDenied):
         return 403, code
     if isinstance(error, FeedbackCalibrationError):
@@ -878,6 +893,31 @@ class InstanceClient:
             payload or {},
         )
 
+    def v1_schedules(self) -> dict:
+        return self._v1("GET", "/api/v1/schedules")
+
+    def v1_create_schedule(self, payload: dict) -> dict:
+        return self._v1("POST", "/api/v1/schedules", payload)
+
+    def v1_update_schedule(self, schedule_id: str, payload: dict) -> dict:
+        return self._v1(
+            "PATCH", "/api/v1/schedules/%s" % quote(str(schedule_id), safe=""), payload
+        )
+
+    def v1_delete_schedule(self, schedule_id: str) -> dict:
+        return self._v1(
+            "DELETE",
+            "/api/v1/schedules/%s" % quote(str(schedule_id), safe=""),
+            {},
+        )
+
+    def v1_trigger_schedule(self, schedule_id: str, payload=None) -> dict:
+        return self._v1(
+            "POST",
+            "/api/v1/schedules/%s/trigger" % quote(str(schedule_id), safe=""),
+            payload or {},
+        )
+
 
 def probe_identity(host, port: int, *, timeout: float = 5.0) -> dict:
     """Read the public identity of a loopback peer, refusing anything else first."""
@@ -923,6 +963,13 @@ class _Settings:
         wecom_opener=None,
         ws_client_factory=None,
         ws_dispatcher_factory=None,
+        scheduler_enabled: bool = True,
+        scheduler_clock=None,
+        scheduler_poll_interval: float = 0.2,
+        scheduler_rejudge_interval_s: float = 60.0,
+        max_rejudge_per_tick: int = rejudge_module.DEFAULT_MAX_REJUDGE_PER_TICK,
+        scheduler_runner=None,
+        scheduler_rejudge_runner=None,
     ) -> None:
         self.replies = dict(replies) if isinstance(replies, dict) else None
         self.sample_input = dict(sample_input) if isinstance(sample_input, dict) else None
@@ -943,6 +990,24 @@ class _Settings:
         self.wecom_opener = wecom_opener
         self.ws_client_factory = ws_client_factory
         self.ws_dispatcher_factory = ws_dispatcher_factory
+        self.scheduler_enabled = bool(scheduler_enabled)
+        self.scheduler_clock = scheduler_clock
+        try:
+            self.scheduler_poll_interval = max(0.01, float(scheduler_poll_interval))
+        except (TypeError, ValueError):
+            self.scheduler_poll_interval = 0.2
+        try:
+            self.scheduler_rejudge_interval_s = max(
+                0.0, float(scheduler_rejudge_interval_s)
+            )
+        except (TypeError, ValueError):
+            self.scheduler_rejudge_interval_s = 60.0
+        self.max_rejudge_per_tick = max(0, int(max_rejudge_per_tick))
+        self.scheduler_runner = scheduler_runner
+        self.scheduler_rejudge_runner = scheduler_rejudge_runner
+
+
+ServiceSettings = _Settings
 
 
 class _State:
@@ -971,6 +1036,7 @@ class _State:
         self.run_threads: dict = {}
         self.shutdown_event = threading.Event()
         self.ws_manager: FeishuWSManager | None = None
+        self.scheduler = None
 
     def feishu_ws_manager(self) -> FeishuWSManager:
         with self.lock:
@@ -987,6 +1053,14 @@ class _State:
         if manager is not None:
             try:
                 manager.shutdown()
+            except Exception:
+                pass
+
+    def shutdown_scheduler(self) -> None:
+        scheduler = self.scheduler
+        if scheduler is not None:
+            try:
+                scheduler.stop()
             except Exception:
                 pass
 
@@ -1992,11 +2066,22 @@ def risk_resume_payload(state: _State, payload: dict) -> dict:
             raise ApiError(409, "risk_state_abnormal") from None
         raise ApiError(409, getattr(error, "code", "gate_error"), message) from None
     if result.get("changed"):
+        cleared_cooldowns = 0
+        try:
+            cleared_cooldowns = drivers_module.clear_human_wall_cooldowns(
+                state.context
+            )
+        except Exception:
+            cleared_cooldowns = 0
         EnvironmentGuard(state.context).reset()
+    else:
+        cleared_cooldowns = 0
     return {
         "ok": True,
         "changed": bool(result.get("changed")),
         "risk": result["risk"],
+        "source_cooldowns_cleared": cleared_cooldowns,
+        "schedules_auto_reenabled": False,
         "notice": "人工解除熔断清除熔断墙并重置环境失败计数/冷却；已用额度、当日计数、累计命中与加载计数保持不变。",
     }
 
@@ -3122,6 +3207,16 @@ def _rejudge_queue_items(store, state: _State) -> list:
                 "failure_count": int(item.get("failure_count") or 0),
                 "last_failure_at": item.get("last_failure_at"),
                 "next_retry_at": item.get("next_retry_at"),
+                "auto_rejudge_exhausted": bool(
+                    item.get("auto_rejudge_exhausted")
+                )
+                or int(item.get("failure_count") or 0)
+                >= rejudge_module.MAX_AUTO_REJUDGE_ATTEMPTS,
+                "rejudge_exhausted": bool(
+                    item.get("auto_rejudge_exhausted")
+                )
+                or int(item.get("failure_count") or 0)
+                >= rejudge_module.MAX_AUTO_REJUDGE_ATTEMPTS,
                 "pack": (
                     {"name": pack_name, "version": pack_version}
                     if pack_name and pack_version
@@ -3179,10 +3274,13 @@ def _resolve_rejudge_spec(state: _State, store, item: dict, now: datetime) -> tu
     return fallback_spec, fallback_task
 
 
-def _rejudge_apply_claimed(store, item: dict, spec, judge_client) -> dict:
+def _rejudge_apply_claimed(store, item: dict, spec, judge_client, *, now=None) -> dict:
     judgment_id = int(item["judgment_id"])
     claim_id = "rejudge-%s" % secrets.token_hex(8)
-    moment = datetime.now().astimezone()
+    explicit_now = now if isinstance(now, datetime) else None
+    moment = explicit_now if explicit_now is not None else datetime.now().astimezone()
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.now().astimezone().tzinfo)
     claimed = store.claim_rejudge_item(
         judgment_id,
         claim_id,
@@ -3197,6 +3295,10 @@ def _rejudge_apply_claimed(store, item: dict, spec, judge_client) -> dict:
             "reason": "rejudge_in_progress",
         }
     try:
+        if explicit_now is not None:
+            return rejudge_module.apply(
+                store, item, spec, judge_client, claim_id=claim_id, now=moment
+            )
         return rejudge_module.apply(
             store, item, spec, judge_client, claim_id=claim_id
         )
@@ -3348,6 +3450,502 @@ def rejudge_run_payload(state: _State, payload: dict) -> dict:
         "model_calls": total_calls,
         "remaining": remaining,
         "notice": REJUDGE_NOTICE,
+    }
+
+
+SCHEDULE_TERMINAL_STATUSES = ("completed", "stopped", "failed", "interrupted")
+SCHEDULED_QUERY_COOLDOWN_S = 7200
+
+
+def scheduled_rejudge_tick(
+    state: _State,
+    *,
+    now=None,
+    limit: int | None = None,
+    stop_event=None,
+) -> dict:
+    """Bounded automatic digestion of due ``needs_rejudge`` rows.
+
+    Only rows that are due, below the automatic attempt ceiling and not
+    protected by a human decision or delivery are touched. A walled workspace
+    or an unconfigured LLM causes zero model calls.
+    """
+    moment = now if isinstance(now, datetime) else datetime.now().astimezone()
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    try:
+        bound = (
+            int(limit)
+            if limit is not None
+            else int(getattr(state.settings, "max_rejudge_per_tick", rejudge_module.DEFAULT_MAX_REJUDGE_PER_TICK))
+        )
+    except (TypeError, ValueError):
+        bound = rejudge_module.DEFAULT_MAX_REJUDGE_PER_TICK
+    bound = max(0, min(20, bound))
+    context = state.context
+    try:
+        risk = RiskGuard(context).status(moment)
+    except Exception:
+        risk = {"walled": True, "abnormal": True}
+    if risk.get("walled") or risk.get("abnormal"):
+        return {
+            "ok": True,
+            "status": "skipped_risk_wall",
+            "processed": 0,
+            "results": [],
+            "model_calls": 0,
+            "remaining": None,
+            "exhausted": 0,
+            "limit": bound,
+            "now": moment.isoformat(timespec="seconds"),
+        }
+    if bound <= 0 or not context.db_path.exists():
+        remaining = 0
+        exhausted = 0
+        if context.db_path.exists():
+            try:
+                with state.db_lock:
+                    store = Store.open(context)
+                    try:
+                        queue_now = rejudge_module.queue(store)
+                        remaining = len(queue_now)
+                        exhausted = sum(
+                            1
+                            for item in queue_now
+                            if bool(item.get("auto_rejudge_exhausted"))
+                            or int(item.get("failure_count") or 0)
+                            >= rejudge_module.MAX_AUTO_REJUDGE_ATTEMPTS
+                        )
+                    finally:
+                        store.close()
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "status": "bounded_zero" if bound <= 0 else "skipped_no_queue",
+            "processed": 0,
+            "results": [],
+            "model_calls": 0,
+            "remaining": remaining,
+            "exhausted": exhausted,
+            "limit": bound,
+            "now": moment.isoformat(timespec="seconds"),
+        }
+    results = []
+    total_calls = 0
+    remaining = 0
+    exhausted = 0
+    with state.db_lock:
+        store = Store.open(context)
+        try:
+            items = rejudge_module.due_items(
+                store,
+                now=moment,
+                max_attempts=rejudge_module.MAX_AUTO_REJUDGE_ATTEMPTS,
+                limit=bound,
+            )
+            real_items = [
+                item
+                for item in items
+                if isinstance(item.get("judge_version"), str)
+                and item.get("judge_version", "").startswith("llm:")
+            ]
+            real_client = None
+            real_error = None
+            if real_items:
+                try:
+                    real_client = build_judge_client_from_workspace(
+                        context,
+                        opener=getattr(state.settings, "llm_opener", None),
+                    )
+                    real_client = source_runs._ReleasingJudgeClient(
+                        real_client, state.db_lock
+                    )
+                except LLMConfigError as error:
+                    real_client = None
+                    real_error = error.reason
+            for item in items:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                try:
+                    current_risk = RiskGuard(context).status(moment)
+                except Exception:
+                    current_risk = {"walled": True, "abnormal": True}
+                if current_risk.get("walled") or current_risk.get("abnormal"):
+                    break
+                lead_row = store._connection.execute(
+                    "SELECT code, task_id FROM leads WHERE lead_id = ?",
+                    (item["lead_id"],),
+                ).fetchone()
+                spec, task = _resolve_rejudge_spec(state, store, item, moment)
+                if spec is None:
+                    outcome = {
+                        "judgment_id": int(item["judgment_id"]),
+                        "status": "skipped",
+                        "model_calls": 0,
+                        "reason": "pack_version_unavailable",
+                    }
+                elif isinstance(item.get("judge_version"), str) and item.get(
+                    "judge_version", ""
+                ).startswith("llm:"):
+                    if real_client is None:
+                        outcome = {
+                            "judgment_id": int(item["judgment_id"]),
+                            "status": "skipped",
+                            "model_calls": 0,
+                            "reason": "judge_not_configured",
+                            "detail": real_error,
+                        }
+                    else:
+                        outcome = _rejudge_apply_claimed(
+                            store, item, spec, real_client, now=moment
+                        )
+                else:
+                    original_batch = store.matching_batch_for_lead(
+                        int(item["lead_id"]), int(item["content_id"])
+                    )
+                    if original_batch is not None:
+                        recovery = runs_module.recovery_replies_for_batch(
+                            store, original_batch, context.workspace
+                        )
+                    else:
+                        recovery = runs_module.recovery_replies_for_task(
+                            store,
+                            lead_row["task_id"] if lead_row is not None else "",
+                            context.workspace,
+                        )
+                    if recovery is not None:
+                        replies = recovery
+                    elif state.settings.replies is not None:
+                        replies = state.settings.replies
+                    else:
+                        replies = sample.sample_replies()
+                    judge_client = sample.ReplayJudge(replies)
+                    outcome = _rejudge_apply_claimed(
+                        store, item, spec, judge_client, now=moment
+                    )
+                total_calls += int(outcome.get("model_calls", 0) or 0)
+                enriched = dict(outcome)
+                enriched["lead_code"] = (
+                    lead_row["code"] if lead_row is not None else None
+                )
+                enriched["task_id"] = (
+                    lead_row["task_id"] if lead_row is not None else None
+                )
+                results.append(enriched)
+            queue_now = rejudge_module.queue(store)
+            remaining = len(queue_now)
+            exhausted = sum(
+                1
+                for item in queue_now
+                if bool(item.get("auto_rejudge_exhausted"))
+                or int(item.get("failure_count") or 0)
+                >= rejudge_module.MAX_AUTO_REJUDGE_ATTEMPTS
+            )
+        finally:
+            store.close()
+    return {
+        "ok": True,
+        "status": "completed",
+        "processed": len(results),
+        "results": results,
+        "model_calls": total_calls,
+        "remaining": remaining,
+        "exhausted": exhausted,
+        "limit": bound,
+        "now": moment.isoformat(timespec="seconds"),
+    }
+
+
+def _scheduler_stop_active_runs(state: _State, run_id=None) -> None:
+    """Stop only the scheduled run owned by one scheduler tick.
+
+    Manual runs are not touched here: normal engine shutdown marks them
+    ``interrupted`` through ``state.shutdown_runs()`` exactly as before.
+    """
+    if not isinstance(run_id, str) or not run_id:
+        return
+    try:
+        stop_run(state, run_id, {})
+    except Exception:
+        state.stop_run_event(run_id)
+
+
+def _service_scheduler_runner(
+    state: _State, rule: dict, stop_event=None, active_holder=None
+) -> dict:
+    if stop_event is not None and stop_event.is_set():
+        return {"status": "stopped"}
+    source = rule.get("source") or "bsk"
+    pack = rule.get("pack") or {}
+    options = dict(rule.get("options") or {})
+    if source == "bsk":
+        options.setdefault("query_cooldown_s", SCHEDULED_QUERY_COOLDOWN_S)
+    if source == "sample":
+        options = {}
+    payload = {
+        "pack": {"name": pack.get("name"), "version": pack.get("version")},
+        "source": source,
+    }
+    if source != "sample":
+        payload["options"] = options
+    if rule.get("goal") is not None:
+        payload["goal"] = rule.get("goal")
+    if rule.get("city") is not None:
+        payload["city"] = rule.get("city")
+    try:
+        started = start_run(state, payload)
+    except ApiError as error:
+        if error.code == "run_in_progress":
+            return {"status": "skipped_busy", "existing_run_id": error.detail}
+        if error.code == "risk_blocked":
+            return {"status": "skipped_risk_wall", "error": error.detail}
+        return {
+            "status": "failed",
+            "error": "%s:%s" % (error.code, error.detail),
+        }
+    except Exception as error:
+        return {
+            "status": "failed",
+            "error": "%s: %s" % (type(error).__name__, str(error)[:200]),
+        }
+    run_id = started.get("run_id")
+    if not isinstance(run_id, str):
+        return {"status": "failed", "error": "run_start_missing"}
+    if isinstance(active_holder, dict):
+        active_holder["run_id"] = run_id
+    try:
+        stop_sent = False
+        stop_deadline = None
+        terminal = None
+        counts = {}
+        while True:
+            want_stop = (
+                (stop_event is not None and stop_event.is_set())
+                or state.shutdown_event.is_set()
+            )
+            if want_stop and not stop_sent:
+                stop_sent = True
+                stop_deadline = time.monotonic() + 10.0
+                try:
+                    stop_run(state, run_id, {})
+                except Exception:
+                    state.stop_run_event(run_id)
+            with state.db_lock:
+                store = Store.open(state.context)
+                try:
+                    row = runs_module.get_run_row(
+                        store, run_id, state.context.workspace
+                    )
+                    status = row["status"] if row is not None else "failed"
+                    counts = {}
+                    if row is not None:
+                        try:
+                            counts = json.loads(row["counts_json"] or "{}")
+                        except (TypeError, ValueError):
+                            counts = {}
+                finally:
+                    store.close()
+            if status in SCHEDULE_TERMINAL_STATUSES:
+                terminal = status
+                break
+            if (
+                stop_sent
+                and stop_deadline is not None
+                and time.monotonic() >= stop_deadline
+            ):
+                terminal = "stopped"
+                break
+            wait_event = stop_event or state.shutdown_event
+            if wait_event is not None:
+                wait_event.wait(0.05)
+            else:
+                time.sleep(0.05)
+        return {
+            "status": terminal or "completed",
+            "run_id": run_id,
+            "counts": counts,
+        }
+    finally:
+        if (
+            isinstance(active_holder, dict)
+            and active_holder.get("run_id") == run_id
+        ):
+            active_holder["run_id"] = None
+
+
+def _service_scheduler_rejudge_runner(state: _State, now, limit, stop_event=None) -> dict:
+    return scheduled_rejudge_tick(
+        state, now=now, limit=limit, stop_event=stop_event
+    )
+
+
+def _build_workspace_scheduler(state: _State):
+    settings = state.settings
+    active_holder = {"run_id": None}
+    if settings.scheduler_runner is not None:
+        runner = settings.scheduler_runner
+    else:
+        runner = lambda rule, stop_event=None: _service_scheduler_runner(
+            state, rule, stop_event, active_holder
+        )
+    rejudge_runner = settings.scheduler_rejudge_runner or (
+        lambda now, limit, stop_event=None: _service_scheduler_rejudge_runner(
+            state, now, limit, stop_event
+        )
+    )
+
+    def active_run_check():
+        try:
+            active_ids = state.active_run_ids()
+        except Exception:
+            active_ids = []
+        if active_ids:
+            return active_ids[0]
+        if not state.context.db_path.exists():
+            return None
+        with state.db_lock:
+            store = Store.open(state.context)
+            try:
+                return runs_module.active_run_id(
+                    store, state.context.workspace
+                )
+            finally:
+                store.close()
+
+    def stop_run_callback(run_id=None):
+        target = run_id or active_holder.get("run_id")
+        _scheduler_stop_active_runs(state, target)
+
+    return scheduler_module.WorkspaceScheduler(
+        state.context,
+        clock=settings.scheduler_clock,
+        runner=runner,
+        rejudge_runner=rejudge_runner,
+        poll_interval=settings.scheduler_poll_interval,
+        rejudge_interval_s=settings.scheduler_rejudge_interval_s,
+        max_rejudge_per_tick=settings.max_rejudge_per_tick,
+        active_run_check=active_run_check,
+        stop_run=stop_run_callback,
+        recover=True,
+    )
+
+
+def _scheduler_for_state(state: _State):
+    scheduler = getattr(state, "scheduler", None)
+    if scheduler is None:
+        scheduler = _build_workspace_scheduler(state)
+        state.scheduler = scheduler
+    return scheduler
+
+
+def _schedule_call(fn) -> dict:
+    try:
+        return fn()
+    except scheduler_module.ScheduleValidationError as error:
+        raise ApiError(400, "invalid_schedule", error.reason) from None
+    except scheduler_module.ScheduleNotFound as error:
+        raise ApiError(404, "schedule_not_found", error.reason) from None
+    except scheduler_module.ScheduleBlocked as error:
+        raise ApiError(409, error.reason, error.reason) from None
+    except scheduler_module.ScheduleStateError as error:
+        raise ApiError(409, "schedules_state_abnormal", error.reason) from None
+
+
+def _validate_schedule_pack(state: _State, payload: dict) -> None:
+    if not any(key in payload for key in ("pack", "pack_name", "pack_version")):
+        return
+    try:
+        binding = scheduler_module._pack_binding(payload)
+    except scheduler_module.ScheduleValidationError:
+        return
+    _load_pack(state, binding["name"], binding["version"])
+
+
+def schedules_payload(state: _State) -> dict:
+    scheduler = _scheduler_for_state(state)
+
+    def collect():
+        rules = scheduler.list_rules()
+        status = scheduler.status()
+        return {
+            "ok": True,
+            "schedules": rules,
+            "rules": rules,
+            "count": len(rules),
+            "scheduler_running": bool(status.get("running")),
+            "scheduler": status,
+            "notice": "定时任务仅在本工作区引擎进程内运行并持久化于 schedules/；定时触发只读采集/补判，绝不自动授权或推送卡片。",
+        }
+
+    return _schedule_call(collect)
+
+
+def create_schedule_payload(state: _State, payload: dict) -> dict:
+    unknown = sorted(set(payload) - SCHEDULE_PAYLOAD_FIELDS)
+    if unknown:
+        raise ApiError(400, "field_not_allowed", ",".join(unknown[:6]))
+    _validate_schedule_pack(state, payload)
+    scheduler = _scheduler_for_state(state)
+    rule = _schedule_call(lambda: scheduler.create_rule(payload))
+    return {
+        "ok": True,
+        "schedule": rule,
+        "rule": rule,
+        "notice": "规则已保存至本工作区 schedules/；默认不自动授权或外发。",
+    }
+
+
+def update_schedule_payload(
+    state: _State, schedule_id: str, payload: dict
+) -> dict:
+    unknown = sorted(set(payload) - SCHEDULE_PAYLOAD_FIELDS)
+    if unknown:
+        raise ApiError(400, "field_not_allowed", ",".join(unknown[:6]))
+    _validate_schedule_pack(state, payload)
+    scheduler = _scheduler_for_state(state)
+    rule = _schedule_call(lambda: scheduler.update_rule(schedule_id, payload))
+    return {
+        "ok": True,
+        "schedule": rule,
+        "rule": rule,
+        "notice": "规则已更新；真实安全验证墙未解除时拒绝重新启用。",
+    }
+
+
+def delete_schedule_payload(state: _State, schedule_id: str) -> dict:
+    scheduler = _scheduler_for_state(state)
+    rule = _schedule_call(lambda: scheduler.delete_rule(schedule_id))
+    return {
+        "ok": True,
+        "deleted": True,
+        "schedule": rule,
+        "rule": rule,
+        "notice": "规则已删除；已产生的运行记录保持不变。",
+    }
+
+
+def trigger_schedule_payload(
+    state: _State, schedule_id: str, payload: dict | None = None
+) -> dict:
+    payload = payload or {}
+    unknown = sorted(
+        set(payload) - (SCHEDULE_PAYLOAD_FIELDS | {"confirm", "reason"})
+    )
+    if unknown:
+        raise ApiError(400, "field_not_allowed", ",".join(unknown[:6]))
+    scheduler = _scheduler_for_state(state)
+    result = _schedule_call(lambda: scheduler.trigger_rule(schedule_id))
+    return {
+        "ok": True,
+        "triggered": bool(result.get("triggered")),
+        "status": result.get("status"),
+        "run_id": result.get("run_id"),
+        "schedule": result.get("rule"),
+        "rule": result.get("rule"),
+        "detail": result.get("detail") or {},
+        "existing_run_id": result.get("existing_run_id"),
+        "notice": "立即试跑一次：同样走工作区互斥锁、熔断与冷却约束，0 自动推卡。",
     }
 
 
@@ -5616,6 +6214,8 @@ class _Handler(BaseHTTPRequestHandler):
                 body = query_plan_payload(self._state, fields)
             elif path == "/api/v1/runs":
                 body = list_runs_payload(self._state)
+            elif path == API_SCHEDULES_ROUTE:
+                body = schedules_payload(self._state)
             elif path == "/api/v1/rejudge/queue":
                 body = rejudge_queue_payload(self._state)
             elif path == "/api/v1/deliveries":
@@ -5800,6 +6400,8 @@ class _Handler(BaseHTTPRequestHandler):
                 body = export_report(self._state, payload)
             elif path == API_RUN_START_ROUTE:
                 body = start_run(self._state, payload)
+            elif path == API_SCHEDULES_ROUTE:
+                body = create_schedule_payload(self._state, payload)
             elif path == "/api/v1/query-plan":
                 body = query_plan_payload(self._state, payload)
             elif path == API_REJUDGE_RUN_ROUTE:
@@ -5819,6 +6421,20 @@ class _Handler(BaseHTTPRequestHandler):
             elif path == API_SINKS_FEISHU_WS_ROUTE:
                 body = feishu_ws_payload(self._state, payload)
             else:
+                matched = API_SCHEDULE_TRIGGER_ROUTE.match(path)
+                if matched is not None:
+                    body = trigger_schedule_payload(
+                        self._state, unquote(matched.group(1)), payload
+                    )
+                    self._api_send(200, body)
+                    return
+                matched = API_SCHEDULE_DETAIL_ROUTE.match(path)
+                if matched is not None:
+                    body = update_schedule_payload(
+                        self._state, unquote(matched.group(1)), payload
+                    )
+                    self._api_send(200, body)
+                    return
                 matched = API_REVIEW_ROUTE.match(path)
                 if matched is not None:
                     body = review_lead(self._state, unquote(matched.group(1)), payload)
@@ -5954,6 +6570,47 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._send(404, {"error": "unknown_path"})
 
+    def _schedule_write(self, method: str) -> None:
+        self._count()
+        parsed = urlsplit(self.path)
+        path = parsed.path
+        payload, body_error = self._read_json_body()
+        if body_error is not None:
+            status, code = body_error
+            self._send(status, {"error": code})
+            return
+        if not self._authorized():
+            self._send(401, {"error": "unauthorized"})
+            return
+        try:
+            identity_guard(
+                self._state,
+                payload,
+                headers=self.headers,
+                query=parse_qs(parsed.query or "", keep_blank_values=True),
+            )
+            matched = API_SCHEDULE_DETAIL_ROUTE.match(path)
+            if matched is None:
+                raise ApiError(404, "unknown_path")
+            schedule_id = unquote(matched.group(1))
+            if method in ("PATCH", "PUT"):
+                body = update_schedule_payload(self._state, schedule_id, payload)
+            else:
+                body = delete_schedule_payload(self._state, schedule_id)
+        except Exception as error:
+            self._answer_error(error)
+            return
+        self._api_send(200, body)
+
+    def do_PATCH(self) -> None:
+        self._schedule_write("PATCH")
+
+    def do_PUT(self) -> None:
+        self._schedule_write("PUT")
+
+    def do_DELETE(self) -> None:
+        self._schedule_write("DELETE")
+
 
 def _watch_for_stop(server: _Server, state: _State, context: WorkspaceContext, stop_requested) -> None:
     nonce = str(state.identity["start_nonce"])
@@ -5987,6 +6644,14 @@ def serve(
         raise ForbiddenAddress("dynamic_port_only")
     _recover_runs_on_startup(context)
     state = _State(credential, identity, context=context, settings=settings)
+    try:
+        state.scheduler = _build_workspace_scheduler(state)
+    except Exception:
+        state.scheduler = None
+    if state.scheduler is not None and getattr(
+        state.settings, "scheduler_enabled", True
+    ):
+        state.scheduler.start()
     server = _Server((HOST, requested_port), _Handler)
     server.state = state
     identity["port"] = server.server_address[1]
@@ -5999,6 +6664,7 @@ def serve(
     try:
         server.serve_forever(0.05)
     finally:
+        state.shutdown_scheduler()
         state.shutdown_runs()
         state.shutdown_sinks()
         server.server_close()

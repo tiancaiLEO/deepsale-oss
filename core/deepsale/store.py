@@ -137,6 +137,7 @@ CREATE TABLE IF NOT EXISTS judgments(
     failure_count INTEGER NOT NULL DEFAULT 0,
     last_failure_at TEXT,
     next_retry_at TEXT,
+    auto_rejudge_exhausted INTEGER NOT NULL DEFAULT 0,
     judged_at TEXT NOT NULL,
     UNIQUE(lead_id, content_id, rules_fingerprint, judge_version)
 );
@@ -375,6 +376,7 @@ _ADDED_COLUMNS = (
     ("judgments", "next_retry_at", "TEXT"),
     ("judgments", "rejudge_claim_id", "TEXT"),
     ("judgments", "rejudge_claimed_at", "TEXT"),
+    ("judgments", "auto_rejudge_exhausted", "INTEGER"),
     ("sources", "source_url", "TEXT"),
 )
 
@@ -1115,6 +1117,7 @@ class Store:
                 "attempts = excluded.attempts, failure_reason = excluded.failure_reason, "
                 "retryable = excluded.retryable, failure_count = excluded.failure_count, "
                 "last_failure_at = excluded.last_failure_at, next_retry_at = excluded.next_retry_at, "
+                "auto_rejudge_exhausted = 0, "
                 "rejudge_claim_id = NULL, rejudge_claimed_at = NULL, "
                 "judged_at = excluded.judged_at",
                 (
@@ -1357,7 +1360,8 @@ class Store:
         rows = self._connection.execute(
             "SELECT j.judgment_id, j.lead_id, j.content_id, j.error_code, j.attempts, "
             "j.failure_reason, j.rules_fingerprint, j.judge_version, "
-            "j.failure_count, j.last_failure_at, j.next_retry_at "
+            "j.failure_count, j.last_failure_at, j.next_retry_at, "
+            "j.auto_rejudge_exhausted "
             "FROM judgments j "
             "WHERE j.disposition = 'needs_rejudge' "
             "AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.lead_id = j.lead_id AND d.content_id = j.content_id) "
@@ -1422,7 +1426,7 @@ class Store:
                 "UPDATE judgments SET disposition = ?, reject_code = ?, reject_text = ?, "
                 "timeval_status = ?, evidence_json = ?, error_code = NULL, attempts = NULL, "
                 "failure_reason = NULL, retryable = 0, failure_count = 0, "
-                "last_failure_at = NULL, next_retry_at = NULL, "
+                "last_failure_at = NULL, next_retry_at = NULL, auto_rejudge_exhausted = 0, "
                 "rejudge_claim_id = NULL, rejudge_claimed_at = NULL, "
                 "judged_at = ? WHERE judgment_id = ?",
                 (disposition, reject_code, reject_text, timeval_status, payload, _now(), judgment_id),
@@ -1767,6 +1771,7 @@ class Store:
         next_retry_at: str | None = None,
         last_failure_at: str | None = None,
         expected_claim_id: str | None = None,
+        exhausted: bool = False,
     ) -> int:
         """Refresh a still-failing technical row in place without changing its state.
 
@@ -1812,6 +1817,7 @@ class Store:
                 "evidence_json = COALESCE(?, evidence_json), retryable = 1, "
                 "failure_count = ?, last_failure_at = COALESCE(?, last_failure_at), "
                 "next_retry_at = COALESCE(?, next_retry_at), "
+                "auto_rejudge_exhausted = CASE WHEN ? = 1 THEN 1 ELSE auto_rejudge_exhausted END, "
                 "rejudge_claim_id = NULL, rejudge_claimed_at = NULL, judged_at = ? "
                 "WHERE judgment_id = ? AND disposition = 'needs_rejudge'",
                 (
@@ -1822,6 +1828,7 @@ class Store:
                     failure_count,
                     last_failure_at,
                     next_retry_at,
+                    1 if exhausted else 0,
                     _now(),
                     judgment_id,
                 ),
