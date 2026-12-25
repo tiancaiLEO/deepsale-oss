@@ -648,43 +648,21 @@ def parse_judge_json(content: str) -> dict | None:
     return parsed
 
 
-def complete_json(
+def _complete_json_once(
     config: LLMJudgeConfig,
     messages: list[dict],
     *,
-    max_tokens: int = 384,
-    timeout_s: float = 15.0,
+    model: str,
+    token_budget: int,
+    timeout: float,
     opener=None,
 ) -> tuple[dict | None, str | None]:
-    """One bounded JSON completion attempt; returns only a parsed dict or safe code."""
+    """One bounded JSON completion attempt against a single candidate model."""
     response = None
     try:
-        if not isinstance(config, LLMJudgeConfig):
-            return None, "config_invalid"
-        if (
-            not isinstance(messages, list)
-            or not messages
-            or not all(isinstance(message, dict) for message in messages)
-        ):
-            return None, "invalid_messages"
-        try:
-            timeout = float(timeout_s)
-        except (TypeError, ValueError):
-            timeout = 15.0
-        if not math.isfinite(timeout) or timeout <= 0:
-            timeout = 15.0
-        timeout = min(float(config.timeout_s), timeout)
-        try:
-            token_budget = int(max_tokens)
-        except (TypeError, ValueError):
-            token_budget = 384
-        if token_budget <= 0:
-            token_budget = 384
-        magpie_or_deepseek, thinking = _provider_family_and_thinking(
-            config, config.model
-        )
+        magpie_or_deepseek, thinking = _provider_family_and_thinking(config, model)
         body: dict = {
-            "model": config.model,
+            "model": model,
             "messages": messages,
             "max_tokens": token_budget,
             "temperature": (
@@ -771,6 +749,63 @@ def complete_json(
         if not isinstance(parsed, dict):
             return None, "INVALID_JSON"
         return parsed, None
+    except Exception:
+        return None, "TRANSPORT_ERROR"
+
+
+def complete_json(
+    config: LLMJudgeConfig,
+    messages: list[dict],
+    *,
+    max_tokens: int = 384,
+    timeout_s: float = 15.0,
+    opener=None,
+) -> tuple[dict | None, str | None]:
+    """Bounded JSON completion with ordered fallback models; safe codes only."""
+    try:
+        if not isinstance(config, LLMJudgeConfig):
+            return None, "config_invalid"
+        if (
+            not isinstance(messages, list)
+            or not messages
+            or not all(isinstance(message, dict) for message in messages)
+        ):
+            return None, "invalid_messages"
+        try:
+            timeout = float(timeout_s)
+        except (TypeError, ValueError):
+            timeout = 15.0
+        if not math.isfinite(timeout) or timeout <= 0:
+            timeout = 15.0
+        timeout = min(float(config.timeout_s), timeout)
+        try:
+            token_budget = int(max_tokens)
+        except (TypeError, ValueError):
+            token_budget = 384
+        if token_budget <= 0:
+            token_budget = 384
+        candidates: list[str] = []
+        for name in (config.model, *config.fallback_models):
+            if name not in candidates:
+                candidates.append(name)
+        deadline = time.monotonic() + timeout
+        last_error: str | None = None
+        for model in candidates:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, last_error or "timeout"
+            parsed, error_code = _complete_json_once(
+                config,
+                messages,
+                model=model,
+                token_budget=token_budget,
+                timeout=max(0.001, remaining),
+                opener=opener,
+            )
+            if isinstance(parsed, dict) and error_code is None:
+                return parsed, None
+            last_error = error_code or "TRANSPORT_ERROR"
+        return None, last_error
     except Exception:
         return None, "TRANSPORT_ERROR"
 

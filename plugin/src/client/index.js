@@ -318,12 +318,22 @@ function scheduleCadenceLabel(rule) {
   return label
 }
 
+const SAFE_SINK_CODE_RE = /^(?:feishu|wecom)_[a-z0-9_]+$/i
+
+function isSafeSinkCode(value) {
+  const raw = typeof value === 'string' ? value.trim() : ''
+  if (!raw) return false
+  if (Object.prototype.hasOwnProperty.call(ERROR_LABELS, raw)) return true
+  return SAFE_SINK_CODE_RE.test(raw)
+}
+
 function sinkFailureLabel(failure) {
-  const code = failure && typeof failure === 'object' ? String(failure.code || failure.error || '').trim() : ''
-  const detail = failure && typeof failure === 'object' ? String(failure.detail || '').trim() : ''
+  if (!failure || typeof failure !== 'object') return '操作未完成，请稍后重试'
+  const code = String(failure.code || failure.error || '').trim()
+  const detail = String(failure.detail || failure.last_error || failure.reason || '').trim()
   const candidates = [detail, code].filter(Boolean)
   for (const raw of candidates) {
-    if (ERROR_LABELS[raw]) return ERROR_LABELS[raw]
+    if (Object.prototype.hasOwnProperty.call(ERROR_LABELS, raw)) return ERROR_LABELS[raw]
     if (raw === 'wecom_ip_not_trusted') {
       return '企业可信 IP 未配置（60020），请先在企微后台添加本机出口 IP 后重试'
     }
@@ -335,6 +345,17 @@ function sinkFailureLabel(failure) {
       }
       return '企业微信接口拒绝请求（业务码 ' + errcode + '）；请检查应用配置、可信 IP、接收人范围与接口权限'
     }
+    if (/^wecom_api_rejected/i.test(raw)) {
+      return ERROR_LABELS.wecom_api_rejected
+    }
+    if (/^wecom_token_(redirect_forbidden|invalid_response|invalid_json)$/i.test(raw)) {
+      return '企业微信应用令牌接口返回异常，请稍后重试'
+    }
+    if (/^wecom_token_http_(\d+)$/i.test(raw)) {
+      return '企业微信应用令牌接口请求失败（HTTP ' + raw.replace(/^wecom_token_http_/i, '') + '）；请检查本机网络后重试'
+    }
+    if (/^wecom_send_timeout$/i.test(raw)) return ERROR_LABELS.wecom_timeout
+    if (/^wecom_send_transport_failed$/i.test(raw)) return ERROR_LABELS.wecom_transport_failed
     if (/^wecom_send_/i.test(raw)) {
       return ERROR_LABELS.wecom_send_failed
     }
@@ -342,16 +363,33 @@ function sinkFailureLabel(failure) {
       return ERROR_LABELS.wecom_token_failed
     }
     if (/^wecom_webhook_/i.test(raw)) {
-      return /timeout/i.test(raw)
-        ? '企业微信群机器人 Webhook 请求超时，请稍后重试'
-        : '企业微信群机器人 Webhook 请求失败，请检查 Webhook 地址是否有效及机器人是否仍在群内'
+      if (/timeout/i.test(raw)) return '企业微信群机器人 Webhook 请求超时，请稍后重试'
+      if (/transport_failed/i.test(raw)) return ERROR_LABELS.wecom_transport_failed
+      return '企业微信群机器人 Webhook 请求失败，请检查 Webhook 地址是否有效及机器人是否仍在群内'
     }
     if (/^wecom_http_(\d+)$/i.test(raw)) {
       return '企业微信接口网络请求失败（HTTP ' + raw.replace(/^wecom_http_/i, '') + '）；请检查本机网络后重试'
     }
+    if (/^wecom_timeout$/i.test(raw)) return ERROR_LABELS.wecom_timeout
+    if (/^wecom_transport_failed$/i.test(raw)) return ERROR_LABELS.wecom_transport_failed
     if (raw === 'wecom_test_failed') {
       return '企业微信测试消息发送失败，请检查应用配置、企业可信 IP 与接收人范围'
     }
+    if (/^feishu_token_rejected/i.test(raw)) return ERROR_LABELS.feishu_token_rejected
+    if (/^feishu_api_rejected/i.test(raw)) return ERROR_LABELS.feishu_api_rejected
+    if (/^feishu_token_(redirect_forbidden|invalid_response|invalid_json)$/i.test(raw)) {
+      return '飞书应用令牌接口返回异常，请稍后重试'
+    }
+    if (/^feishu_token_http_(\d+)$/i.test(raw)) {
+      return '飞书应用令牌接口请求失败（HTTP ' + raw.replace(/^feishu_token_http_/i, '') + '）；请检查本机网络后重试'
+    }
+    if (/^feishu_send_timeout$/i.test(raw)) return ERROR_LABELS.feishu_timeout
+    if (/^feishu_send_transport_failed$/i.test(raw)) return ERROR_LABELS.feishu_transport_failed
+    if (/^feishu_send_/i.test(raw)) {
+      return '飞书推送请求失败，请检查本机网络与飞书应用配置后重试'
+    }
+    if (/^feishu_timeout$/i.test(raw)) return ERROR_LABELS.feishu_timeout
+    if (/^feishu_transport_failed$/i.test(raw)) return ERROR_LABELS.feishu_transport_failed
     if (/^feishu_ws_/i.test(raw)) {
       return ERROR_LABELS.feishu_ws_failed
     }
@@ -365,7 +403,13 @@ function sinkFailureLabel(failure) {
       return '飞书接口网络请求失败（HTTP ' + raw.replace(/^feishu_http_/i, '') + '）'
     }
     if (/timeout/i.test(raw)) return '通道请求超时，请稍后重试'
+    if (/transport_failed/i.test(raw)) return '通道网络连接失败，请检查本机网络后重试'
     if (/^http_(\d+)$/i.test(raw)) return '通道接口请求失败（HTTP ' + raw.replace(/^http_/i, '') + '）'
+  }
+  if (detail && /^(?:feishu|wecom)_/i.test(detail)) {
+    return /^wecom_/i.test(detail)
+      ? '企业微信通道请求失败，请检查通道配置与网络后重试'
+      : '飞书通道请求失败，请检查通道配置与网络后重试'
   }
   if (code) return errorLabelForCode(code)
   if (detail) return '操作未完成：请检查通道配置与网络后重试'
@@ -2253,10 +2297,14 @@ const STYLE = `
     }
   }
   #deepsale-oss-root .ds-copy-preview { padding: 10px; display: flex; flex-direction: column; gap: 8px; }
-  #deepsale-oss-root .ds-copy-kv { display: flex; flex-direction: column; gap: 4px; }
-  #deepsale-oss-root .ds-copy-row { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 8px; align-items: start; }
-  #deepsale-oss-root .ds-copy-row dt { color: var(--ds-text-3); font-size: 12px; }
-  #deepsale-oss-root .ds-copy-row dd { margin: 0; word-break: break-word; }
+  #deepsale-oss-root .ds-copy-kv,
+  #deepsale-oss-root .ds-drawer .kv.ds-copy-kv { display: flex; flex-direction: column; gap: 8px; margin: 0; }
+  #deepsale-oss-root .ds-copy-kv .ds-copy-row,
+  #deepsale-oss-root .ds-drawer .kv.ds-copy-kv .ds-copy-row { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 8px; align-items: start; }
+  #deepsale-oss-root .ds-copy-kv .ds-copy-row dt,
+  #deepsale-oss-root .ds-drawer .kv.ds-copy-kv .ds-copy-row dt { margin: 0; min-width: 0; color: var(--ds-text-3); font-size: 12px; word-break: break-word; white-space: normal; }
+  #deepsale-oss-root .ds-copy-kv .ds-copy-row dd,
+  #deepsale-oss-root .ds-drawer .kv.ds-copy-kv .ds-copy-row dd { margin: 0; min-width: 0; font-size: 12.5px; word-break: break-word; overflow-wrap: anywhere; white-space: normal; }
   #deepsale-oss-root .ds-delivered-panel { padding: 12px; display: flex; flex-direction: column; gap: 8px; }
   #deepsale-oss-root .ds-delivered-record { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px; border: 1px solid var(--ds-line-soft); border-radius: 8px; }
   #deepsale-oss-root .ds-delivered-record .ds-flow-copy { flex: 1 1 260px; display: flex; flex-direction: column; gap: 2px; }
@@ -2305,7 +2353,16 @@ function requestJson(path, options) {
       throw requestError('invalid_response', 'non_json_http_' + response.status, response.status)
     }
     if (!response.ok || document.ok === false) {
-      throw requestError(document.error || 'http_' + response.status, document.detail, response.status)
+      const explicitError = typeof document.error === 'string' ? document.error.trim() : ''
+      const detailCandidates = [document.detail, document.last_error, document.reason]
+      const rawDetail = detailCandidates.find(
+        (value) => value !== undefined && value !== null && value !== '',
+      )
+      const safeDetailCode =
+        detailCandidates
+          .map((value) => (typeof value === 'string' ? value.trim() : ''))
+          .find((value) => value && isSafeSinkCode(value)) || ''
+      throw requestError(explicitError || safeDetailCode || 'http_' + response.status, rawDetail, response.status)
     }
     return document
   })
@@ -2379,6 +2436,12 @@ const ERROR_LABELS = {
   feishu_credentials_missing: '飞书应用凭据未配置完整，请先填写并保存',
   feishu_sink_disabled: '飞书通道未启用，请保存配置并启用',
   feishu_chat_id_missing: '尚未绑定飞书接收会话',
+  feishu_token_transport_failed: '飞书应用令牌获取失败：无法连接飞书服务，请检查本机网络后重试',
+  feishu_token_timeout: '飞书应用令牌获取超时，请检查本机网络后重试',
+  feishu_transport_failed: '飞书推送请求失败：无法连接飞书服务，请检查本机网络后重试',
+  feishu_timeout: '飞书推送请求超时，请检查本机网络后重试',
+  feishu_token_rejected: '飞书应用凭据被拒绝，请检查 App ID 与 App Secret 后重试',
+  feishu_api_rejected: '飞书接口拒绝请求，请检查应用权限与机器人是否在目标会话中',
   feishu_ws_start_failed: '飞书长连接启动失败，请检查应用凭据、权限与长连接订阅配置',
   wecom_sink_disabled: '企业微信通道未启用，请保存配置并启用',
   wecom_webhook_missing: '企业微信 Webhook 未配置',
@@ -2414,6 +2477,11 @@ const ERROR_LABELS = {
   feishu_ws_stopped: '飞书长连接已停止，如需接收卡片回执请重新启动长连接',
   wecom_send_failed: '企业微信群机器人发送失败，请检查 Webhook 是否有效及机器人是否仍在群内',
   wecom_token_failed: '企业微信应用鉴权失败，请检查 CorpID、Secret 与企业可信 IP 配置',
+  wecom_transport_failed: '企业微信推送请求失败：无法连接企业微信服务，请检查本机网络后重试',
+  wecom_timeout: '企业微信推送请求超时，请检查本机网络后重试',
+  wecom_token_timeout: '企业微信应用令牌获取超时，请检查本机网络后重试',
+  wecom_token_transport_failed: '企业微信应用令牌获取失败：无法连接企业微信服务，请检查本机网络后重试',
+  wecom_api_rejected: '企业微信接口拒绝请求，请检查应用配置、可信 IP 与接收人范围',
   invalid_delivery_id: '交付记录标识无效，请刷新后重试',
   invalid_execute: '执行参数无效，请刷新后重试',
   invalid_lead_id: '线索标识无效，请刷新后重试',
@@ -2494,6 +2562,10 @@ function errorLabelForDetail(detail) {
     if (raw === token || raw.startsWith(token + ':') || raw.endsWith(':' + token)) {
       return ERROR_LABELS[token]
     }
+  }
+  if (isSafeSinkCode(raw)) {
+    const label = sinkFailureLabel({ detail: raw })
+    if (label) return label
   }
   return ''
 }

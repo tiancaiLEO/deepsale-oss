@@ -2029,3 +2029,214 @@ test('P2 review cleanup: stale stage wording removed, narrow platform badge reta
     assert.ok(text.includes('企业可信 IP 未配置（60020），请先在企微后台添加本机出口 IP 后重试'))
   }
 })
+
+// ---------------------------------------------------------------------------
+// 8. 2C-4 Layer B live-host fixes: drawer copy card layout + precise channel errors
+// ---------------------------------------------------------------------------
+
+test('2C-4 drawer intelligence card copy kv overrides drawer grid and wraps horizontally', () => {
+  for (const text of [sourceCode, builtCode]) {
+    const baseKv = text.indexOf('#deepsale-oss-root .ds-drawer .kv {')
+    const drawerCopyKv = text.indexOf('#deepsale-oss-root .ds-drawer .kv.ds-copy-kv {')
+    assert.ok(baseKv >= 0)
+    assert.ok(drawerCopyKv >= 0)
+    assert.ok(drawerCopyKv > baseKv, 'drawer copy override must win by specificity')
+    assert.ok(
+      text.includes(
+        '#deepsale-oss-root .ds-drawer .kv.ds-copy-kv { display: flex; flex-direction: column; gap: 8px; margin: 0; }',
+      ),
+    )
+    assert.ok(text.includes('grid-template-columns: 76px minmax(0, 1fr); gap: 8px; align-items: start;'))
+    assert.ok(text.includes('word-break: break-word; white-space: normal;'))
+    assert.ok(text.includes("className: 'kv ds-copy-kv'"))
+  }
+})
+
+test('2C-4 sink test HTTP 200 ok:false detail shows Feishu token transport failure, never HTTP 200', async () => {
+  const calls = []
+  const harness = createHookHarness()
+  const client = loadClient((path, init) => {
+    const method = (init && init.method) || 'GET'
+    const endpoint = endpointOf(path)
+    calls.push({ path: String(path), method })
+    if (endpoint === '/settings/sinks' && method === 'GET') {
+      return responseOf({
+        ok: true,
+        feishu: {
+          enabled: true,
+          chat_id: 'chat-demo',
+          chat_type: 'p2p',
+          chat_name: '单聊',
+          bound_open_id: 'operator-demo',
+          allowed_operators: [],
+          auto_bind_p2p: true,
+        },
+        wecom: { enabled: false, mode: 'webhook', corp_id: '', agent_id: '', touser: '@all' },
+        credentials: {
+          feishu: {
+            app_id_configured: true,
+            app_secret_configured: true,
+            configured: true,
+            app_id_masked: 'app***',
+            app_secret_masked: 'sec***',
+          },
+          wecom: { webhook_configured: false, secret_configured: false, configured: false, webhook_masked: '', secret_masked: '' },
+        },
+        config: {
+          feishu: { enabled: true, chat_id: 'chat-demo', chat_type: 'p2p', bound_open_id: 'operator-demo', allowed_operators: [] },
+          wecom: { enabled: false, mode: 'webhook', corp_id: '', agent_id: '', touser: '@all' },
+        },
+      })
+    }
+    if (endpoint === '/sinks/test' && method === 'POST') {
+      // Real engine shape: HTTP 200 with ok:false and no `error` field.
+      return responseOf({
+        ok: false,
+        target: 'feishu_im',
+        status: 'failed',
+        detail: 'feishu_token_transport_failed',
+        test_card: true,
+        business_leads: 0,
+      })
+    }
+    return responseOf({ ok: false, error: 'unexpected_path', detail: endpoint })
+  }, harness.react)
+  const notices = []
+  harness.mount(client.InsightsView, {
+    data: insightsData('alpha'),
+    scopeKey: 'agency/client_alpha::client_alpha',
+    busy: false,
+    switchingClient: false,
+    act: () => Promise.resolve(),
+    nonce: 0,
+    setNotice: (notice) => notices.push(notice),
+    selectedPackKey: 'design@1.0.0',
+    onSelectPackKey: () => {},
+  })
+  await harness.settle(8)
+  byTestId(harness.tree, 'feishu-test-card').props.onClick()
+  await harness.settle(8)
+  const failureText = textOf(byTestId(harness.tree, 'feishu-test-result'))
+  assert.ok(failureText.includes('飞书测试卡片发送失败：'))
+  assert.ok(failureText.includes('飞书应用令牌获取失败'))
+  assert.ok(failureText.includes('无法连接飞书服务'))
+  assert.equal(failureText.includes('HTTP 200'), false)
+  assert.equal(failureText.includes('本地服务暂时不可用'), false)
+  assert.equal(failureText.includes('feishu_token_transport_failed'), false)
+  const lastNotice = notices[notices.length - 1]
+  assert.ok(lastNotice && lastNotice.kind === 'error')
+  assert.ok(lastNotice.text.includes('飞书应用令牌获取失败'))
+  assert.equal(lastNotice.text.includes('HTTP 200'), false)
+  assert.equal(lastNotice.text.includes('feishu_token_transport_failed'), false)
+  // Direct label + errorText whitelist coverage for every common Feishu/WeCom code.
+  for (const [failure, expected, raw] of [
+    [{ code: 'http_200', detail: 'feishu_token_transport_failed' }, '飞书应用令牌获取失败', 'feishu_token_transport_failed'],
+    [{ code: 'http_200', detail: 'feishu_token_timeout' }, '飞书应用令牌获取超时', 'feishu_token_timeout'],
+    [{ code: 'http_200', detail: 'feishu_transport_failed' }, '飞书推送请求失败', 'feishu_transport_failed'],
+    [{ code: 'http_200', detail: 'feishu_timeout' }, '飞书推送请求超时', 'feishu_timeout'],
+    [{ code: 'http_200', detail: 'feishu_token_rejected_10003' }, '飞书应用凭据被拒绝', 'feishu_token_rejected_10003'],
+    [{ code: 'http_200', detail: 'feishu_api_rejected_230001' }, '飞书接口拒绝请求', 'feishu_api_rejected_230001'],
+    [{ code: 'http_200', detail: 'feishu_chat_not_bound' }, '尚未绑定接收会话', 'feishu_chat_not_bound'],
+    [{ code: 'http_200', detail: 'feishu_not_configured' }, '请先填写并保存飞书应用凭据', 'feishu_not_configured'],
+    [{ code: 'http_200', detail: 'wecom_transport_failed' }, '企业微信推送请求失败', 'wecom_transport_failed'],
+    [{ code: 'http_200', detail: 'wecom_timeout' }, '企业微信推送请求超时', 'wecom_timeout'],
+    [{ code: 'http_200', detail: 'wecom_token_transport_failed' }, '企业微信应用令牌获取失败', 'wecom_token_transport_failed'],
+    [{ code: 'http_200', detail: 'wecom_api_rejected_93000' }, '企业微信接口拒绝请求', 'wecom_api_rejected_93000'],
+    [{ code: 'http_200', detail: 'wecom_ip_not_trusted' }, '企业可信 IP 未配置', 'wecom_ip_not_trusted'],
+  ]) {
+    const label = client.sinkFailureLabel(failure)
+    assert.ok(label.includes(expected), failure.detail + ' -> ' + label)
+    assert.equal(label.includes('HTTP 200'), false, failure.detail)
+    assert.equal(label.includes('本地服务暂时不可用'), false, failure.detail)
+    assert.equal(label.includes(raw), false, failure.detail + ' leaked raw code')
+    const text = client.errorText(failure)
+    assert.ok(text.includes(expected), 'errorText ' + failure.detail + ' -> ' + text)
+    assert.equal(text.includes('本地服务暂时不可用'), false, failure.detail)
+    assert.equal(text.includes(raw), false, failure.detail + ' leaked raw code in errorText')
+  }
+})
+
+test('2C-4 push failure with last_error/reason feishu_token_transport_failed never says local service unavailable', async () => {
+  let phase = 0
+  const harness = createHookHarness()
+  const client = loadClient((path, init) => {
+    const method = (init && init.method) || 'GET'
+    const endpoint = endpointOf(path)
+    if (endpoint === '/leads/DS-PUSH-BOSS/copy' && method === 'GET') {
+      return responseOf({ ok: true, copy: Object.assign({}, BOSS_COPY, { material_hash: 'hash-first-0001' }) })
+    }
+    if (endpoint === '/settings/sinks') return responseOf(SINKS_CONFIGURED)
+    if (endpoint === '/deliveries/authorize' && method === 'POST') {
+      phase += 1
+      if (phase === 1) {
+        return responseOf({
+          ok: false,
+          status: 'failed',
+          last_error: 'feishu_token_transport_failed',
+          target: 'feishu_im',
+          real_outbound: true,
+        })
+      }
+      return responseOf({
+        ok: false,
+        status: 'failed',
+        reason: 'feishu_token_transport_failed',
+        target: 'feishu_im',
+        real_outbound: true,
+      })
+    }
+    return responseOf({ ok: false, error: 'unexpected_path', detail: endpoint })
+  }, harness.react)
+  const notices = []
+  const act = (operation, message) =>
+    Promise.resolve()
+      .then(operation)
+      .then((doc) => {
+        if (typeof message === 'function') notices.push(message(doc))
+        return doc
+      })
+  harness.mount(client.PushCard, {
+    item: pushItem(),
+    targets: REAL_TARGETS,
+    previewOpen: true,
+    busy: false,
+    switchingClient: false,
+    scopeKey: 'agency/client_alpha::client_alpha',
+    act,
+  })
+  await harness.settle(8)
+  byTestId(harness.tree, 'target-select-DS-PUSH-BOSS').props.onChange({ target: { value: 'feishu_im' } })
+  harness.rerender()
+  byTestId(harness.tree, 'push-confirm-open-DS-PUSH-BOSS').props.onClick()
+  harness.rerender()
+  byTestId(harness.tree, 'push-confirm-final-DS-PUSH-BOSS').props.onClick()
+  await harness.settle(10)
+  const firstError = textOf(byTestId(harness.tree, 'push-action-error-DS-PUSH-BOSS'))
+  assert.ok(firstError.includes('推送失败：'))
+  assert.ok(firstError.includes('飞书应用令牌获取失败'))
+  assert.equal(firstError.includes('本地服务暂时不可用'), false)
+  assert.equal(firstError.includes('HTTP 200'), false)
+  assert.equal(firstError.includes('feishu_token_transport_failed'), false)
+  // Same precise mapping when the engine reports the safe code via `reason`.
+  byTestId(harness.tree, 'push-confirm-open-DS-PUSH-BOSS').props.onClick()
+  harness.rerender()
+  byTestId(harness.tree, 'push-confirm-final-DS-PUSH-BOSS').props.onClick()
+  await harness.settle(10)
+  const secondError = textOf(byTestId(harness.tree, 'push-action-error-DS-PUSH-BOSS'))
+  assert.ok(secondError.includes('推送失败：'))
+  assert.ok(secondError.includes('飞书应用令牌获取失败'))
+  assert.equal(secondError.includes('本地服务暂时不可用'), false)
+  assert.equal(secondError.includes('HTTP 200'), false)
+  assert.equal(secondError.includes('feishu_token_transport_failed'), false)
+})
+
+test('2C-4 unknown detail is never echoed raw and never reported as HTTP 200', () => {
+  const harness = createHookHarness()
+  const client = loadClient(null, harness.react)
+  const label = client.sinkFailureLabel({ code: 'http_200', detail: 'arbitrary_secret_detail_xyz' })
+  assert.equal(label.includes('arbitrary_secret_detail_xyz'), false)
+  const text = client.errorText({ code: 'http_200', detail: 'arbitrary_secret_detail_xyz' })
+  assert.equal(text.includes('arbitrary_secret_detail_xyz'), false)
+  // Safe whitelisted detail wins over the generic http_200 code.
+  assert.ok(client.errorText({ code: 'delivery_blocked', detail: 'wecom_ip_not_trusted' }).includes('企业可信 IP 未配置'))
+})

@@ -60,7 +60,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _direct_opener():
-    return urllib.request.build_opener(_NoRedirect())
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirect()
+    ).open
 
 
 def _call(

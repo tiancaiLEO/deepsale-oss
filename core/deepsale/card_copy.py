@@ -1110,6 +1110,20 @@ def _llm_messages(
     ]
 
 
+def _llm_fallback_reason(error_code: str | None) -> str:
+    """Map a safe llm_judge error code to a precise Chinese degradation reason."""
+    code = str(error_code or "").strip().casefold()
+    if code == "timeout":
+        return "模型响应超时，已自动降级为本地模板"
+    if code == "http_429":
+        return "模型服务额度不足或触发限流，已自动降级为本地模板"
+    if code in ("http_401", "http_403"):
+        return "模型凭据无效或无权限，已自动降级为本地模板"
+    if code == "redirect_forbidden" or code == "transport_error" or code.startswith("http_5"):
+        return "模型服务连接失败，已自动降级为本地模板"
+    return "模型返回格式无效，已自动降级为本地模板"
+
+
 def _try_llm_polish(
     *,
     store,
@@ -1134,9 +1148,7 @@ def _try_llm_polish(
     except Exception:
         return None, "模型调用失败，已自动降级为本地模板"
     if not isinstance(parsed, dict):
-        if error_code == "timeout":
-            return None, "模型响应超时，已自动降级为本地模板"
-        return None, "模型返回格式无效，已自动降级为本地模板"
+        return None, _llm_fallback_reason(error_code)
     candidate = dict(base_card)
     allowed_fields = ("first_touch", "comment", "who", "what", "approach", "post_summary")
     for field in allowed_fields:
