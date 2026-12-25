@@ -140,8 +140,11 @@ def _token_locations(db_path: Path, token: str) -> set[tuple[str, str]]:
 
 
 def _assert_no_token_outside_links(handle, token: str) -> None:
-    assert _token_locations(handle.context.db_path, token) == {
-        ("sources", "source_url")
+    found = _token_locations(handle.context.db_path, token)
+    assert ("sources", "source_url") in found
+    assert found <= {
+        ("sources", "source_url"),
+        ("deliveries", "card_snapshot_json"),
     }
     db_path = handle.context.db_path
     for file_path in handle.context.base_dir.rglob("*"):
@@ -551,8 +554,11 @@ def test_fix48_service_db_api_export_delivery_and_ui_link_contract(
         assert CANARY not in json.dumps(
             client.v1_workspace(), ensure_ascii=False
         )
-        assert _token_locations(handle.context.db_path, CANARY) == {
-            ("sources", "source_url")
+        found = _token_locations(handle.context.db_path, CANARY)
+        assert ("sources", "source_url") in found
+        assert found <= {
+            ("sources", "source_url"),
+            ("deliveries", "card_snapshot_json"),
         }
     finally:
         handle.stop()
@@ -610,8 +616,11 @@ def test_fix48_rejudge_queue_run_and_trace_stay_clean(tmp_path) -> None:
         lead = client.v1_leads()["leads"][0]
         assert lead["state"] == "needs_rejudge"
         assert lead["source_url"] == _expected(note_id, CANARY)
-        assert _token_locations(handle.context.db_path, CANARY) == {
-            ("sources", "source_url")
+        found = _token_locations(handle.context.db_path, CANARY)
+        assert ("sources", "source_url") in found
+        assert found <= {
+            ("sources", "source_url"),
+            ("deliveries", "card_snapshot_json"),
         }
         store = Store.open(handle.context)
         try:

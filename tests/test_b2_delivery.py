@@ -295,6 +295,9 @@ def test_models_and_tables_have_no_platform_specific_fields(delivered) -> None:
         "adapters/xiaohongshu.py",
         "drivers/xhs_bsk.py",
         "drivers/xhs_tikhub.py",
+        # Phase 2C platform capability description table: the one lightweight
+        # data registry that maps platform ids to labels/channels.
+        "platforms.py",
     }
     offenders = []
     for path in core.rglob("*.py"):

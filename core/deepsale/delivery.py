@@ -190,15 +190,32 @@ def _queue_task(connection, store, authorization, *, message_id, batch_id):
         if existing["authorization_id"] != authorization["authorization_id"]:
             raise DeliveryRefused("task_owned_by_another_authorization")
         return existing
+    extra_columns = ""
+    extra_values: tuple = ()
+    if table == "delivery_tasks":
+        extra_columns = (
+            ", message_id, batch_id, card_material_hash, verification_json, "
+            "verify_confirmed"
+        )
+        extra_values = (
+            message_id,
+            batch_id,
+            authorization["card_material_hash"]
+            if "card_material_hash" in authorization.keys()
+            else None,
+            authorization["verification_json"]
+            if "verification_json" in authorization.keys()
+            else None,
+            authorization["verify_confirmed"]
+            if "verify_confirmed" in authorization.keys()
+            else None,
+        )
+    placeholders = ", ?" * len(extra_values)
     cursor = connection.execute(
         "INSERT INTO %s(workspace_id, client_id, lead_id, content_id, content_revision, "
         "authorization_id, payload_hash, scope, target, status, created_at, updated_at%s) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?%s)"
-        % (
-            table,
-            ", message_id, batch_id" if table == "delivery_tasks" else "",
-            ", ?, ?" if table == "delivery_tasks" else "",
-        ),
+        % (table, extra_columns, placeholders),
         (
             authorization["workspace_id"],
             authorization["client_id"],
@@ -211,7 +228,7 @@ def _queue_task(connection, store, authorization, *, message_id, batch_id):
             authorization["target"],
             now(),
             now(),
-            *((message_id, batch_id) if table == "delivery_tasks" else ()),
+            *extra_values,
         ),
     )
     key = "delivery_task_id" if table == "delivery_tasks" else "outbox_id"
@@ -236,6 +253,9 @@ def _authorize_in_transaction(
     authorization_id: str | None,
     batch_id: str | None,
     message_id: str | None,
+    card_material_hash: str | None = None,
+    verification_json: str | None = None,
+    verify_confirmed: bool | None = None,
 ) -> dict:
     """Validate and persist one authorization; called inside the caller's transaction."""
     require_human(actor)
@@ -279,6 +299,13 @@ def _authorize_in_transaction(
             and existing["target"] == target
             and existing["payload_hash"] == payload_hash
             and existing["actor"] == HUMAN
+            and (
+                card_material_hash is None
+                or (
+                    "card_material_hash" in existing.keys()
+                    and existing["card_material_hash"] == card_material_hash
+                )
+            )
         )
         if not same:
             raise AuthorizationInvalid("authorization_conflict")
@@ -289,7 +316,8 @@ def _authorize_in_transaction(
         connection.execute(
             "INSERT INTO authorizations(authorization_id, workspace_id, client_id, lead_id, "
             "content_id, content_revision, payload_hash, scope, target, actor, batch_id, "
-            "message_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "message_id, created_at, card_material_hash, verification_json, verify_confirmed) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 chosen,
                 workspace_id,
@@ -304,6 +332,9 @@ def _authorize_in_transaction(
                 batch_id,
                 message_id,
                 now(),
+                card_material_hash,
+                verification_json,
+                1 if verify_confirmed else (0 if verify_confirmed is False else None),
             ),
         )
         authorization = _authorization_row(connection, chosen)
@@ -335,6 +366,14 @@ def _authorize_in_transaction(
             if scope == IM_CARD
             else "table-%d" % int(task["outbox_id"])
         ),
+        "card_material_hash": authorization["card_material_hash"]
+        if "card_material_hash" in authorization.keys()
+        else card_material_hash,
+        "verify_confirmed": bool(
+            authorization["verify_confirmed"]
+            if "verify_confirmed" in authorization.keys()
+            else verify_confirmed
+        ),
     }
     if scope == IM_CARD:
         result["message_id"] = task["message_id"]
@@ -360,6 +399,9 @@ def authorize_delivery(
     explicit: bool = True,
     approved=None,
     confirmation_id: str | None = None,
+    card_material_hash: str | None = None,
+    verification: dict | None = None,
+    verify_confirmed: bool | None = None,
 ) -> dict:
     """Create the only record that may permit a send, in one transaction."""
     require_human(actor, approved=approved)
@@ -368,6 +410,11 @@ def authorize_delivery(
     target = _validate_target_scope(scope, target)
     if lead_id is None:
         raise AuthorizationInvalid("lead_missing")
+    verification_json = (
+        json.dumps(verification, ensure_ascii=False, sort_keys=True)
+        if isinstance(verification, dict)
+        else None
+    )
     with store._transaction() as connection:
         lead = _lead_row(connection, int(lead_id))
         if lead is None:
@@ -405,6 +452,9 @@ def authorize_delivery(
             authorization_id=authorization_id,
             batch_id=batch_id,
             message_id=message_id,
+            card_material_hash=card_material_hash,
+            verification_json=verification_json,
+            verify_confirmed=verify_confirmed,
         )
         if confirmation_id is not None:
             row = connection.execute(
@@ -523,6 +573,8 @@ def _claim_and_validate(
     sender_id: str,
     target_override: str | None,
     payload_hash_override: str | None,
+    card_copy_fn=None,
+    expected_card_material_hash: str | None = None,
 ) -> dict:
     with store._transaction() as connection:
         task = store.delivery_task_row(task_ref)
@@ -597,10 +649,53 @@ def _claim_and_validate(
             ):
                 raise DeliveryRefused("already_delivered")
             lead_doc = store._lead_document(lead)
+            try:
+                if callable(card_copy_fn):
+                    card_copy = card_copy_fn(store, lead_doc)
+                else:
+                    from .card_copy import card_for_delivery
+
+                    card_copy = card_for_delivery(
+                        store,
+                        lead_doc,
+                        context=store.context,
+                        allow_llm=False,
+                    )
+                from .card_copy import card_material_hash, verify_card_material_hash
+
+                if not isinstance(card_copy, dict) or not verify_card_material_hash(
+                    card_copy
+                ):
+                    raise DeliveryRefused("card_material_changed")
+            except DeliveryRefused:
+                raise
+            except Exception:
+                raise DeliveryRefused("card_copy_failed") from None
+            chosen_card_hash = card_copy.get("material_hash")
+            declared_hash = expected_card_material_hash or task.get(
+                "card_material_hash"
+            )
+            if (
+                not declared_hash
+                and "card_material_hash" in authorization.keys()
+            ):
+                declared_hash = authorization["card_material_hash"]
+            if declared_hash and declared_hash != chosen_card_hash:
+                raise DeliveryRefused("card_material_changed")
+            if (
+                card_material_hash(card_copy)
+                != card_copy.get("material_hash")
+            ):
+                raise DeliveryRefused("card_material_changed")
             payload = {
                 "object_key": lead_doc["object_key"],
                 "lead_ref": lead["code"],
                 "lead_code": lead["code"],
+                "workspace_id": store.context.workspace,
+                "client_id": store.context.client,
+                "delivery_task_id": int(task["delivery_task_id"]),
+                "task_ref": "task-%d" % int(task["delivery_task_id"]),
+                "delivery_id": "task-%d" % int(task["delivery_task_id"]),
                 "batch_id": task["batch_id"]
                 or store.matching_batch_for_lead(
                     task["lead_id"], task["content_id"], connection=connection
@@ -616,6 +711,8 @@ def _claim_and_validate(
                 "target": task["target"],
                 "message_id": task["message_id"],
                 "authorization_id": task["authorization_id"],
+                "card_copy": card_copy,
+                "card_material_hash": chosen_card_hash,
             }
             return {"claimed": True, "task": task, "payload": payload}
         except DeliveryRefused as refusal:
@@ -653,8 +750,9 @@ def _record_success(store, task: dict, outcome: SinkResult) -> dict:
             }
         cursor = connection.execute(
             "INSERT INTO deliveries(lead_id, content_id, target, delivered_at, channel, "
-            "authorization_id, message_id, batch_id, content_revision, payload_hash, workspace_id) "
-            "VALUES (?, ?, ?, ?, 'im_card', ?, ?, ?, ?, ?, ?)",
+            "authorization_id, message_id, batch_id, content_revision, payload_hash, workspace_id, "
+            "external_id, chat_id, card_snapshot_json, card_material_hash) "
+            "VALUES (?, ?, ?, ?, 'im_card', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 task["lead_id"],
                 task["content_id"],
@@ -665,7 +763,13 @@ def _record_success(store, task: dict, outcome: SinkResult) -> dict:
                 task["batch_id"],
                 task["content_revision"],
                 task["payload_hash"],
-                task["workspace_id"],
+                store.context.workspace,
+                outcome.external_id,
+                outcome.chat_id,
+                json.dumps(task.get("card_copy"), ensure_ascii=False, sort_keys=True)
+                if task.get("card_copy") is not None
+                else None,
+                task.get("card_material_hash"),
             ),
         )
         row_id = int(cursor.lastrowid)
@@ -768,6 +872,8 @@ def execute_delivery(
     sender_id: str = "operator",
     target: str | None = None,
     payload_hash: str | None = None,
+    card_copy_fn=None,
+    expected_card_material_hash: str | None = None,
 ) -> dict:
     """Claim once, re-check all bindings, then call the sink at most once."""
     reference = task_ref if task_ref is not None else task_id
@@ -781,6 +887,8 @@ def execute_delivery(
         sender_id=sender_id,
         target_override=target,
         payload_hash_override=payload_hash,
+        card_copy_fn=card_copy_fn,
+        expected_card_material_hash=expected_card_material_hash,
     )
     if not claim.get("claimed"):
         task = claim.get("task") or {}
@@ -801,12 +909,17 @@ def execute_delivery(
         }
     task = claim["task"]
     payload = claim["payload"]
+    task_for_record = {
+        **task,
+        "card_copy": payload.get("card_copy"),
+        "card_material_hash": payload.get("card_material_hash"),
+    }
     try:
         outcome = sink.deliver(payload, task["target"])
     except Exception as failure:  # an exception after dispatch is not a safe retry
         outcome = SinkResult(AMBIGUOUS, "sink_exception: %s" % type(failure).__name__)
     outcome = normalize_result(outcome)
-    return _record_outcome(store, task, outcome, dispatched=True)
+    return _record_outcome(store, task_for_record, outcome, dispatched=True)
 
 
 def revoke_authorization(

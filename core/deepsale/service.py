@@ -40,6 +40,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from . import rejudge as rejudge_module
 from . import runs as runs_module
 from . import drivers as drivers_module
+from . import card_copy
 from . import query_planner
 from . import sample, stats
 from . import source_runs
@@ -93,6 +94,20 @@ from .packs.base import IndustryPack, PackError, PackNotFound
 from .packs.registry import REPO_PACKS_DIR, PackRegistry, discover_packs
 from .review import REVIEW_AND_AUTHORIZE, REVIEW_ONLY, ReviewChannel
 from .sinks import SimulatedIMCardSink
+from .sinks import config as sinks_config
+from .sinks.feishu import (
+    FeishuCardSink,
+    build_feishu_card,
+    list_bot_chats,
+    patch_card_message,
+    send_test_card,
+)
+from .sinks.wecom import (
+    WeComAppSink,
+    WeComWebhookSink,
+    send_test_message as send_wecom_test_message,
+)
+from .feishu_ws import FeishuWSConfigError, FeishuWSManager
 from .store import Store
 from .tasks import extract_task_spec
 from .workspace import (
@@ -138,6 +153,8 @@ API_READ_ROUTES = frozenset(
         "/api/v1/rejudge/queue",
         "/api/v1/deliveries",
         "/api/v1/query-plan",
+        "/api/v1/settings/sinks",
+        "/api/v1/sinks/feishu/chats",
     )
 )
 API_RUN_ROUTE = "/api/v1/batches/run"
@@ -159,6 +176,11 @@ API_SUGGESTIONS_CONFIRM_ROUTE = re.compile(
 API_RISK_RESUME_ROUTE = "/api/v1/risk/resume"
 API_SETTINGS_TEST_LLM_ROUTE = "/api/v1/settings/test-llm"
 API_SETTINGS_SOURCES_ROUTE = "/api/v1/settings/sources"
+API_SETTINGS_SINKS_ROUTE = "/api/v1/settings/sinks"
+API_SINKS_FEISHU_CHATS_ROUTE = "/api/v1/sinks/feishu/chats"
+API_SINKS_FEISHU_WS_ROUTE = "/api/v1/sinks/feishu/ws"
+API_SINKS_TEST_ROUTE = "/api/v1/sinks/test"
+API_LEAD_COPY_ROUTE = re.compile(r"^/api/v1/leads/([^/]+)/copy$")
 API_VERIFY_ROUTE = re.compile(r"^/api/v1/leads/([^/]+)/verify$")
 MAX_LIMIT = 500
 REJUDGE_SYNC_BUDGET_S = 45.0
@@ -213,6 +235,7 @@ DELIVERY_AUTHORIZE_FIELDS = frozenset(
     {
         "actor",
         "confirm",
+        "confirm_unverified",
         "lead_code",
         "lead_id",
         "code",
@@ -220,6 +243,7 @@ DELIVERY_AUTHORIZE_FIELDS = frozenset(
         "scope",
         "content_revision",
         "payload_hash",
+        "card_material_hash",
         "execute",
         "task_id",
         "workspace",
@@ -232,11 +256,64 @@ DELIVERY_ACTION_FIELDS = frozenset(
     {
         "actor",
         "confirm",
+        "confirm_unverified",
         "target",
         "payload_hash",
+        "card_material_hash",
         "content_revision",
         "reply",
         "reason",
+        "operator_id",
+        "event_id",
+        "source",
+        "workspace",
+        "workspace_id",
+        "client",
+        "client_id",
+    }
+)
+LEAD_COPY_FIELDS = frozenset(
+    {
+        "actor",
+        "regenerate",
+        "task_id",
+        "workspace",
+        "workspace_id",
+        "client",
+        "client_id",
+    }
+)
+SETTINGS_SINKS_FIELDS = frozenset(
+    {
+        "actor",
+        "confirm",
+        "feishu",
+        "wecom",
+        "credentials",
+        "workspace",
+        "workspace_id",
+        "client",
+        "client_id",
+        *sinks_config.CREDENTIAL_KEYS,
+    }
+)
+SINKS_TEST_FIELDS = frozenset(
+    {
+        "actor",
+        "confirm",
+        "sink",
+        "target",
+        "mode",
+        "workspace",
+        "workspace_id",
+        "client",
+        "client_id",
+    }
+)
+SINKS_WS_FIELDS = frozenset(
+    {
+        "actor",
+        "action",
         "workspace",
         "workspace_id",
         "client",
@@ -270,10 +347,18 @@ SIMULATED_TARGETS = (
     {"id": "simulated_local", "label": "本地模拟出口（无真实外发）"},
 )
 SIMULATED_TARGET_IDS = frozenset(item["id"] for item in SIMULATED_TARGETS)
+REAL_TARGETS = (
+    {"id": "feishu_im", "label": "飞书执行反馈卡（长连接 Card 2.0）"},
+    {"id": "wecom_webhook", "label": "企业微信群机器人 Webhook"},
+    {"id": "wecom_app", "label": "企业微信自建应用模板卡片"},
+)
+REAL_TARGET_IDS = frozenset(item["id"] for item in REAL_TARGETS)
+ALL_TARGET_IDS = SIMULATED_TARGET_IDS | REAL_TARGET_IDS
 SIMULATED_NOTICE = (
     "本地模拟出口：仅写入本工作区记录，未向企微/飞书或任何外部通道发送，"
     "不代表真实推送成功"
 )
+REAL_OUTBOUND_NOTICE = "真实出口：已按工作区配置向外部通道发送；请以平台回执为准。"
 PREFERENCES_NOTICE = (
     "五项偏好全部选填，留空不增加任何限制；仅对本工作区当前行业包生效；"
     "所有写入都需要显式 actor=human 且 confirm=true。"
@@ -759,6 +844,31 @@ class InstanceClient:
     def v1_configure_source(self, payload: dict) -> dict:
         return self._v1("POST", "/api/v1/settings/sources", payload)
 
+    def v1_lead_copy(self, lead_ref, *, regenerate: bool = False) -> dict:
+        reference = quote(str(lead_ref), safe="")
+        if regenerate:
+            return self._v1(
+                "POST",
+                "/api/v1/leads/%s/copy" % reference,
+                {"regenerate": True},
+            )
+        return self._v1("GET", "/api/v1/leads/%s/copy" % reference)
+
+    def v1_settings_sinks(self) -> dict:
+        return self._v1("GET", "/api/v1/settings/sinks")
+
+    def v1_update_sinks(self, payload: dict) -> dict:
+        return self._v1("POST", "/api/v1/settings/sinks", payload)
+
+    def v1_feishu_chats(self) -> dict:
+        return self._v1("GET", "/api/v1/sinks/feishu/chats")
+
+    def v1_feishu_ws(self, payload: dict) -> dict:
+        return self._v1("POST", "/api/v1/sinks/feishu/ws", payload)
+
+    def v1_sink_test(self, payload: dict) -> dict:
+        return self._v1("POST", "/api/v1/sinks/test", payload)
+
     def v1_verify_lead(self, lead_ref, payload=None) -> dict:
         return self._v1(
             "POST",
@@ -807,6 +917,10 @@ class _Settings:
         tikhub_transport=None,
         llm_opener=None,
         query_llm_opener=None,
+        feishu_opener=None,
+        wecom_opener=None,
+        ws_client_factory=None,
+        ws_dispatcher_factory=None,
     ) -> None:
         self.replies = dict(replies) if isinstance(replies, dict) else None
         self.sample_input = dict(sample_input) if isinstance(sample_input, dict) else None
@@ -823,6 +937,10 @@ class _Settings:
         self.tikhub_transport = tikhub_transport
         self.llm_opener = llm_opener
         self.query_llm_opener = query_llm_opener
+        self.feishu_opener = feishu_opener
+        self.wecom_opener = wecom_opener
+        self.ws_client_factory = ws_client_factory
+        self.ws_dispatcher_factory = ws_dispatcher_factory
 
 
 class _State:
@@ -850,6 +968,25 @@ class _State:
         self.run_events: dict = {}
         self.run_threads: dict = {}
         self.shutdown_event = threading.Event()
+        self.ws_manager: FeishuWSManager | None = None
+
+    def feishu_ws_manager(self) -> FeishuWSManager:
+        with self.lock:
+            if self.ws_manager is None:
+                self.ws_manager = FeishuWSManager(
+                    client_factory=self.settings.ws_client_factory,
+                    dispatcher_factory=self.settings.ws_dispatcher_factory,
+                    opener=self.settings.feishu_opener,
+                )
+            return self.ws_manager
+
+    def shutdown_sinks(self) -> None:
+        manager = self.ws_manager
+        if manager is not None:
+            try:
+                manager.shutdown()
+            except Exception:
+                pass
 
     def active_run_ids(self) -> list:
         with self.run_lock:
@@ -3212,6 +3349,459 @@ def rejudge_run_payload(state: _State, payload: dict) -> dict:
     }
 
 
+def _lead_copy_card(state: _State, store, lead: dict, *, regenerate: bool = False) -> dict:
+    pack, document, info = card_copy.resolve_lead_pack(
+        store,
+        lead,
+        context=state.context,
+        builtin_packs_dir=_builtin_packs_dir(state),
+    )
+    return card_copy.generate_card_copy(
+        store,
+        lead,
+        pack=pack,
+        pack_document=document,
+        pack_info=info,
+        context=state.context,
+        builtin_packs_dir=_builtin_packs_dir(state),
+        regenerate=regenerate,
+        allow_llm=True,
+        llm_opener=getattr(state.settings, "llm_opener", None),
+    )
+
+
+def lead_copy_payload(state: _State, raw_ref: str, payload: dict, *, regenerate: bool = False) -> dict:
+    unknown = sorted(key for key in payload if key not in LEAD_COPY_FIELDS)
+    if unknown:
+        raise ApiError(400, "field_not_allowed", ",".join(unknown[:6]))
+    if "actor" in payload and payload.get("actor") != "human":
+        raise ApiError(403, "unauthorized_actor")
+    requested_regenerate = payload.get("regenerate")
+    if isinstance(requested_regenerate, str):
+        flag = requested_regenerate.strip().casefold()
+        if flag in ("1", "true", "yes"):
+            requested_regenerate = True
+        elif flag in ("", "0", "false", "no"):
+            requested_regenerate = False
+        else:
+            raise ApiError(400, "invalid_regenerate")
+    if requested_regenerate is not None and not isinstance(requested_regenerate, bool):
+        raise ApiError(400, "invalid_regenerate")
+    chosen_regenerate = bool(regenerate or requested_regenerate is True)
+    task_id = _text_field(payload.get("task_id"), "task_id", limit=80)
+    with state.db_lock:
+        store = Store.open(state.context)
+        try:
+            lead = _resolve_lead_reference(store, raw_ref, task_id)
+            if lead.get("client_id") != state.context.client:
+                raise ApiError(403, "client_mismatch")
+            card = _lead_copy_card(state, store, lead, regenerate=chosen_regenerate)
+        finally:
+            store.close()
+    from_cache = bool(card.get("from_cache"))
+    body = dict(card)
+    body.update(
+        {
+            "ok": True,
+            "copy": card,
+            "card": card,
+            "from_cache": from_cache,
+            "regenerated": chosen_regenerate and not from_cache,
+            "notice": "情报卡仅基于本工作区原帖、判官结论、行业包与本工作区历史成单案例生成。",
+        }
+    )
+    return body
+
+
+def settings_sinks_payload(state: _State) -> dict:
+    summary = sinks_config.sinks_summary(state.context)
+    return {
+        "ok": True,
+        "feishu": summary["config"]["feishu"],
+        "wecom": summary["config"]["wecom"],
+        "credentials": summary["credentials"],
+        "config": summary["config"],
+        "notice": "凭据仅存于本工作区 secrets.env（chmod 600），接口只返回脱敏前缀，绝不回显完整凭据。",
+    }
+
+
+_CREDENTIAL_ALIASES = {
+    "feishu_app_id": sinks_config.FEISHU_APP_ID_KEY,
+    "app_id": sinks_config.FEISHU_APP_ID_KEY,
+    "feishu_app_secret": sinks_config.FEISHU_APP_SECRET_NAME,
+    "app_secret": sinks_config.FEISHU_APP_SECRET_NAME,
+    "wecom_webhook": sinks_config.WECOM_WEBHOOK_KEY,
+    "webhook": sinks_config.WECOM_WEBHOOK_KEY,
+    "wecom_secret": sinks_config.WECOM_SECRET_NAME,
+    "secret": sinks_config.WECOM_SECRET_NAME,
+}
+
+
+def update_sinks_payload(state: _State, payload: dict) -> dict:
+    unknown = sorted(key for key in payload if key not in SETTINGS_SINKS_FIELDS)
+    if unknown:
+        raise ApiError(400, "field_not_allowed", ",".join(unknown[:6]))
+    if payload.get("actor") != "human":
+        raise ApiError(403, "unauthorized_actor")
+    if "confirm" in payload and payload.get("confirm") is not True:
+        raise ApiError(403, "confirmation_required")
+    credential_updates: dict[str, str] = {}
+
+    def add_credential(key, value) -> None:
+        if isinstance(value, (dict, list, bool)) or value is None:
+            raise ApiError(400, "invalid_credential_value", key)
+        text = str(value)
+        if any(ord(character) < 32 for character in text):
+            raise ApiError(400, "invalid_credential_value", key)
+        credential_updates[key] = text.strip()
+
+    raw_credentials = payload.get("credentials")
+    if raw_credentials is not None:
+        if not isinstance(raw_credentials, dict):
+            raise ApiError(400, "invalid_credentials")
+        for key, value in raw_credentials.items():
+            name = _CREDENTIAL_ALIASES.get(str(key).casefold(), str(key))
+            if name not in sinks_config.CREDENTIAL_KEYS:
+                raise ApiError(400, "field_not_allowed", str(key))
+            add_credential(name, value)
+    for key in sinks_config.CREDENTIAL_KEYS:
+        if key in payload:
+            add_credential(key, payload.get(key))
+
+    existing = sinks_config.read_sinks_config(state.context)
+    next_config = {
+        "feishu": dict(existing.get("feishu") or {}),
+        "wecom": dict(existing.get("wecom") or {}),
+    }
+    config_changed = False
+    raw_feishu = payload.get("feishu")
+    if raw_feishu is not None:
+        if not isinstance(raw_feishu, dict):
+            raise ApiError(400, "invalid_feishu_config")
+        allowed_feishu = set(sinks_config.FEISHU_FIELDS) | {
+            "app_id",
+            "app_secret",
+        }
+        bad = sorted(key for key in raw_feishu if key not in allowed_feishu)
+        if bad:
+            raise ApiError(400, "field_not_allowed", ",".join(bad[:6]))
+        for key in ("app_id", "app_secret"):
+            if key in raw_feishu:
+                add_credential(_CREDENTIAL_ALIASES[key], raw_feishu.get(key))
+        for key in sinks_config.FEISHU_FIELDS:
+            if key in raw_feishu:
+                next_config["feishu"][key] = raw_feishu[key]
+        config_changed = True
+    raw_wecom = payload.get("wecom")
+    if raw_wecom is not None:
+        if not isinstance(raw_wecom, dict):
+            raise ApiError(400, "invalid_wecom_config")
+        allowed_wecom = set(sinks_config.WECOM_FIELDS) | {"webhook", "secret"}
+        bad = sorted(key for key in raw_wecom if key not in allowed_wecom)
+        if bad:
+            raise ApiError(400, "field_not_allowed", ",".join(bad[:6]))
+        for key in ("webhook", "secret"):
+            if key in raw_wecom:
+                add_credential(_CREDENTIAL_ALIASES[key], raw_wecom.get(key))
+        for key in sinks_config.WECOM_FIELDS:
+            if key in raw_wecom:
+                next_config["wecom"][key] = raw_wecom[key]
+        config_changed = True
+    if config_changed:
+        try:
+            sinks_config.write_sinks_config(state.context, next_config)
+        except (WorkspaceError, OSError, ValueError):
+            raise ApiError(409, "sinks_config_write_failed") from None
+    if credential_updates:
+        try:
+            sinks_config.update_credentials(state.context, credential_updates)
+        except ValueError as error:
+            raise ApiError(400, str(error)) from None
+        except (WorkspaceError, OSError):
+            raise ApiError(409, "secrets_write_failed") from None
+    return settings_sinks_payload(state)
+
+
+def _feishu_credentials(state: _State) -> tuple[str, str]:
+    app_id = sinks_config.read_credential(state.context, sinks_config.FEISHU_APP_ID_KEY)
+    secret = sinks_config.read_credential(state.context, sinks_config.FEISHU_APP_SECRET_NAME)
+    if not app_id or not secret:
+        raise ApiError(409, "feishu_not_configured", "请先在本工作区配置飞书应用凭据")
+    return app_id, secret
+
+
+def feishu_chats_payload(state: _State) -> dict:
+    app_id, secret = _feishu_credentials(state)
+    result = list_bot_chats(
+        app_id,
+        secret,
+        opener=getattr(state.settings, "feishu_opener", None),
+    )
+    return {
+        "ok": bool(result.get("ok")),
+        "chats": result.get("chats") or [],
+        "has_more": bool(result.get("has_more")),
+        "error": result.get("error"),
+        "notice": "群列表仅从本工作区应用凭据读取；不返回任何凭据内容。",
+    }
+
+
+def feishu_ws_payload(state: _State, payload: dict) -> dict:
+    unknown = sorted(key for key in payload if key not in SINKS_WS_FIELDS)
+    if unknown:
+        raise ApiError(400, "field_not_allowed", ",".join(unknown[:6]))
+    if "actor" in payload and payload.get("actor") != "human":
+        raise ApiError(403, "unauthorized_actor")
+    action = payload.get("action")
+    if action not in ("start", "stop", "status"):
+        raise ApiError(400, "invalid_ws_action")
+    workspace_id = state.context.workspace
+    if action == "status":
+        manager = state.ws_manager
+        if manager is None:
+            scope_workspace = workspace_id
+            return {
+                "ok": True,
+                "running": False,
+                "status": "stopped",
+                "workspaces": {
+                    scope_workspace: {
+                        "workspace_id": scope_workspace,
+                        "client_id": state.context.client,
+                        "status": "stopped",
+                        "running": False,
+                    }
+                },
+                "loop_thread_alive": False,
+                "notice": "长连接管理器尚未启动。",
+            }
+        result = manager.status(workspace_id)
+        result["notice"] = "长连接状态仅显示本工作区实例与脱敏应用前缀。"
+        return result
+    manager = state.feishu_ws_manager()
+    if action == "start":
+        _feishu_credentials(state)
+        try:
+            result = manager.start_workspace(
+                state.context,
+                opener=getattr(state.settings, "feishu_opener", None),
+            )
+        except FeishuWSConfigError as error:
+            raise ApiError(400, str(error)) from None
+        return {
+            "ok": True,
+            **result,
+            "workspaces": {workspace_id: result},
+            "loop_thread_alive": bool(manager.status().get("loop_thread_alive")),
+            "notice": "飞书长连接已按本工作区应用凭据启动，零域名、零公网回调。",
+        }
+    result = manager.stop_workspace(workspace_id)
+    overall = manager.status()
+    return {
+        **result,
+        "ok": True,
+        "workspaces": {workspace_id: dict(result)},
+        "loop_thread_alive": bool(overall.get("loop_thread_alive")),
+        "notice": "已停止本工作区飞书长连接。",
+    }
+
+
+def _sink_test_target(payload: dict, config: dict) -> str:
+    raw = payload.get("sink") or payload.get("target") or "feishu"
+    if not isinstance(raw, str):
+        raise ApiError(400, "invalid_sink")
+    key = raw.strip().casefold()
+    mapping = {
+        "feishu": "feishu_im",
+        "feishu_im": "feishu_im",
+        "wecom": "wecom_app"
+        if str((config.get("wecom") or {}).get("mode") or "") == "app"
+        else "wecom_webhook",
+        "wecom_webhook": "wecom_webhook",
+        "wecom_app": "wecom_app",
+    }
+    target = mapping.get(key)
+    if target is None:
+        raise ApiError(400, "invalid_sink")
+    return target
+
+
+def sink_test_payload(state: _State, payload: dict) -> dict:
+    unknown = sorted(key for key in payload if key not in SINKS_TEST_FIELDS)
+    if unknown:
+        raise ApiError(400, "field_not_allowed", ",".join(unknown[:6]))
+    if "actor" in payload and payload.get("actor") != "human":
+        raise ApiError(403, "unauthorized_actor")
+    config = sinks_config.read_sinks_config(state.context)
+    target = _sink_test_target(payload, config)
+    if target == "feishu_im":
+        app_id, secret = _feishu_credentials(state)
+        chat_id = str((config.get("feishu") or {}).get("chat_id") or "")
+        if not chat_id:
+            raise ApiError(409, "feishu_chat_not_bound", "请先给机器人发一句「你好」或在设置中选择群聊")
+        result = send_test_card(
+            app_id,
+            secret,
+            chat_id,
+            opener=getattr(state.settings, "feishu_opener", None),
+        )
+        return {
+            "ok": bool(result.get("ok")),
+            "target": target,
+            "status": result.get("status"),
+            "detail": result.get("detail") or "",
+            "external_id": result.get("external_id"),
+            "test_card": True,
+            "business_leads": 0,
+            "card": result.get("card"),
+            "notice": "仅发送纯连通测试卡片，不包含任何业务线索或客户数据。",
+        }
+    mode = "app" if target == "wecom_app" else "webhook"
+    result = send_wecom_test_message(
+        context=state.context,
+        opener=getattr(state.settings, "wecom_opener", None),
+        mode=mode,
+    )
+    return {
+        "ok": bool(result.get("ok")),
+        "target": target,
+        "status": result.get("status"),
+        "detail": result.get("detail") or "",
+        "test_message": True,
+        "business_leads": 0,
+        "notice": "仅发送纯连通测试消息，不包含任何业务线索或客户数据。",
+    }
+
+
+def _real_sink_ready(state: _State, target: str) -> tuple[bool, str]:
+    config = sinks_config.read_sinks_config(state.context)
+    if target == "feishu_im":
+        feishu = config.get("feishu") or {}
+        app_id = sinks_config.read_credential(state.context, sinks_config.FEISHU_APP_ID_KEY)
+        secret = sinks_config.read_credential(
+            state.context, sinks_config.FEISHU_APP_SECRET_NAME
+        )
+        if not feishu.get("enabled"):
+            return False, "feishu_sink_disabled"
+        if not app_id or not secret:
+            return False, "feishu_credentials_missing"
+        if not str(feishu.get("chat_id") or "").strip():
+            return False, "feishu_chat_id_missing"
+        return True, ""
+    if target == "wecom_webhook":
+        wecom = config.get("wecom") or {}
+        if not wecom.get("enabled"):
+            return False, "wecom_sink_disabled"
+        if not sinks_config.read_credential(
+            state.context, sinks_config.WECOM_WEBHOOK_KEY
+        ):
+            return False, "wecom_webhook_missing"
+        return True, ""
+    if target == "wecom_app":
+        wecom = config.get("wecom") or {}
+        if not wecom.get("enabled"):
+            return False, "wecom_sink_disabled"
+        if (
+            not str(wecom.get("corp_id") or "").strip()
+            or not str(wecom.get("agent_id") or "").strip()
+            or not sinks_config.read_credential(
+                state.context, sinks_config.WECOM_SECRET_NAME
+            )
+        ):
+            return False, "wecom_app_credentials_missing"
+        return True, ""
+    return False, "target_not_real"
+
+
+def _build_real_sink(state: _State, target: str):
+    ready, reason = _real_sink_ready(state, target)
+    if not ready:
+        raise ApiError(409, "sink_not_configured", reason)
+    config = sinks_config.read_sinks_config(state.context)
+    if target == "feishu_im":
+        app_id, secret = _feishu_credentials(state)
+        chat_id = str((config.get("feishu") or {}).get("chat_id") or "")
+        return FeishuCardSink(
+            app_id,
+            secret,
+            chat_id,
+            opener=getattr(state.settings, "feishu_opener", None),
+        )
+    if target == "wecom_webhook":
+        return WeComWebhookSink(
+            sinks_config.read_credential(
+                state.context, sinks_config.WECOM_WEBHOOK_KEY
+            ),
+            opener=getattr(state.settings, "wecom_opener", None),
+        )
+    if target == "wecom_app":
+        wecom = config.get("wecom") or {}
+        return WeComAppSink(
+            str(wecom.get("corp_id") or ""),
+            wecom.get("agent_id") or "",
+            sinks_config.read_credential(
+                state.context, sinks_config.WECOM_SECRET_NAME
+            ),
+            touser=str(wecom.get("touser") or "@all"),
+            opener=getattr(state.settings, "wecom_opener", None),
+        )
+    raise ApiError(400, "target_not_available")
+
+
+def _delivery_verification(state: _State, store, lead: dict, payload: dict) -> dict:
+    policy = {"time_window_days": None}
+    task_id = lead.get("task_id")
+    if isinstance(task_id, str) and task_id:
+        snapshot_task = _task_snapshot(store, task_id)
+        if isinstance(snapshot_task, dict):
+            twd = snapshot_task.get("time_window_days")
+            if isinstance(twd, int) and not isinstance(twd, bool) and twd > 0:
+                policy["time_window_days"] = twd
+            else:
+                name, version = _pack_reference(snapshot_task, {})
+                pack = _try_load_pack(state, name, version)
+                if pack is not None:
+                    policy["time_window_days"] = int(pack.time_window_days)
+    try:
+        verification = source_runs.verify_lead(state, lead, policy=policy)
+    except Exception:
+        verification = {
+            "ok": False,
+            "status": "unconfirmed",
+            "reason": "verification_unavailable",
+        }
+    if not isinstance(verification, dict):
+        verification = {
+            "ok": False,
+            "status": "unconfirmed",
+            "reason": "verification_unavailable",
+        }
+    if verification.get("ok") is True:
+        return {
+            "ok": True,
+            "verification": verification,
+            "verify_confirmed": False,
+        }
+    status = str(verification.get("status") or "").strip().casefold()
+    if status in ("deleted", "expired", "changed", "removed", "unavailable"):
+        raise ApiError(
+            409,
+            "source_unavailable",
+            str(verification.get("reason") or status),
+        )
+    if payload.get("confirm_unverified") is not True:
+        raise ApiError(
+            409,
+            "verification_required",
+            "原帖暂时无法完成验活（冷却、离线或平台不支持）；需人工显式 confirm_unverified=true，绝不暗开付费源或突破冷却。",
+        )
+    return {
+        "ok": False,
+        "verification": verification,
+        "verify_confirmed": True,
+    }
+
+
 def _require_human(payload: dict) -> None:
     if payload.get("actor") != "human":
         raise ApiError(403, "unauthorized_actor")
@@ -3226,12 +3816,21 @@ def _target_id(payload: dict, *, required: bool) -> str | None:
     if not isinstance(raw, str) or not raw.strip():
         raise ApiError(400, "target_required")
     chosen = raw.strip()
-    if chosen not in SIMULATED_TARGET_IDS:
-        raise ApiError(400, "target_not_available", "2A 仅支持本地模拟出口 simulated_local")
+    if chosen == "simulated_im_card":
+        chosen = "simulated_local"
+    if chosen not in ALL_TARGET_IDS:
+        raise ApiError(400, "target_not_available", "仅支持已注册的模拟或真实出口目标")
     return chosen
 
 
-def _delivery_preview(lead: dict, *, target: str | None, batch_id: str | None) -> dict:
+def _delivery_preview(
+    lead: dict,
+    *,
+    target: str | None,
+    batch_id: str | None,
+    card_material_hash: str | None = None,
+) -> dict:
+    real = target in REAL_TARGET_IDS if target is not None else False
     return {
         "lead_code": lead["code"],
         "lead_id": int(lead["lead_id"]),
@@ -3251,9 +3850,10 @@ def _delivery_preview(lead: dict, *, target: str | None, batch_id: str | None) -
         "content_hash": lead["content_hash"],
         "batch_id": batch_id,
         "target": target,
-        "simulated": True,
-        "real_outbound": False,
-        "notice": SIMULATED_NOTICE,
+        "card_material_hash": card_material_hash,
+        "simulated": not real,
+        "real_outbound": real,
+        "notice": REAL_OUTBOUND_NOTICE if real else SIMULATED_NOTICE,
     }
 
 
@@ -3285,6 +3885,7 @@ def _delivery_records(store) -> list:
     for row in rows:
         record = dict(row)
         feedback = _feedback_record(store, record)
+        real_outbound = row["target"] in REAL_TARGET_IDS
         records.append(
             {
                 "delivery_id": int(row["delivery_id"]),
@@ -3301,8 +3902,15 @@ def _delivery_records(store) -> list:
                 "message_id": row["message_id"],
                 "payload_hash": row["payload_hash"],
                 "authorization_id": row["authorization_id"],
-                "simulated": row["target"] in SIMULATED_TARGET_IDS,
-                "real_outbound": False,
+                "external_id": row["external_id"]
+                if "external_id" in row.keys()
+                else None,
+                "chat_id": row["chat_id"] if "chat_id" in row.keys() else None,
+                "card_material_hash": row["card_material_hash"]
+                if "card_material_hash" in row.keys()
+                else None,
+                "simulated": not real_outbound,
+                "real_outbound": real_outbound,
                 "feedback": feedback,
             }
         )
@@ -3442,6 +4050,7 @@ def _delivery_items(store, *, ran_only: bool = False) -> list:
         task_ref = "task-%d" % int(task["delivery_task_id"]) if task is not None else None
         target = task["target"] if task is not None else None
         simulated_target = target in SIMULATED_TARGET_IDS if target else False
+        real_target = target in REAL_TARGET_IDS if target else False
         batch_id = _resolved_delivery_batch(
             store,
             lead_id,
@@ -3495,7 +4104,7 @@ def _delivery_items(store, *, ran_only: bool = False) -> list:
             "target_label": next(
                 (
                     entry["label"]
-                    for entry in SIMULATED_TARGETS
+                    for entry in (*SIMULATED_TARGETS, *REAL_TARGETS)
                     if entry["id"] == target
                 ),
                 None,
@@ -3508,13 +4117,14 @@ def _delivery_items(store, *, ran_only: bool = False) -> list:
             "reason_code": row["reason_code"],
             "reason_text": row["reason_text"],
             "review_only": row["decision_scope"] == REVIEW_ONLY,
-            "simulated": True,
-            "real_outbound": False,
+            "simulated": not real_target,
+            "real_outbound": real_target,
             "simulated_target": simulated_target,
-            "notice": SIMULATED_NOTICE,
+            "notice": REAL_OUTBOUND_NOTICE if real_target else SIMULATED_NOTICE,
             "feedback": feedback,
             "can_authorize": status == "awaiting_authorize",
-            "can_execute": status in ("pending_execute", "failed") and simulated_target,
+            "can_execute": status in ("pending_execute", "failed")
+            and target in ALL_TARGET_IDS,
             "can_cancel": status in (
                 "awaiting_authorize",
                 "pending_execute",
@@ -3523,7 +4133,7 @@ def _delivery_items(store, *, ran_only: bool = False) -> list:
             ),
             "can_feedback": status == "delivered" and (
                 chosen_delivery is not None
-                and chosen_delivery["target"] in SIMULATED_TARGET_IDS
+                and chosen_delivery["target"] in ALL_TARGET_IDS
             ),
             "preview": _delivery_preview(lead, target=target, batch_id=batch_id),
         }
@@ -3557,6 +4167,7 @@ def deliveries_payload(state: _State, *, ran_only: bool = False) -> dict:
         "real_outbound": False,
         "notice": SIMULATED_NOTICE,
         "targets": [dict(entry) for entry in SIMULATED_TARGETS],
+        "real_targets": [dict(entry) for entry in REAL_TARGETS],
         "scopes": [IM_CARD],
         "items": items,
         "deliveries": items,
@@ -3626,6 +4237,7 @@ def _delivery_response_after_execute(store, result: dict, *, lead_id: int, conte
     )
     feedback = _feedback_record(store, delivered_row) if delivered_row is not None else None
     preview = _delivery_preview_for_lead(store, lead_id) or {}
+    real_outbound = target in REAL_TARGET_IDS
     payload = {
         "status": result.get("status"),
         "dispatches": int(result.get("dispatches", 0) or 0),
@@ -3633,10 +4245,11 @@ def _delivery_response_after_execute(store, result: dict, *, lead_id: int, conte
         "delivery_id": result.get("delivery_id"),
         "retryable": bool(result.get("retryable")),
         "target": target,
-        "simulated": True,
-        "real_outbound": False,
-        "simulated_only": True,
-        "notice": SIMULATED_NOTICE,
+        "simulated": not real_outbound,
+        "real_outbound": real_outbound,
+        "simulated_only": not real_outbound,
+        "notice": REAL_OUTBOUND_NOTICE if real_outbound else SIMULATED_NOTICE,
+        "card_sync": result.get("card_sync"),
         "feedback": feedback,
         "preview": preview,
     }
@@ -3653,8 +4266,17 @@ def _delivery_response_after_execute(store, result: dict, *, lead_id: int, conte
             "batch_id": delivered_row["batch_id"],
             "message_id": delivered_row["message_id"],
             "payload_hash": delivered_row["payload_hash"],
-            "simulated": delivered_row["target"] in SIMULATED_TARGET_IDS,
-            "real_outbound": False,
+            "external_id": delivered_row["external_id"]
+            if "external_id" in delivered_row.keys()
+            else None,
+            "chat_id": delivered_row["chat_id"]
+            if "chat_id" in delivered_row.keys()
+            else None,
+            "card_material_hash": delivered_row["card_material_hash"]
+            if "card_material_hash" in delivered_row.keys()
+            else None,
+            "simulated": not real_outbound,
+            "real_outbound": real_outbound,
             "feedback": feedback,
         }
         payload["delivery_ref"] = payload["delivery"]["delivery_ref"]
@@ -3680,8 +4302,12 @@ def authorize_delivery_payload(state: _State, payload: dict) -> dict:
         raise ApiError(400, "invalid_execute")
     content_revision = _text_field(payload.get("content_revision"), "content_revision", limit=32)
     payload_hash = _text_field(payload.get("payload_hash"), "payload_hash", limit=128)
+    card_material_hash = _text_field(
+        payload.get("card_material_hash"), "card_material_hash", limit=128
+    )
     task_id = _text_field(payload.get("task_id"), "task_id", limit=80)
     workspace = state.context.workspace
+    real_outbound = target in REAL_TARGET_IDS
     with state.db_lock:
         store = Store.open(state.context)
         try:
@@ -3701,6 +4327,42 @@ def authorize_delivery_payload(state: _State, payload: dict) -> dict:
                     "delivery_withdrawn",
                     "该待推送已由人工撤出；如需再次推送请重新人工审核通过",
                 )
+            verification = None
+            verify_confirmed = None
+            card = None
+            computed_card_hash = card_material_hash
+            if real_outbound:
+                ready, reason = _real_sink_ready(state, target)
+                if not ready:
+                    raise ApiError(409, "sink_not_configured", reason)
+                gate = _delivery_verification(state, store, lead, payload)
+                verification = gate["verification"]
+                verify_confirmed = bool(gate["verify_confirmed"])
+                try:
+                    card = _lead_copy_card(state, store, lead, regenerate=False)
+                except Exception:
+                    raise ApiError(409, "card_copy_unavailable") from None
+                computed_card_hash = card.get("material_hash")
+                if not card_material_hash:
+                    raise ApiError(
+                        409,
+                        "card_material_hash_required",
+                        "真实外发须先确认情报卡并提交 card_material_hash",
+                    )
+                if card_material_hash != computed_card_hash:
+                    raise ApiError(
+                        409,
+                        "card_material_changed",
+                        "确认的情报卡与当前待发情报卡不一致，请重新预览确认",
+                    )
+            elif card_material_hash is not None:
+                try:
+                    card = _lead_copy_card(state, store, lead, regenerate=False)
+                except Exception:
+                    raise ApiError(409, "card_copy_unavailable") from None
+                computed_card_hash = card.get("material_hash")
+                if card_material_hash != computed_card_hash:
+                    raise ApiError(409, "card_material_changed")
             try:
                 effective_batch = _resolved_delivery_batch(
                     store, lead_id, content_id, decision
@@ -3717,6 +4379,9 @@ def authorize_delivery_payload(state: _State, payload: dict) -> dict:
                     content_revision=content_revision,
                     payload_hash=payload_hash,
                     batch_id=effective_batch,
+                    card_material_hash=computed_card_hash,
+                    verification=verification,
+                    verify_confirmed=verify_confirmed,
                 )
             except DeliveryRefused as error:
                 if "already_delivered" in str(error):
@@ -3749,10 +4414,10 @@ def authorize_delivery_payload(state: _State, payload: dict) -> dict:
                         "delivery_ref": existing_ref,
                         "delivery": existing_record,
                         "preview": preview,
-                        "simulated": True,
-                        "real_outbound": False,
-                        "simulated_only": True,
-                        "notice": SIMULATED_NOTICE,
+                        "simulated": not real_outbound,
+                        "real_outbound": real_outbound,
+                        "simulated_only": not real_outbound,
+                        "notice": REAL_OUTBOUND_NOTICE if real_outbound else SIMULATED_NOTICE,
                     }
                 raise
             preview = _delivery_preview(
@@ -3761,6 +4426,7 @@ def authorize_delivery_payload(state: _State, payload: dict) -> dict:
                 batch_id=_resolved_delivery_batch(
                     store, lead_id, content_id, decision
                 ),
+                card_material_hash=computed_card_hash,
             )
             if not execute:
                 return {
@@ -3771,17 +4437,56 @@ def authorize_delivery_payload(state: _State, payload: dict) -> dict:
                     "task_ref": authorization["task_ref"],
                     "authorization_id": authorization["authorization_id"],
                     "preview": preview,
-                    "simulated": True,
-                    "real_outbound": False,
-                    "simulated_only": True,
-                    "notice": SIMULATED_NOTICE,
+                    "card_material_hash": computed_card_hash,
+                    "simulated": not real_outbound,
+                    "real_outbound": real_outbound,
+                    "simulated_only": not real_outbound,
+                    "notice": REAL_OUTBOUND_NOTICE if real_outbound else SIMULATED_NOTICE,
                 }
-            result = execute_delivery(
-                store,
-                authorization["task_ref"],
-                SimulatedIMCardSink(),
-                sender_id="simulated-service",
-            )
+            if real_outbound:
+                sink = _build_real_sink(state, target)
+                if card is None:
+                    try:
+                        card = _lead_copy_card(state, store, lead, regenerate=False)
+                    except Exception:
+                        raise ApiError(409, "card_copy_unavailable") from None
+
+                def card_builder(_store, _lead_doc, _card=card):
+                    return _card
+
+                result = execute_delivery(
+                    store,
+                    authorization["task_ref"],
+                    sink,
+                    sender_id="real-service",
+                    card_copy_fn=card_builder,
+                    expected_card_material_hash=computed_card_hash,
+                )
+            else:
+                def simulated_builder(
+                    _store, _lead_doc, _card=card, _state=state
+                ):
+                    if isinstance(_card, dict):
+                        return _card
+                    return card_copy.card_for_delivery(
+                        _store,
+                        _lead_doc,
+                        context=_store.context,
+                        builtin_packs_dir=_builtin_packs_dir(_state),
+                        allow_llm=False,
+                        llm_opener=getattr(_state.settings, "llm_opener", None),
+                    )
+
+                result = execute_delivery(
+                    store,
+                    authorization["task_ref"],
+                    SimulatedIMCardSink(),
+                    sender_id="simulated-service",
+                    card_copy_fn=simulated_builder,
+                    expected_card_material_hash=computed_card_hash
+                    if computed_card_hash
+                    else None,
+                )
             if result.get("status") in ("refused", "blocked"):
                 raise ApiError(
                     409,
@@ -3793,12 +4498,13 @@ def authorize_delivery_payload(state: _State, payload: dict) -> dict:
             )
             response.update(
                 {
-                    "ok": True,
+                    "ok": result.get("status") in ("delivered", "suppressed"),
                     "duplicate": result.get("status") == "suppressed"
                     and result.get("reason") in ("already_delivered", "sent"),
                     "authorization": authorization,
                     "task_ref": authorization["task_ref"],
                     "authorization_id": authorization["authorization_id"],
+                    "card_material_hash": computed_card_hash,
                 }
             )
             return response
@@ -3916,6 +4622,9 @@ def execute_delivery_payload(state: _State, raw_id: str, payload: dict) -> dict:
     if confirm is not True:
         raise ApiError(409, "human_approval_required", "需要显式确认 confirm=true 才可执行")
     target_override, normalized_revision, payload_hash_override = _declared_claims(payload)
+    card_hash_override = _text_field(
+        payload.get("card_material_hash"), "card_material_hash", limit=128
+    )
     with state.db_lock:
         store = Store.open(state.context)
         try:
@@ -3931,8 +4640,23 @@ def execute_delivery_payload(state: _State, raw_id: str, payload: dict) -> dict:
                 revision=normalized_revision,
                 payload_hash=payload_hash_override,
             )
-            if task["target"] not in SIMULATED_TARGET_IDS:
-                raise ApiError(400, "target_not_available", "仅支持本地模拟出口")
+            if task["target"] not in ALL_TARGET_IDS:
+                raise ApiError(400, "target_not_available", "仅支持已注册的模拟或真实出口目标")
+            stored_card_hash = (
+                task.get("card_material_hash")
+                or (
+                    authorization.get("card_material_hash")
+                    if isinstance(authorization, dict)
+                    else None
+                )
+            )
+            if (
+                card_hash_override is not None
+                and stored_card_hash
+                and card_hash_override != stored_card_hash
+            ):
+                raise ApiError(409, "card_material_changed")
+            expected_card_hash = card_hash_override or stored_card_hash
             if task["status"] == "sent" or _delivery_record_for(
                 store,
                 lead_id=int(task["lead_id"]),
@@ -3953,12 +4677,48 @@ def execute_delivery_payload(state: _State, raw_id: str, payload: dict) -> dict:
                     )
                 )
                 return response
+            real_outbound = task["target"] in REAL_TARGET_IDS
+            if real_outbound:
+                lead = store.lead_context(int(task["lead_id"]))
+                if lead is None:
+                    raise ApiError(409, "source_unavailable", "lead_missing")
+                stored_confirmed = bool(
+                    isinstance(authorization, dict)
+                    and authorization.get("verify_confirmed")
+                )
+                verify_payload = dict(payload)
+                if stored_confirmed:
+                    verify_payload["confirm_unverified"] = True
+                gate = _delivery_verification(state, store, lead, verify_payload)
+                verification_json = json.dumps(
+                    gate["verification"], ensure_ascii=False, sort_keys=True
+                )
+                confirmed = 1 if (gate["verify_confirmed"] or stored_confirmed) else 0
+                with store._transaction() as connection:
+                    connection.execute(
+                        "UPDATE authorizations SET verification_json = ?, "
+                        "verify_confirmed = ? WHERE authorization_id = ?",
+                        (
+                            verification_json,
+                            confirmed,
+                            task["authorization_id"],
+                        ),
+                    )
+                    connection.execute(
+                        "UPDATE delivery_tasks SET verification_json = ?, "
+                        "verify_confirmed = ? WHERE delivery_task_id = ?",
+                        (verification_json, confirmed, task["delivery_task_id"]),
+                    )
+                sink = _build_real_sink(state, task["target"])
+            else:
+                sink = SimulatedIMCardSink()
             task_ref = "task-%d" % int(task["delivery_task_id"])
             result = execute_delivery(
                 store,
                 task_ref,
-                SimulatedIMCardSink(),
-                sender_id="simulated-service",
+                sink,
+                sender_id="real-service" if real_outbound else "simulated-service",
+                expected_card_material_hash=expected_card_hash,
             )
             if result.get("status") in ("refused", "blocked"):
                 raise ApiError(
@@ -3976,6 +4736,7 @@ def execute_delivery_payload(state: _State, raw_id: str, payload: dict) -> dict:
             response["ok"] = result.get("status") == "suppressed" or result.get("status") == "delivered"
             if result.get("status") == "suppressed":
                 response["duplicate"] = result.get("reason") in ("already_delivered", "sent")
+            response["card_material_hash"] = expected_card_hash
             return response
         finally:
             store.close()
@@ -4128,6 +4889,7 @@ def cancel_delivery_payload(state: _State, raw_id: str, payload: dict) -> dict:
                 actor="human",
                 reason=reason,
             )
+            real_outbound = authorization["target"] in REAL_TARGET_IDS
             return {
                 "ok": True,
                 "cancelled": result.get("status") == "revoked",
@@ -4138,10 +4900,10 @@ def cancel_delivery_payload(state: _State, raw_id: str, payload: dict) -> dict:
                 "revoked_at": result.get("revoked_at"),
                 "feedback_changed": False,
                 "deliveries_kept": True,
-                "simulated": True,
-                "real_outbound": False,
-                "simulated_only": True,
-                "notice": SIMULATED_NOTICE,
+                "simulated": not real_outbound,
+                "real_outbound": real_outbound,
+                "simulated_only": not real_outbound,
+                "notice": REAL_OUTBOUND_NOTICE if real_outbound else SIMULATED_NOTICE,
             }
         finally:
             store.close()
@@ -4156,7 +4918,11 @@ def delivery_feedback_payload(state: _State, raw_id: str, payload: dict) -> dict
     reply = payload.get("reply")
     if reply is None:
         raise ApiError(400, "reply_missing")
+    operator_id = _text_field(payload.get("operator_id"), "operator_id", limit=128)
+    event_id = _text_field(payload.get("event_id"), "event_id", limit=128)
+    source = _text_field(payload.get("source"), "source", limit=64) or "sidebar"
     target_override, normalized_revision, payload_hash_override = _declared_claims(payload)
+    card_sync = None
     with state.db_lock:
         store = Store.open(state.context)
         try:
@@ -4167,14 +4933,33 @@ def delivery_feedback_payload(state: _State, raw_id: str, payload: dict) -> dict
                 revision=normalized_revision,
                 payload_hash=payload_hash_override,
             )
-            if delivery["target"] not in SIMULATED_TARGET_IDS:
-                raise ApiError(409, "feedback_requires_simulated_delivery", "仅本地模拟出口交付可登记回执")
+            if delivery["target"] not in ALL_TARGET_IDS:
+                raise ApiError(
+                    409,
+                    "feedback_requires_registered_target",
+                    "仅已注册交付出口可登记回执",
+                )
             reference = delivery.get("delivery_ref") or (
                 "delivery-%d" % int(delivery["delivery_id"])
             )
             result = record_feedback(
-                store, delivery_id=int(delivery["delivery_id"]), reply=reply
+                store,
+                delivery_id=int(delivery["delivery_id"]),
+                reply=reply,
+                workspace_id=state.context.workspace,
+                client_id=state.context.client,
+                operator_id=operator_id,
+                event_id=event_id,
+                source=source,
             )
+            if delivery["target"] == "feishu_im":
+                card_sync = _sync_feishu_card_after_feedback(
+                    state,
+                    store,
+                    delivery,
+                    result,
+                    operator_id=operator_id,
+                )
             funnel = stats.funnel(store)
             record = next(
                 (
@@ -4191,8 +4976,89 @@ def delivery_feedback_payload(state: _State, raw_id: str, payload: dict) -> dict
         "feedback": result,
         "delivery": record,
         "funnel": funnel,
+        "card_sync": card_sync,
         "notice": "回执已登记到本工作区（A 已联系不计为成交，仅 D 计为成交）。",
     }
+
+
+def _sync_feishu_card_after_feedback(
+    state: _State,
+    store,
+    delivery: dict,
+    result: dict,
+    *,
+    operator_id: str | None,
+) -> dict:
+    """Best-effort cross-surface refresh after a sidebar feedback update."""
+    try:
+        copy = None
+        raw = delivery.get("card_snapshot_json")
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                copy = (
+                    parsed.get("card_copy")
+                    if isinstance(parsed.get("card_copy"), dict)
+                    else parsed
+                )
+        if not isinstance(copy, dict):
+            lead = store.lead_context(int(delivery["lead_id"]))
+            if lead is not None:
+                try:
+                    copy = _lead_copy_card(state, store, lead, regenerate=False)
+                except Exception:
+                    copy = None
+        if not isinstance(copy, dict):
+            return {
+                "synced": False,
+                "degraded": True,
+                "reason": "card_snapshot_missing",
+            }
+        updated_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        card = build_feishu_card(
+            copy,
+            workspace_id=state.context.workspace,
+            client_id=state.context.client,
+            delivery_id=delivery.get("delivery_ref")
+            or ("delivery-%d" % int(delivery["delivery_id"])),
+            lead_code=copy.get("lead_code") or delivery.get("lead_code"),
+            content_revision=delivery.get("content_revision"),
+            message_id=delivery.get("message_id"),
+            batch_id=delivery.get("batch_id"),
+            state=result.get("state"),
+            reply=result.get("reply"),
+            operator_id=operator_id,
+            updated_at=updated_at,
+        )
+        app_id = sinks_config.read_credential(
+            state.context, sinks_config.FEISHU_APP_ID_KEY
+        )
+        secret = sinks_config.read_credential(
+            state.context, sinks_config.FEISHU_APP_SECRET_NAME
+        )
+        if not app_id or not secret:
+            return {
+                "synced": False,
+                "degraded": True,
+                "reason": "feishu_credentials_missing",
+            }
+        return patch_card_message(
+            app_id,
+            secret,
+            delivery.get("external_id") or delivery.get("message_id") or "",
+            card,
+            opener=getattr(state.settings, "feishu_opener", None),
+            delivered_at=delivery.get("delivered_at"),
+        )
+    except Exception:
+        return {
+            "synced": False,
+            "degraded": True,
+            "reason": "feishu_patch_failed",
+        }
 
 
 def _preference_fields() -> list:
@@ -4714,6 +5580,7 @@ class _Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, "invalid_scope")
             ran_only = scope_value == "ran"
             matched_run = API_RUN_DETAIL_ROUTE.match(path)
+            matched_copy = API_LEAD_COPY_ROUTE.match(path)
             matched_preferences = API_PREFERENCES_ROUTE.match(path)
             matched_suggestions = API_SUGGESTIONS_ROUTE.match(path)
             if path == "/api/v1/packs":
@@ -4722,6 +5589,10 @@ class _Handler(BaseHTTPRequestHandler):
                 body = workspace_payload(self._state)
             elif path == "/api/v1/readiness":
                 body = readiness_payload(self._state)
+            elif path == API_SETTINGS_SINKS_ROUTE:
+                body = settings_sinks_payload(self._state)
+            elif path == API_SINKS_FEISHU_CHATS_ROUTE:
+                body = feishu_chats_payload(self._state)
             elif path == "/api/v1/query-plan":
                 body = query_plan_payload(self._state, fields)
             elif path == "/api/v1/runs":
@@ -4730,6 +5601,13 @@ class _Handler(BaseHTTPRequestHandler):
                 body = rejudge_queue_payload(self._state)
             elif path == "/api/v1/deliveries":
                 body = deliveries_payload(self._state, ran_only=ran_only)
+            elif matched_copy is not None:
+                body = lead_copy_payload(
+                    self._state,
+                    unquote(matched_copy.group(1)),
+                    fields,
+                    regenerate=False,
+                )
             elif matched_run is not None:
                 body = run_detail_payload(self._state, unquote(matched_run.group(1)))
             elif matched_preferences is not None or matched_suggestions is not None:
@@ -4915,10 +5793,26 @@ class _Handler(BaseHTTPRequestHandler):
                 body = test_llm_payload(self._state, payload)
             elif path == API_SETTINGS_SOURCES_ROUTE:
                 body = configure_source_payload(self._state, payload)
+            elif path == API_SETTINGS_SINKS_ROUTE:
+                body = update_sinks_payload(self._state, payload)
+            elif path == API_SINKS_TEST_ROUTE:
+                body = sink_test_payload(self._state, payload)
+            elif path == API_SINKS_FEISHU_WS_ROUTE:
+                body = feishu_ws_payload(self._state, payload)
             else:
                 matched = API_REVIEW_ROUTE.match(path)
                 if matched is not None:
                     body = review_lead(self._state, unquote(matched.group(1)), payload)
+                    self._api_send(200, body)
+                    return
+                matched = API_LEAD_COPY_ROUTE.match(path)
+                if matched is not None:
+                    body = lead_copy_payload(
+                        self._state,
+                        unquote(matched.group(1)),
+                        payload,
+                        regenerate=False,
+                    )
                     self._api_send(200, body)
                     return
                 matched = API_VERIFY_ROUTE.match(path)
@@ -4992,6 +5886,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if (
             path in API_READ_ROUTES
+            or API_LEAD_COPY_ROUTE.match(path)
             or API_RUN_DETAIL_ROUTE.match(path)
             or API_PREFERENCES_ROUTE.match(path)
             or API_SUGGESTIONS_ROUTE.match(path)
@@ -5086,6 +5981,7 @@ def serve(
         server.serve_forever(0.05)
     finally:
         state.shutdown_runs()
+        state.shutdown_sinks()
         server.server_close()
     return 0
 

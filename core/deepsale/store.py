@@ -276,6 +276,24 @@ CREATE TABLE IF NOT EXISTS feedback_events(
     recorded_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS feedback_callback_events(
+    event_id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    delivery_ref TEXT NOT NULL,
+    processed_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS card_copy_cache(
+    cache_key TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    lead_id INTEGER NOT NULL,
+    content_revision TEXT NOT NULL,
+    pack_version TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    model TEXT NOT NULL,
+    cases_hash TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS export_logs(
     export_id INTEGER PRIMARY KEY AUTOINCREMENT,
     workspace_id TEXT NOT NULL,
@@ -338,6 +356,19 @@ _ADDED_COLUMNS = (
     ("deliveries", "content_revision", "TEXT"),
     ("deliveries", "payload_hash", "TEXT"),
     ("deliveries", "workspace_id", "TEXT"),
+    ("deliveries", "external_id", "TEXT"),
+    ("deliveries", "chat_id", "TEXT"),
+    ("deliveries", "card_snapshot_json", "TEXT"),
+    ("deliveries", "card_material_hash", "TEXT"),
+    ("feedback_events", "operator_id", "TEXT"),
+    ("feedback_events", "source", "TEXT"),
+    ("feedback_events", "last_event_id", "TEXT"),
+    ("authorizations", "card_material_hash", "TEXT"),
+    ("authorizations", "verification_json", "TEXT"),
+    ("authorizations", "verify_confirmed", "INTEGER"),
+    ("delivery_tasks", "card_material_hash", "TEXT"),
+    ("delivery_tasks", "verification_json", "TEXT"),
+    ("delivery_tasks", "verify_confirmed", "INTEGER"),
     ("runs", "config_json", "TEXT"),
     ("judgments", "failure_count", "INTEGER"),
     ("judgments", "last_failure_at", "TEXT"),
@@ -352,6 +383,8 @@ _ADDED_COLUMNS = (
 _ADDED_INDEXES = (
     "CREATE INDEX IF NOT EXISTS decisions_lead ON decisions(lead_id, content_id)",
     "CREATE INDEX IF NOT EXISTS deliveries_bound ON deliveries(lead_id, content_id, target)",
+    "CREATE INDEX IF NOT EXISTS card_copy_cache_lookup ON card_copy_cache("
+    "workspace_id, lead_id, content_revision, pack_version, platform, model, cases_hash)",
 )
 
 
@@ -1196,6 +1229,128 @@ class Store:
                     reject_text,
                 ),
             )
+
+    def latest_judgment(self, lead_id: int, content_id: int) -> dict | None:
+        """Latest stored judgment for one lead content revision."""
+        row = self._connection.execute(
+            "SELECT judgment_id, disposition, reject_code, reject_text, "
+            "rules_fingerprint, judge_version, timeval_status, evidence_json, "
+            "error_code, failure_reason, judged_at "
+            "FROM judgments WHERE lead_id = ? AND content_id = ? "
+            "ORDER BY judgment_id DESC LIMIT 1",
+            (int(lead_id), int(content_id)),
+        ).fetchone()
+        if row is None:
+            return None
+        document = dict(row)
+        try:
+            document["evidence"] = json.loads(row["evidence_json"] or "{}")
+        except (TypeError, ValueError):
+            document["evidence"] = {}
+        return document
+
+    def card_copy_cache_get(
+        self,
+        *,
+        workspace_id: str,
+        lead_id: int,
+        content_revision: str,
+        pack_version: str,
+        platform: str,
+        model: str,
+        cases_hash: str,
+    ) -> dict | None:
+        scoped_workspace = workspace_id
+        row = self._connection.execute(
+            "SELECT payload_json, created_at FROM card_copy_cache WHERE cache_key = ?",
+            (
+                self._card_copy_cache_key(
+                    workspace_id=scoped_workspace,
+                    lead_id=lead_id,
+                    content_revision=content_revision,
+                    pack_version=pack_version,
+                    platform=platform,
+                    model=model,
+                    cases_hash=cases_hash,
+                ),
+            ),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row["payload_json"])
+        except (TypeError, ValueError):
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def card_copy_cache_put(
+        self,
+        *,
+        workspace_id: str,
+        lead_id: int,
+        content_revision: str,
+        pack_version: str,
+        platform: str,
+        model: str,
+        cases_hash: str,
+        payload: dict,
+    ) -> None:
+        scoped_workspace = workspace_id
+        key = self._card_copy_cache_key(
+            workspace_id=scoped_workspace,
+            lead_id=lead_id,
+            content_revision=content_revision,
+            pack_version=pack_version,
+            platform=platform,
+            model=model,
+            cases_hash=cases_hash,
+        )
+        with self._transaction() as connection:
+            connection.execute(
+                "INSERT INTO card_copy_cache(cache_key, workspace_id, lead_id, "
+                "content_revision, pack_version, platform, model, cases_hash, "
+                "payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(cache_key) DO UPDATE SET payload_json = excluded.payload_json, "
+                "created_at = excluded.created_at",
+                (
+                    key,
+                    workspace_id,
+                    int(lead_id),
+                    content_revision,
+                    pack_version,
+                    platform,
+                    model,
+                    cases_hash,
+                    json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                    _now(),
+                ),
+            )
+
+    @staticmethod
+    def _card_copy_cache_key(
+        *,
+        workspace_id: str,
+        lead_id: int,
+        content_revision: str,
+        pack_version: str,
+        platform: str,
+        model: str,
+        cases_hash: str,
+    ) -> str:
+        identity = json.dumps(
+            [
+                workspace_id,
+                int(lead_id),
+                content_revision,
+                pack_version,
+                platform,
+                model,
+                cases_hash,
+            ],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
     def queue_needs_rejudge(self) -> list[dict]:
         """Only technical failures that no human decision or delivery protects."""

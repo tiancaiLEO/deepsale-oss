@@ -916,6 +916,125 @@ def _tuning_terms(code: str, pack, query: str, city: str | None) -> tuple[str, l
     return "no_change", [], "记录拒因供人工调整词表"
 
 
+def _service_query_terms(pack, categories: list[str]) -> dict[str, list[str]]:
+    taxonomy = getattr(pack, "service_taxonomy", {}) or {}
+    mapping: dict[str, list[str]] = {}
+    for category in categories:
+        if not isinstance(category, str) or not category.strip():
+            continue
+        name = category.strip()
+        terms = [name]
+        synonyms = taxonomy.get(name) if isinstance(taxonomy, dict) else None
+        if isinstance(synonyms, str):
+            synonyms = (synonyms,)
+        if isinstance(synonyms, (list, tuple)):
+            for item in synonyms:
+                if isinstance(item, str) and item.strip() and item.strip() not in terms:
+                    terms.append(item.strip())
+        mapping[name] = terms
+    return mapping
+
+
+def _query_matches_terms(query: str, terms: list[str]) -> bool:
+    folded = query.casefold()
+    for term in terms:
+        if isinstance(term, str) and term.strip() and term.casefold() in folded:
+            return True
+    return False
+
+
+def _feedback_weighting_for(
+    store,
+    pack,
+    *,
+    task_id,
+    pack_version,
+) -> dict:
+    default = {
+        "preferred_services": [],
+        "suppressed_services": [],
+        "service_scores": {},
+        "boosted_queries": [],
+        "demoted_queries": [],
+        "applied": False,
+        "note": "本工作区暂无可用于调词的反馈权重。",
+    }
+    if store is None:
+        return default
+    try:
+        profile = build_feedback_profile(
+            store,
+            pack,
+            task_id=task_id,
+            pack_version=pack_version,
+        )
+    except Exception:
+        return default
+    preferred = [
+        item
+        for item in (profile.get("preferred_services") or [])
+        if isinstance(item, str) and item.strip()
+    ]
+    suppressed = [
+        item
+        for item in (profile.get("suppressed_services") or [])
+        if isinstance(item, str) and item.strip()
+    ]
+    scores = profile.get("service_scores") if isinstance(profile.get("service_scores"), dict) else {}
+    return {
+        "preferred_services": preferred,
+        "suppressed_services": suppressed,
+        "service_scores": {
+            str(key): int(value)
+            for key, value in scores.items()
+            if isinstance(key, str)
+            and isinstance(value, int)
+            and not isinstance(value, bool)
+        },
+        "boosted_queries": [],
+        "demoted_queries": [],
+        "applied": False,
+        "note": "依据本工作区执行反馈：D 成单服务优先、持续不感兴趣且零成单服务后置；不修改行业包源文件。",
+    }
+
+
+def _apply_feedback_weighting(queries: list[str], weighting: dict, pack) -> list[str]:
+    preferred = weighting.get("preferred_services") or []
+    suppressed = weighting.get("suppressed_services") or []
+    if not preferred and not suppressed:
+        return list(queries)
+    preferred_terms = _service_query_terms(pack, preferred)
+    suppressed_terms = _service_query_terms(pack, suppressed)
+    boosted: list[str] = []
+    demoted: list[str] = []
+    neutral: list[str] = []
+    for query in queries:
+        if any(
+            _query_matches_terms(query, terms)
+            for terms in preferred_terms.values()
+        ):
+            boosted.append(query)
+        elif any(
+            _query_matches_terms(query, terms)
+            for terms in suppressed_terms.values()
+        ):
+            demoted.append(query)
+        else:
+            neutral.append(query)
+    weighting["boosted_queries"] = list(boosted)
+    weighting["demoted_queries"] = list(demoted)
+    weighting["applied"] = bool(boosted or demoted)
+    if not weighting["applied"]:
+        weighting["note"] = "存在反馈权重但当前候选词未命中对应服务词，排序未变化。"
+    elif boosted and demoted:
+        weighting["note"] = "已将 D 成单服务相关候选词提权前排，并将持续不感兴趣服务相关候选词降权后置；不修改行业包源文件。"
+    elif boosted:
+        weighting["note"] = "已将 D 成单服务相关候选词提权前排；不修改行业包源文件。"
+    else:
+        weighting["note"] = "已将持续不感兴趣且零成单服务相关候选词降权后置；不修改行业包源文件。"
+    return boosted + neutral + demoted
+
+
 def tune_queries(
     queries: list[str],
     histogram: dict,
@@ -1170,6 +1289,15 @@ def build_plan(
         candidate_queries = _dedupe(list(base_pool) + list(clean_digested) + list(tuned))
     else:
         candidate_queries = _dedupe(list(clean_digested) + list(tuned))
+    feedback_weighting = _feedback_weighting_for(
+        store,
+        pack,
+        task_id=task_id,
+        pack_version=getattr(pack, "version", None),
+    )
+    candidate_queries = _apply_feedback_weighting(
+        candidate_queries, feedback_weighting, pack
+    )
     active, audit = _reconcile_queries(
         candidate_queries, state, chosen_max, rotate_untried=rotate_untried
     )
@@ -1184,6 +1312,7 @@ def build_plan(
         "queries": active,
         "tuning": tuning,
         "reject_histogram": hist,
+        "feedback_weighting": feedback_weighting,
         "min_tuning_count": int(min_tuning_count),
         "word_audit": audit,
         "early_stop": early_stop,

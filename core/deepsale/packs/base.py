@@ -111,6 +111,51 @@ def _text_mapping(value, name: str) -> Mapping[str, str]:
     return MappingProxyType(normalized)
 
 
+def _optional_copy_text(value, name: str) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, Mapping):
+        return json.dumps(
+            {str(key): item for key, item in value.items()},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+    if isinstance(value, (list, tuple)):
+        return json.dumps(list(value), ensure_ascii=False, sort_keys=True)
+    raise InvalidPack("%s must be a string, list or object" % name)
+
+
+def _optional_copy_rules(value, name: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        text = value.strip()
+        return (text,) if text else ()
+    if isinstance(value, Mapping):
+        return tuple(
+            json.dumps(
+                {str(key): item},
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+            for key, item in value.items()
+        )
+    out: list[str] = []
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            if isinstance(item, str):
+                if item.strip():
+                    out.append(item.strip())
+            elif isinstance(item, Mapping):
+                out.append(json.dumps(dict(item), ensure_ascii=False, sort_keys=True))
+            else:
+                raise InvalidPack("%s must contain strings or objects" % name)
+        return tuple(out)
+    raise InvalidPack("%s must be a string, list or object" % name)
+
+
 def _boundary_examples(value) -> tuple[Mapping[str, str], ...]:
     if value is None:
         return ()
@@ -393,6 +438,8 @@ class IndustryPack:
     service_focus_shapes: Mapping[str, tuple[Mapping[str, tuple[str, ...]], ...]] = field(
         default_factory=dict
     )
+    copy_persona: str = ""
+    outreach_rules: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -458,6 +505,16 @@ class IndustryPack:
             self,
             "service_focus_shapes",
             _focus_shapes(self.service_focus_shapes),
+        )
+        object.__setattr__(
+            self,
+            "copy_persona",
+            _optional_copy_text(self.copy_persona, "copy_persona"),
+        )
+        object.__setattr__(
+            self,
+            "outreach_rules",
+            _optional_copy_rules(self.outreach_rules, "outreach_rules"),
         )
 
     @property
@@ -559,4 +616,6 @@ class IndustryPack:
             service_search_seeds=payload.get("service_search_seeds"),
             service_focus_notes=payload.get("service_focus_notes"),
             service_focus_shapes=payload.get("service_focus_shapes"),
+            copy_persona=payload.get("copy_persona"),
+            outreach_rules=payload.get("outreach_rules"),
         )

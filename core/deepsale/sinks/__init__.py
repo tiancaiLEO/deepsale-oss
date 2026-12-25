@@ -35,6 +35,7 @@ class SinkResult:
     status: str
     detail: str = ""
     external_id: str | None = None
+    chat_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.status not in OUTCOMES:
@@ -51,12 +52,13 @@ def normalize_result(value) -> SinkResult:
         status = str(value.get("status") or value.get("outcome") or "").strip().casefold()
         detail = str(value.get("detail") or value.get("reason") or "")
         external = value.get("external_id")
+        chat = value.get("chat_id")
         if status in _SUCCESS_WORDS:
-            return SinkResult(SUCCESS, detail, external)
+            return SinkResult(SUCCESS, detail, external, chat)
         if status in _FAILED_WORDS:
-            return SinkResult(FAILED, detail, external)
+            return SinkResult(FAILED, detail, external, chat)
         if status in _AMBIGUOUS_WORDS:
-            return SinkResult(AMBIGUOUS, detail, external)
+            return SinkResult(AMBIGUOUS, detail, external, chat)
     return SinkResult(AMBIGUOUS, "sink_outcome_unknown")
 
 

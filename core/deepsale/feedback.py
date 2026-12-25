@@ -114,7 +114,8 @@ def _delivery(store, delivery_id):
     connection = store._connection
     if isinstance(delivery_id, int) and not isinstance(delivery_id, bool):
         return connection.execute(
-            "SELECT d.*, l.task_id, l.client, t.workspace_id FROM deliveries d "
+            "SELECT d.*, l.task_id, l.client, t.workspace_id, "
+            "t.workspace_id AS task_workspace FROM deliveries d "
             "JOIN leads l ON l.lead_id = d.lead_id "
             "JOIN tasks t ON t.task_id = l.task_id WHERE d.delivery_id = ?",
             (delivery_id,),
@@ -123,14 +124,16 @@ def _delivery(store, delivery_id):
         text = delivery_id.strip()
         if text.startswith("delivery-") and text[9:].isdigit():
             return connection.execute(
-                "SELECT d.*, l.task_id, l.client, t.workspace_id FROM deliveries d "
+                "SELECT d.*, l.task_id, l.client, t.workspace_id, "
+                "t.workspace_id AS task_workspace FROM deliveries d "
                 "JOIN leads l ON l.lead_id = d.lead_id "
                 "JOIN tasks t ON t.task_id = l.task_id WHERE d.delivery_ref = ?",
                 (text,),
             ).fetchone()
         if text.isdigit():
             return connection.execute(
-                "SELECT d.*, l.task_id, l.client, t.workspace_id FROM deliveries d "
+                "SELECT d.*, l.task_id, l.client, t.workspace_id, "
+                "t.workspace_id AS task_workspace FROM deliveries d "
                 "JOIN leads l ON l.lead_id = d.lead_id "
                 "JOIN tasks t ON t.task_id = l.task_id WHERE d.delivery_id = ?",
                 (int(text),),
@@ -148,9 +151,40 @@ def record_feedback(
     batch_id: str | None = None,
     content_revision=None,
     client_id: str | None = None,
+    operator_id: str | None = None,
+    event_id: str | None = None,
+    source: str = "sidebar",
+    allowed_operators=None,
 ) -> dict:
     """Record one reply against one delivered message; repeats are idempotent."""
     parsed = parse_feedback(reply)
+    if allowed_operators is not None:
+        if isinstance(allowed_operators, str):
+            allowed_list = [allowed_operators]
+        elif isinstance(allowed_operators, (list, tuple, set)):
+            allowed_list = [str(item) for item in allowed_operators if item]
+        else:
+            allowed_list = []
+        if allowed_list and (not isinstance(operator_id, str) or operator_id not in allowed_list):
+            raise FeedbackInvalid("operator_not_allowed")
+    if operator_id is not None:
+        if not isinstance(operator_id, str) or not operator_id.strip():
+            raise FeedbackInvalid("operator_id_invalid")
+        operator_id = operator_id.strip()
+        if any(ord(character) < 32 for character in operator_id):
+            raise FeedbackInvalid("operator_id_invalid")
+    if event_id is not None:
+        if (
+            not isinstance(event_id, str)
+            or not event_id.strip()
+            or len(event_id.strip()) > 128
+            or any(ord(character) < 32 for character in event_id)
+        ):
+            raise FeedbackInvalid("event_id_invalid")
+        event_id = event_id.strip()
+    chosen_source = (
+        source.strip() if isinstance(source, str) and source.strip() else "sidebar"
+    )[:64]
     if client_id is not None and client_id != store.context.client:
         raise WorkspaceMismatch("client_does_not_own_this_workspace")
     delivery = _delivery(store, delivery_id)
@@ -158,10 +192,15 @@ def record_feedback(
         raise FeedbackInvalid("delivery_missing")
     if delivery["client"] != store.context.client:
         raise WorkspaceMismatch("delivery_belongs_to_another_client")
-    if workspace_id is not None and workspace_id not in (
+    workspace_aliases = {
         delivery["workspace_id"],
         store.context.workspace,
-    ):
+        store.context.client,
+        str(store.context.workspace).rsplit("/", 1)[-1],
+    }
+    if "task_workspace" in delivery.keys() and delivery["task_workspace"]:
+        workspace_aliases.add(delivery["task_workspace"])
+    if workspace_id is not None and workspace_id not in workspace_aliases:
         raise WorkspaceMismatch("delivery_belongs_to_another_workspace")
     message = original_message_id or delivery["message_id"]
     if not message:
@@ -196,26 +235,71 @@ def record_feedback(
         )
     )
     with store._transaction() as connection:
-        existing = connection.execute(
-            "SELECT * FROM feedback_events WHERE identity_key = ?", (identity,)
-        ).fetchone()
-        if existing is not None:
-            if existing["state"] == parsed["state"]:
+        if event_id is not None:
+            processed = connection.execute(
+                "SELECT event_id, workspace_id, delivery_ref FROM feedback_callback_events "
+                "WHERE event_id = ?",
+                (event_id,),
+            ).fetchone()
+            if processed is not None:
                 return {
                     "recorded": False,
                     "duplicate": True,
                     "delivery_id": reference,
                     "reply": parsed["reply"],
                     "state": parsed["state"],
+                    "event_id": event_id,
+                    "duplicate_event": True,
+                    "feedback_rows": int(
+                        connection.execute(
+                            "SELECT COUNT(*) FROM feedback_events"
+                        ).fetchone()[0]
+                    ),
+                }
+        existing = connection.execute(
+            "SELECT * FROM feedback_events WHERE identity_key = ?", (identity,)
+        ).fetchone()
+        if existing is not None:
+            if existing["state"] == parsed["state"]:
+                if event_id is not None:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO feedback_callback_events("
+                        "event_id, workspace_id, delivery_ref, processed_at) "
+                        "VALUES (?, ?, ?, ?)",
+                        (event_id, delivery["workspace_id"], reference, now()),
+                    )
+                return {
+                    "recorded": False,
+                    "duplicate": True,
+                    "delivery_id": reference,
+                    "reply": parsed["reply"],
+                    "state": parsed["state"],
+                    "event_id": event_id,
                     "feedback_rows": int(
                         connection.execute("SELECT COUNT(*) FROM feedback_events").fetchone()[0]
                     ),
                 }
             connection.execute(
-                "UPDATE feedback_events SET reply = ?, state = ?, updated_at = ? "
+                "UPDATE feedback_events SET reply = ?, state = ?, updated_at = ?, "
+                "operator_id = ?, source = COALESCE(?, source), last_event_id = ? "
                 "WHERE identity_key = ?",
-                (parsed["reply"], parsed["state"], now(), identity),
+                (
+                    parsed["reply"],
+                    parsed["state"],
+                    now(),
+                    operator_id,
+                    chosen_source,
+                    event_id,
+                    identity,
+                ),
             )
+            if event_id is not None:
+                connection.execute(
+                    "INSERT OR IGNORE INTO feedback_callback_events("
+                    "event_id, workspace_id, delivery_ref, processed_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (event_id, delivery["workspace_id"], reference, now()),
+                )
             return {
                 "recorded": True,
                 "duplicate": False,
@@ -223,11 +307,15 @@ def record_feedback(
                 "delivery_id": reference,
                 "reply": parsed["reply"],
                 "state": parsed["state"],
+                "operator_id": operator_id,
+                "source": chosen_source,
+                "event_id": event_id,
             }
         connection.execute(
             "INSERT INTO feedback_events(identity_key, workspace_id, client_id, delivery_ref, "
             "delivery_row_id, original_message_id, batch_id, content_revision, reply, state, "
-            "recorded_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "recorded_at, updated_at, operator_id, source, last_event_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 identity,
                 delivery["workspace_id"],
@@ -241,14 +329,27 @@ def record_feedback(
                 parsed["state"],
                 now(),
                 now(),
+                operator_id,
+                chosen_source,
+                event_id,
             ),
         )
+        if event_id is not None:
+            connection.execute(
+                "INSERT OR IGNORE INTO feedback_callback_events("
+                "event_id, workspace_id, delivery_ref, processed_at) "
+                "VALUES (?, ?, ?, ?)",
+                (event_id, delivery["workspace_id"], reference, now()),
+            )
         return {
             "recorded": True,
             "duplicate": False,
             "delivery_id": reference,
             "reply": parsed["reply"],
             "state": parsed["state"],
+            "operator_id": operator_id,
+            "source": chosen_source,
+            "event_id": event_id,
         }
 
 

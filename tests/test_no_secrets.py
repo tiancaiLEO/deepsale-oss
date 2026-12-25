@@ -319,8 +319,19 @@ _RULES: tuple[Rule, ...] = (
         re.compile(
             r"(?<![A-Za-z0-9_])(?:"
             + "|".join(re.escape(p) for p in _FEISHU_ID_PREFIXES)
-            + r")[A-Za-z0-9]{12,}"
+            + r")[A-Za-z0-9]{12,}(?![A-Za-z0-9])"
         ),
+    ),
+    Rule(
+        "sink_env_secret_assignment",
+        "key_or_token",
+        re.compile(
+            _NAME_LEAD
+            + r"(?:DEEPSALE_)?(?:FEISHU_APP_SECRET|WECOM_SECRET|WECOM_WEBHOOK|FEISHU_WEBHOOK)"
+            + _NAME_TAIL
+            + r"['\"]?\s*[:=]\s*(?P<q>['\"]?)(?P<v>[^\s'\"#]{8,})(?P=q)",
+        ),
+        _skip_placeholder_secret,
     ),
     Rule(
         "wecom_corp_id",
@@ -765,6 +776,41 @@ def _markers() -> list[tuple[str, str, str]]:
             "im_or_sheet_id",
             "feishu_chat_id",
             _lit("oc", "_", "0123456789abcdef"),
+        ),
+        (
+            "im_or_sheet_id",
+            "feishu_app_cli_id",
+            _lit("cl", "i_", "a1B2c3D4e5F6g7H8"),
+        ),
+        (
+            "im_or_sheet_id",
+            "feishu_user_ou_id",
+            _lit("o", "u_", "0123456789abcdef0123456789abcdef"),
+        ),
+        (
+            "im_or_sheet_id",
+            "feishu_union_on_id",
+            _lit("o", "n_", "AbCdEf012345"),
+        ),
+        (
+            "key_or_token",
+            "deep_sale_feishu_app_secret_env",
+            _lit("DEEPSALE_", "FEISHU_", "APP_", "SECRET", "=", "SyntheticSecretValue1234"),
+        ),
+        (
+            "key_or_token",
+            "deep_sale_wecom_secret_env",
+            _lit("DEEPSALE_", "WECOM_", "SECRET", "=", "SyntheticWeComValue1234"),
+        ),
+        (
+            "key_or_token",
+            "deep_sale_wecom_webhook_env",
+            _lit("DEEPSALE_", "WECOM_", "WEBHOOK", "=", "https", "://example.invalid/hook/abc"),
+        ),
+        (
+            "webhook",
+            "wecom_robot_webhook",
+            _lit("https", "://", _WEBHOOK_HOSTS[2], "/send?key=", "A" * 24),
         ),
         (
             "private_repo",

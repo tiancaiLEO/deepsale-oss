@@ -335,6 +335,16 @@ class LLMJudgeConfig:
         return _config_from_values(values)
 
 
+def load_llm_config(context) -> LLMJudgeConfig:
+    """Load the workspace-scoped OpenAI-compatible gateway configuration.
+
+    Card copy shares the exact same credential source and gateway contract as
+    the Phase 1.1 judge; a missing or invalid configuration is a typed error
+    the caller may degrade from.
+    """
+    return LLMJudgeConfig.from_workspace(context)
+
+
 def _parse_bool_flag(value: str | None) -> bool:
     if value is None:
         return False
