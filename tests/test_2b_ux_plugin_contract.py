@@ -42,7 +42,7 @@ def test_plugin_ux_markers_and_built_sync() -> None:
         "取消/撤出待推送",
         "sidebar_withdraw",
         "不会发生任何外发",
-        "提示：直接用自然语言描述目标客户与诉求；真实跑批前会自动结合当前行业包与目标城市消化生成小红书买家检索词（可用「词」锁定精确词）。",
+        "提示：直接用自然语言描述目标客户与诉求；真实跑批前会自动结合当前行业包与目标城市消化生成买家检索词（可用「词」锁定精确词）。",
         "selectedPackKey",
         "onSelectPackKey",
         "nextStopNotice",
