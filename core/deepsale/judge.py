@@ -265,6 +265,12 @@ def worth_promoting(signal: LeadSignal, spec, packet: dict) -> bool:
 
 
 def _semantic_decide(signal: LeadSignal, spec, packet: dict, timeval_status: str) -> tuple[str, str | None, str | None]:
+    if getattr(spec, "strict_time_window", False) and timeval_status == "unknown":
+        return (
+            "rejected",
+            "publish_time_unknown",
+            "Publish time is unknown; task requires a strict time window.",
+        )
     if timeval_status == "expired":
         return "rejected", "expired", "Past the task time window."
     parts = extract_signal_parts(signal)
@@ -352,6 +358,12 @@ def decide_disposition(signal: LeadSignal, spec, packet: dict, timeval_status: s
     """Return (disposition, reject_code, reject_text)."""
     if isinstance(packet, dict) and packet.get("schema") == "high_ticket_v1":
         return _semantic_decide(signal, spec, packet, timeval_status)
+    if getattr(spec, "strict_time_window", False) and timeval_status == "unknown":
+        return (
+            "rejected",
+            "publish_time_unknown",
+            "Publish time is unknown; task requires a strict time window.",
+        )
     if timeval_status == "expired":
         return "rejected", "expired", "Past the task time window."
     # The task's named exclusions and the pack's own rules are checked before any
@@ -378,14 +390,41 @@ def decide_disposition(signal: LeadSignal, spec, packet: dict, timeval_status: s
     return "rejected", "no_demand", "No direct demand and not promotable."
 
 
+def _signal_time_candidates(signal: LeadSignal) -> list:
+    extended = getattr(signal, "extended", None)
+    candidates: list = []
+    if isinstance(extended, dict):
+        list_time = extended.get("list_time")
+        if list_time not in (None, ""):
+            candidates.append(list_time)
+    published = getattr(signal, "published_at", None)
+    if published not in (None, "") and published not in candidates:
+        candidates.append(published)
+    return candidates
+
+
+def _signal_time_value(signal: LeadSignal):
+    candidates = _signal_time_candidates(signal)
+    return candidates[0] if candidates else None
+
+
 def _timeval(signal: LeadSignal, spec) -> str:
-    return compute(
-        signal.published_at,
-        now=spec.now,
-        timezone=spec.timezone,
-        time_window_days=spec.time_window_days,
-        urgency_hours=spec.urgency_hours,
-    ).status
+    candidates = _signal_time_candidates(signal)
+    if not candidates:
+        candidates = [None]
+    last_status = "unknown"
+    for value in candidates:
+        status = compute(
+            value,
+            now=spec.now,
+            timezone=spec.timezone,
+            time_window_days=spec.time_window_days,
+            urgency_hours=spec.urgency_hours,
+        ).status
+        if status != "unknown":
+            return status
+        last_status = status
+    return last_status
 
 
 def _judge_model_object(
@@ -731,7 +770,7 @@ def judge_batch(store, spec, judge_client, *, signals) -> dict:
             rules_fingerprint=spec.rules_fingerprint,
             judge_version=judge_client.version,
             spec=spec,
-            published_at=signal.published_at,
+            published_at=_signal_time_value(signal),
             signal=signal,
         )
         timeval_status = _timeval(signal, spec)

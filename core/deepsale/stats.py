@@ -14,6 +14,10 @@ that answered only ``A`` therefore shows ``contacted == 1`` with ``deal == 0``.
 from __future__ import annotations
 
 import json
+import os
+import re
+from datetime import datetime, timezone
+from pathlib import Path
 
 # A funnel key set is part of the 1E contract: the sidebar, the command and the
 # tests all name the same twelve numbers.
@@ -48,11 +52,14 @@ FEEDBACK_STATES = {
 }
 
 
-def _scope(task_id, batch_id, *, lead_column: str = "l") -> tuple[str, list]:
+def _scope(task_id, batch_id, *, lead_column: str = "l", ran_only: bool = False) -> tuple[str, list]:
     """One WHERE fragment that scopes leads to a task and/or an observed batch.
 
     A batch touches a lead when it observed that lead's source object under the
     task that owns the batch; the lead row itself may predate the batch.
+    ``ran_only`` keeps only leads first seen by a batch that an actual run
+    produced (``runs.batch_id``), which is the sidebar's "只看跑过的批次"
+    range; seeded/historical batches without a run record stay in "全部历史".
     """
     clauses = []
     params: list = []
@@ -65,6 +72,11 @@ def _scope(task_id, batch_id, *, lead_column: str = "l") -> tuple[str, list]:
             "WHERE ob.batch_id = ? AND ob.source_id = %s.source_id)" % lead_column
         )
         params.append(str(batch_id))
+    if ran_only:
+        clauses.append(
+            "%s.first_batch_id IN (SELECT batch_id FROM runs "
+            "WHERE batch_id IS NOT NULL AND batch_id <> '')" % lead_column
+        )
     return (" AND ".join(clauses), params)
 
 
@@ -165,12 +177,12 @@ def _feedback_by_delivery(store, cards: dict) -> dict:
     return events
 
 
-def _scoped_leads(store, *, task_id=None, batch_id=None) -> list[dict]:
+def _scoped_leads(store, *, task_id=None, batch_id=None, ran_only: bool = False) -> list[dict]:
     """Every stored lead in scope, with the current revision and its owner."""
-    where, params = _scope(task_id, batch_id)
+    where, params = _scope(task_id, batch_id, ran_only=ran_only)
     query = (
         "SELECT l.lead_id, l.code, l.task_id, l.content_id, l.first_batch_id, "
-        "l.source_id FROM leads l"
+        "l.source_id, l.created_at FROM leads l"
     )
     if where:
         query += " WHERE " + where
@@ -198,9 +210,9 @@ def _bucket(judgment, decision) -> str:
     return "unresolved"
 
 
-def funnel(store, *, task_id=None, batch_id=None) -> dict:
+def funnel(store, *, task_id=None, batch_id=None, ran_only: bool = False) -> dict:
     """The twelve locked counters for one task or batch of this workspace."""
-    leads = _scoped_leads(store, task_id=task_id, batch_id=batch_id)
+    leads = _scoped_leads(store, task_id=task_id, batch_id=batch_id, ran_only=ran_only)
     pairs = [(lead["lead_id"], lead["content_id"]) for lead in leads]
     judgments = _latest_judgments(store, pairs)
     decisions = _decisions(store, pairs)
@@ -366,6 +378,7 @@ def lead_list(
     state=None,
     pack=None,
     limit: int = 100,
+    ran_only: bool = False,
 ) -> list[dict]:
     """Redacted lead views for the sidebar, the command and the HTTP surface."""
     if limit is None:
@@ -376,7 +389,7 @@ def lead_list(
         limit = 100
     if limit < 1:
         limit = 1
-    leads = _scoped_leads(store, task_id=task_id, batch_id=batch_id)
+    leads = _scoped_leads(store, task_id=task_id, batch_id=batch_id, ran_only=ran_only)
     pairs = [(lead["lead_id"], lead["content_id"]) for lead in leads]
     judgments = _latest_judgments(store, pairs)
     decisions = _decisions(store, pairs)
@@ -456,6 +469,19 @@ def lead_list(
                 "code": judgment.get("reject_code"),
                 "text": judgment.get("reject_text"),
             }
+        extended = document.get("extended") if isinstance(document.get("extended"), dict) else {}
+        analysis = {
+            "classification": evidence.get("classification"),
+            "intent_tier": evidence.get("intent_tier"),
+            "task_match": evidence.get("task_match"),
+            "worth_following": evidence.get("worth_following"),
+            "confidence": evidence.get("confidence"),
+            "reason": evidence.get("reason"),
+            "evidence_quote": evidence.get("evidence_quote"),
+            "missing_fields": evidence.get("missing_fields") or [],
+            "window": evidence.get("window"),
+            "side": evidence.get("side"),
+        }
         documents.append(
             {
                 "lead_id": document["lead_id"],
@@ -467,6 +493,9 @@ def lead_list(
                 "stable_source_id": document["stable_source_id"],
                 "parent_stable_source_id": document["parent_stable_source_id"],
                 "author_display": document["author_display"],
+                "title": extended.get("title") if isinstance(extended.get("title"), str) else "",
+                "created_at": lead.get("created_at") or document.get("observed_at") or "",
+                "analysis": analysis,
                 "source_url": document["source_url"],
                 "parent_source_url": document["parent_source_url"],
                 "comment_locator": document["comment_locator"],
@@ -492,6 +521,7 @@ def lead_list(
                     "region_basis": evidence.get("region_basis"),
                 },
                 "decision": decision,
+                "decision_at": decision.get("decided_at") if decision else None,
                 "decision_actor": decision.get("actor") if decision else None,
                 "decision_scope": decision.get("scope") if decision else None,
                 "state": bucket,
@@ -504,6 +534,7 @@ def lead_list(
                 ),
                 "feedback_state": recorded["state"] if recorded else None,
                 "batches": lead_batches,
+                "first_batch_id": lead.get("first_batch_id") or "",
                 "pack": (
                     {"name": lead_pack[0], "version": lead_pack[1]}
                     if lead_pack is not None
@@ -518,15 +549,633 @@ def lead_list(
     return documents
 
 
-def workspace_status(store, *, task_id=None, batch_id=None) -> dict:
-    """The one status document shared by CLI, HTTP, sidebar and command."""
+
+# --- read-only library view (线索库) -----------------------------------------
+def _lead_time_key(doc: dict) -> tuple:
+    raw = doc.get("created_at") or doc.get("published_at") or ""
+    epoch = 0.0
+    if isinstance(raw, str) and raw.strip():
+        text = raw.strip()
+        try:
+            parsed = datetime.fromisoformat(
+                text[:-1] + "+00:00" if text.endswith("Z") else text
+            )
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            epoch = parsed.timestamp()
+        except ValueError:
+            epoch = 0.0
+    try:
+        lead_id = int(doc.get("lead_id") or 0)
+    except (TypeError, ValueError):
+        lead_id = 0
+    return (epoch, lead_id)
+
+
+def _library_document_matches(
+    doc: dict, *, pack_name: str, include_pending: bool, include_rejected: bool
+) -> bool:
+    state = doc.get("state")
+    if not include_pending and state == "pending_review":
+        return False
+    if not include_rejected and state in ("rejected_human", "rejected_auto"):
+        return False
+    if pack_name:
+        pack = doc.get("pack") if isinstance(doc.get("pack"), dict) else {}
+        name = pack.get("name") if pack else None
+        name = name or doc.get("pack_name") or ""
+        if name != pack_name:
+            return False
+    return True
+
+
+def lead_library(
+    store,
+    *,
+    task_id=None,
+    batch_id=None,
+    pack=None,
+    include_pending: bool = True,
+    include_rejected: bool = True,
+    limit: int = 200,
+    offset: int = 0,
+    ran_only: bool = False,
+    pack_names=None,
+) -> dict:
+    """Newest-first library page with exact totals and pack counts (read-only).
+
+    Uses the same scoped, redacted lead documents as ``lead_list``; never
+    touches raw source tables differently, so the library cannot disagree with
+    the funnel for the same scope. ``pack_names`` is supplied by the caller
+    from the workspace pack registry (core stays free of per-industry literals).
+    """
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 200
+    try:
+        offset = int(offset)
+    except (TypeError, ValueError):
+        offset = 0
+    limit = max(1, min(500, limit))
+    offset = max(0, offset)
+    documents = lead_list(
+        store,
+        task_id=task_id,
+        batch_id=batch_id,
+        state=None,
+        limit=1_000_000,
+        ran_only=ran_only,
+    )
+    known_packs = []
+    for name in pack_names or ():
+        if isinstance(name, str) and name and name not in known_packs:
+            known_packs.append(name)
+    pack_counts = {"all": len(documents)}
+    for name in known_packs:
+        pack_counts[name] = 0
+    pack_counts["other"] = 0
+    state_counts = {
+        "pending_review": 0,
+        "needs_rejudge": 0,
+        "unresolved": 0,
+        "rejected_auto": 0,
+        "approved": 0,
+        "rejected_human": 0,
+    }
+    feedback_counts = {"A": 0, "B": 0, "C": 0, "D": 0}
+    for doc in documents:
+        name = doc.get("pack_name") or ""
+        if name in known_packs:
+            pack_counts[name] += 1
+        else:
+            pack_counts["other"] += 1
+        state = doc.get("state")
+        if state in state_counts:
+            state_counts[state] += 1
+        elif state == "decided_other":
+            state_counts["unresolved"] += 1
+        code = doc.get("feedback_code")
+        if code in feedback_counts:
+            feedback_counts[code] += 1
+    want_pack = pack.strip() if isinstance(pack, str) and pack.strip() else ""
+    if "@" in want_pack:
+        want_pack = want_pack.partition("@")[0]
+    filtered = [
+        doc
+        for doc in documents
+        if _library_document_matches(
+            doc,
+            pack_name=want_pack,
+            include_pending=include_pending,
+            include_rejected=include_rejected,
+        )
+    ]
+    filtered.sort(key=_lead_time_key, reverse=True)
+    total = len(filtered)
+    page = filtered[offset : offset + limit]
     return {
+        "leads": page,
+        "total": total,
+        "library_total": len(documents),
+        "offset": offset,
+        "limit": limit,
+        "has_more": offset + len(page) < total,
+        "counts": dict(
+            state_counts,
+            feedback=feedback_counts,
+            deal=feedback_counts["D"],
+        ),
+        "pack_counts": pack_counts,
+    }
+
+
+# --- human labels for rejection reasons (mirrors the client-side map) ------
+
+CLASSIFICATION_LABELS = {
+    "buyer_active": "买家主动需求",
+    "seller_ad": "商家/同行广告",
+    "past_recap": "过往复盘/已结束",
+    "guide_share": "攻略分享/非买家",
+    "peer_or_job_seeker": "同行/求职者",
+    "noise": "非买家需求（噪声）",
+}
+
+WINDOW_LABELS = {
+    "open": "需求时间有效",
+    "closed": "需求时间未开放",
+    "expired": "需求已过期",
+    "unknown": "需求时间不明确",
+}
+
+REJECT_CODE_LABELS = {
+    "expired": "已超出任务时间范围",
+    "event_date_expired": "活动时间已过期",
+    "author_comment_closed": "作者已在评论区说明结束",
+    "feedback_excluded": "命中客户反馈排除词",
+    "guide_in_title": "标题为攻略/复盘，无买家诉求",
+    "task_mismatch": "与任务需求不匹配",
+    "not_worth_following": "跟进价值不足",
+    "no_verified_demand_evidence": "缺少可核实的购买需求证据",
+    "no_demand": "未发现明确购买需求",
+    "human_reject": "人工拒绝",
+    "excluded": "命中行业包排除条件",
+    "stale_in_list": "列表信息已过期",
+    "publish_time_unknown": "发布时间未知，无法确认时效",
+    "closed_in_title": "标题显示已结束",
+    "price_in_title": "标题为价格/报价类内容",
+    "seller_voice_in_title": "标题为商家/同行口吻",
+    "middleman_in_title": "标题为中介/渠道口吻",
+    "fulltime_onsite_position": "全职坐班岗位，非外包需求",
+    "seller_self_promotion": "商家自我推广",
+}
+
+_RAW_REASON_CODE_RE = re.compile(r"^[a-z][a-z0-9_.:-]*$")
+
+
+def reject_code_label(code) -> str:
+    """Map a backend reject code to a short Chinese label; never raw codes."""
+    raw = "" if code is None else str(code).strip()
+    if not raw:
+        return ""
+    if raw in REJECT_CODE_LABELS:
+        return REJECT_CODE_LABELS[raw]
+    if raw.startswith("semantic_classification:"):
+        key = raw.split(":", 1)[1]
+        return CLASSIFICATION_LABELS.get(key, "非买家需求（其他）")
+    if raw.startswith("semantic_window:"):
+        key = raw.split(":", 1)[1]
+        return WINDOW_LABELS.get(key, "需求时间不符")
+    if raw.startswith("excluded_side:"):
+        return "不属于目标需求方"
+    return "其他原因"
+
+
+def _human_reject_label(decision) -> str:
+    if not isinstance(decision, dict):
+        return "人工拒绝"
+    text = decision.get("reason_text")
+    if isinstance(text, str):
+        cleaned = " ".join(text.split()).strip()
+        if cleaned:
+            if _RAW_REASON_CODE_RE.match(cleaned):
+                return reject_code_label(cleaned) or "人工拒绝"
+            return cleaned[:24]
+    code = decision.get("reason_code")
+    if isinstance(code, str) and code.strip():
+        label = reject_code_label(code.strip())
+        if label:
+            return label
+    return "人工拒绝"
+
+
+def _reject_label(bucket, judgment, decision) -> str:
+    if bucket == "rejected_human":
+        return _human_reject_label(decision)
+    if bucket == "rejected_auto":
+        code = judgment.get("reject_code") if isinstance(judgment, dict) else None
+        return reject_code_label(code) or "其他原因"
+    return ""
+
+
+def _reject_reason_rows(entries: list[tuple]) -> list[dict]:
+    counts: dict[str, int] = {}
+    for bucket, judgment, decision in entries:
+        label = _reject_label(bucket, judgment, decision)
+        if not label:
+            continue
+        counts[label] = counts.get(label, 0) + 1
+    ordered = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    return [{"label": label, "count": count} for label, count in ordered]
+
+
+def _scoped_reject_entries(store, *, task_id=None, batch_id=None, ran_only=False) -> list[tuple]:
+    leads = _scoped_leads(store, task_id=task_id, batch_id=batch_id, ran_only=ran_only)
+    pairs = [(lead["lead_id"], lead["content_id"]) for lead in leads]
+    judgments = _latest_judgments(store, pairs)
+    decisions = _decisions(store, pairs)
+    entries: list[tuple] = []
+    for lead in leads:
+        key = (lead["lead_id"], lead["content_id"])
+        judgment = judgments.get(key)
+        decision = decisions.get(key)
+        bucket = _bucket(judgment, decision)
+        if bucket in ("rejected_human", "rejected_auto"):
+            entries.append((bucket, judgment, decision))
+    return entries
+
+
+def batch_lead_count(store, batch_id) -> int:
+    """How many distinct leads were observed in one stored batch (and its task)."""
+    if not isinstance(batch_id, str) or not batch_id.strip():
+        return 0
+    try:
+        row = store._connection.execute(
+            "SELECT COUNT(DISTINCT l.lead_id) FROM observations o "
+            "JOIN batches b ON b.batch_id = o.batch_id "
+            "JOIN leads l ON l.source_id = o.source_id AND l.task_id = b.task_id "
+            "WHERE o.batch_id = ?",
+            (batch_id.strip(),),
+        ).fetchone()
+        return int(row[0] or 0) if row is not None else 0
+    except Exception:
+        return 0
+
+
+def batch_reject_reasons(store, batch_id, limit: int = 5) -> list[dict]:
+    """Top human-readable rejection reasons for one batch's touched leads."""
+    if not isinstance(batch_id, str) or not batch_id.strip():
+        return []
+    try:
+        entries = _scoped_reject_entries(store, batch_id=batch_id.strip())
+        return _reject_reason_rows(entries)[: max(1, int(limit))]
+    except Exception:
+        return []
+
+
+def _rate(num, den):
+    try:
+        numerator = int(num or 0)
+        denominator = int(den or 0)
+    except (TypeError, ValueError):
+        return None
+    if denominator <= 0:
+        return None
+    return round(numerator / denominator, 4)
+
+
+def _extract_json(raw, fallback=None):
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {} if fallback is None else fallback
+    return parsed if isinstance(parsed, dict) else ({} if fallback is None else fallback)
+
+
+def _run_metrics(run_row) -> dict:
+    counts = _extract_json(run_row.get("counts_json"))
+    observations = max(0, int(counts.get("observations_total") or 0))
+    discovered_raw = max(0, int(counts.get("discovered_total") or 0))
+    discovered = discovered_raw if discovered_raw > 0 else observations
+    cards = observations
+    qualified = max(0, int(counts.get("pending_review") or 0))
+    leads_total = max(0, int(counts.get("leads_total") or 0))
+    ingested = leads_total if leads_total > 0 else max(0, int(counts.get("observations_ingested") or 0))
+    return {
+        "discovered": discovered,
+        "cards": cards,
+        "qualified": qualified,
+        "ingested": ingested,
+    }
+
+
+def _workspace_run_rows(store, *, task_id=None, batch_id=None) -> list[dict]:
+    query = "SELECT * FROM runs WHERE workspace_id = ?"
+    params: list = [store.context.workspace]
+    client = getattr(store.context, "client", None)
+    if client:
+        query += " AND client_id = ?"
+        params.append(str(client))
+    if task_id is not None:
+        query += " AND task_id = ?"
+        params.append(str(task_id))
+    if batch_id is not None:
+        query += " AND batch_id = ?"
+        params.append(str(batch_id))
+    query += " ORDER BY created_at ASC, rowid ASC"
+    return [dict(row) for row in store._connection.execute(query, params).fetchall()]
+
+
+def _daily_runs(store, *, task_id=None, batch_id=None) -> dict:
+    rows_by_date: dict[str, dict] = {}
+    for run in _workspace_run_rows(store, task_id=task_id, batch_id=batch_id):
+        stamp = run.get("started_at") or run.get("created_at") or ""
+        date = str(stamp)[:10] if len(str(stamp)) >= 10 else "未记录日期"
+        bucket = rows_by_date.setdefault(
+            date,
+            {"date": date, "runs": 0, "discovered": 0, "cards": 0, "qualified": 0, "ingested": 0},
+        )
+        metrics = _run_metrics(run)
+        bucket["runs"] += 1
+        for key in ("discovered", "cards", "qualified", "ingested"):
+            bucket[key] += metrics[key]
+    ordered = sorted(rows_by_date.values(), key=lambda item: (item["date"] == "未记录日期", item["date"]))
+    rows = []
+    totals = {"runs": 0, "discovered": 0, "cards": 0, "qualified": 0, "ingested": 0}
+    for bucket in ordered:
+        row = dict(bucket)
+        row["pass_rate"] = _rate(row["qualified"], row["cards"])
+        row["ingest_rate"] = _rate(row["ingested"], row["cards"])
+        rows.append(row)
+        for key in totals:
+            totals[key] += bucket[key]
+    totals["pass_rate"] = _rate(totals["qualified"], totals["cards"])
+    totals["ingest_rate"] = _rate(totals["ingested"], totals["cards"])
+    return {"rows": rows, "totals": totals}
+
+
+def _batch_compare(store, *, task_id=None, batch_id=None) -> list[dict]:
+    tasks: dict[str, dict] = {}
+    order: list[str] = []
+    for run in _workspace_run_rows(store, task_id=task_id, batch_id=batch_id):
+        key = str(run.get("task_id") or "")
+        if key not in tasks:
+            task = _extract_json(run.get("task_json"))
+            goal = task.get("goal") if isinstance(task.get("goal"), str) else ""
+            tasks[key] = {
+                "task_id": key,
+                "goal": goal,
+                "pack": {
+                    "name": run.get("pack_name"),
+                    "version": run.get("pack_version"),
+                },
+                "batches": [],
+                "_latest": str(run.get("created_at") or ""),
+            }
+            order.append(key)
+        entry = tasks[key]
+        entry["_latest"] = str(run.get("created_at") or entry["_latest"])
+        metrics = _run_metrics(run)
+        entry["batches"].append(
+            {
+                "index": len(entry["batches"]) + 1,
+                "label": "第 %d 批" % (len(entry["batches"]) + 1),
+                "start": run.get("started_at") or run.get("created_at") or "",
+                "discovered": metrics["discovered"],
+                "cards": metrics["cards"],
+                "qualified": metrics["qualified"],
+                "ingested": metrics["ingested"],
+            }
+        )
+    result = []
+    for key in sorted(order, key=lambda item: tasks[item]["_latest"], reverse=True):
+        entry = tasks[key]
+        batches = entry["batches"]
+        first = batches[0] if batches else None
+        for batch in batches:
+            batch["delta"] = {
+                field: (batch[field] - first[field]) if first is not None else 0
+                for field in ("discovered", "cards", "qualified", "ingested")
+            }
+        result.append(
+            {
+                "task_id": entry["task_id"],
+                "goal": entry["goal"],
+                "pack": entry["pack"],
+                "batches": batches,
+            }
+        )
+    return result
+
+
+def _keyword_effects(store) -> list[dict]:
+    context = getattr(store, "context", None)
+    base_dir = getattr(context, "base_dir", None)
+    if context is None or base_dir is None:
+        return []
+    directory = Path(base_dir) / "config" / "query_plans"
+    try:
+        base_real = os.path.realpath(base_dir)
+        directory_real = os.path.realpath(directory)
+        if os.path.commonpath([base_real, directory_real]) != base_real:
+            return []
+        if not os.path.isdir(directory_real):
+            return []
+        names = sorted(os.listdir(directory_real))
+    except (OSError, ValueError):
+        return []
+    totals: dict[str, dict] = {}
+    for name in names:
+        if not name.startswith("qp-") or not name.endswith(".json"):
+            continue
+        try:
+            owned = context.require_owned(directory / name)
+            payload = json.loads(owned.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(payload, dict) or payload.get("version") != 1:
+            continue
+        queries = payload.get("queries")
+        if not isinstance(queries, dict):
+            continue
+        for keyword, stats in queries.items():
+            if not isinstance(keyword, str) or not keyword.strip() or not isinstance(stats, dict):
+                continue
+            cleaned = keyword.strip()
+            entry = totals.setdefault(
+                cleaned,
+                {"keyword": cleaned, "runs": 0, "discovered": 0, "kept": 0, "rejected": 0},
+            )
+            for field in ("runs", "discovered", "kept", "rejected"):
+                try:
+                    entry[field] += max(0, int(stats.get(field, 0) or 0))
+                except (TypeError, ValueError):
+                    continue
+    return sorted(
+        totals.values(),
+        key=lambda item: (-item["kept"], -item["discovered"], -item["runs"], item["keyword"]),
+    )
+
+
+def _pack_distribution(store, leads: list[dict]) -> list[dict]:
+    pack_map = _batch_pack_map(store)
+    batches_by_source: dict[int, list[str]] = {}
+    for row in store._connection.execute(
+        "SELECT source_id, batch_id FROM observations ORDER BY rowid"
+    ).fetchall():
+        batches_by_source.setdefault(int(row["source_id"]), []).append(row["batch_id"])
+    counts: dict = {}
+    for lead in leads:
+        pack_name = None
+        for batch_ref in reversed(batches_by_source.get(int(lead["source_id"]), [])):
+            candidate = pack_map.get(batch_ref)
+            if candidate is not None:
+                pack_name = candidate[0]
+                break
+        counts[pack_name] = counts.get(pack_name, 0) + 1
+    ordered = sorted(
+        counts.items(),
+        key=lambda item: (-item[1], item[0] is None, item[0] or ""),
+    )
+    return [{"pack": name, "count": count} for name, count in ordered]
+
+
+def _empty_dashboard_extras() -> dict:
+    return {
+        "overview": {},
+        "conversion": {},
+        "details": {},
+        "pack_distribution": [],
+        "daily_runs": {"rows": [], "totals": {}},
+        "batch_compare": [],
+        "keyword_effects": [],
+        "top_reject_reasons": [],
+    }
+
+
+def dashboard_extras(store, *, task_id=None, batch_id=None, ran_only: bool = False) -> dict:
+    """Read-only dashboard aggregates beyond the locked funnel counters.
+
+    The locked ``funnel`` object keeps its exact twelve-key contract; these
+    extras live beside it (``status.dashboard`` / ``funnel`` response
+    ``dashboard``) so existing consumers and tests stay untouched. Every
+    number here shares the same scoped SQLite source as ``funnel``.
+    """
+    try:
+        leads = _scoped_leads(store, task_id=task_id, batch_id=batch_id, ran_only=ran_only)
+        base = funnel(store, task_id=task_id, batch_id=batch_id, ran_only=ran_only)
+        feedback = base.get("feedback") or {}
+        contacted = int(feedback.get("A") or 0)
+        not_contacted = int(feedback.get("B") or 0)
+        not_interested = int(feedback.get("C") or 0)
+        deal = int(feedback.get("D") or 0)
+        feedback_total = contacted + not_contacted + not_interested + deal
+        rejected_auto = int(base.get("rejected_auto") or 0)
+        rejected_human = int(base.get("rejected_human") or 0)
+        approved = int(base.get("approved") or 0)
+        delivered = int(base.get("delivered_cards") or 0)
+        total = int(base.get("total_leads") or 0)
+        entered_manual = max(0, total - rejected_auto)
+        archived = rejected_human + rejected_auto + not_contacted + not_interested + deal
+        overview = {
+            "total_leads": total,
+            "rejected_auto": rejected_auto,
+            "entered_manual": entered_manual,
+            "approved": approved,
+            "delivered_cards": delivered,
+            "feedback_total": feedback_total,
+            "archived": archived,
+            "pending_review": int(base.get("pending_review") or 0),
+            "needs_rejudge": int(base.get("needs_rejudge") or 0),
+            "unresolved": int(base.get("unresolved") or 0),
+            "rejected_human": rejected_human,
+            "pending_push": int(base.get("pending_push") or 0),
+        }
+        conversion = {
+            "manual_pass": {"num": approved, "den": entered_manual},
+            "push": {"num": delivered, "den": approved},
+            "feedback": {"num": feedback_total, "den": delivered},
+            "deal": {"num": deal, "den": delivered},
+        }
+        details = {
+            "pending_review": overview["pending_review"],
+            "needs_rejudge": overview["needs_rejudge"],
+            "unresolved": overview["unresolved"],
+            "pending_push": overview["pending_push"],
+            "delivered_cards": delivered,
+            "pending_feedback": int(feedback.get("pending_feedback") or 0),
+            "feedback_total": feedback_total,
+            "feedback_breakdown": {
+                "A": contacted,
+                "B": not_contacted,
+                "C": not_interested,
+                "D": deal,
+            },
+            "rejected_human": rejected_human,
+            "rejected_auto": rejected_auto,
+            "approved": approved,
+            # Tencent-sheet numbering is a 2C capability. Expose the fields as
+            # honest nulls so clients render "—" instead of inventing numbers.
+            "numbered": None,
+            "unnumbered": None,
+            "numbering_available": False,
+        }
+        try:
+            top_reject_reasons = _reject_reason_rows(_scoped_reject_entries(
+                store, task_id=task_id, batch_id=batch_id, ran_only=ran_only
+            ))[:12]
+        except Exception:
+            top_reject_reasons = []
+        try:
+            pack_distribution = _pack_distribution(store, leads)
+        except Exception:
+            pack_distribution = []
+        try:
+            daily_runs = _daily_runs(store, task_id=task_id, batch_id=batch_id)
+        except Exception:
+            daily_runs = {"rows": [], "totals": {}}
+        try:
+            batch_compare = _batch_compare(store, task_id=task_id, batch_id=batch_id)
+        except Exception:
+            batch_compare = []
+        try:
+            keyword_effects = _keyword_effects(store)
+        except Exception:
+            keyword_effects = []
+        return {
+            "overview": overview,
+            "conversion": conversion,
+            "details": details,
+            "pack_distribution": pack_distribution,
+            "daily_runs": daily_runs,
+            "batch_compare": batch_compare,
+            "keyword_effects": keyword_effects,
+            "top_reject_reasons": top_reject_reasons,
+        }
+    except Exception:
+        return _empty_dashboard_extras()
+
+
+def workspace_status(
+    store, *, task_id=None, batch_id=None, ran_only: bool = False, include_dashboard: bool = False
+) -> dict:
+    """The one status document shared by CLI, HTTP, sidebar and command."""
+    document = {
         "mode": store.context.mode,
         "client": store.context.client,
         "workspace": store.context.workspace,
         "task_id": task_id,
         "batch_id": batch_id,
-        "funnel": funnel(store, task_id=task_id, batch_id=batch_id),
+        "funnel": funnel(store, task_id=task_id, batch_id=batch_id, ran_only=ran_only),
         "batches": batches_summary(store, task_id=task_id),
-        "recent_leads": lead_list(store, task_id=task_id, batch_id=batch_id, limit=20),
+        "recent_leads": lead_list(
+            store, task_id=task_id, batch_id=batch_id, limit=20, ran_only=ran_only
+        ),
     }
+    if include_dashboard:
+        document["dashboard"] = dashboard_extras(
+            store, task_id=task_id, batch_id=batch_id, ran_only=ran_only
+        )
+    return document

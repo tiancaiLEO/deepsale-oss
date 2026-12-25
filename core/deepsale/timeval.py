@@ -334,6 +334,21 @@ def list_time_age_days(list_time, *, now, timezone: str | None = None) -> float 
     return (current - published).total_seconds() / 86400.0
 
 
+def normalize_publish_time(
+    value, *, now, timezone: str | None = "+08:00"
+) -> str | None:
+    """Normalize raw list/detail publish text to an ISO timestamp, or None."""
+    try:
+        tz = resolve_timezone(timezone)
+        current = _as_aware(_coerce_now(now), tz).astimezone(tz)
+        published = _resolve(value, current, tz)
+    except (TimeValueError, ValueError, TypeError):
+        return None
+    if published is None:
+        return None
+    return published.astimezone(tz).isoformat(timespec="seconds")
+
+
 def _dot_like_allowed(text: str, start: int, end: int) -> bool:
     prefix = re.sub(r"[\s:：]+$", "", text[:start])
     if prefix:

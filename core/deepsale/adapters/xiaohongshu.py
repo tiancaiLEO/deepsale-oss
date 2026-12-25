@@ -221,12 +221,20 @@ def canonical_post_text(title: str, body: str) -> str:
     return title or body
 
 
-def canonical_post_extended(title: str, body: str, cover_text: str = "") -> dict:
-    return {
+def canonical_post_extended(
+    title: str, body: str, cover_text: str = "", *, list_time: str = ""
+) -> dict:
+    extended = {
         "title": _clean_text(title, 300),
         "body": _clean_text(body),
         "cover_text": _clean_text(cover_text, 500),
     }
+    cleaned_list_time = _clean_text(list_time, 80)
+    if cleaned_list_time:
+        extended["list_time"] = (
+            normalize_timestamp(cleaned_list_time) or cleaned_list_time
+        )
+    return extended
 
 
 def canonical_comment_extended(note_id: str, by_author: bool) -> dict:
@@ -265,7 +273,9 @@ def build_post_record(
     body = _clean_text(note.get("body"))
     cover_text = _clean_text(note.get("cover_text"), 500)
     published_at = normalize_timestamp(note.get("published_at"))
-    extended = canonical_post_extended(title, body, cover_text)
+    extended = canonical_post_extended(
+        title, body, cover_text, list_time=note.get("list_time") or ""
+    )
     return {
         "observation_id": _observation_id("%s-%s" % (observation_prefix, driver_id), "%s|post" % note_id),
         "driver_id": driver_id,

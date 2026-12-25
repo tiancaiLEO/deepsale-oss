@@ -67,6 +67,7 @@ from ..adapters.xiaohongshu import (
 from ..env_guard import EnvironmentGuard
 from ..gates import GateError, RiskGuard
 from ..state import StateError, StateStore, owned_state_store
+from ..timeval import normalize_publish_time
 from ..workspace import WorkspaceError
 
 DRIVER_ID = "bsk-readonly"
@@ -2503,7 +2504,7 @@ def _author_id_from_href(value) -> str | None:
     return match.group(1)
 
 
-def _parse_detail_date(value) -> str | None:
+def _parse_detail_date(value, *, now=None) -> str | None:
     if not isinstance(value, str):
         return None
     text = " ".join(value.replace("\x00", " ").split()).strip()
@@ -2513,6 +2514,10 @@ def _parse_detail_date(value) -> str | None:
         if text.startswith(prefix):
             text = text[len(prefix) :].strip()
             break
+    if now is not None:
+        normalized = normalize_publish_time(text, now=now, timezone="+08:00")
+        if normalized:
+            return normalized
     normalized = normalize_timestamp(text)
     if normalized:
         return normalized
@@ -3757,6 +3762,11 @@ class BskDriver:
                         "selector": ".author-wrapper .name, .name",
                         "read": "text",
                     },
+                    {
+                        "key": "list_time",
+                        "selector": ".time",
+                        "read": "text",
+                    },
                 ],
             )
         )
@@ -3814,11 +3824,22 @@ class BskDriver:
             if note_id in seen_ids:
                 continue
             seen_ids.add(note_id)
+            raw_list_time = _clean_card_text(values.get("list_time"), 80)
+            parsed_list_time = (
+                normalize_publish_time(
+                    raw_list_time, now=self._now(), timezone="+08:00"
+                )
+                if raw_list_time
+                else None
+            )
+            list_time = parsed_list_time or raw_list_time or None
             self._search_candidates[note_id] = {
                 "ref": None,
                 "context_id": self._context_id,
                 "observation_id": self._observation_id,
                 "in_memory_url": in_memory_url,
+                "published_at": parsed_list_time,
+                "list_time": list_time,
             }
             notes.append(
                 {
@@ -3828,7 +3849,8 @@ class BskDriver:
                     "cover_text": "",
                     "author_id": "",
                     "author_display": _clean_card_text(values.get("author"), 100),
-                    "published_at": None,
+                    "published_at": parsed_list_time,
+                    "list_time": list_time,
                     "comments": [],
                 }
             )
@@ -3920,6 +3942,7 @@ class BskDriver:
                     "author_id": "",
                     "author_display": "",
                     "published_at": None,
+                    "list_time": None,
                     "comments": [],
                 }
             )
@@ -4094,7 +4117,7 @@ class BskDriver:
         return {
             "title": title[:300],
             "body": desc[:20000],
-            "published_at": _parse_detail_date(date_text),
+            "published_at": _parse_detail_date(date_text, now=self._now()),
         }
 
     def _detail_read_body_settled(self, note_id: str) -> dict:
@@ -4202,7 +4225,7 @@ class BskDriver:
                 {
                     "comment_id": comment_id,
                     "content": " ".join(content.replace("\x00", " ").split())[:5000],
-                    "date": _parse_detail_date(values.get("date")),
+                    "date": _parse_detail_date(values.get("date"), now=self._now()),
                     "user_id": author_id,
                     "nickname": author_id,
                 }
@@ -4259,6 +4282,14 @@ class BskDriver:
         comments: list[dict] = []
         if include_comments:
             comments = self._detail_read_comments(note_id, comment_limit)
+        candidate = self._search_candidates.get(note_id)
+        card_published = (
+            candidate.get("published_at") if isinstance(candidate, dict) else None
+        )
+        card_list_time = (
+            candidate.get("list_time") if isinstance(candidate, dict) else None
+        )
+        body_published = body["published_at"]
         note = {
             "note_id": note_id,
             "title": body["title"],
@@ -4266,7 +4297,8 @@ class BskDriver:
             "cover_text": "",
             "author_id": author_id,
             "author_display": author_display,
-            "published_at": body["published_at"],
+            "published_at": body_published or card_published,
+            "list_time": card_published or body_published or card_list_time or "",
             "comments": comments,
         }
         note["cover_text"] = self._resolve_cover_text(note)

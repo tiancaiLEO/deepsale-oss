@@ -412,30 +412,49 @@ def prefilter_list_item(spec, signal: LeadSignal, *, check_time: bool = True) ->
         )
 
     if check_time:
-        list_time = None
+        candidates: list = []
         extended = getattr(signal, "extended", None)
         if isinstance(extended, dict):
             list_time = extended.get("list_time")
-        if not list_time:
-            list_time = getattr(signal, "published_at", None)
-        if list_time:
-            age = list_time_age_days(
-                list_time,
+            if list_time not in (None, ""):
+                candidates.append(list_time)
+        published_at = getattr(signal, "published_at", None)
+        if published_at not in (None, ""):
+            candidates.append(published_at)
+        age = None
+        used_value = None
+        for candidate in candidates:
+            parsed_age = list_time_age_days(
+                candidate,
                 now=spec.now,
                 timezone=getattr(spec, "timezone", None),
             )
-            window = getattr(spec, "time_window_days", None)
-            if window is None:
-                window = getattr(pack, "time_window_days", 30)
-            if age is not None and age > window:
+            if parsed_age is not None:
+                age = parsed_age
+                used_value = candidate
+                break
+        window = getattr(spec, "time_window_days", None)
+        if window is None:
+            window = getattr(pack, "time_window_days", 30)
+        if age is not None:
+            if age > window:
                 return RejectReason(
                     code="stale_in_list",
                     source="pipeline_exclusion",
                     stage="prefilter",
                     text="List or publish time is older than the task time window.",
-                    matched=(str(list_time),),
-                    evidence=str(list_time),
+                    matched=(str(used_value),),
+                    evidence=str(used_value),
                 )
+        elif bool(getattr(spec, "strict_time_window", False)):
+            return RejectReason(
+                code="publish_time_unknown",
+                source="pipeline_exclusion",
+                stage="prefilter",
+                text="Publish time is unknown or unparseable; task requires a strict time window.",
+                matched=tuple(str(item) for item in candidates),
+                evidence=str(candidates[0]) if candidates else None,
+            )
 
     if stripped_title:
         closed = has_closure_signal(stripped_title)
@@ -586,19 +605,30 @@ def prefilter_order(signal: LeadSignal, spec=None, *, now=None) -> tuple:
     """Sort key: freshness bucket, open priority, then negative age."""
     reference = _order_now(signal, spec, now)
     extended = getattr(signal, "extended", None)
+    time_candidates: list = []
     list_time = extended.get("list_time") if isinstance(extended, dict) else None
-    if not list_time:
-        list_time = getattr(signal, "published_at", None)
+    if list_time not in (None, ""):
+        time_candidates.append(list_time)
+    published_at = getattr(signal, "published_at", None)
+    if published_at not in (None, ""):
+        time_candidates.append(published_at)
     timezone_name = getattr(spec, "timezone", None) if spec is not None else None
     window = getattr(spec, "time_window_days", None) if spec is not None else None
     if window is None:
         pack = getattr(spec, "pack", None) if spec is not None else None
         window = getattr(pack, "time_window_days", 30) if pack is not None else 30
     age = None
-    if reference is not None and list_time:
-        age = list_time_age_days(list_time, now=reference, timezone=timezone_name)
+    if reference is not None:
+        for candidate in time_candidates:
+            parsed_age = list_time_age_days(
+                candidate, now=reference, timezone=timezone_name
+            )
+            if parsed_age is not None:
+                age = parsed_age
+                break
     if age is None:
-        bucket = 3
+        strict = bool(getattr(spec, "strict_time_window", False)) if spec is not None else False
+        bucket = 5 if strict else 3
     elif age < 1:
         bucket = 0
     elif age < 2:

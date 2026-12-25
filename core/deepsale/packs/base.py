@@ -95,6 +95,22 @@ def _cue_mapping(value, name: str) -> Mapping[str, tuple[str, ...]]:
     return MappingProxyType(normalized)
 
 
+
+def _text_mapping(value, name: str) -> Mapping[str, str]:
+    if value is None:
+        return MappingProxyType({})
+    if not isinstance(value, Mapping):
+        raise InvalidPack("%s must be an object" % name)
+    normalized: dict[str, str] = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or not key.strip():
+            raise InvalidPack("%s keys must be non-empty strings" % name)
+        if not isinstance(item, str) or not item.strip():
+            raise InvalidPack("%s.%s must be a non-empty string" % (name, key))
+        normalized[key.strip()] = item.strip()
+    return MappingProxyType(normalized)
+
+
 def _boundary_examples(value) -> tuple[Mapping[str, str], ...]:
     if value is None:
         return ()
@@ -316,6 +332,8 @@ class IndustryPack:
     feedback_exclude: tuple[str, ...] = ()
     feedback_hints: tuple[str, ...] = ()
     search_seeds: tuple[str, ...] = ()
+    service_search_seeds: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    service_focus_notes: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -367,6 +385,16 @@ class IndustryPack:
             self, "feedback_hints", _tokens(self.feedback_hints, "feedback_hints")
         )
         object.__setattr__(self, "search_seeds", _tokens(self.search_seeds, "search_seeds"))
+        object.__setattr__(
+            self,
+            "service_search_seeds",
+            _cue_mapping(self.service_search_seeds, "service_search_seeds"),
+        )
+        object.__setattr__(
+            self,
+            "service_focus_notes",
+            _text_mapping(self.service_focus_notes, "service_focus_notes"),
+        )
 
     @property
     def rules_fingerprint(self) -> str:
@@ -403,6 +431,10 @@ class IndustryPack:
             "feedback_exclude": list(self.feedback_exclude),
             "feedback_hints": list(self.feedback_hints),
             "search_seeds": list(self.search_seeds),
+            "service_search_seeds": {
+                key: list(value) for key, value in self.service_search_seeds.items()
+            },
+            "service_focus_notes": dict(self.service_focus_notes),
         }
         payload = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -459,4 +491,6 @@ class IndustryPack:
             feedback_exclude=payload.get("feedback_exclude"),
             feedback_hints=payload.get("feedback_hints"),
             search_seeds=payload.get("search_seeds"),
+            service_search_seeds=payload.get("service_search_seeds"),
+            service_focus_notes=payload.get("service_focus_notes"),
         )

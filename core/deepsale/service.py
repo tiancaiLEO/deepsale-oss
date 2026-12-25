@@ -2261,6 +2261,8 @@ def _run_detail(state: _State, store, workspace: str, run_id: str) -> dict:
     if document is None:
         raise ApiError(404, "run_not_found", run_id)
     document["funnel"] = stats.funnel(store, task_id=document["task_id"])
+    document["lead_count"] = stats.batch_lead_count(store, document.get("batch_id"))
+    document["reject_reasons"] = stats.batch_reject_reasons(store, document.get("batch_id"))
     return document
 
 
@@ -2291,6 +2293,10 @@ def list_runs_payload(state: _State) -> dict:
             items = runs_module.list_runs(
                 store, workspace, client=state.context.client
             )
+            for item in items:
+                batch_id = item.get("batch_id")
+                item["lead_count"] = stats.batch_lead_count(store, batch_id)
+                item["reject_reasons"] = stats.batch_reject_reasons(store, batch_id)
         finally:
             store.close()
     return {"ok": True, "runs": items, "notice": runs_module.RUN_NOTICE}
@@ -3303,20 +3309,93 @@ def _delivery_records(store) -> list:
     return records
 
 
-def _delivery_items(store) -> list:
+def _delivery_summary_from_evidence(evidence: dict, extended: dict) -> str:
+    """Single-line display summary built from evidence only (never raw post text)."""
+    if isinstance(evidence, dict):
+        for key in ("reason", "evidence_quote"):
+            value = evidence.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        claims = evidence.get("claims")
+        if isinstance(claims, list):
+            for claim in claims:
+                if not isinstance(claim, dict):
+                    continue
+                for key in ("quote", "value"):
+                    value = claim.get(key)
+                    if isinstance(value, str) and value.strip():
+                        return value.strip()
+    if isinstance(extended, dict):
+        for key in ("summary", "desc", "description"):
+            value = extended.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ""
+
+
+def _delivery_display(judgment: dict | None, lead: dict) -> dict:
+    extended = lead.get("extended") if isinstance(lead.get("extended"), dict) else {}
+    evidence = {}
+    if judgment is not None and judgment.get("evidence_json"):
+        try:
+            parsed = json.loads(judgment["evidence_json"])
+        except (TypeError, ValueError):
+            parsed = {}
+        if isinstance(parsed, dict):
+            evidence = parsed
+    raw_title = extended.get("title")
+    title = raw_title.strip() if isinstance(raw_title, str) else ""
+    claims = evidence.get("claims") or []
+    analysis = {
+        "classification": evidence.get("classification"),
+        "intent_tier": evidence.get("intent_tier"),
+        "task_match": evidence.get("task_match"),
+        "worth_following": evidence.get("worth_following"),
+        "confidence": evidence.get("confidence"),
+        "reason": evidence.get("reason"),
+        "evidence_quote": evidence.get("evidence_quote"),
+        "missing_fields": evidence.get("missing_fields") or [],
+        "window": evidence.get("window"),
+        "side": evidence.get("side"),
+    }
+    return {
+        "title": title,
+        "summary": _delivery_summary_from_evidence(evidence, extended),
+        "analysis": analysis,
+        "extended": extended,
+        "claims": {
+            "claims": claims if isinstance(claims, list) else [],
+            "unknowns": evidence.get("unknowns") or [],
+            "region_basis": evidence.get("region_basis"),
+        },
+    }
+
+
+def _delivery_items(store, *, ran_only: bool = False) -> list:
     withdrawn = {
         (int(row["lead_id"]), int(row["content_id"]))
         for row in store._connection.execute(
             "SELECT lead_id, content_id FROM delivery_withdrawals"
         ).fetchall()
     }
-    rows = store._connection.execute(
-        "SELECT l.lead_id, l.content_id, d.batch_id AS decision_batch_id, "
+    query = (
+        "SELECT l.lead_id, l.content_id, l.created_at AS lead_created_at, "
+        "d.batch_id AS decision_batch_id, "
         "d.scope AS decision_scope, d.reason_code, d.reason_text "
         "FROM leads l JOIN decisions d ON d.lead_id = l.lead_id "
         "AND d.content_id = l.content_id "
-        "WHERE d.decision = 'pass' AND d.actor = 'human' ORDER BY l.lead_id"
-    ).fetchall()
+        "WHERE d.decision = 'pass' AND d.actor = 'human'"
+    )
+    if ran_only:
+        query += (
+            " AND l.first_batch_id IN (SELECT batch_id FROM runs "
+            "WHERE batch_id IS NOT NULL AND batch_id <> '')"
+        )
+    query += " ORDER BY l.lead_id"
+    rows = store._connection.execute(query).fetchall()
+    pairs = [(int(row["lead_id"]), int(row["content_id"])) for row in rows]
+    judgments = stats._latest_judgments(store, pairs)
+    pack_map = stats._batch_pack_map(store)
     items = []
     for row in rows:
         lead_id = int(row["lead_id"])
@@ -3369,6 +3448,13 @@ def _delivery_items(store) -> list:
             content_id,
             {"batch_id": row["decision_batch_id"]},
         )
+        display = _delivery_display(judgments.get((lead_id, content_id)), lead)
+        pack_entry = pack_map.get(batch_id) if batch_id else None
+        pack = (
+            {"name": pack_entry[0], "version": pack_entry[1]}
+            if pack_entry is not None
+            else None
+        )
         item = {
             "id": task_ref or lead["code"],
             "lead_code": lead["code"],
@@ -3385,9 +3471,18 @@ def _delivery_items(store) -> list:
             "comment_locator": lead.get("comment_locator"),
             "text": lead["text"],
             "quote": lead["quote"],
+            "title": display["title"],
+            "summary": display["summary"],
+            "analysis": display["analysis"],
+            "extended": display["extended"],
+            "claims": display["claims"],
+            "created_at": row["lead_created_at"] or lead.get("observed_at") or "",
             "content_revision": lead["content_revision"],
             "content_hash": lead["content_hash"],
             "batch_id": batch_id,
+            "pack": pack,
+            "pack_name": pack["name"] if pack is not None else None,
+            "pack_version": pack["version"] if pack is not None else None,
             "task_ref": task_ref,
             "authorization_id": task["authorization_id"] if task is not None else None,
             "delivery_ref": (
@@ -3436,13 +3531,20 @@ def _delivery_items(store) -> list:
     return items
 
 
-def deliveries_payload(state: _State) -> dict:
+def deliveries_payload(state: _State, *, ran_only: bool = False) -> dict:
     with state.db_lock:
         store = Store.open(state.context)
         try:
-            items = _delivery_items(store)
+            items = _delivery_items(store, ran_only=ran_only)
             records = _delivery_records(store)
-            funnel = stats.funnel(store)
+            if ran_only:
+                allowed_leads = {int(item["lead_id"]) for item in items}
+                records = [
+                    record
+                    for record in records
+                    if int(record["lead_id"]) in allowed_leads
+                ]
+            funnel = stats.funnel(store, ran_only=ran_only)
         finally:
             store.close()
     counts: dict = {}
@@ -3450,6 +3552,7 @@ def deliveries_payload(state: _State) -> dict:
         counts[item["status"]] = counts.get(item["status"], 0) + 1
     return {
         "ok": True,
+        "scope": "ran" if ran_only else "all",
         "simulated_only": True,
         "real_outbound": False,
         "notice": SIMULATED_NOTICE,
@@ -4606,6 +4709,10 @@ class _Handler(BaseHTTPRequestHandler):
             )
             task_id = _text_field(fields.get("task_id"), "task_id")
             batch_id = _text_field(fields.get("batch_id"), "batch_id")
+            scope_value = _text_field(fields.get("scope"), "scope", limit=16)
+            if scope_value not in (None, "", "all", "ran"):
+                raise ApiError(400, "invalid_scope")
+            ran_only = scope_value == "ran"
             matched_run = API_RUN_DETAIL_ROUTE.match(path)
             matched_preferences = API_PREFERENCES_ROUTE.match(path)
             matched_suggestions = API_SUGGESTIONS_ROUTE.match(path)
@@ -4622,7 +4729,7 @@ class _Handler(BaseHTTPRequestHandler):
             elif path == "/api/v1/rejudge/queue":
                 body = rejudge_queue_payload(self._state)
             elif path == "/api/v1/deliveries":
-                body = deliveries_payload(self._state)
+                body = deliveries_payload(self._state, ran_only=ran_only)
             elif matched_run is not None:
                 body = run_detail_payload(self._state, unquote(matched_run.group(1)))
             elif matched_preferences is not None or matched_suggestions is not None:
@@ -4637,6 +4744,10 @@ class _Handler(BaseHTTPRequestHandler):
                 limit = MAX_LIMIT
                 state = None
                 pack_filter = None
+                library_mode = False
+                library_offset = 0
+                include_pending = True
+                include_rejected = True
                 if path == "/api/v1/leads":
                     limit_text = fields.get("limit")
                     if limit_text not in (None, ""):
@@ -4650,23 +4761,61 @@ class _Handler(BaseHTTPRequestHandler):
                         pack_filter,
                     ):
                         raise ApiError(400, "invalid_pack_filter")
+                    library_mode = str(fields.get("library") or "").strip().lower() in (
+                        "1",
+                        "true",
+                        "yes",
+                    )
+                    if library_mode:
+                        offset_text = fields.get("offset")
+                        if offset_text not in (None, ""):
+                            if not str(offset_text).isdigit():
+                                raise ApiError(400, "invalid_offset")
+                            library_offset = int(offset_text)
+                        for flag_key in ("include_pending", "include_rejected"):
+                            raw_flag = fields.get(flag_key)
+                            if raw_flag in (None, ""):
+                                continue
+                            flag_text = str(raw_flag).strip().lower()
+                            if flag_text not in ("0", "1", "false", "true"):
+                                raise ApiError(400, "invalid_" + flag_key)
+                            flag_value = flag_text in ("1", "true")
+                            if flag_key == "include_pending":
+                                include_pending = flag_value
+                            else:
+                                include_rejected = flag_value
                 with self._state.db_lock:
                     store = Store.open(self._state.context)
                     try:
                         if path == "/api/v1/status":
                             body = {
                                 "ok": True,
+                                "scope": "ran" if ran_only else "all",
                                 "status": stats.workspace_status(
-                                    store, task_id=task_id, batch_id=batch_id
+                                    store,
+                                    task_id=task_id,
+                                    batch_id=batch_id,
+                                    ran_only=ran_only,
+                                    include_dashboard=True,
                                 ),
                             }
                         elif path == "/api/v1/funnel":
                             body = {
                                 "ok": True,
+                                "scope": "ran" if ran_only else "all",
                                 "task_id": task_id,
                                 "batch_id": batch_id,
                                 "funnel": stats.funnel(
-                                    store, task_id=task_id, batch_id=batch_id
+                                    store,
+                                    task_id=task_id,
+                                    batch_id=batch_id,
+                                    ran_only=ran_only,
+                                ),
+                                "dashboard": stats.dashboard_extras(
+                                    store,
+                                    task_id=task_id,
+                                    batch_id=batch_id,
+                                    ran_only=ran_only,
                                 ),
                             }
                         elif path == "/api/v1/batches":
@@ -4675,9 +4824,46 @@ class _Handler(BaseHTTPRequestHandler):
                                 "task_id": task_id,
                                 "batches": stats.batches_summary(store, task_id=task_id),
                             }
+                        elif library_mode:
+                            library = stats.lead_library(
+                                store,
+                                task_id=task_id,
+                                batch_id=batch_id,
+                                pack=pack_filter,
+                                include_pending=include_pending,
+                                include_rejected=include_rejected,
+                                limit=limit,
+                                offset=library_offset,
+                                ran_only=ran_only,
+                                pack_names=[
+                                    entry["name"] for entry in _discover_state_packs(self._state)
+                                ],
+                            )
+                            body = {
+                                "ok": True,
+                                "scope": "ran" if ran_only else "all",
+                                "task_id": task_id,
+                                "batch_id": batch_id,
+                                "state": state,
+                                "pack": pack_filter,
+                                "leads": library["leads"],
+                                "library": {
+                                    key: library[key]
+                                    for key in (
+                                        "total",
+                                        "library_total",
+                                        "offset",
+                                        "limit",
+                                        "has_more",
+                                        "counts",
+                                        "pack_counts",
+                                    )
+                                },
+                            }
                         else:
                             body = {
                                 "ok": True,
+                                "scope": "ran" if ran_only else "all",
                                 "task_id": task_id,
                                 "batch_id": batch_id,
                                 "state": state,
@@ -4689,6 +4875,7 @@ class _Handler(BaseHTTPRequestHandler):
                                     state=state,
                                     pack=pack_filter,
                                     limit=limit,
+                                    ran_only=ran_only,
                                 ),
                             }
                     finally:

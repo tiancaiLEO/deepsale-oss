@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -73,8 +74,11 @@ def _card(
     cover_href=None,
     title: str = "",
     author: str = "",
+    list_time: str = "",
 ) -> dict:
     values = {"title": title, "author": author}
+    if list_time:
+        values["list_time"] = list_time
     if title_href is not None:
         values["title_href"] = title_href
     if cover_href is not None:
@@ -278,7 +282,12 @@ def test_fix42_batch_read_fields_use_only_live_verified_selectors(tmp_path) -> N
     argv = batch[0]["argv"]
     fields = json.loads(argv[argv.index("--fields-json") + 1])
     by_key = {entry["key"]: entry for entry in fields}
-    assert set(by_key) == {"title_href", "cover_href", "title", "author"}
+    assert set(by_key) == {"title_href", "cover_href", "title", "author", "list_time"}
+    assert by_key["list_time"] == {
+        "key": "list_time",
+        "selector": ".time",
+        "read": "text",
+    }
     assert all(
         "a[href*=" not in entry.get("selector", "") for entry in fields
     )
@@ -402,6 +411,54 @@ def test_fix42_batch_cards_service_db_and_response_no_token_leak(tmp_path) -> No
             ), path
     finally:
         handle.stop()
+
+
+def test_fix42_batch_cards_parse_relative_list_time_and_detail_date(tmp_path) -> None:
+    context, _ = _workspace(tmp_path / "time")
+    first_id, second_id = _note_id(31), _note_id(32)
+    fixed = datetime.fromisoformat("2026-12-24T12:00:00+08:00")
+    items = [
+        _card(
+            first_id,
+            title_href="/search_result/%s?xsec_token=%s" % (first_id, CANARY),
+            title="求 AI 生图 外包",
+            author="作者一",
+            list_time="编辑于 3天前 意大利",
+        ),
+        _card(
+            second_id,
+            title_href="/search_result/%s?xsec_token=%s" % (second_id, CANARY),
+            title="求 AI 模特 图 外包",
+            author="作者二",
+            list_time="昨天 19:56 广东",
+        ),
+    ]
+    notes_map = {
+        first_id: {
+            "title": "求 AI 生图 外包",
+            "body": "想找靠谱团队做方案，预算充足",
+            "date": "3小时前",
+            "author_id": AUTHOR_A,
+        }
+    }
+    fake = FakeBsk(
+        search_card_items=items,
+        search_links=[],
+        notes=notes_map,
+        navigate_reached="load",
+    )
+    driver = _driver(context, fake, now_fn=lambda: fixed)
+    notes = driver.search_notes("AI 生图 外包")
+    assert [note["note_id"] for note in notes] == [first_id, second_id]
+    assert notes[0]["published_at"] == "2026-12-21T12:00:00+08:00"
+    assert notes[0]["list_time"] == "2026-12-21T12:00:00+08:00"
+    assert notes[1]["published_at"] == "2026-12-23T19:56:00+08:00"
+    assert notes[1]["list_time"] == "2026-12-23T19:56:00+08:00"
+    candidate = driver._search_candidates[first_id]
+    assert candidate["published_at"] == "2026-12-21T12:00:00+08:00"
+    fetched = driver.fetch_note(first_id, include_comments=False)["note"]
+    assert fetched["published_at"] == "2026-12-24T09:00:00+08:00"
+    assert fetched["list_time"] == "2026-12-21T12:00:00+08:00"
 
 
 def test_fix42_batch_cards_reject_malicious_hrefs_and_validate_page(tmp_path) -> None:

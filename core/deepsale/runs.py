@@ -146,6 +146,10 @@ def pack_snapshot(pack: IndustryPack) -> dict:
         "feedback_exclude": list(pack.feedback_exclude),
         "feedback_hints": list(pack.feedback_hints),
         "search_seeds": list(pack.search_seeds),
+        "service_search_seeds": {
+            key: list(value) for key, value in pack.service_search_seeds.items()
+        },
+        "service_focus_notes": dict(pack.service_focus_notes),
     }
 
 

@@ -93,10 +93,15 @@ def content_hash(text: str, city: str | None, extended: dict) -> str:
     """Hash the material content of one revision.
 
     A changed text, city or extended feed field is a new revision; a repeat of
-    the same material keeps the revision.
+    the same material keeps the revision. ``list_time`` is display/freshness
+    metadata carried for the prefilter, not material content, so it is
+    excluded to keep the same post from two sources on one content revision.
     """
+    material = extended
+    if isinstance(extended, dict) and "list_time" in extended:
+        material = {key: value for key, value in extended.items() if key != "list_time"}
     document = json.dumps(
-        {"text": text, "city": city, "extended": extended},
+        {"text": text, "city": city, "extended": material},
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),

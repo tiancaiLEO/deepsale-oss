@@ -16,6 +16,7 @@ import time
 from dataclasses import replace
 from datetime import datetime
 
+from . import demand
 from . import drivers as drivers_module
 from . import query_planner
 from . import runs as runs_module
@@ -25,6 +26,7 @@ from .ingest import ingest_batch
 from .judge import judge_batch
 from .store import Store
 from .tasks import extract_task_spec
+from .timeval import list_time_age_days
 
 DEFAULTS = {
     "max_queries": 1,
@@ -303,14 +305,19 @@ def build_real_task(
 ) -> dict:
     platform = drivers_module.source_platform(source)
     label = pack.display_name or pack.name
+    goal_text = goal or ("寻找「%s」的真实客户需求" % label)
+    window_days, explicit_window = demand.time_window_from_goal(
+        goal_text, default=int(pack.time_window_days)
+    )
     document = {
         "task_id": task_id,
         "workspace_id": client,
         "client_id": client,
-        "goal": goal or ("寻找「%s」的真实客户需求" % label),
+        "goal": goal_text,
         "platforms": [platform],
         "pack": {"name": pack.name, "version": pack.version},
-        "time_window_days": int(pack.time_window_days),
+        "time_window_days": window_days,
+        "strict_time_window": explicit_window,
         "review_required": True,
     }
     if city is not None:
@@ -386,6 +393,53 @@ def _bsk_title_priority(pack, title) -> int:
         getattr(pack, "direct_demand", ()) or ()
     )
     return 0 if _title_hits_cues(title, cues) else 1
+
+
+def _bsk_note_sort_key(pack, note, *, focus=None, spec=None) -> tuple:
+    title = note.get("title") if isinstance(note, dict) else ""
+    focus_miss = 0
+    if focus is not None and getattr(focus, "categories", ()):
+        focus_miss = 0 if focus.text_matches(title) else 1
+    cue_miss = _bsk_title_priority(pack, title)
+    age = None
+    if spec is not None and isinstance(note, dict):
+        for value in (note.get("list_time"), note.get("published_at")):
+            if value in (None, ""):
+                continue
+            age = list_time_age_days(
+                value,
+                now=spec.now,
+                timezone=getattr(spec, "timezone", None),
+            )
+            if age is not None:
+                break
+    if age is None:
+        freshness = 1
+    elif age <= getattr(spec, "time_window_days", 30):
+        freshness = 0
+    else:
+        freshness = 2
+    return (
+        focus_miss,
+        cue_miss,
+        freshness,
+        age if age is not None else float("inf"),
+    )
+
+
+def _bsk_card_stale(spec, note) -> bool:
+    if spec is None or not isinstance(note, dict):
+        return False
+    for value in (note.get("list_time"), note.get("published_at")):
+        if value in (None, ""):
+            continue
+        age = list_time_age_days(
+            value, now=spec.now, timezone=getattr(spec, "timezone", None)
+        )
+        if age is None:
+            continue
+        return age > getattr(spec, "time_window_days", 30)
+    return False
 
 
 def _tikhub_auth_kind(error) -> str:
@@ -819,7 +873,12 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                 if key in stats:
                     counts[key] = int(stats.get(key) or 0)
 
-        for query in queries:
+        goal_focus = demand.service_focus(
+            pack, task.get("goal") if isinstance(task, dict) else None
+        )
+        for query_index, query in enumerate(queries):
+            if fetched_notes >= max_notes:
+                break
             if time_budget_exceeded():
                 counts["early_stopped"] = True
                 time_budget_hit = True
@@ -912,12 +971,18 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
             duplicate_streak = 0
             if source == "bsk":
                 fresh.sort(
-                    key=lambda item: _bsk_title_priority(
-                        pack, item.get("title") if isinstance(item, dict) else ""
+                    key=lambda item: _bsk_note_sort_key(
+                        pack, item, focus=goal_focus, spec=spec
                     )
                 )
+            remaining_queries = max(1, len(queries) - query_index)
+            remaining_budget = max(0, max_notes - fetched_notes)
+            query_cap = max(
+                1, (remaining_budget + remaining_queries - 1) // remaining_queries
+            )
+            query_limit = min(max_notes, fetched_notes + query_cap)
             for note in fresh:
-                if fetched_notes >= max_notes:
+                if fetched_notes >= query_limit:
                     break
                 if time_budget_exceeded():
                     counts["early_stopped"] = True
@@ -939,6 +1004,16 @@ def run_real_worker(state, run_id: str, event: threading.Event) -> None:
                     counts["filtered_total"] = (
                         int(counts.get("filtered_total", 0) or 0) + 1
                     )
+                    per_query[query]["rejected"] += 1
+                    continue
+                if source == "bsk" and _bsk_card_stale(spec, note):
+                    counts["prefilter_rejects"] = (
+                        int(counts.get("prefilter_rejects", 0) or 0) + 1
+                    )
+                    counts["filtered_total"] = (
+                        int(counts.get("filtered_total", 0) or 0) + 1
+                    )
+                    per_query[query]["rejected"] += 1
                     continue
                 skip_fn = getattr(driver, "skip_reason", None)
                 if callable(skip_fn):

@@ -37,7 +37,10 @@ const RESERVED_PORT = 8520
 const PROOF_DOMAIN = 'deepsale-b1-proof-v1'
 const SERVICE_NAME = 'service.json'
 const TOKEN_NAME = 'instance.token'
-const MAX_BODY = 65536
+// A real workspace with hundreds of leads can exceed a few hundred KB. Keep a
+// generous hard ceiling so large-but-valid answers are delivered whole, while
+// anything above it fails loudly instead of being truncated into broken JSON.
+export const MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 const GET_ROUTES = [
   /^\/api\/v1\/status(?:\?|$)/,
   /^\/api\/v1\/funnel(?:\?|$)/,
@@ -204,9 +207,30 @@ function requestOn(agent, target, method, path, payload, credential) {
       (response) => {
         const chunks = []
         let size = 0
+        let settled = false
+        const finish = (value) => {
+          if (settled) return
+          settled = true
+          resolve(value)
+        }
         response.on('data', (chunk) => {
+          if (settled) return
           size += chunk.length
-          if (size <= MAX_BODY * 8) chunks.push(chunk)
+          if (size > MAX_RESPONSE_BYTES) {
+            response.destroy()
+            request.destroy()
+            finish({
+              status: response.statusCode || 0,
+              json: null,
+              text: '',
+              socket: request.socket,
+              connectionClose: true,
+              tooLarge: true,
+              size,
+            })
+            return
+          }
+          chunks.push(chunk)
         })
         response.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8')
@@ -220,7 +244,10 @@ function requestOn(agent, target, method, path, payload, credential) {
           const connectionClose =
             connection.split(',').map((value) => value.trim()).includes('close') ||
             response.shouldKeepAlive === false
-          resolve({ status: response.statusCode || 0, json, text, socket: request.socket, connectionClose })
+          finish({ status: response.statusCode || 0, json, text, socket: request.socket, connectionClose })
+        })
+        response.on('error', (error) => {
+          finish({ status: 0, json: null, text: '', socket: request.socket, error })
         })
       },
     )
@@ -242,6 +269,213 @@ function proofMatches(expected, provided) {
   return timingSafeEqual(left, right)
 }
 
+const DELIVERIES_PATH = /^\/api\/v1\/deliveries(?:\?|$)/
+const DELIVERY_JOIN_SOURCE = '/api/v1/leads?limit=500'
+
+function hasOwn(value, key) {
+  return Object.prototype.hasOwnProperty.call(value, key)
+}
+
+function deliveryItemIsLegacy(item) {
+  return isRecord(item) && (!hasOwn(item, 'extended') || !hasOwn(item, 'title'))
+}
+
+function deliveriesNeedJoin(body) {
+  return isRecord(body) && Array.isArray(body.items) && body.items.some(deliveryItemIsLegacy)
+}
+
+function textField(value) {
+  return typeof value === 'string' && value.trim() ? value.trim() : ''
+}
+
+function firstTextField(first, second) {
+  return textField(first) || textField(second)
+}
+
+/**
+ * Display summary built only from evidence/analysis/extended fields. Raw post
+ * text and quote are deliberately never consulted here, so a legacy delivery
+ * row can never turn its body into a title or summary.
+ */
+function deliverySummaryFromLead(lead) {
+  if (!isRecord(lead)) return ''
+  const direct = textField(lead.summary)
+  if (direct) return direct
+  const analysis = isRecord(lead.analysis) ? lead.analysis : {}
+  for (const key of ['reason', 'evidence_quote']) {
+    const value = textField(analysis[key])
+    if (value) return value
+  }
+  const claimsRoot = isRecord(lead.claims) ? lead.claims : {}
+  const claims = Array.isArray(claimsRoot.claims)
+    ? claimsRoot.claims
+    : Array.isArray(lead.claims)
+      ? lead.claims
+      : []
+  for (const claim of claims) {
+    if (!isRecord(claim)) continue
+    for (const key of ['quote', 'value']) {
+      const value = textField(claim[key])
+      if (value) return value
+    }
+  }
+  const extended = isRecord(lead.extended) ? lead.extended : {}
+  for (const key of ['summary', 'desc', 'description']) {
+    const value = textField(extended[key])
+    if (value) return value
+  }
+  return ''
+}
+
+function deliveryTitleFromLead(lead) {
+  if (!isRecord(lead)) return ''
+  const direct = textField(lead.title)
+  if (direct) return direct
+  const extended = isRecord(lead.extended) ? lead.extended : {}
+  return textField(extended.title)
+}
+
+function packOfLead(lead) {
+  if (!isRecord(lead)) return null
+  if (isRecord(lead.pack) && textField(lead.pack.name)) {
+    return {
+      name: textField(lead.pack.name),
+      version: textField(lead.pack.version),
+    }
+  }
+  if (typeof lead.pack === 'string' && lead.pack.trim()) {
+    const parts = lead.pack.trim().split('@')
+    return { name: parts[0] || '', version: parts[1] || '' }
+  }
+  const name = textField(lead.pack_name)
+  return name ? { name, version: textField(lead.pack_version) } : null
+}
+
+function mergeLegacyDeliveryItem(item, lead) {
+  if (!isRecord(lead)) {
+    // Keep the original legacy item byte-for-byte and mark the honest degrade;
+    // never invent title/summary from text/quote.
+    return Object.assign({}, item, { display_degraded: true })
+  }
+  const itemAnalysis = isRecord(item.analysis) ? item.analysis : {}
+  const leadAnalysis = isRecord(lead.analysis) ? lead.analysis : {}
+  const itemExtended = isRecord(item.extended) ? item.extended : {}
+  const leadExtended = isRecord(lead.extended) ? lead.extended : {}
+  const itemClaims = isRecord(item.claims) ? item.claims : {}
+  const leadClaims = isRecord(lead.claims)
+    ? lead.claims
+    : Array.isArray(lead.claims)
+      ? { claims: lead.claims }
+      : {}
+  const itemPack =
+    isRecord(item.pack) && textField(item.pack.name)
+      ? { name: textField(item.pack.name), version: textField(item.pack.version) }
+      : null
+  const leadPack = packOfLead(lead)
+  const pack = itemPack || leadPack
+  return Object.assign({}, item, {
+    title: firstTextField(item.title, deliveryTitleFromLead(lead)),
+    summary: firstTextField(item.summary, deliverySummaryFromLead(lead)),
+    analysis: Object.assign({}, leadAnalysis, itemAnalysis),
+    extended: Object.keys(itemExtended).length
+      ? Object.assign({}, leadExtended, itemExtended)
+      : leadExtended,
+    claims: Object.keys(itemClaims).length
+      ? Object.assign({}, leadClaims, itemClaims)
+      : leadClaims,
+    created_at: firstTextField(
+      item.created_at,
+      firstTextField(lead.created_at, textField(item.delivered_at)),
+    ),
+    pack: pack,
+    pack_name: firstTextField(item.pack_name, pack ? pack.name : '') || null,
+    pack_version: firstTextField(item.pack_version, pack ? pack.version : '') || null,
+  })
+}
+
+/**
+ * Backward compatibility for the live preview engine, which still serves the
+ * legacy `/api/v1/deliveries` item shape (text/quote/preview only). When the
+ * upstream answer lacks title/extended, make one extra read-only GET
+ * `/api/v1/leads?limit=500` on the same verified connection policy and join by
+ * lead_code (lead_id fallback). If that read fails or a lead is missing, keep
+ * the original answer and attach an explicit degraded marker; text/quote is
+ * never copied into title/summary.
+ */
+async function enrichLegacyDeliveries(base, options) {
+  const body = base.body
+  if (!deliveriesNeedJoin(body)) return base
+  let leadsAnswer
+  try {
+    leadsAnswer = await call(DELIVERY_JOIN_SOURCE, { env: options.env })
+  } catch (error) {
+    return Object.assign({}, base, {
+      body: Object.assign({}, body, {
+        delivery_join: {
+          applied: false,
+          source: DELIVERY_JOIN_SOURCE,
+          degraded: true,
+          reason: 'leads_fetch_failed',
+        },
+      }),
+    })
+  }
+  if (!leadsAnswer || leadsAnswer.ok !== true || !isRecord(leadsAnswer.body) || !Array.isArray(leadsAnswer.body.leads)) {
+    return Object.assign({}, base, {
+      body: Object.assign({}, body, {
+        delivery_join: {
+          applied: false,
+          source: DELIVERY_JOIN_SOURCE,
+          degraded: true,
+          reason: 'leads_fetch_failed',
+          code: (leadsAnswer && leadsAnswer.code) || 'invalid_leads_response',
+        },
+      }),
+    })
+  }
+  const byCode = new Map()
+  const byId = new Map()
+  for (const lead of leadsAnswer.body.leads) {
+    if (!isRecord(lead)) continue
+    const code = textField(lead.lead_code)
+    if (code && !byCode.has(code)) byCode.set(code, lead)
+    if (lead.lead_id !== undefined && lead.lead_id !== null && !byId.has(String(lead.lead_id))) {
+      byId.set(String(lead.lead_id), lead)
+    }
+  }
+  let enriched = 0
+  let unmatched = 0
+  const items = body.items.map((item) => {
+    if (!deliveryItemIsLegacy(item)) return item
+    const code = textField(item.lead_code)
+    const lead =
+      (code && byCode.get(code)) ||
+      (item.lead_id !== undefined && item.lead_id !== null ? byId.get(String(item.lead_id)) : null) ||
+      null
+    if (!lead) {
+      unmatched += 1
+      return mergeLegacyDeliveryItem(item, null)
+    }
+    enriched += 1
+    return mergeLegacyDeliveryItem(item, lead)
+  })
+  const mergedBody = {
+    items: items,
+    delivery_join: {
+      applied: true,
+      source: DELIVERY_JOIN_SOURCE,
+      enriched: enriched,
+      unmatched: unmatched,
+      degraded: unmatched > 0,
+    },
+  }
+  // The engine mirrors items under `deliveries`; keep both views identical.
+  if (Array.isArray(body.deliveries)) mergedBody.deliveries = items
+  return Object.assign({}, base, {
+    body: Object.assign({}, body, mergedBody),
+  })
+}
+
 /**
  * Prove the peer on one kept-alive connection, then send the credential on that
  * same connection. Nothing is sent if the proof is missing, stale or foreign.
@@ -251,6 +485,10 @@ async function openVerified(target) {
   const challenge = randomBytes(16).toString('hex')
   const peer = await requestOn(agent, target, 'POST', '/challenge', { challenge })
   const close = () => agent.destroy()
+  if (peer.tooLarge) {
+    close()
+    return { ok: false, answer: failure(502, 'response_too_large', 'challenge probe exceeded ' + MAX_RESPONSE_BYTES + ' bytes') }
+  }
   if (peer.status !== 200 || !peer.json || typeof peer.json !== 'object') {
     close()
     return { ok: false, answer: failure(peer.status === 0 ? 503 : 502, peer.status === 0 ? 'engine_unreachable' : 'identity_mismatch', 'challenge probe did not answer with identity') }
@@ -319,6 +557,9 @@ export async function call(path, options = {}) {
     const answer = await requestOn(verified.agent, target, method, path, options.body, target.credential)
     const reused = Boolean(answer.socket && verified.socket && answer.socket === verified.socket)
     lastTransport = { socketReused: reused, method, path, status: answer.status }
+    if (answer.tooLarge) {
+      return failure(502, 'response_too_large', 'engine answer exceeded ' + MAX_RESPONSE_BYTES + ' bytes')
+    }
     if (answer.error && String((answer.error && answer.error.message) || answer.error).includes('peer_closed_after_identity')) {
       return failure(502, 'peer_closed_after_identity', 'peer closed the verified connection')
     }
@@ -339,7 +580,7 @@ export async function call(path, options = {}) {
       return failure(502, 'peer_closed_after_identity', 'business request did not stay on the verified connection')
     }
     if (!answer.json || typeof answer.json !== 'object') {
-      return failure(502, 'identity_mismatch', 'business answer is not an object')
+      return failure(502, 'invalid_engine_response', 'business answer is not a JSON object')
     }
     if (
       typeof answer.json.instance_id !== 'string' ||
@@ -359,7 +600,11 @@ export async function call(path, options = {}) {
         identity: publicIdentity(target),
       }
     }
-    return { ok: true, status: 200, body: answer.json, identity: publicIdentity(target) }
+    const result = { ok: true, status: 200, body: answer.json, identity: publicIdentity(target) }
+    if (method === 'GET' && DELIVERIES_PATH.test(path)) {
+      return await enrichLegacyDeliveries(result, options)
+    }
+    return result
   } finally {
     verified.close()
   }

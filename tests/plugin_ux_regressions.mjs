@@ -230,7 +230,7 @@ check('D3 awaiting_authorize exposes push-withdraw control and local notice', fi
 check('D3 withdraw calls lead-code cancel with human sidebar_withdraw reason', source.includes("'/deliveries/' + encodeURIComponent(item.lead_code) + '/cancel'") &&
   source.includes("reason: 'sidebar_withdraw'"))
 
-// D4: state filter includes unresolved.
+// D4: live compact library filters (include-pending / include-rejected checkboxes), no legacy state/task selects or batch controls.
 const leadsTree = render(exports.LeadsView, {
   data: { packs: [], runs: [], leads: [] },
   busy: false,
@@ -239,9 +239,18 @@ const leadsTree = render(exports.LeadsView, {
   nonce: 0,
   setNotice: () => {},
 })
-const stateFilter = findByTestId(leadsTree, 'leads-state-filter')[0]
-const stateOptions = (stateFilter.children || []).filter((child) => child && child.type === 'option')
-check('D4 leads state filter offers unresolved', stateOptions.some((option) => option.props.value === 'unresolved' && textOf(option) === '未判定/中止'))
+const pendingCheck = findByTestId(leadsTree, 'leads-include-pending')[0]
+const rejectedCheck = findByTestId(leadsTree, 'leads-include-rejected')[0]
+check('D4 leads library uses include-pending/include-rejected checkboxes and drops legacy batch/state/task controls',
+  Boolean(pendingCheck) && pendingCheck.props.type === 'checkbox' && pendingCheck.props.checked === true &&
+    Boolean(rejectedCheck) && rejectedCheck.props.type === 'checkbox' && rejectedCheck.props.checked === true &&
+    textOf(leadsTree).includes('含待审核') &&
+    textOf(leadsTree).includes('含审核拒绝') &&
+    findByTestId(leadsTree, 'leads-pack-filters').length === 1 &&
+    findByTestId(leadsTree, 'leads-state-filter').length === 0 &&
+    findByTestId(leadsTree, 'leads-task-filter').length === 0 &&
+    findByTestId(leadsTree, 'leads-select-all').length === 0 &&
+    findByTestId(leadsTree, 'leads-batchbar').length === 0)
 
 // D5: stop notice becomes terminal status and top refresh clears info.
 const runStatusLabels = { stopped: '已停止', completed: '已完成', failed: '失败', interrupted: '已中断' }
@@ -1150,7 +1159,7 @@ routerOne.setOverride(() => {
 findByTestId(harnessOne.tree, 'refresh-all')[0].props.onClick()
 routerOne.setOverride(null)
 harnessOne.rerender()
-check('cross-client setup started an in-flight client-A full refresh', staleRefreshA.length === 8)
+check('cross-client setup started an in-flight client-A full refresh', staleRefreshA.length === 9)
 
 routerOne.setScope('beta')
 findByTestId(harnessOne.tree, 'tab-tasks')[0].props.onClick()
@@ -1171,7 +1180,7 @@ check('late client-A run poll is discarded and keeps client-B task list and stop
     findByTestId(harnessOne.tree, 'stop-run').length === 1 &&
     textOf(findByTestId(harnessOne.tree, 'stop-run')[0]).includes('立即停止'))
 
-const refreshOrder = ['/status', '/packs', '/runs', '/rejudge/queue', '/deliveries', '/leads', '/workspace', '/readiness']
+const refreshOrder = ['/status', '/packs', '/runs', '/rejudge/queue', '/deliveries', '/leads', '/leads', '/workspace', '/readiness']
 staleRefreshA.forEach((pending, index) => pending.resolve(alphaOne[refreshOrder[index]]))
 await harnessOne.settle()
 check('out-of-order late client-A full refresh cannot overwrite client-B page',
@@ -1506,5 +1515,40 @@ check('preview with edited goal/city succeeds after stale responses are dropped'
     doneMessagesFive.length === 1 &&
     planCallsFive[planCallsFive.length - 1].path.includes('goal=new-goal') &&
     planCallsFive[planCallsFive.length - 1].path.includes('city=new-city'))
+
+// Round 4 D2-01/O-02/O-03: keeps task detail actions wrapping inside the card,
+// copy-path in the design-system button style, and query-plan long pack select full-row.
+check('R4 D2-01 task detail actions wrap and card/columns can shrink',
+  source.includes('#deepsale-oss-root .jd-acts { flex: 0 1 auto; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-width: 0; max-width: 100%; margin-left: auto; }') &&
+    !source.includes('.jd-acts { flex: 0 0 auto') &&
+    source.includes('#deepsale-oss-root .jd-h { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; min-width: 0; }') &&
+    source.includes('#deepsale-oss-root .ds-task-detail { gap: 12px; min-width: 0; }') &&
+    source.includes('#deepsale-oss-root .ds-task-split > * { min-width: 0; }') &&
+    source.includes('@container dsroot (max-width: 1000px)') &&
+    source.includes('@media (max-width: 1000px)') &&
+    source.includes('#deepsale-oss-root .jd-acts { flex: 1 1 100%; }'))
+check('R4 O-02 copy-path uses design-system button class',
+  source.includes("className: props.className || 'btn mini',") &&
+    source.includes("'data-testid': props.testId || 'copy-path',"))
+check('R4 O-03 query-plan-pack takes a full row with enough width',
+  source.includes('#deepsale-oss-root .ds-card[data-testid="query-plan-panel"] .ds-row > select.ds-long-select {') &&
+    source.includes('min-width: min(320px, 100%);'))
+
+// Round 5 D5-01/D5-02: view switches reset .ds-main scrollTop (same-view updates untouched);
+// archive auto-reject note counts only pack-filtered rows.
+check('R5 D5-01 view switches reset ds-main scrollTop without resetting same-view updates',
+  source.includes('const mainRef = React.useRef ? React.useRef(null) : { current: null }') &&
+    source.includes("{ ref: mainRef, className: 'ds-main', 'data-testid': 'ds-main' },") &&
+    source.includes('const resetMainScroll = () => {') &&
+    source.includes('if (node) node.scrollTop = 0') &&
+    source.includes('const goView = (next) => {') &&
+    source.includes('resetMainScroll()\n    setView(next)') &&
+    code.includes("{ ref: mainRef, className: 'ds-main', 'data-testid': 'ds-main' },") &&
+    code.includes('if (node) node.scrollTop = 0') &&
+    code.includes('resetMainScroll()\n    setView(next)'))
+check('R5 D5-02 archive machine note counts pack-filtered auto rejects',
+  source.includes("packFilter !== 'all'\n      ? archivePackFiltered.filter((lead) => lead && lead.state === 'rejected_auto').length") &&
+    !source.includes("packFilter !== 'all'\n      ? archiveBaseRows.filter((lead) => lead && lead.state === 'rejected_auto').length") &&
+    code.includes("packFilter !== 'all'\n      ? archivePackFiltered.filter((lead) => lead && lead.state === 'rejected_auto').length"))
 
 console.log(JSON.stringify({ ok: true, tool: 'plugin_ux_regressions', checks }))

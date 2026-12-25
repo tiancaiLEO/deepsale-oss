@@ -222,6 +222,163 @@ function feedbackLabel(entry) {
   return reply || '已登记'
 }
 
+const FEEDBACK_STATE_TO_CODE = {
+  contacted: 'A',
+  not_contacted: 'B',
+  not_interested: 'C',
+  deal: 'D',
+}
+
+// One delivery item carries the latest feedback record, not a feedback_code.
+// Normalise it to A/B/C/D once so every view counts the same real field.
+function deliveryFeedbackCode(item) {
+  if (!item || typeof item !== 'object') return ''
+  const feedback = item.feedback
+  if (feedback && typeof feedback === 'object') {
+    const reply = String(feedback.reply || '').trim().toUpperCase()
+    if (reply) return reply
+    const state = String(feedback.state || '').trim()
+    if (state && FEEDBACK_STATE_TO_CODE[state]) return FEEDBACK_STATE_TO_CODE[state]
+  }
+  const direct = String(item.feedback_code || '').trim().toUpperCase()
+  return direct
+}
+
+function deliveryPackOf(item, runs) {
+  const list = Array.isArray(runs) ? runs : []
+  const taskId = String((item && item.task_id) || '')
+  for (const run of list) {
+    if (!run || typeof run !== 'object') continue
+    if (taskId && String(run.task_id || '') !== taskId) continue
+    const pack = run.pack
+    if (pack && typeof pack === 'object' && pack.name) {
+      return { name: String(pack.name), version: pack.version ? String(pack.version) : '' }
+    }
+    if (typeof pack === 'string' && pack) {
+      const parts = pack.split('@')
+      return { name: parts[0] || '', version: parts[1] || '' }
+    }
+  }
+  return null
+}
+
+// Turn a /deliveries item into the same lead shape the drawer and archive rows
+// already understand, so an archived feedback lead (B/C/D) opens the real drawer
+// without inventing fields the backend did not return.
+function deliveryItemToLead(item, runs) {
+  if (!item || typeof item !== 'object') return null
+  const feedbackCode = deliveryFeedbackCode(item)
+  const itemPack =
+    item.pack && typeof item.pack === 'object' && item.pack.name
+      ? { name: String(item.pack.name), version: item.pack.version ? String(item.pack.version) : '' }
+      : item.pack_name
+        ? { name: String(item.pack_name), version: item.pack_version ? String(item.pack_version) : '' }
+        : null
+  const pack = itemPack || deliveryPackOf(item, runs)
+  return {
+    lead_id: item.lead_id,
+    lead_code: item.lead_code,
+    task_id: item.task_id,
+    object_key: item.object_key,
+    platform: item.platform,
+    object_type: item.object_type,
+    stable_source_id: item.stable_source_id,
+    parent_stable_source_id: item.parent_stable_source_id,
+    author_display: item.author_display,
+    title: item.title || '',
+    summary: item.summary || '',
+    analysis: item.analysis && typeof item.analysis === 'object' ? item.analysis : {},
+    extended: item.extended && typeof item.extended === 'object' ? item.extended : {},
+    claims: item.claims && typeof item.claims === 'object' ? item.claims : {},
+    text: item.text || item.quote || '',
+    quote: item.quote || '',
+    source_url: item.source_url,
+    parent_source_url: item.parent_source_url,
+    comment_locator: item.comment_locator,
+    content_revision: item.content_revision,
+    created_at: item.created_at || item.delivered_at || '',
+    state: 'approved',
+    decision_actor: 'human',
+    delivery_count: item.status === 'delivered' ? 1 : 0,
+    delivery_refs: item.delivery_ref ? [item.delivery_ref] : [],
+    feedback_code: feedbackCode || null,
+    feedback_state: (item.feedback && item.feedback.state) || null,
+    goal_state: 'archived',
+    pack,
+    pack_name: pack ? pack.name : '',
+    pack_version: pack ? pack.version : '',
+    delivery_item: item,
+  }
+}
+
+// 当前 live 预览引擎（主工作树）的 GET /deliveries 可能不带 title/summary/analysis/pack 等展示字段。
+// 前端只读合并同作用域 GET /leads?state=approved 的同一 lead_code 真值，补齐展示字段；
+// 严格禁止用原文全文 text 冒充标题或摘要（标题缺省「（无标题）」，摘要只用 analysis/evidence/summary）。
+function indexLeadsByCode(leads) {
+  const byCode = {}
+  ;(leads || []).forEach((lead) => {
+    if (!lead || typeof lead !== 'object') return
+    const code = String(lead.lead_code || '')
+    if (code) byCode[code] = lead
+  })
+  return byCode
+}
+
+function deliveryTruthText(value) {
+  return typeof value === 'string' ? value : ''
+}
+
+function enrichDeliveryItem(item, byCode) {
+  if (!item || typeof item !== 'object') return item
+  const lead = (byCode && byCode[String(item.lead_code || '')]) || null
+  if (!lead || typeof lead !== 'object') return item
+  const pick = (first, second) => (first !== undefined && first !== null && first !== '' ? first : second)
+  const leadAnalysis = lead.analysis && typeof lead.analysis === 'object' ? lead.analysis : {}
+  const itemAnalysis = item.analysis && typeof item.analysis === 'object' ? item.analysis : {}
+  const leadExtended = lead.extended && typeof lead.extended === 'object' ? lead.extended : {}
+  const itemExtended = item.extended && typeof item.extended === 'object' ? item.extended : {}
+  const leadClaims = lead.claims && typeof lead.claims === 'object' ? lead.claims : {}
+  const itemClaims = item.claims && typeof item.claims === 'object' ? item.claims : {}
+  const mergedAnalysis = Object.assign({}, leadAnalysis, itemAnalysis)
+  const mergedExtended = Object.keys(itemExtended).length
+    ? Object.assign({}, leadExtended, itemExtended)
+    : leadExtended
+  const mergedClaims = Object.keys(itemClaims).length ? Object.assign({}, leadClaims, itemClaims) : leadClaims
+  const pack =
+    item.pack && typeof item.pack === 'object' && item.pack.name
+      ? item.pack
+      : lead.pack && typeof lead.pack === 'object' && lead.pack.name
+        ? lead.pack
+        : null
+  const title = pick(deliveryTruthText(item.title), pick(deliveryTruthText(lead.title), deliveryTruthText(leadExtended.title)))
+  return Object.assign({}, item, {
+    title: title,
+    summary: pick(deliveryTruthText(item.summary), ''),
+    analysis: mergedAnalysis,
+    extended: mergedExtended,
+    claims: mergedClaims,
+    text: pick(deliveryTruthText(item.text), deliveryTruthText(lead.text)),
+    quote: pick(deliveryTruthText(item.quote), deliveryTruthText(lead.quote)),
+    author_display: pick(item.author_display, lead.author_display || ''),
+    source_url: pick(item.source_url, lead.source_url || ''),
+    parent_source_url: pick(item.parent_source_url, lead.parent_source_url || ''),
+    comment_locator: pick(item.comment_locator, lead.comment_locator || null),
+    created_at: pick(item.created_at, lead.created_at || ''),
+    pack: pack,
+    pack_name: pick(item.pack_name, pack ? pack.name : lead.pack_name || ''),
+    pack_version: pick(item.pack_version, pack ? pack.version : lead.pack_version || ''),
+  })
+}
+
+function enrichDeliveryDoc(document, leads) {
+  if (!document || typeof document !== 'object') return document
+  const items = Array.isArray(document.items) ? document.items : []
+  if (!items.length) return document
+  const byCode = indexLeadsByCode(leads)
+  if (!Object.keys(byCode).length) return document
+  return Object.assign({}, document, { items: items.map((item) => enrichDeliveryItem(item, byCode)) })
+}
+
 function runStatusLabel(status) {
   return STAGE_LABELS[status] || '状态更新'
 }
@@ -621,6 +778,8 @@ const STYLE = `
 #deepsale-oss-root .btn[data-primary="true"]:hover:not(:disabled) { background: #2e9deb; border-color: #2e9deb; color: #fff; }
 #deepsale-oss-root .btn.ghost { background: transparent; box-shadow: none; border-color: transparent; color: var(--ds-text-2); }
 #deepsale-oss-root .btn.ghost:hover:not(:disabled) { background: #f1f1f3; color: var(--ds-text); }
+#deepsale-oss-root .btn.danger { color: var(--ds-err-text); border-color: var(--ds-err-line); }
+#deepsale-oss-root .btn.danger:hover:not(:disabled) { background: var(--ds-err-soft); border-color: var(--ds-err); color: var(--ds-err-text); }
 #deepsale-oss-root .mini {
   height: 24px;
   padding: 0 9px;
@@ -693,7 +852,15 @@ const STYLE = `
 #deepsale-oss-root textarea::placeholder { color: #9a9da6; }
 #deepsale-oss-root .ds-row > input,
 #deepsale-oss-root .ds-row > select { flex: 1 1 140px; }
+#deepsale-oss-root .ds-row > select.ds-long-select { flex: 1 1 280px; min-width: 220px; max-width: 100%; }
+#deepsale-oss-root .ds-card[data-testid="query-plan-panel"] .ds-row > select.ds-long-select {
+  flex: 1 1 100%;
+  min-width: min(320px, 100%);
+  max-width: 100%;
+}
+#deepsale-oss-root .ds-field > select.ds-long-select { width: 100%; }
 #deepsale-oss-root .ds-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 180px; }
+#deepsale-oss-root .ds-pref-grid .ds-field { flex: 0 0 auto; }
 #deepsale-oss-root .ds-label { font-size: 12px; font-weight: 500; color: var(--ds-text-2); }
 #deepsale-oss-root .ds-check { display: flex; gap: 7px; align-items: flex-start; min-width: 0; font-size: 12.5px; color: var(--ds-text-2); }
 #deepsale-oss-root .ds-input { width: 100%; }
@@ -837,6 +1004,85 @@ const STYLE = `
 #deepsale-oss-root .ds-filters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; min-width: 0; }
 #deepsale-oss-root .filters .flabel,
 #deepsale-oss-root .ds-filters .ds-filter-label { font-size: 11.5px; color: var(--ds-text-3); }
+#deepsale-oss-root .filters button,
+#deepsale-oss-root .ds-filters button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--ds-line);
+  border-radius: 999px;
+  background: var(--ds-surface);
+  color: var(--ds-text-2);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  box-shadow: none;
+  transition: background .14s ease, border-color .14s ease, color .14s ease;
+}
+#deepsale-oss-root .filters button:hover:not(:disabled),
+#deepsale-oss-root .ds-filters button:hover:not(:disabled) { border-color: var(--ds-accent-line); color: var(--ds-text); }
+#deepsale-oss-root .filters button:focus-visible,
+#deepsale-oss-root .ds-filters button:focus-visible { outline: 2px solid var(--ds-accent-line); outline-offset: 1px; }
+#deepsale-oss-root .filters button:disabled,
+#deepsale-oss-root .ds-filters button:disabled { opacity: .5; cursor: not-allowed; }
+#deepsale-oss-root .filters button.on,
+#deepsale-oss-root .filters button[aria-pressed="true"],
+#deepsale-oss-root .ds-filters button.on,
+#deepsale-oss-root .ds-filters button[aria-pressed="true"] {
+  background: var(--ds-accent-soft);
+  border-color: var(--ds-accent);
+  color: var(--ds-accent-strong);
+  font-weight: 600;
+}
+#deepsale-oss-root .filters button .n,
+#deepsale-oss-root .ds-filters button .n { font-size: 11px; color: var(--ds-text-3); font-variant-numeric: tabular-nums; }
+#deepsale-oss-root .filters button.on .n,
+#deepsale-oss-root .filters button[aria-pressed="true"] .n,
+#deepsale-oss-root .ds-filters button.on .n,
+#deepsale-oss-root .ds-filters button[aria-pressed="true"] .n { color: var(--ds-accent-strong); }
+
+/* ── 线索处理顶部 focusbar / 条件提示（当前 DSH 实时界面） ─────── */
+#deepsale-oss-root .ds-focusbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
+  margin-bottom: 12px;
+  border: 1px solid var(--ds-accent-line);
+  border-radius: 10px;
+  background: var(--ds-accent-soft);
+  color: var(--ds-text);
+  font-size: 12.5px;
+}
+#deepsale-oss-root .ds-focusbar button { background: var(--ds-surface); }
+#deepsale-oss-root .ds-overflow-bar {
+  padding: 7px 12px;
+  margin-bottom: 10px;
+  border: 1px solid #f1d48a;
+  border-radius: 8px;
+  background: #fff8e1;
+  color: #7a5a00;
+  font-size: 12px;
+}
+#deepsale-oss-root .ds-machine-note {
+  margin: 0 0 8px;
+  padding: 0 2px;
+  color: var(--ds-text-3);
+  font-size: 12px;
+}
+#deepsale-oss-root .ds-hintbox {
+  margin-bottom: 8px;
+  padding: 9px 11px;
+  border: 1px solid var(--ds-line-soft);
+  border-radius: 8px;
+  background: var(--ds-surface-2);
+  color: var(--ds-text-2);
+  font-size: 12px;
+  line-height: 1.55;
+}
 
 /* ── 线索处理流水线 / 列表行 ─────────────────────────────────── */
 #deepsale-oss-root .pipeline,
@@ -865,7 +1111,11 @@ const STYLE = `
 #deepsale-oss-root button.pstep:hover,
 #deepsale-oss-root button.ds-pstep:hover { border-color: var(--ds-accent-line); background: #f7fbff; }
 #deepsale-oss-root .pstep.on,
-#deepsale-oss-root .ds-pstep.on { border-color: var(--ds-accent); box-shadow: inset 0 0 0 1px var(--ds-accent); }
+#deepsale-oss-root .ds-pstep.on { border-color: var(--ds-accent); background: var(--ds-accent-soft); box-shadow: inset 0 0 0 1px var(--ds-accent); }
+#deepsale-oss-root .pstep.on .pn,
+#deepsale-oss-root .ds-pstep.on .pn { color: var(--ds-accent-strong); }
+#deepsale-oss-root .pstep.on .pl,
+#deepsale-oss-root .ds-pstep.on .pl { color: var(--ds-accent-strong); }
 #deepsale-oss-root .pstep .pn,
 #deepsale-oss-root .ds-pstep .pn { font-size: 21px; font-weight: 650; line-height: 1.15; font-variant-numeric: tabular-nums; }
 #deepsale-oss-root .pstep .pl,
@@ -908,16 +1158,129 @@ const STYLE = `
 #deepsale-oss-root .ds-flow-row:hover { background: #fafafb; }
 #deepsale-oss-root .ds-flow-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: var(--ds-text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #deepsale-oss-root .ds-flow-cell { display: flex; align-items: center; gap: 7px; min-width: 0; }
+#deepsale-oss-root .row .cell { display: flex; align-items: center; gap: 7px; min-width: 0; }
+#deepsale-oss-root .packdot { width: 7px; height: 7px; border-radius: 50%; background: #8b8d98; flex: 0 0 auto; }
+#deepsale-oss-root .packdot[data-pack="design"] { background: #0090ff; }
+#deepsale-oss-root .packdot[data-pack="travel"] { background: #30a46c; }
+#deepsale-oss-root .packdot[data-pack="aivideo"] { background: #e2a336; }
+#deepsale-oss-root .packname { font-size: 12.5px; color: var(--ds-text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #deepsale-oss-root .ds-packdot { width: 7px; height: 7px; border-radius: 50%; background: #8b8d98; flex: 0 0 auto; }
 #deepsale-oss-root .ds-packdot[data-pack="design"] { background: #0090ff; }
 #deepsale-oss-root .ds-packdot[data-pack="travel"] { background: #30a46c; }
 #deepsale-oss-root .ds-packdot[data-pack="aivideo"] { background: #e2a336; }
 #deepsale-oss-root .ds-flow-pack { font-size: 12.5px; color: var(--ds-text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#deepsale-oss-root .ds-flow-copy { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-#deepsale-oss-root .ds-flow-copy b { font-size: 13px; font-weight: 560; color: var(--ds-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#deepsale-oss-root .ds-flow-copy span { font-size: 11.5px; color: var(--ds-text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#deepsale-oss-root .ds-flow-copy { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+#deepsale-oss-root .ds-flow-copy b { font-size: 13.5px; line-height: 1.35; font-weight: 600; color: var(--ds-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#deepsale-oss-root .ds-flow-copy span { font-size: 11.5px; line-height: 1.4; color: var(--ds-text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#deepsale-oss-root .ds-flow-copy .ds-flow-summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #deepsale-oss-root .ds-flow-next { font-size: 12px; color: var(--ds-text-3); white-space: nowrap; }
 #deepsale-oss-root .ds-chev { color: var(--ds-text-3); text-align: right; font-size: 15px; line-height: 1; }
+#deepsale-oss-root .row.flow.ds-flow-row-row,
+#deepsale-oss-root .row.flow.ds-archive-row,
+#deepsale-oss-root .row.flow.ds-push-row {
+  grid-template-columns: 96px 88px minmax(0, 1fr) auto 96px;
+  grid-template-rows: auto auto;
+  column-gap: 12px;
+  row-gap: 1px;
+  min-height: 56px;
+  padding: 7px 4px 4px;
+}
+/* 当前 DSH 实时界面「线索处理」紧凑行：线索 ID / 彩色点+包名 / 加粗标题 + 单行摘要 /
+   状态徽标 / 最右操作链接；行下方小 chevron；无原文正文、无大卡片、无复选框、无 meta 行。 */
+#deepsale-oss-root .row.flow.ds-push-row > .chev,
+#deepsale-oss-root .row.flow.ds-archive-row > .chev,
+#deepsale-oss-root .row.flow.ds-flow-row-row > .chev {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  justify-self: start;
+  padding-left: 96px;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--ds-text-3);
+  text-align: left;
+}
+#deepsale-oss-root .row.flow.ds-push-row.ds-push-focus {
+  background: var(--ds-accent-soft);
+  box-shadow: inset 3px 0 0 var(--ds-accent);
+}
+#deepsale-oss-root .row.flow.ds-push-row:focus-visible {
+  outline: 2px solid var(--ds-accent);
+  outline-offset: -2px;
+}
+#deepsale-oss-root .ds-push-row .nextstep { text-align: right; }
+#deepsale-oss-root .ds-push-embedded { min-width: 0; }
+#deepsale-oss-root .ds-push-card.ds-push-focus {
+  border-color: var(--ds-accent);
+  box-shadow: 0 0 0 2px var(--ds-accent-soft), var(--ds-shadow-1);
+}
+#deepsale-oss-root .ds-push-card:focus { outline: none; }
+#deepsale-oss-root .ds-flow-check { display: flex; align-items: center; justify-content: center; }
+#deepsale-oss-root .ds-flow-statuses { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; justify-content: flex-end; }
+#deepsale-oss-root .ds-flow-meta { font-size: 11px !important; color: var(--ds-text-3) !important; }
+#deepsale-oss-root .nextstep {
+  font: inherit;
+  font-size: 12px;
+  color: var(--ds-accent-strong);
+  white-space: nowrap;
+  border: 0;
+  background: transparent;
+  padding: 2px 0;
+  cursor: pointer;
+  text-align: right;
+}
+#deepsale-oss-root .nextstep:hover { text-decoration: underline; }
+#deepsale-oss-root .nextstep:focus-visible { outline: 2px solid var(--ds-accent-line); outline-offset: 2px; border-radius: 4px; }
+#deepsale-oss-root .ds-flow-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 0 0 8px;
+  padding: 0 2px;
+  font-size: 12px;
+}
+#deepsale-oss-root .ds-flow-selectall {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ds-text-2);
+  cursor: pointer;
+}
+#deepsale-oss-root .ds-flow-selectall input { margin: 0; }
+#deepsale-oss-root .ds-lib-cardhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+#deepsale-oss-root .ds-lib-batchbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+#deepsale-oss-root .libsum {
+  display: flex;
+  gap: 18px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--ds-text-3);
+}
+#deepsale-oss-root .libsum b { color: var(--ds-text); font-variant-numeric: tabular-nums; }
+#deepsale-oss-root .ds-select-col { width: 30px; padding-right: 4px !important; }
+#deepsale-oss-root .ds-select-col input { margin: 0; }
+#deepsale-oss-root table.ds-table tr.selected td { background: #f5faff; }
+#deepsale-oss-root .ds-table-sub {
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  margin-top: 2px;
+}
 
 /* 审核卡 / 抽屉 */
 #deepsale-oss-root .ds-lead {
@@ -940,6 +1303,28 @@ const STYLE = `
 #deepsale-oss-root .ds-lead-links .ds-link-disabled { white-space: nowrap; }
 #deepsale-oss-root .ds-comment-locator { font-size: 11.5px; line-height: 1.5; color: var(--ds-text-3); overflow-wrap: anywhere; }
 #deepsale-oss-root .ds-lead-text { font-size: 13.5px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ds-text); }
+#deepsale-oss-root .ds-push-preview { display: flex; flex-direction: column; gap: 4px; margin: 4px 0 6px; min-width: 0; }
+#deepsale-oss-root .ds-push-title {
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.4;
+  color: var(--ds-text);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+#deepsale-oss-root .ds-push-summary {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ds-text-2);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 #deepsale-oss-root .ds-lead-meta { display: flex; gap: 10px; flex-wrap: wrap; font-size: 11.5px; color: var(--ds-text-3); }
 #deepsale-oss-root .ds-table-summary .badge { margin-right: 4px; }
 #deepsale-oss-root .ds-lead-reason {
@@ -988,6 +1373,7 @@ const STYLE = `
 }
 @keyframes ds-fade { from { opacity: 0; } to { opacity: 1; } }
 @keyframes ds-slide { from { transform: translateX(16px); opacity: .6; } to { transform: none; opacity: 1; } }
+#deepsale-oss-root .dhead,
 #deepsale-oss-root .ds-dhead {
   display: flex;
   align-items: flex-start;
@@ -995,7 +1381,9 @@ const STYLE = `
   padding: 16px 18px;
   border-bottom: 1px solid var(--ds-line);
 }
+#deepsale-oss-root .dh1,
 #deepsale-oss-root .ds-dh1 { min-width: 0; flex: 1 1 auto; }
+#deepsale-oss-root .dh1 b,
 #deepsale-oss-root .ds-dh1 b {
   display: block;
   font-size: 15px;
@@ -1005,7 +1393,17 @@ const STYLE = `
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-#deepsale-oss-root .ds-dh2 { margin-top: 4px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; color: var(--ds-text-3); }
+#deepsale-oss-root .dh2,
+#deepsale-oss-root .ds-dh2 {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--ds-text-3);
+}
+#deepsale-oss-root .ds-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 #deepsale-oss-root .ds-close {
   flex: 0 0 auto;
   width: 28px;
@@ -1019,7 +1417,106 @@ const STYLE = `
   line-height: 1;
 }
 #deepsale-oss-root .ds-close:hover { background: #f1f1f3; color: var(--ds-text); }
+#deepsale-oss-root .dbody { flex: 1 1 auto; overflow-y: auto; padding: 4px 18px 20px; min-height: 0; }
 #deepsale-oss-root .ds-dbody { flex: 1 1 auto; overflow-y: auto; padding: 14px 18px 22px; min-height: 0; }
+#deepsale-oss-root .ds-drawer .sec { padding: 14px 0; border-bottom: 1px solid var(--ds-line-soft); }
+#deepsale-oss-root .ds-drawer .sec:last-of-type { border-bottom: 0; }
+#deepsale-oss-root .ds-drawer .sec > h4 {
+  margin: 0 0 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: .03em;
+  color: var(--ds-text-3);
+  text-transform: uppercase;
+}
+#deepsale-oss-root .ds-drawer .quote {
+  max-height: 220px;
+  overflow: auto;
+  padding: 12px 14px;
+  background: var(--ds-surface-2);
+  border: 1px solid var(--ds-line-soft);
+  border-left: 2px solid var(--ds-accent);
+  border-radius: 0 10px 10px 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  color: var(--ds-text-2);
+  overflow-wrap: anywhere;
+}
+#deepsale-oss-root .ds-analysis-chips { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 9px; }
+#deepsale-oss-root .ds-keywords { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-top: 8px; }
+#deepsale-oss-root .ds-keywords-label { font-size: 11.5px; color: var(--ds-text-3); margin-right: 2px; }
+#deepsale-oss-root .ds-keyword {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border: 1px solid var(--ds-line);
+  border-radius: 999px;
+  background: var(--ds-surface-2);
+  color: var(--ds-text-2);
+  font-size: 11px;
+  line-height: 1.5;
+}
+#deepsale-oss-root .ds-drawer .kv {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: 8px 14px;
+  margin: 0;
+}
+#deepsale-oss-root .ds-drawer .kv dt { color: var(--ds-text-3); font-size: 12.5px; }
+#deepsale-oss-root .ds-drawer .kv dd { margin: 0; font-size: 12.5px; word-break: break-word; min-width: 0; }
+#deepsale-oss-root .ds-drawer .kv dd .ds-lead-links { margin-top: 2px; }
+#deepsale-oss-root .ds-drawer .timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+#deepsale-oss-root .ds-drawer .timeline li {
+  display: grid;
+  grid-template-columns: 22px 44px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 0;
+  border-bottom: 1px dashed var(--ds-line-soft);
+  color: var(--ds-text-2);
+}
+#deepsale-oss-root .ds-drawer .timeline li:last-child { border-bottom: 0; }
+#deepsale-oss-root .ds-drawer .timeline li.done { color: var(--ds-text); }
+#deepsale-oss-root .ds-drawer .timeline li.current { color: var(--ds-accent-strong); font-weight: 600; }
+#deepsale-oss-root .ds-drawer .timeline .tdot {
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  border: 1px solid var(--ds-line);
+  background: var(--ds-surface-2);
+  font-size: 11px;
+  color: var(--ds-text-2);
+}
+#deepsale-oss-root .ds-drawer .timeline li.done .tdot { background: var(--ds-ok-soft); border-color: var(--ds-ok-line); color: var(--ds-ok-text); }
+#deepsale-oss-root .ds-drawer .timeline li.current .tdot { border-color: var(--ds-accent-strong); color: var(--ds-accent-strong); }
+#deepsale-oss-root .ds-drawer .timeline .tlabel { font-size: 12px; }
+#deepsale-oss-root .ds-drawer .timeline .ttext { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#deepsale-oss-root .ds-drawer .timeline .ttime { font-size: 11px; color: var(--ds-text-3); white-space: nowrap; }
+#deepsale-oss-root .next-hint {
+  display: inline-block;
+  margin-bottom: 8px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--ds-accent-soft);
+  color: var(--ds-accent-strong);
+  font-size: 12px;
+  font-weight: 600;
+}
+#deepsale-oss-root .rowbtns { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 4px; }
+#deepsale-oss-root .ds-drawer .note { margin-top: 10px; font-size: 12px; color: var(--ds-text-3); }
+#deepsale-oss-root .ds-drawer .ds-review-actions { margin-top: 0; padding-top: 0; border-top: 0; }
+#deepsale-oss-root .ds-drawer .ds-review-actions textarea { min-height: 52px; margin-bottom: 8px; }
 #deepsale-oss-root .ds-drawer .ds-lead { border: 0; box-shadow: none; padding: 0; border-radius: 0; }
 #deepsale-oss-root .ds-drawer .ds-lead-head { display: none; }
 #deepsale-oss-root .ds-drawer .ds-more { margin-top: 4px; }
@@ -1071,11 +1568,92 @@ const STYLE = `
   font-size: 12.5px;
 }
 #deepsale-oss-root .ds-table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+#deepsale-oss-root .ds-lib-filters { display: flex; align-items: center; gap: 10px 18px; flex-wrap: wrap; margin-bottom: 10px; }
+#deepsale-oss-root .ds-lib-checks { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 12.5px; color: var(--ds-text-2); }
+#deepsale-oss-root .ds-lib-checks label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+#deepsale-oss-root .ds-lib-checks input { margin: 0; }
+#deepsale-oss-root .ds-lib-card { padding-top: 12px; }
+#deepsale-oss-root .ds-lib-summary-row { margin-bottom: 8px; }
+#deepsale-oss-root table.ds-leads-table { table-layout: fixed; width: 100%; }
+#deepsale-oss-root .ds-leads-table th,
+#deepsale-oss-root .ds-leads-table td { padding: 8px 8px; vertical-align: middle; }
+#deepsale-oss-root .ds-leads-table th { font-size: 11.5px; font-weight: 500; color: var(--ds-text-3); }
+#deepsale-oss-root .ds-leads-table th:nth-child(1),
+#deepsale-oss-root .ds-leads-table td:nth-child(1) { width: 104px; }
+#deepsale-oss-root .ds-leads-table th:nth-child(2),
+#deepsale-oss-root .ds-leads-table td:nth-child(2) { width: 76px; }
+#deepsale-oss-root .ds-leads-table th:nth-child(5),
+#deepsale-oss-root .ds-leads-table td:nth-child(5) { width: 88px; }
+#deepsale-oss-root .ds-leads-table th:nth-child(6),
+#deepsale-oss-root .ds-leads-table td:nth-child(6) { width: 98px; }
+#deepsale-oss-root .ds-leads-table tbody tr { height: 46px; }
+#deepsale-oss-root .ds-leads-table .ds-lib-title-text {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--ds-text);
+}
+#deepsale-oss-root .ds-leads-table .ds-lib-summary-text {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--ds-text-3);
+}
+#deepsale-oss-root .ds-leads-table .badge { font-size: 10.5px; padding: 1px 6px; white-space: nowrap; }
+#deepsale-oss-root .ds-leads-table .ds-mono { font-size: 11px; }
+#deepsale-oss-root .ds-lib-pack-chip {
+  display: inline-block;
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--ds-surface-2);
+  color: var(--ds-text-2);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+#deepsale-oss-root .ds-lib-date { font-size: 11.5px; color: var(--ds-text-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+#deepsale-oss-root .ds-lib-more { margin-top: 10px; }
+#deepsale-oss-root .ds-lib-more-btn {
+  display: block;
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid #f1d48a;
+  border-radius: 8px;
+  background: #fff8e1;
+  color: #7a5a00;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+#deepsale-oss-root .ds-lib-more-btn:hover:not(:disabled) { background: #fff3c4; }
+#deepsale-oss-root .ds-lib-more-btn:disabled { opacity: 0.6; cursor: default; }
+#deepsale-oss-root .ds-lib-degrade { margin-top: 8px; font-size: 11.5px; color: var(--ds-text-3); line-height: 1.5; }
+#deepsale-oss-root .ds-lib-empty { padding: 26px 12px; text-align: center; color: var(--ds-text-3); font-size: 12.5px; line-height: 1.6; }
+#deepsale-oss-root .ds-lib-empty b { display: block; font-size: 13.5px; font-weight: 600; color: var(--ds-text-2); margin-bottom: 4px; }
+#deepsale-oss-root .ds-lib-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+#deepsale-oss-root .ds-lib-search-top { width: 230px; max-width: 100%; height: 32px; }
+#deepsale-oss-root .ds-pack-label { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ds-text-2); }
+#deepsale-oss-root .ds-table-reason {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 11px !important;
+  line-height: 1.35;
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+}
+#deepsale-oss-root .ds-table-time { font-size: 11.5px; color: var(--ds-text-2); overflow-wrap: anywhere; }
+#deepsale-oss-root .ds-table-time .ds-muted { font-size: 11px; line-height: 1.35; margin-top: 2px; }
+#deepsale-oss-root table tr.clickable { cursor: pointer; }
 #deepsale-oss-root .ds-table-meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 11.5px; color: var(--ds-text-3); }
-#deepsale-oss-root .ds-lib-toolbar { gap: 12px; }
-#deepsale-oss-root .ds-lib-search { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-#deepsale-oss-root .ds-lib-search input { flex: 1 1 240px; max-width: 100%; }
-#deepsale-oss-root .ds-lib-search select { flex: 0 1 150px; }
 #deepsale-oss-root .ds-lib-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 
 /* 任务页 */
@@ -1112,19 +1690,22 @@ const STYLE = `
 #deepsale-oss-root .ds-task-card:hover { border-color: var(--ds-accent-line); box-shadow: var(--ds-shadow-2); }
 #deepsale-oss-root .jcard.on,
 #deepsale-oss-root .ds-task-card.on { border-color: var(--ds-accent); box-shadow: 0 0 0 1px var(--ds-accent) inset; }
-#deepsale-oss-root .jc-h { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--ds-text-3); }
+#deepsale-oss-root .jc-h { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; row-gap: 2px; font-size: 11.5px; color: var(--ds-text-3); min-width: 0; }
 #deepsale-oss-root .jc-dot { width: 6px; height: 6px; border-radius: 50%; background: #c9c9cf; flex: 0 0 auto; }
 #deepsale-oss-root .jc-dot.on { background: #18a058; }
-#deepsale-oss-root .jc-time { white-space: nowrap; }
-#deepsale-oss-root .jc-state { margin-left: auto; white-space: nowrap; }
+#deepsale-oss-root .jc-time { white-space: nowrap; min-width: 0; }
+#deepsale-oss-root .jc-state { margin-left: auto; white-space: normal; overflow-wrap: anywhere; text-align: right; min-width: 0; }
 #deepsale-oss-root .jg { margin: 4px 0 8px; font-size: 13px; font-weight: 550; color: var(--ds-text); line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 #deepsale-oss-root .jm { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--ds-text-3); flex-wrap: wrap; }
-#deepsale-oss-root .ds-task-detail { gap: 12px; }
+#deepsale-oss-root .ds-task-detail { gap: 12px; min-width: 0; }
+#deepsale-oss-root .ds-task-right,
+#deepsale-oss-root .ds-task-split > * { min-width: 0; }
 #deepsale-oss-root .jd-h { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; min-width: 0; }
 #deepsale-oss-root .jd-h > div:first-child { flex: 1 1 260px; min-width: 0; }
 #deepsale-oss-root .jd-h h3 { margin: 0 0 4px; font-size: 15px; font-weight: 650; line-height: 1.45; overflow-wrap: anywhere; }
 #deepsale-oss-root .jd-h .meta { font-size: 12px; color: var(--ds-text-3); display: flex; gap: 8px; flex-wrap: wrap; }
-#deepsale-oss-root .jd-acts { flex: 0 0 auto; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+#deepsale-oss-root .jd-acts { flex: 0 1 auto; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-width: 0; max-width: 100%; margin-left: auto; }
+#deepsale-oss-root .jd-acts > .btn { max-width: 100%; }
 #deepsale-oss-root .ds-task-status {
   display: flex;
   align-items: center;
@@ -1152,6 +1733,64 @@ const STYLE = `
 #deepsale-oss-root .ds-run-debug { font-size: 11.5px; }
 #deepsale-oss-root .ds-run-debug-body { display: flex; flex-direction: column; gap: 5px; color: var(--ds-text-3); overflow-wrap: anywhere; }
 #deepsale-oss-root .ds-batch-history { margin-top: 4px; }
+#deepsale-oss-root .ds-task-readiness {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border: 1px solid var(--ds-line);
+  border-radius: 10px;
+  background: var(--ds-surface);
+  color: var(--ds-text-2);
+  font-size: 12px;
+  margin-bottom: 10px;
+}
+#deepsale-oss-root .ds-task-readiness strong { color: var(--ds-text); font-weight: 600; }
+#deepsale-oss-root .ds-task-readiness .btn.mini { margin-left: auto; }
+#deepsale-oss-root .ds-schedule-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--ds-accent-line);
+  border-radius: 10px;
+  background: var(--ds-accent-soft);
+  color: #245c87;
+  font-size: 12.5px;
+}
+#deepsale-oss-root .ds-detail-sub { font-size: 12.5px; font-weight: 600; color: var(--ds-text); margin: 10px 0 6px; }
+#deepsale-oss-root .ds-keyword-chips,
+#deepsale-oss-root .ds-reject-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 4px 0 10px; }
+#deepsale-oss-root .ds-batch-history-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
+#deepsale-oss-root .ds-batch-history-head h4 { font-size: 13px; font-weight: 650; }
+#deepsale-oss-root .ds-batch-history .ds-table th,
+#deepsale-oss-root .ds-batch-history .ds-table td { white-space: nowrap; }
+#deepsale-oss-root .ds-batch-history .btn.mini[aria-pressed="true"] {
+  background: var(--ds-accent-soft);
+  border-color: var(--ds-accent);
+  color: var(--ds-accent-strong);
+  font-weight: 600;
+}
+#deepsale-oss-root .ds-batch-back { align-self: flex-start; }
+#deepsale-oss-root .ds-batch-stage-note { margin: 0 0 8px; padding: 0 2px; color: var(--ds-text-3); font-size: 12px; }
+#deepsale-oss-root .ds-board-stack { display: flex; flex-direction: column; gap: 16px; margin-bottom: 16px; min-width: 0; }
+#deepsale-oss-root .ds-board-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); gap: 8px; }
+#deepsale-oss-root .ds-board-stat { padding: 10px 12px; background: var(--ds-surface-2); border-radius: 8px; min-width: 0; }
+#deepsale-oss-root .ds-board-stat .v { font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.2; }
+#deepsale-oss-root .ds-board-stat .l { font-size: 11.5px; color: var(--ds-text-2); margin-top: 2px; }
+#deepsale-oss-root .ds-board-kv { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12.5px; color: var(--ds-text-2); }
+#deepsale-oss-root .ds-board-kv b { color: var(--ds-text); font-variant-numeric: tabular-nums; }
+#deepsale-oss-root .ds-delta-pos { color: #18794e; font-weight: 600; }
+#deepsale-oss-root .ds-delta-neg { color: var(--ds-err-text); font-weight: 600; }
+#deepsale-oss-root .ds-delta-zero { color: var(--ds-text-3); }
+#deepsale-oss-root .ds-batch-compare-task { margin-top: 10px; }
+#deepsale-oss-root .ds-boardcard .ds-table-wrap { margin-top: 6px; }
+#deepsale-oss-root .ds-pref-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 2px; }
+#deepsale-oss-root .ds-pref-clear-warning { font-size: 11.5px; color: var(--ds-warn-text); }
+#deepsale-oss-root .ds-pref-selected-count { font-size: 12px; color: var(--ds-text-2); }
 
 /* 看板 */
 #deepsale-oss-root .kpis,
@@ -1195,6 +1834,16 @@ const STYLE = `
 #deepsale-oss-root .bw > i.c-n { background: #d6d6db; }
 #deepsale-oss-root .bw > i.c-a { background: #e8c98a; }
 #deepsale-oss-root .ds-board-note { font-size: 12px; color: var(--ds-text-3); line-height: 1.6; margin-top: 8px; }
+#deepsale-oss-root .ds-conv-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+#deepsale-oss-root .ds-conv-card {
+  padding: 12px 14px;
+  background: var(--ds-surface-2);
+  border-radius: 10px;
+  min-width: 0;
+}
+#deepsale-oss-root .ds-conv-pct { font-size: 26px; font-weight: 650; line-height: 1.15; color: var(--ds-text); font-variant-numeric: tabular-nums; }
+#deepsale-oss-root .ds-conv-label { margin-top: 4px; font-size: 12px; color: var(--ds-text-2); }
+#deepsale-oss-root .ds-conv-formula { margin-top: 2px; font-size: 11px; color: var(--ds-text-3); line-height: 1.45; }
 
 /* 设置 */
 #deepsale-oss-root .settings,
@@ -1281,7 +1930,9 @@ const STYLE = `
 
 /* 旧组件兼容 */
 #deepsale-oss-root .ds-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
-#deepsale-oss-root .ds-pref-grid { display: flex; flex-direction: column; gap: 10px; }
+#deepsale-oss-root .ds-pref-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; align-items: start; }
+#deepsale-oss-root .ds-pref-grid > .ds-field { min-width: 0; }
+#deepsale-oss-root .ds-pref-grid textarea { min-height: 76px; }
 #deepsale-oss-root .ds-prefs-list { display: flex; flex-direction: column; gap: 6px; }
 #deepsale-oss-root .ds-check label,
 #deepsale-oss-root label.ds-check { cursor: pointer; }
@@ -1298,15 +1949,17 @@ const STYLE = `
   #deepsale-oss-root .split,
   #deepsale-oss-root .ds-task-split { grid-template-columns: 240px minmax(0, 1fr); }
 }
+@container dsroot (max-width: 1000px) {
+  #deepsale-oss-root .jd-acts { flex: 1 1 100%; }
+  #deepsale-oss-root .jd-acts > .btn.primary { flex: 1 1 100%; }
+}
 @container dsroot (max-width: 900px) {
-  #deepsale-oss-root .ds-leads-table th:nth-child(2),
-  #deepsale-oss-root .ds-leads-table td:nth-child(2),
-  #deepsale-oss-root .ds-leads-table th:nth-child(5),
-  #deepsale-oss-root .ds-leads-table td:nth-child(5) { display: none; }
+  #deepsale-oss-root .ds-pref-grid { grid-template-columns: minmax(0, 1fr); }
+  #deepsale-oss-root .ds-conv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #deepsale-oss-root .ds-leads-table th:nth-child(4),
+  #deepsale-oss-root .ds-leads-table td:nth-child(4) { display: none; }
   #deepsale-oss-root .ds-leads-table th,
   #deepsale-oss-root .ds-leads-table td { padding-left: 8px; padding-right: 8px; }
-  #deepsale-oss-root .ds-leads-table .ds-table-summary,
-  #deepsale-oss-root .ds-leads-table .ds-table-title { max-width: none; }
 }
 @container dsroot (max-width: 760px) {
   #deepsale-oss-root .ds-app { grid-template-columns: 64px minmax(0, 1fr); }
@@ -1332,6 +1985,12 @@ const STYLE = `
   #deepsale-oss-root .srow { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   #deepsale-oss-root .ds-flow-row { grid-template-columns: 88px 72px minmax(0, 1fr) auto; }
   #deepsale-oss-root .ds-flow-row .ds-flow-next { display: none; }
+  #deepsale-oss-root .row.flow.ds-flow-row-row,
+  #deepsale-oss-root .row.flow.ds-archive-row,
+  #deepsale-oss-root .row.flow.ds-push-row { grid-template-columns: 68px 60px minmax(0, 1fr) auto 88px; gap: 8px; }
+  #deepsale-oss-root .row.flow.ds-flow-row-row > .chev,
+  #deepsale-oss-root .row.flow.ds-archive-row > .chev,
+  #deepsale-oss-root .row.flow.ds-push-row > .chev { padding-left: 0; }
   #deepsale-oss-root .ds-drawer { width: 100%; }
   #deepsale-oss-root .ds-vhead { align-items: flex-start; flex-wrap: wrap; }
   #deepsale-oss-root .ds-vhead h1 { font-size: 19px; }
@@ -1341,12 +2000,15 @@ const STYLE = `
   #deepsale-oss-root .kpis,
   #deepsale-oss-root .ds-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #deepsale-oss-root .ds-drawer { width: 100%; }
-  #deepsale-oss-root .ds-flow-row {
+  #deepsale-oss-root .ds-flow-row,
+  #deepsale-oss-root .row.flow.ds-flow-row-row {
     display: flex;
     flex-wrap: wrap;
     gap: 4px 10px;
     padding: 9px 4px;
   }
+  #deepsale-oss-root .ds-flow-row-row .ds-flow-statuses { margin-left: auto; }
+  #deepsale-oss-root .ds-flow-row-row > .chev { padding-left: 0; }
   #deepsale-oss-root .ds-flow-copy { flex: 1 1 100%; order: 3; }
   #deepsale-oss-root .ds-drawer .ds-lead-text { font-size: 13px; }
   #deepsale-oss-root .ds-prefills { grid-template-columns: minmax(0, 1fr); }
@@ -1357,7 +2019,12 @@ const STYLE = `
   #deepsale-oss-root .split,
   #deepsale-oss-root .ds-task-split { grid-template-columns: 240px minmax(0, 1fr); }
 }
+@media (max-width: 1000px) {
+  #deepsale-oss-root .jd-acts { flex: 1 1 100%; }
+  #deepsale-oss-root .jd-acts > .btn.primary { flex: 1 1 100%; }
+}
 @media (max-width: 820px) {
+  #deepsale-oss-root .ds-pref-grid { grid-template-columns: minmax(0, 1fr); }
   #deepsale-oss-root .ds-app { grid-template-columns: 64px minmax(0, 1fr); }
   #deepsale-oss-root .ds-brand { justify-content: center; padding: 0 0 8px; gap: 0; }
   #deepsale-oss-root .ds-brand-name,
@@ -1381,11 +2048,50 @@ const STYLE = `
   #deepsale-oss-root .ds-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   #deepsale-oss-root .grid { gap: 8px; }
   #deepsale-oss-root .ds-grid { grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); }
-  #deepsale-oss-root .ds-flow-row { display: flex; flex-wrap: wrap; gap: 4px 10px; padding: 9px 4px; }
+  #deepsale-oss-root .ds-flow-row,
+  #deepsale-oss-root .row.flow.ds-flow-row-row { display: flex; flex-wrap: wrap; gap: 4px 10px; padding: 9px 4px; }
+  #deepsale-oss-root .ds-flow-row-row .ds-flow-statuses { margin-left: auto; }
+  #deepsale-oss-root .ds-flow-row-row > .chev { padding-left: 0; }
   #deepsale-oss-root .ds-flow-copy { flex: 1 1 100%; order: 3; }
   #deepsale-oss-root .list,
   #deepsale-oss-root .ds-list { padding: 0 10px; }
   #deepsale-oss-root .ds-prefills { grid-template-columns: minmax(0, 1fr); }
+}
+@container dsroot (max-width: 760px) {
+  #deepsale-oss-root .row.flow.ds-archive-row { grid-template-columns: 76px minmax(0, 1fr) auto; gap: 8px; }
+  #deepsale-oss-root .ds-archive-row > .cell,
+  #deepsale-oss-root .ds-archive-row > .nextstep { display: none; }
+  #deepsale-oss-root .ds-archive-row > .chev { padding-left: 0; }
+}
+@media (max-width: 820px) {
+  #deepsale-oss-root .row.flow.ds-archive-row { grid-template-columns: 76px minmax(0, 1fr) auto; gap: 8px; }
+  #deepsale-oss-root .ds-archive-row > .cell,
+  #deepsale-oss-root .ds-archive-row > .nextstep { display: none; }
+  #deepsale-oss-root .ds-archive-row > .chev { padding-left: 0; }
+}
+@media (max-width: 560px) {
+  #deepsale-oss-root .row.flow.ds-archive-row { display: flex; flex-wrap: wrap; gap: 4px 10px; padding: 9px 4px; }
+  #deepsale-oss-root .ds-archive-row > .cell,
+  #deepsale-oss-root .ds-archive-row > .nextstep { display: none; }
+  #deepsale-oss-root .ds-archive-row .ds-flow-copy { flex: 1 1 100%; order: 3; }
+  #deepsale-oss-root .ds-archive-row > .chev { padding-left: 0; }
+}
+@container dsroot (max-width: 760px) {
+  #deepsale-oss-root .row.flow.ds-push-row { grid-template-columns: 88px minmax(0, 1fr) auto auto; gap: 8px; }
+  #deepsale-oss-root .ds-push-row > .cell { display: none; }
+  #deepsale-oss-root .ds-push-row > .chev { padding-left: 0; }
+}
+@media (max-width: 820px) {
+  #deepsale-oss-root .row.flow.ds-push-row { grid-template-columns: 88px minmax(0, 1fr) auto auto; gap: 8px; }
+  #deepsale-oss-root .ds-push-row > .cell { display: none; }
+  #deepsale-oss-root .ds-push-row > .chev { padding-left: 0; }
+}
+@media (max-width: 560px) {
+  #deepsale-oss-root .row.flow.ds-push-row { display: flex; flex-wrap: wrap; gap: 4px 10px; padding: 9px 4px; }
+  #deepsale-oss-root .ds-push-row > .cell { display: none; }
+  #deepsale-oss-root .ds-push-row .ds-flow-copy { flex: 1 1 100%; order: 3; }
+  #deepsale-oss-root .ds-push-row .ds-flow-statuses { margin-left: auto; }
+  #deepsale-oss-root .ds-push-row > .chev { padding-left: 0; }
 }
 
 `
@@ -1524,6 +2230,8 @@ const ERROR_LABELS = {
   field_not_allowed: '请求包含不支持的字段，请刷新后重试',
   object_keys_invalid: '请求参数格式无效，请刷新后重试',
   invalid_response: '本地服务返回格式异常，请稍后重试',
+  response_too_large: '返回数据过大，当前页面无法完整加载；请缩小筛选范围或稍后重试',
+  invalid_engine_response: '本地引擎返回内容无法解析，请稍后重试',
   engine_unreachable: '无法连接本地 DeepSale 引擎，请确认引擎运行正常后重试',
   identity_mismatch: '插件与本地引擎身份不一致，已拒绝连接',
   proof_invalid: '本地引擎身份校验失败，已拒绝连接',
@@ -1831,6 +2539,9 @@ function scopeKeyFromDocuments(workspaceDocument, statusDocument) {
 function responseScopeMatches(scopeKey, document) {
   const current = String(scopeKey || '')
   if (!current || !document || typeof document !== 'object') return true
+  if (Array.isArray(document)) {
+    return document.every((item) => responseScopeMatches(scopeKey, item))
+  }
   const parts = current.split('::')
   const workspace = parts.shift() || ''
   const client = parts.join('::')
@@ -1880,6 +2591,7 @@ function CopyButton(props) {
     'button',
     {
       type: 'button',
+      className: props.className || 'btn mini',
       'data-testid': props.testId || 'copy-path',
       disabled: props.busy,
       onClick: () => {
@@ -2043,8 +2755,15 @@ function platformLabel(value) {
   return PLATFORM_LABELS[key] || '其他来源'
 }
 
-function leadStateLabel(value) {
+function archivedFeedbackCode(lead) {
+  if (!lead || typeof lead !== 'object') return ''
+  const code = String(lead.feedback_code || '').trim().toUpperCase()
+  return code === 'B' || code === 'C' || code === 'D' ? code : ''
+}
+
+function leadStateLabel(value, lead) {
   const key = value === undefined || value === null ? '' : String(value)
+  if (key === 'approved' && archivedFeedbackCode(lead)) return '已归档'
   return LEAD_STATE_LABELS[key] || '状态未知'
 }
 
@@ -2077,6 +2796,7 @@ const REJECT_CODE_LABELS = {
   human_reject: '人工拒绝',
   excluded: '命中行业包排除条件',
   stale_in_list: '列表信息已过期',
+  publish_time_unknown: '发布时间未知，无法确认时效',
   closed_in_title: '标题显示已结束',
   price_in_title: '标题为价格/报价类内容',
   seller_voice_in_title: '标题为商家/同行口吻',
@@ -2112,6 +2832,199 @@ function rejectReasonLabel(lead) {
   if (!reject) return ''
   const code = typeof reject === 'string' ? reject : reject.code
   return rejectCodeLabel(code)
+}
+
+const TIMEVAL_LABELS = {
+  urgent: '时效较急',
+  valid: '时效有效',
+  normal: '时效正常',
+  stale: '已过期',
+  expired: '已过期',
+  unknown: '时间未知',
+}
+
+const LEAD_KEYWORD_CANDIDATES = [
+  'AI生图',
+  'AI 生图',
+  'AI模特',
+  'AI 模特',
+  'AI换装',
+  'AI 换装',
+  '服装出图',
+  '服装拍摄',
+  '时尚摄影',
+  'AI视觉',
+  'AIGC',
+  'AI商业摄影',
+  'AI商品图',
+  '商品图',
+  '电商视觉',
+  '电商设计',
+  '主图',
+  '详情页',
+  '场景图',
+  '白底图',
+  '上身图',
+  '产品图',
+  '穿搭图',
+  '视觉创意',
+  '产品渲染',
+  '品牌视觉',
+  '外包',
+  '远程',
+  '兼职',
+]
+
+function cleanLeadText(value) {
+  const text = String(value === undefined || value === null ? '' : value)
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (text === '[]' || text === '{}' || text === 'null') return ''
+  return text
+}
+
+function shortStamp(stamp) {
+  const text = cleanLeadText(stamp)
+  if (!text) return '—'
+  return text.replace('T', ' ').replace(/\.\d+/, '').slice(0, 16)
+}
+
+function displayAuthorName(value) {
+  const text = cleanLeadText(value)
+  if (!text) return ''
+  // Platform account ids (e.g. 24-hex user ids) are not human-readable names.
+  if (/^[0-9a-f]{24}$/i.test(text)) return '匿名用户'
+  return text.length > 20 ? text.slice(0, 20) + '…' : text
+}
+
+function leadTitle(lead) {
+  if (!lead || typeof lead !== 'object') return '（无标题）'
+  const extended = lead.extended && typeof lead.extended === 'object' ? lead.extended : {}
+  const direct = cleanLeadText(lead.title || extended.title)
+  if (!direct) return '（无标题）'
+  // 当前 DSH 实时界面：没有真实标题时显示「（无标题）」，不把正文首句冒充标题；
+  // 正文只作为单行摘要显示。
+  return direct.length > 64 ? direct.slice(0, 64) + '…' : direct
+}
+
+function leadAnalysisOf(lead) {
+  if (!lead || typeof lead !== 'object') return {}
+  return lead.analysis && typeof lead.analysis === 'object' ? lead.analysis : {}
+}
+
+function leadFlowSummary(lead) {
+  if (!lead || typeof lead !== 'object') return ''
+  // 当前 DSH 实时界面：列表/抽屉只放摘要或证据句，绝不拿整篇正文（及其首句）兜底；
+  // 没有摘要时调用方省略摘要行，只显示标题一行。
+  const clipSummary = (value) => {
+    const clean = cleanLeadText(value)
+    if (!clean) return ''
+    return clean.length > 140 ? clean.slice(0, 140) + '…' : clean
+  }
+  const direct = clipSummary(lead.summary)
+  if (direct) return direct
+  const analysis = leadAnalysisOf(lead)
+  const reason = clipSummary(analysis.reason)
+  if (reason) return reason
+  const quote = clipSummary(analysis.evidence_quote)
+  if (quote) return quote
+  const claims = (lead.claims && lead.claims.claims) || []
+  for (const claim of claims) {
+    const q = clipSummary(claim && claim.quote)
+    if (q) return q
+    const v = clipSummary(claim && claim.value)
+    if (v) return v
+  }
+  const extended = lead.extended && typeof lead.extended === 'object' ? lead.extended : {}
+  return clipSummary(extended.summary || extended.desc || extended.description)
+}
+
+// 线索库等既有板块仍保留「单行截断正文」摘要兜底（不铺开全文），避免旧板块回归。
+function leadSummary(lead) {
+  if (!lead || typeof lead !== 'object') return ''
+  const evidence = leadFlowSummary(lead)
+  if (evidence) return evidence
+  const body = cleanLeadText(lead.text)
+  if (!body) return '暂无意图摘要'
+  const sentence = body.split(/[。！？!?\n]/).map(cleanLeadText).filter(Boolean)[0] || body
+  return sentence.length > 90 ? sentence.slice(0, 90) + '…' : sentence
+}
+
+function leadKeywords(lead) {
+  if (!lead || typeof lead !== 'object') return []
+  const text = (leadTitle(lead) + ' ' + cleanLeadText(lead.text)).toLowerCase()
+  const found = []
+  for (const word of LEAD_KEYWORD_CANDIDATES) {
+    const needle = word.toLowerCase()
+    if (text.indexOf(needle) >= 0 && found.indexOf(word) < 0) found.push(word)
+    if (found.length >= 6) break
+  }
+  return found
+}
+
+function leadAnalysisChips(lead) {
+  const analysis = leadAnalysisOf(lead)
+  const chips = []
+  const classification = cleanLeadText(analysis.classification)
+  if (classification) {
+    const label = CLASSIFICATION_LABELS[classification] || '需求类型未明'
+    const tone =
+      classification === 'buyer_active' ? 'ok' : classification === 'noise' ? '' : 'err'
+    chips.push({ key: 'classification', label, tone })
+  }
+  if (analysis.task_match === true) chips.push({ key: 'task_match', label: '需求匹配', tone: 'ok' })
+  else if (analysis.task_match === false) chips.push({ key: 'task_match', label: '方向不匹配', tone: 'err' })
+  if (analysis.worth_following === true) chips.push({ key: 'worth', label: '值得跟进', tone: 'ok' })
+  else if (analysis.worth_following === false) chips.push({ key: 'worth', label: '不建议跟进', tone: 'err' })
+  const confidence = Number(analysis.confidence)
+  if (analysis.confidence !== null && analysis.confidence !== undefined && isFinite(confidence) && confidence >= 0 && confidence <= 1) {
+    chips.push({ key: 'confidence', label: '置信度 ' + String(Math.round(confidence * 100)) + '%', tone: 'acc' })
+  }
+  if (lead && lead.timeval_status) {
+    const label = TIMEVAL_LABELS[String(lead.timeval_status)] || ''
+    if (label) chips.push({ key: 'timeval', label, tone: lead.timeval_status === 'urgent' ? 'acc' : '' })
+  }
+  const missing = Array.isArray(analysis.missing_fields) ? analysis.missing_fields.filter(Boolean) : []
+  if (missing.length) chips.push({ key: 'missing', label: '待核实 ' + String(missing.length) + ' 项', tone: 'warn' })
+  return chips
+}
+
+function leadScoreInfo(lead) {
+  const analysis = leadAnalysisOf(lead)
+  const confidence = Number(analysis.confidence)
+  if (analysis.confidence !== null && analysis.confidence !== undefined && isFinite(confidence) && confidence >= 0 && confidence <= 1) {
+    const score = Math.round(confidence * 100)
+    return { score, verdict: score >= 70 ? '强需求' : score >= 45 ? '中需求' : '弱需求' }
+  }
+  return { score: 0, verdict: '未评分' }
+}
+
+function leadNextAction(lead) {
+  const state = String((lead && lead.state) || '')
+  if (state === 'rejected_human' || state === 'rejected_auto') return '已归档'
+  if (state === 'approved') {
+    const code = String((lead && lead.feedback_code) || '').trim().toUpperCase()
+    if (code) return code === 'A' ? '已联系，跟进中' : '已归档'
+    if (Number(lead.delivery_count || 0) > 0) return '等待回执'
+    return '推送执行卡'
+  }
+  if (state === 'needs_rejudge') return '待重判'
+  if (state === 'unresolved') return '待判定'
+  return '审核'
+}
+
+function leadStateTone(lead) {
+  const state = String((lead && lead.state) || '')
+  if (state === 'approved') {
+    const archived = archivedFeedbackCode(lead)
+    if (archived === 'D') return 'ok'
+    if (archived === 'C') return 'err'
+    if (archived === 'B') return ''
+    return 'ok'
+  }
+  if (state === 'rejected_human' || state === 'rejected_auto') return 'err'
+  if (state === 'needs_rejudge' || state === 'unresolved') return 'warn'
+  return ''
 }
 
 const TUNING_ACTION_LABELS = {
@@ -2165,25 +3078,30 @@ function packLabelForLead(lead, packs) {
 
 function ReviewActions(props) {
   const inputRef = React.useRef ? React.useRef(null) : { current: null }
+  const code = String((props.lead && props.lead.lead_code) || '')
+  const [preview, setPreview] = React.useState(null)
   const busy = Boolean(props.busy)
-  const reject = (code, text) => {
+  React.useEffect(() => {
+    setPreview(null)
+    if (inputRef.current) inputRef.current.value = ''
+  }, [code])
+  const reject = (reasonCode, text) => {
     if (!props.onReview || busy) return
-    props.onReview(props.lead, 'reject', code, text)
+    props.onReview(props.lead, 'reject', reasonCode, text)
   }
   return h(
     'div',
     { className: 'ds-review-actions' },
-    h('label', { className: 'ds-label' }, '拒绝原因（选填）'),
     h('textarea', {
       ref: inputRef,
       defaultValue: '',
       'data-testid': 'review-reason-input',
-      placeholder: '可写下拒绝原因（自然语言，选填），例如：原因说明；留空也可直接拒绝。',
+      placeholder: '拒绝原因（可留空）：比如「是同行广告」「岗位不匹配」「已经招满了」',
       disabled: busy,
     }),
     h(
       'div',
-      { className: 'ds-rowbtns' },
+      { className: 'rowbtns' },
       h(
         'button',
         {
@@ -2197,7 +3115,7 @@ function ReviewActions(props) {
             props.onReview(props.lead, 'pass')
           },
         },
-        '通过',
+        '通过，进入跟进',
       ),
       h(
         'button',
@@ -2213,10 +3131,40 @@ function ReviewActions(props) {
             reject('human_reject', text)
           },
         },
-        '拒绝',
+        '拒绝并归档',
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'btn',
+          'data-testid': 'review-dryrun',
+          disabled: busy,
+          title: '只预演不写库：查看通过后会变成什么，不会真的改状态',
+          onClick: () => {
+            if (busy) return
+            setPreview({
+              title: '预演结果（未写入任何数据）',
+              text:
+                '若通过：仅记录人工审核结论，线索进入待推送；不会自动创建外发授权或发送消息。' +
+                '当前状态：' +
+                leadStateLabel(props.lead && props.lead.state, props.lead) +
+                ' → 已通过。',
+            })
+          },
+        },
+        '预演一下',
       ),
     ),
-    h('div', { className: 'ds-note' }, '通过仅记录审核结论并进入待推送，不会自动外发；拒绝原因可留空。'),
+    preview
+      ? h(
+          'div',
+          { className: 'ds-confirm', 'data-testid': 'dryrun-preview', role: 'status' },
+          h('b', null, preview.title),
+          h('span', null, preview.text),
+        )
+      : null,
+    h('div', { className: 'ds-note' }, '通过后进入跟进中（待推送）；审核只记录人工结论，不会自动外发。2B 阶段审核前不会从腾讯表回填编号。'),
   )
 }
 
@@ -2245,7 +3193,7 @@ function leadInfo(lead, packs) {
       h('span', null, '行业包：' + packLabelForLead(lead, packs)),
       h('span', null, '来源：' + platformLabel(lead.platform)),
       isCommentLead(lead) && lead.author_display
-        ? h('span', null, '评论作者：' + String(lead.author_display))
+        ? h('span', null, '评论作者：' + displayAuthorName(lead.author_display))
         : null,
       lead.city ? h('span', null, '城市：' + String(lead.city)) : null,
       h('span', null, '发布：' + formatAge(lead.published_at)),
@@ -2317,7 +3265,7 @@ function LeadRow(props) {
       h('span', { className: 'ds-lead-code' }, String(lead.lead_code || '')),
       h('span', { className: 'badge' }, packLabelForLead(lead, props.packs)),
       leadTypeBadge(lead),
-      h('span', { className: 'badge acc' }, leadStateLabel(lead.state)),
+      h('span', { className: 'badge acc' }, leadStateLabel(lead.state, lead)),
       lead.decision_actor ? h('span', { className: 'badge' }, '已人工审核') : null,
       lead.state === 'rejected_auto' ? h('span', { className: 'badge err' }, '自动拒绝') : null,
     ),
@@ -2356,21 +3304,140 @@ function LeadRow(props) {
   )
 }
 
+function LeadTimeline(props) {
+  const lead = (props && props.lead) || {}
+  const state = String(lead.state || '')
+  const batchList = Array.isArray(lead.batches) ? lead.batches.filter(Boolean) : []
+  const batchText = batchList.length ? '批次 ' + String(batchList[batchList.length - 1]) : ''
+  const created = lead.created_at || lead.observed_at || lead.published_at || ''
+  const rejected = state === 'rejected_human' || state === 'rejected_auto'
+  const reviewed = Boolean(state) && state !== 'pending_review' && !rejected
+  const decisionAt = lead.decision_at || lead.disposition_at || ''
+  const reviewText = rejected
+    ? '拒绝'
+    : state === 'pending_review' || !state
+      ? '待审核'
+      : state === 'needs_rejudge'
+        ? '待重判'
+        : '通过'
+  const delivered = Number(lead.delivery_count || 0) > 0
+  const feedback = cleanLeadText(lead.feedback_code).toUpperCase()
+  const archived = rejected || (state === 'approved' && Boolean(feedback) && feedback !== 'A')
+  const feedbackText =
+    feedback === 'A'
+      ? '已联系'
+      : feedback === 'B'
+        ? '未联系'
+        : feedback === 'C'
+          ? '不感兴趣'
+          : feedback === 'D'
+            ? '已成单'
+            : '等待回执'
+  const steps = [
+    { key: 'in', label: '入库', done: Boolean(created), at: created, text: batchText || (created ? '已入库' : '') },
+    { key: 'review', label: '审核', done: reviewed, at: decisionAt, text: reviewText },
+    { key: 'code', label: '编号', done: Boolean(lead.lead_code), at: '', text: lead.lead_code || '待补编号' },
+    { key: 'push', label: '推送', done: delivered, at: '', text: delivered ? '执行卡已发' : '未推送' },
+    { key: 'feedback', label: '回执', done: Boolean(feedback), at: '', text: feedbackText },
+    { key: 'archive', label: '归档', done: archived, at: '', text: archived ? '已归档' : '未归档' },
+  ]
+  const current = steps.findIndex((step) => !step.done)
+  return h(
+    'ol',
+    { className: 'timeline', 'data-testid': 'lead-timeline' },
+    steps.map((step, index) =>
+      h(
+        'li',
+        {
+          key: step.key,
+          'data-step': step.key,
+          className: step.done ? 'done' : index === current ? 'current' : '',
+        },
+        h('span', { className: 'tdot', 'aria-hidden': 'true' }, step.done ? '✓' : String(index + 1)),
+        h('span', { className: 'tlabel' }, step.label),
+        h('span', { className: 'ttext' }, step.text),
+        step.at ? h('span', { className: 'ttime' }, shortStamp(step.at)) : null,
+      ),
+    ),
+  )
+}
+
 function LeadDrawer(props) {
   const lead = props.lead || null
   const packs = props.packs || []
   const code = lead && lead.lead_code ? String(lead.lead_code) : ''
   const busy = Boolean(props.busy) || Boolean(props.switchingClient)
+  const drawerRef = React.useRef ? React.useRef(null) : { current: null }
   React.useEffect(() => {
     if (!lead || typeof document === 'undefined' || !document.addEventListener) return undefined
+    const el = drawerRef.current
+    const previous = document.activeElement
+    const focusables = () => {
+      if (!el || typeof el.querySelectorAll !== 'function') return []
+      return Array.prototype.slice
+        .call(el.querySelectorAll('button, a[href], input, textarea, select, summary, [tabindex]:not([tabindex="-1"])'))
+        .filter((node) => !node.disabled)
+    }
+    const first = focusables()[0]
+    if (first && typeof first.focus === 'function') first.focus()
     const onKey = (event) => {
-      if (event && event.key === 'Escape' && typeof props.onClose === 'function') props.onClose()
+      if (!event) return
+      if (event.key === 'Escape') {
+        if (typeof props.onClose === 'function') props.onClose()
+        return
+      }
+      if (event.key !== 'Tab') return
+      const list = focusables()
+      if (!list.length) return
+      const index = list.indexOf(document.activeElement)
+      if (event.shiftKey && index <= 0) {
+        event.preventDefault()
+        if (list[list.length - 1].focus) list[list.length - 1].focus()
+      } else if (!event.shiftKey && index === list.length - 1) {
+        event.preventDefault()
+        if (list[0].focus) list[0].focus()
+      }
     }
     document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      if (previous && typeof previous.focus === 'function') previous.focus()
+    }
   }, [code])
   if (!lead) return null
+  const extended = lead.extended && typeof lead.extended === 'object' ? lead.extended : null
+  const claims = (lead.claims && lead.claims.claims) || []
+  const unknowns = (lead.claims && lead.claims.unknowns) || []
+  const evidence = claims.map(
+    (claim) =>
+      String(claim.kind || '') +
+      '：' +
+      String(claim.value || '') +
+      '（原文「' +
+      String(claim.quote || '') +
+      '」）',
+  )
+  const rejectText = lead.reject_reason ? rejectReasonLabel(lead) : ''
+  const decisionText =
+    lead.decision && lead.decision.reason_text ? String(lead.decision.reason_text).trim() : ''
+  const rawText = cleanLeadText(lead.text)
+  const hasDiagnostics = Boolean(
+    (extended && Object.keys(extended).length) ||
+      evidence.length ||
+      unknowns.length ||
+      lead.failure_reason ||
+      rejectText ||
+      decisionText ||
+      rawText,
+  )
   const showActions = lead.state === 'pending_review' && typeof props.onReview === 'function'
+  const title = leadTitle(lead)
+  const summary = leadFlowSummary(lead) || rejectReasonLabel(lead) || '—'
+  const score = leadScoreInfo(lead)
+  const packText = packShortLabelForLead(lead, packs)
+  const comment = isCommentLead(lead)
+  const author = displayAuthorName(lead.author_display)
+  const nextAction = leadNextAction(lead)
   return h(
     'div',
     { className: 'ds-drawer-layer', 'data-testid': 'lead-drawer-layer' },
@@ -2389,22 +3456,21 @@ function LeadDrawer(props) {
         'aria-modal': 'true',
         'aria-label': '线索详情',
         'data-testid': 'lead-drawer',
+        ref: drawerRef,
       },
       h(
         'div',
-        { className: 'ds-dhead' },
+        { className: 'dhead' },
         h(
           'div',
-          { className: 'ds-dh1' },
-          h('b', null, code),
+          { className: 'dh1' },
+          h('b', { title: title }, title),
           h(
             'div',
-            { className: 'ds-dh2' },
-            h('span', { className: 'badge' }, packLabelForLead(lead, packs)),
-            leadTypeBadge(lead),
-            h('span', { className: 'badge acc' }, leadStateLabel(lead.state)),
-            lead.city ? h('span', null, String(lead.city)) : null,
-            h('span', null, formatAge(lead.published_at)),
+            { className: 'dh2' },
+            h('span', { className: 'badge ' + leadStateTone(lead) }, leadStateLabel(lead.state, lead)),
+            h('span', null, packText),
+            code ? h('span', { className: 'ds-mono' }, code) : null,
           ),
         ),
         h(
@@ -2423,26 +3489,142 @@ function LeadDrawer(props) {
       ),
       h(
         'div',
-        { className: 'ds-dbody' },
-        leadInfo(lead, packs),
-        showActions ? h(ReviewActions, { lead, busy, onReview: props.onReview }) : null,
-        lead.state === 'rejected_human'
+        { className: 'dbody' },
+        h(
+          'div',
+          { className: 'sec' },
+          h('h4', null, '原帖摘要'),
+          h('div', { className: 'quote', 'data-testid': 'lead-summary' }, summary),
+        ),
+        h(
+          'div',
+          { className: 'sec' },
+          h('h4', null, '来源'),
+          h(
+            'dl',
+            { className: 'kv' },
+            h('dt', null, '作者'),
+            h('dd', null, comment ? '评论作者：' + (author || '—') : author || '—'),
+            h('dt', null, '入库时间'),
+            h(
+              'dd',
+              { 'data-testid': 'lead-drawer-created-' + code },
+              shortStamp(lead.created_at || lead.observed_at || lead.published_at),
+            ),
+            h('dt', null, '评分'),
+            h('dd', null, score.score > 0 ? String(score.score) + ' · ' + score.verdict : '未评分'),
+            h('dt', null, '原帖'),
+            h('dd', null, leadLinkArea(lead) || '—'),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'sec' },
+          h('h4', null, '流转进度'),
+          h(LeadTimeline, { lead }),
+        ),
+        h(
+          'div',
+          { className: 'sec' },
+          h('h4', null, '下一步'),
+          h('div', { className: 'next-hint' }, nextAction),
+          showActions
+            ? h(ReviewActions, { lead, busy, onReview: props.onReview })
+            : lead.state === 'rejected_human'
+              ? h(
+                  'div',
+                  { className: 'rowbtns' },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'btn ghost',
+                      'data-testid': 'drawer-goto-tuning-' + code,
+                      disabled: busy,
+                      onClick: () => {
+                        if (busy) return
+                        if (typeof props.onGotoTuning === 'function') props.onGotoTuning(lead)
+                      },
+                    },
+                    '查看调词与偏好',
+                  ),
+                )
+              : lead.state === 'approved' && !lead.feedback_code && Number(lead.delivery_count || 0) === 0
+                ? h(
+                    'div',
+                    { className: 'rowbtns' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'btn primary',
+                        'data-primary': 'true',
+                        'data-testid': 'drawer-goto-push-' + code,
+                        disabled: busy,
+                        title: '跳到「线索处理 → 跟进中 → 待推送」并定位这条线索的推送执行卡（仅本地模拟，不会真实外发）',
+                        onClick: () => {
+                          if (busy) return
+                          if (typeof props.onGotoPush === 'function') props.onGotoPush(lead)
+                        },
+                      },
+                      '去推送执行卡',
+                    ),
+                  )
+                : null,
+          decisionText
+            ? h('div', { className: 'ds-lead-reason' }, '人工拒绝原因：' + decisionText)
+            : lead.state === 'rejected_human'
+              ? h('div', { className: 'ds-lead-reason' }, '人工拒绝（未填写原因）')
+              : null,
+          rejectText
+            ? h('div', { className: 'ds-lead-reason' }, '判定未通过：' + rejectText)
+            : null,
+          lead.state === 'approved'
+            ? h(
+                'div',
+                { className: 'note' },
+                lead.feedback_code
+                  ? '已记录回执：' +
+                      (FEEDBACK_LABELS[String(lead.feedback_code).toUpperCase()] || String(lead.feedback_code)) +
+                      '（本工作区本地模拟交付回执；真实企微 / 飞书回执自动回传将在 2C 阶段接入）'
+                  : Number(lead.delivery_count || 0) > 0
+                    ? '已在本地模拟出口完成模拟交付，等待回执；当前不会发生任何真实外发，真实企业微信 / 飞书 IM 外发将在 2C 阶段接入。'
+                    : '已通过，停在「待推送」；点上方「去推送执行卡」到「线索处理 → 跟进中 → 待推送」确认本地模拟交付，不会自动外发；真实企业微信 / 飞书 IM 外发将在 2C 阶段接入。',
+              )
+            : null,
+        ),
+        hasDiagnostics
           ? h(
-              'div',
-              { className: 'ds-row', style: { marginTop: '10px' } },
+              'details',
+              { className: 'ds-more' },
               h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'btn ghost',
-                  'data-testid': 'drawer-goto-tuning-' + code,
-                  disabled: busy,
-                  onClick: () => {
-                    if (busy) return
-                    if (typeof props.onGotoTuning === 'function') props.onGotoTuning(lead)
-                  },
-                },
-                '查看调词与偏好',
+                'summary',
+                { tabIndex: 0, 'data-testid': 'drawer-diagnostics-toggle' },
+                '详情与诊断',
+              ),
+              h(
+                'div',
+                { className: 'ds-debug-block' },
+                rejectText ? h('div', null, '拒因记录：' + rejectText) : null,
+                decisionText ? h('div', null, '人工拒因：' + decisionText) : null,
+                rawText ? h('div', null, '原文（完整）：\n' + String(lead.text || '')) : null,
+                extended && Object.keys(extended).length
+                  ? h('div', null, '扩展字段：' + JSON.stringify(extended))
+                  : null,
+                evidence.length ? h('div', null, '证据引用：\n' + evidence.join('\n')) : null,
+                unknowns.length ? h('div', null, '未知项：' + unknowns.join('、')) : null,
+                lead.failure_reason
+                  ? h(
+                      'div',
+                      null,
+                      '技术失败：' +
+                        (lead.error_code ? '[' + String(lead.error_code) + '] ' : '') +
+                        String(lead.failure_reason) +
+                        (lead.failure_count ? '（累计 ' + String(lead.failure_count) + ' 次）' : '') +
+                        (lead.next_retry_at ? '；最早可重试时点 ' + formatAge(lead.next_retry_at) : '') +
+                        '；待重判，不计质量拒绝',
+                    )
+                  : null,
               ),
             )
           : null,
@@ -2531,6 +3713,123 @@ function runTone(run) {
   return 'ok'
 }
 
+// 任务页时间显示：MM-DD HH:MM（与本机实时界面一致）。
+function shortClock(stamp) {
+  const full = shortStamp(stamp)
+  if (!full || full === '—') return '—'
+  return full.length >= 16 ? full.slice(5, 16) : full
+}
+
+// 批次/运行停止原因的人话映射（不暴露内部枚举或技术错误原文）。
+const RUN_STOP_REASON_LABELS = {
+  completed: '—',
+  interrupted: '运行中断',
+  stop_requested: '已按停止请求停止',
+  stopped: '已按停止请求停止',
+  budget_exhausted: '预算耗尽已停止',
+  load_limit_reached: '已达加载上限，已停止',
+  circuit_open: '风控熔断，已停止',
+  early_stopped: '零产出/重复规则提前结束',
+  failed: '运行失败',
+}
+
+function runStopReason(run) {
+  if (!run || typeof run !== 'object') return '—'
+  if (runIsActive(run)) return '—'
+  const counts = run.counts || {}
+  if (counts.circuit_open) return RUN_STOP_REASON_LABELS.circuit_open
+  if (counts.budget_exhausted) return RUN_STOP_REASON_LABELS.budget_exhausted
+  if (counts.load_limit_reached) return RUN_STOP_REASON_LABELS.load_limit_reached
+  const raw = run.stop_reason || run.reason || ''
+  if (raw && RUN_STOP_REASON_LABELS[String(raw)]) return RUN_STOP_REASON_LABELS[String(raw)]
+  if (run.error) return runErrorLabel(run.error) || '运行失败'
+  if (run.stop_requested) return RUN_STOP_REASON_LABELS.stop_requested
+  if (run.status === 'interrupted') return RUN_STOP_REASON_LABELS.interrupted
+  if (run.status === 'stopped') return RUN_STOP_REASON_LABELS.stopped
+  if (run.status === 'failed') return RUN_STOP_REASON_LABELS.failed
+  if (counts.early_stopped) return RUN_STOP_REASON_LABELS.early_stopped
+  return '—'
+}
+
+function runDurationText(run) {
+  if (!run || typeof run !== 'object') return '—'
+  const start = Date.parse(run.started_at || run.created_at || '')
+  const end = Date.parse(run.finished_at || '')
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return '—'
+  const minutes = Math.max(0, Math.round((end - start) / 60000))
+  return minutes + ' 分'
+}
+
+// 统一同一 run 的指标口径：搜到=discovered_total（无则 observations_total）、建卡=observations_total、
+// 合格=机器判定 pending_review、入库=leads_total（无则 observations_ingested）。
+function runBatchMetrics(run) {
+  const counts = (run && run.counts) || {}
+  const numberOr = (value, fallback) => {
+    if (value === undefined || value === null) return fallback
+    const parsed = Number(value)
+    return Number.isFinite(parsed) ? parsed : fallback
+  }
+  const observations = numberOr(counts.observations_total, 0)
+  const discoveredRaw = numberOr(counts.discovered_total, 0)
+  return {
+    loads: numberOr(counts.loads_used, null),
+    loadLimit: numberOr(counts.load_limit, null),
+    discovered: discoveredRaw > 0 ? discoveredRaw : observations,
+    cards: observations,
+    qualified: numberOr(counts.qualified, numberOr(counts.pending_review, 0)),
+    ingested: numberOr(counts.leads_total, numberOr(counts.observations_ingested, 0)),
+  }
+}
+
+function deliveryMatchesRun(item, run) {
+  if (!item || typeof item !== 'object' || !run) return false
+  const batchId = String((run && run.batch_id) || '')
+  const taskId = String((run && run.task_id) || '')
+  const itemBatch = String((item && item.batch_id) || '')
+  const itemTask = String((item && item.task_id) || '')
+  if (batchId) return itemBatch ? itemBatch === batchId : itemTask === taskId
+  return itemTask === taskId
+}
+
+// 仅当 API 明确返回告警/升级信息时才渲染 EscalationBar，绝不制造空占位或假告警。
+function escalationAlertOf(statusDoc) {
+  if (!statusDoc || typeof statusDoc !== 'object') return null
+  const direct = statusDoc.alert || statusDoc.escalation || null
+  if (typeof direct === 'string' && direct.trim()) return { text: direct.trim() }
+  if (direct && typeof direct === 'object') {
+    const text = String(direct.text || direct.message || direct.title || '').trim()
+    if (text) return Object.assign({}, direct, { text })
+  }
+  const list = Array.isArray(statusDoc.alerts) ? statusDoc.alerts : []
+  for (const item of list) {
+    if (typeof item === 'string' && item.trim()) return { text: item.trim() }
+    if (item && typeof item === 'object') {
+      const text = String(item.text || item.message || item.title || '').trim()
+      if (text) return Object.assign({}, item, { text })
+    }
+  }
+  return null
+}
+
+function formatRatePercent(rate) {
+  if (rate === null || rate === undefined || !Number.isFinite(Number(rate))) return '—'
+  return Math.round(Number(rate) * 100) + '%'
+}
+
+const PREF_FIELD_LABELS = {
+  work_mode: '工作方式',
+  contract_entity: '签约主体',
+  excluded_subtypes: '排除的细分类型',
+  min_budget_note: '预算底线说明',
+  extra_exclusions: '额外排除词',
+}
+
+const DASH_PACK_LABELS = {
+  design: '设计',
+  travel: '旅游',
+  aivideo: 'AI 视频',
+}
+
 function RunDiagnostics(props) {
   const group = props.group
   const runs = group.runs || []
@@ -2595,8 +3894,15 @@ function TasksView(props) {
   const [smallTrialSingle, setSmallTrialSingle] = React.useState(false)
   const [creating, setCreating] = React.useState(false)
   const [editingTask, setEditingTask] = React.useState(false)
-  const [selectedTaskId, setSelectedTaskId] = React.useState('')
+  const [localTaskId, setLocalTaskId] = React.useState('')
+  const [localRunId, setLocalRunId] = React.useState('')
   const [showAllTasks, setShowAllTasks] = React.useState(false)
+  const [batchHistoryExpanded, setBatchHistoryExpanded] = React.useState(false)
+  const selectedTaskId =
+    props.selectedTaskId !== undefined ? String(props.selectedTaskId || '') : localTaskId
+  const selectedRunId =
+    props.selectedRunId !== undefined ? String(props.selectedRunId || '') : localRunId
+  const foldNonce = props.foldNonce === undefined ? 0 : Number(props.foldNonce) || 0
   React.useEffect(() => {
     setGoal('')
     setCity('')
@@ -2605,9 +3911,15 @@ function TasksView(props) {
     setSmallTrialSingle(false)
     setCreating(false)
     setEditingTask(false)
-    setSelectedTaskId('')
+    setLocalTaskId('')
+    setLocalRunId('')
     setShowAllTasks(false)
+    setBatchHistoryExpanded(false)
   }, [props.scopeKey])
+  React.useEffect(() => {
+    setShowAllTasks(false)
+    setBatchHistoryExpanded(false)
+  }, [foldNonce])
   const readiness = data.readiness || {}
   const readinessSources = readiness.sources || []
   const sourceInfo = readinessSources.find((entry) => entry.id === source) || null
@@ -2631,6 +3943,12 @@ function TasksView(props) {
   const selected = packs.find((item) => packKeyOf(item) === packKey) || null
   const activeRun = runs.find((run) => runIsActive(run)) || null
 
+  const runTime = (run) => Date.parse((run && run.created_at) || '') || 0
+  const sortRunsAsc = (items) =>
+    items
+      .slice()
+      .sort((a, b) => runTime(a) - runTime(b))
+
   // 以 task_id 将异步 /runs 聚合成任务；默认只展示最近 5 个任务。
   const taskGroups = []
   const groupByTask = {}
@@ -2643,16 +3961,29 @@ function TasksView(props) {
       taskGroups.push(group)
     }
     group.runs.push(run)
-    const runAt = Date.parse(run.created_at || '') || 0
-    const latestAt = Date.parse(group.latest.created_at || '') || 0
-    if (runAt >= latestAt) group.latest = run
+    if (runTime(run) >= runTime(group.latest)) group.latest = run
   })
-  taskGroups.sort(
-    (a, b) => (Date.parse(b.latest.created_at || '') || 0) - (Date.parse(a.latest.created_at || '') || 0),
-  )
+  taskGroups.sort((a, b) => runTime(b.latest) - runTime(a.latest))
   const activeGroup = taskGroups.find((group) => group.runs.some((run) => runIsActive(run))) || null
   const selectedGroup =
-    taskGroups.find((group) => group.taskId === selectedTaskId) || activeGroup || taskGroups[0] || null
+    taskGroups.find((group) => group.taskId === selectedTaskId) ||
+    activeGroup ||
+    taskGroups[0] ||
+    null
+  const selectedGroupRunsAsc = selectedGroup ? sortRunsAsc(selectedGroup.runs) : []
+  const selectedRun = selectedGroup
+    ? selectedGroupRunsAsc.find((run) => String(run.run_id || '') === selectedRunId) ||
+      selectedGroup.latest
+    : null
+  const selectedBatchNo = selectedRun
+    ? Math.max(1, selectedGroupRunsAsc.indexOf(selectedRun) + 1)
+    : 1
+  const deliveryList =
+    data.deliveries && Array.isArray(data.deliveries.items)
+      ? data.deliveries.items
+      : Array.isArray(data.deliveries)
+        ? data.deliveries
+        : []
   const livePendingSource = Array.isArray(data.leads)
     ? data.leads
     : Array.isArray(data.leadsPending)
@@ -2670,13 +4001,34 @@ function TasksView(props) {
       livePendingByTask[key] = (livePendingByTask[key] || 0) + 1
     })
   }
-  const livePendingFor = (taskId) => {
-    const key = String(taskId || '')
+  const livePendingFor = (taskIdValue) => {
+    const key = String(taskIdValue || '')
     if (!livePendingComplete || !key) return null
     return livePendingByTask[key] || 0
   }
-  const openReviewFor = (taskId) => {
-    if (typeof props.onOpenReview === 'function') props.onOpenReview(taskId || '')
+  const openReviewFor = (taskIdValue) => {
+    if (typeof props.onOpenReview === 'function') props.onOpenReview(taskIdValue || '')
+  }
+  const openBatchOrReview = (taskIdValue, batchIdValue, runIdValue) => {
+    if (batchIdValue && typeof props.onOpenBatch === 'function') {
+      props.onOpenBatch(String(taskIdValue || ''), String(batchIdValue), String(runIdValue || ''))
+      return
+    }
+    openReviewFor(taskIdValue)
+  }
+  const selectTask = (taskIdValue) => {
+    const key = String(taskIdValue || '')
+    setLocalTaskId(key)
+    setLocalRunId('')
+    if (typeof props.onSelectTask === 'function') props.onSelectTask(key)
+    if (typeof props.onSelectRun === 'function') props.onSelectRun('')
+    setCreating(false)
+    setEditingTask(false)
+  }
+  const selectRun = (runIdValue) => {
+    const key = String(runIdValue || '')
+    setLocalRunId(key)
+    if (typeof props.onSelectRun === 'function') props.onSelectRun(key)
   }
   const TASK_PREVIEW = 5
   let shownGroups = showAllTasks || taskGroups.length <= TASK_PREVIEW ? taskGroups : taskGroups.slice(0, TASK_PREVIEW)
@@ -2702,7 +4054,8 @@ function TasksView(props) {
     const conditions = latest.conditions || {}
     setEditingTask(true)
     setCreating(true)
-    setSelectedTaskId(group.taskId)
+    setLocalTaskId(group.taskId)
+    if (typeof props.onSelectTask === 'function') props.onSelectTask(group.taskId)
     setGoal(conditions.goal || latest.goal || '')
     setCity(conditions.city || latest.city || '')
     setTaskId(latest.task_id || group.taskId || '')
@@ -2740,7 +4093,7 @@ function TasksView(props) {
           '；不会回退到样例或发出请求。' +
           (riskWalled
             ? riskResumeAllowed
-              ? '请到「设置」→「就绪体检与熔断状态」由人工解除熔断。'
+              ? '请到「设置」中由人工解除熔断。'
               : '风险状态异常，按不放行处理，不会自动清理；请人工检查本机风险状态。'
             : ''),
       })
@@ -2784,7 +4137,8 @@ function TasksView(props) {
       setMarker('')
       setCreating(false)
       setEditingTask(false)
-      setSelectedTaskId('')
+      setLocalTaskId('')
+      if (typeof props.onSelectTask === 'function') props.onSelectTask('')
     })
   }
   const stop = (run) => {
@@ -2799,11 +4153,17 @@ function TasksView(props) {
     )
   }
 
+  const chosenPack = packs.find((item) => packKeyOf(item) === packKey) || null
+  const chosenPackLabel = chosenPack
+    ? String(chosenPack.display_name || chosenPack.name) + (chosenPack.source === 'workspace' ? ' · 工作区' : ' · 内置')
+    : ''
   const packSelect = packs.length
     ? h(
         'select',
         {
           'data-testid': 'pack-select',
+          className: 'ds-long-select',
+          title: chosenPackLabel,
           value: packKey,
           onChange: (event) => choosePack(event.target.value),
         },
@@ -2983,7 +4343,7 @@ function TasksView(props) {
                           : sourceStatusLabel(sourceInfo)) +
                         (riskWalled
                           ? riskResumeAllowed
-                            ? '（所有抓取源暂时被后端 409 阻断，请到「设置」→「就绪体检与熔断状态」由人工解除熔断）'
+                            ? '（所有抓取源暂时无法启动，请到「设置」中由人工解除熔断）'
                             : '（风险状态异常，按不放行处理，不会自动清理；请人工检查本机风险状态）'
                           : sourceInfo && sourceInfo.reason
                             ? '（' + sourceReasonLabel(sourceInfo.reason) + '）'
@@ -2998,8 +4358,8 @@ function TasksView(props) {
                         'div',
                         { className: 'ds-warn', 'data-testid': 'source-wall-hint' },
                         riskResumeAllowed
-                          ? '抓取源：风控熔断（需人工恢复）生效中，离线样例与真实只读线均被后端 409 统一阻断；请到「设置」→「就绪体检与熔断状态」由人工解除熔断。'
-                          : '抓取源：风险状态异常（不放行）生效中，离线样例与真实只读线均被后端 409 统一阻断；不会自动清理，请人工检查本机风险状态。',
+                          ? '抓取源：风控熔断（需人工恢复）生效中，离线样例与真实只读线暂时均无法启动；请到「设置」中由人工解除熔断。'
+                          : '抓取源：风险状态异常（不放行）生效中，离线样例与真实只读线暂时均无法启动；不会自动清理，请人工检查本机风险状态。',
                       )
                     : h(
                         'div',
@@ -3068,32 +4428,162 @@ function TasksView(props) {
       )
     : null
 
-  const detail = selectedGroup
+  const readinessNode = readinessSources.length
+    ? h(
+        'div',
+        { className: 'ds-task-readiness', 'data-testid': 'task-readiness-bar', role: 'status' },
+        h('strong', null, '抓取源状态'),
+        readinessSources.map((entry) => {
+          const statusText = riskWalled
+            ? riskResumeAllowed
+              ? SOURCE_STATUS_LABELS.risk_wall
+              : SOURCE_STATUS_LABELS.state_abnormal
+            : sourceStatusLabel(entry)
+          const tone = riskWalled ? 'ds-chip-bad' : entry.available ? 'ds-chip-ok' : 'ds-chip-warn'
+          return h(
+            'span',
+            { key: entry.id, className: 'ds-chip ' + tone, 'data-testid': 'task-source-' + entry.id },
+            String(entry.label || entry.id || '来源') + '：' + statusText,
+          )
+        }),
+        h(
+          'span',
+          { className: 'ds-muted' },
+          riskWalled
+            ? '风控熔断/异常期间所有来源均不可启动；请到「设置」由人工处理，不会自动恢复。'
+            : '真实来源按就绪状态与限额选用；未就绪时不会回退样例或伪装成功。',
+        ),
+        typeof props.onRefresh === 'function'
+          ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'btn mini',
+                'data-testid': 'task-readiness-recheck',
+                disabled: props.busy || props.switchingClient,
+                onClick: () => props.onRefresh(),
+              },
+              '刷新状态',
+            )
+          : null,
+      )
+    : null
+
+  const scheduleBanner = h(
+    'div',
+    { className: 'ds-schedule-banner', 'data-testid': 'schedule-banner', role: 'note' },
+    h('strong', null, '定时跑批（2C 阶段接入）'),
+    h('span', null, '2B 仅支持手动跑批，不会自动调度或后台执行；请在右侧新建或沿用需求跑批。'),
+  )
+
+  const detail = selectedGroup && selectedRun
     ? (() => {
-        const latest = selectedGroup.latest
-        const counts = latest.counts || {}
+        const run = selectedRun
+        const counts = run.counts || {}
+        const metrics = runBatchMetrics(run)
         const snapshotPending = Number(counts.pending_review || 0)
         const livePending = livePendingFor(selectedGroup.taskId)
         const pendingCount = livePending !== null ? livePending : snapshotPending
+        const leadsCount = Number(counts.leads_total || 0)
+        const batchNo = selectedBatchNo
+        const nextBatchNo = selectedGroupRunsAsc.length + 1
+        const running = runIsActive(run)
+        const runDeliveries = deliveryList.filter((item) => deliveryMatchesRun(item, run))
+        const deliveredCount = runDeliveries.filter((item) => item && item.status === 'delivered').length
+        const feedbackCount = runDeliveries.filter((item) => {
+          if (!item || item.status !== 'delivered') return false
+          const code = deliveryFeedbackCode(item)
+          return code === 'A' || code === 'B' || code === 'C' || code === 'D'
+        }).length
+        const plan = run.plan && typeof run.plan === 'object' ? run.plan : {}
+        const keywords =
+          Array.isArray(plan.queries) && plan.queries.length
+            ? plan.queries
+            : Array.isArray(plan.base_queries)
+              ? plan.base_queries
+              : []
+        const rejectReasons = Array.isArray(run.reject_reasons) ? run.reject_reasons : []
         const valueOrDash = (value) => (value === undefined || value === null ? '—' : String(value))
-        const status = runStatusText(latest)
+        const loadsText =
+          metrics.loads === null
+            ? '—'
+            : String(metrics.loads) + (metrics.loadLimit ? ' / ' + String(metrics.loadLimit) : '')
+        const metricCell = (label, value, testid) =>
+          h(
+            'div',
+            { key: label },
+            h('dt', null, label),
+            h('dd', { 'data-testid': testid }, valueOrDash(value)),
+          )
+        const openThisBatch = () =>
+          openBatchOrReview(selectedGroup.taskId, run.batch_id, run.run_id)
+        const actionsDisabled = props.busy || props.switchingClient
+        const primary = running
+          ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'btn primary',
+                'data-primary': 'true',
+                'data-testid': 'open-review-task',
+                disabled: true,
+              },
+              '跑批进行中…',
+            )
+          : pendingCount > 0
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn primary',
+                  'data-primary': 'true',
+                  'data-testid': 'open-review-task',
+                  disabled: actionsDisabled,
+                  onClick: openThisBatch,
+                },
+                '审核第 ' + batchNo + ' 批 · ' + pendingCount + ' 条',
+              )
+            : leadsCount > 0
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'btn primary',
+                    'data-primary': 'true',
+                    'data-testid': 'open-batch',
+                    disabled: actionsDisabled,
+                    onClick: openThisBatch,
+                  },
+                  '查看本批线索 · ' + leadsCount + ' 条',
+                )
+              : h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'btn primary',
+                    'data-primary': 'true',
+                    'data-testid': 'run-next',
+                    disabled: actionsDisabled || Boolean(activeRun),
+                    onClick: () => beginEditTask(selectedGroup),
+                  },
+                  '开跑第 ' + nextBatchNo + ' 批',
+                )
         return h(
           'div',
-          { className: 'card ds-task-detail', 'data-testid': 'run-' + latest.run_id },
+          { className: 'card ds-task-detail', 'data-testid': 'run-' + run.run_id },
           h(
             'div',
             { className: 'jd-h' },
             h(
               'div',
               null,
-              h('h3', null, runGoal(latest)),
+              h('h3', null, runGoal(run)),
               h(
                 'div',
                 { className: 'meta' },
-                h('span', null, packDisplay(latest.pack, packs)),
-                h('span', null, runSourceText(latest)),
-                h('span', null, formatAge(latest.created_at)),
-                h('span', null, selectedGroup.runs.length + ' 批'),
+                h('span', null, packDisplay(run.pack, packs)),
+                h('span', { 'data-testid': 'batch-meta-time' }, shortClock(run.created_at)),
+                h('span', null, '第 ' + batchNo + ' 批'),
               ),
             ),
             h(
@@ -3104,69 +4594,89 @@ function TasksView(props) {
                 {
                   type: 'button',
                   className: 'btn',
-                  'data-testid': 'rerun-task',
-                  disabled: props.busy || props.switchingClient,
+                  'data-testid': 'schedule-task',
+                  disabled: true,
+                  title: '定时调度为 2C 阶段能力；2B 仅支持手动跑批',
+                },
+                '定时任务',
+              ),
+              primary,
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn',
+                  'data-testid': 'rerun-same',
+                  disabled: actionsDisabled || Boolean(activeRun),
+                  title: activeRun
+                    ? '有任务正在运行，结束或停止后可继续跑批'
+                    : '沿用本任务需求与编号再跑第 ' + nextBatchNo + ' 批',
                   onClick: () => beginEditTask(selectedGroup),
                 },
-                '沿用需求再跑',
+                '开跑第 ' + nextBatchNo + ' 批',
               ),
-              pendingCount > 0 && typeof props.onOpenReview === 'function'
-                ? h(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'btn primary',
-                      disabled: props.busy,
-                      'data-testid': 'open-review-task',
-                      onClick: () => openReviewFor(selectedGroup.taskId),
-                    },
-                    '去审核 ' + pendingCount + ' 条',
-                  )
-                : null,
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn',
+                  'data-testid': 'rerun-task',
+                  disabled: actionsDisabled,
+                  onClick: () => beginEditTask(selectedGroup),
+                },
+                '改需求再跑',
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn',
+                  'data-testid': 'requery-task',
+                  disabled: actionsDisabled,
+                  title: '载入原需求并提示到设置中调整检索词；不伪造新词',
+                  onClick: () => {
+                    beginEditTask(selectedGroup)
+                    if (typeof props.setNotice === 'function') {
+                      props.setNotice({
+                        kind: 'info',
+                        text: '已载入原需求；换词请到「设置 › 关键词调词与拒因对账」调整并预览后再跑；不会伪造新检索词。',
+                      })
+                    }
+                  },
+                },
+                '换词再跑',
+              ),
             ),
           ),
+          h('div', { className: 'ds-detail-sub' }, '本批关键词 · 第 1 轮'),
+          h(
+            'div',
+            { className: 'ds-keyword-chips', 'data-testid': 'batch-keywords' },
+            keywords.length
+              ? keywords.map((word, index) =>
+                  h('span', { key: String(word) + ':' + index, className: 'ds-chip' }, String(word)),
+                )
+              : h('span', { className: 'ds-muted' }, '本批未记录关键词（离线样例跑批不生成检索词）。'),
+          ),
+          h('div', { className: 'ds-detail-sub' }, '本批结果'),
           h(
             'div',
             { className: 'ds-task-status' },
-            h('span', { className: 'badge ' + runTone(latest) }, status),
-            latest.stop_requested ? h('span', null, '已收到停止请求') : null,
-            latest.status === 'interrupted' ? h('span', null, '服务重启或手动停止导致中断，可重新发起。') : null,
-            latest.status === 'stopped' ? h('span', null, '任务已按停止请求中途停止。') : null,
+            h('span', { className: 'badge ' + runTone(run), 'data-testid': 'batch-status-badge' }, runStatusText(run)),
+            run.stop_requested ? h('span', null, '已收到停止请求') : null,
+            run.status === 'interrupted' ? h('span', null, '服务重启或手动停止导致中断，可重新发起。') : null,
+            run.status === 'stopped' ? h('span', null, '任务已按停止请求中途停止。') : null,
           ),
           h(
             'dl',
             { className: 'ds-batch-metrics' },
-            h('div', null, h('dt', null, '页面加载'), h('dd', null, valueOrDash(counts.loads_used))),
-            h(
-              'div',
-              null,
-              h('dt', null, '搜到帖子'),
-              h('dd', null, valueOrDash(counts.observations_total !== undefined ? counts.observations_total : counts.discovered_total)),
-            ),
-            h(
-              'div',
-              null,
-              h('dt', null, '已读详情'),
-              h('dd', null, valueOrDash(counts.posts_fetched !== undefined ? counts.posts_fetched : counts.fetched_total)),
-            ),
-            h(
-              'div',
-              null,
-              h('dt', null, '入库线索'),
-              h('dd', null, valueOrDash(counts.leads_total !== undefined ? counts.leads_total : counts.observations_ingested)),
-            ),
-            h(
-              'div',
-              null,
-              h('dt', null, '待审核' + (livePending !== null ? '（当前）' : '（跑批时）')),
-              h('dd', null, valueOrDash(livePending !== null ? livePending : counts.pending_review)),
-            ),
-            h(
-              'div',
-              null,
-              h('dt', null, '已筛除'),
-              h('dd', null, valueOrDash(counts.rejected !== undefined ? counts.rejected : counts.filtered_total)),
-            ),
+            metricCell('页面加载', loadsText, 'batch-metric-loads'),
+            metricCell('搜到的帖子', metrics.discovered, 'batch-metric-discovered'),
+            metricCell('机器判定合格', metrics.qualified, 'batch-metric-qualified'),
+            metricCell('新增或更新', metrics.ingested, 'batch-metric-ingested'),
+            metricCell('待审核', pendingCount, 'batch-metric-pending'),
+            metricCell('已推送', deliveredCount, 'batch-metric-delivered'),
+            metricCell('已回执', feedbackCount, 'batch-metric-feedback'),
           ),
           livePending !== null && livePending !== snapshotPending
             ? h(
@@ -3176,10 +4686,36 @@ function TasksView(props) {
                   snapshotPending +
                   ' 条，当前实际待审核 ' +
                   livePending +
-                  ' 条（差额来自跑批后已人工处理的线索）。',
+                  ' 条（差额来自跑批后线索状态变化，如新增入库、自动判定或人工审核）。',
               )
             : null,
-          latest.notice ? h('div', { className: 'ds-note' }, latest.notice) : null,
+          h(
+            'div',
+            { className: 'ds-note', 'data-testid': 'task-sync-note' },
+            '腾讯表同步：未同步（2C 阶段接入，本批不会写入腾讯表）。',
+          ),
+          h(
+            'div',
+            { className: 'ds-note', 'data-testid': 'batch-stop-reason' },
+            '停止原因：' + runStopReason(run),
+          ),
+          h('div', { className: 'ds-detail-sub' }, '未通过主因'),
+          h(
+            'div',
+            { className: 'ds-reject-chips', 'data-testid': 'batch-reject-reasons' },
+            rejectReasons.length
+              ? rejectReasons.map((entry, index) =>
+                  h(
+                    'span',
+                    { key: String((entry && entry.label) || '') + ':' + index, className: 'ds-chip ds-chip-warn' },
+                    String((entry && entry.label) || '其他原因') +
+                      ' ×' +
+                      String(entry && entry.count !== undefined ? entry.count : 0),
+                  ),
+                )
+              : h('span', { className: 'ds-muted' }, '本批没有记录未通过原因。'),
+          ),
+          run.notice ? h('div', { className: 'ds-note' }, run.notice) : null,
           counts.circuit_open
             ? h('div', { className: 'ds-banner' }, '已触发熔断：需人工解除后才能再次从该来源抓取。')
             : null,
@@ -3192,11 +4728,154 @@ function TasksView(props) {
           counts.early_stopped
             ? h('div', { className: 'ds-note' }, '已按零产出/重复规则提前结束，未继续加载或重试。')
             : null,
-          latest.status === 'failed' || latest.status === 'interrupted'
+          run.status === 'failed' || run.status === 'interrupted'
             ? h('div', { className: 'ds-note' }, '本批未正常完成；技术诊断已收在左侧任务卡的「运行详情与诊断」中。')
             : null,
         )
       })()
+    : null
+
+  const HISTORY_PREVIEW = 5
+  const hiddenHistoryCount = Math.max(0, selectedGroupRunsAsc.length - HISTORY_PREVIEW)
+  const historyRuns =
+    batchHistoryExpanded || hiddenHistoryCount === 0
+      ? selectedGroupRunsAsc
+      : selectedGroupRunsAsc.slice(hiddenHistoryCount)
+  const historyNode = selectedGroup
+    ? h(
+        'div',
+        { className: 'ds-batch-history', 'data-testid': 'batch-history' },
+        h(
+          'div',
+          { className: 'ds-batch-history-head' },
+          h('h4', null, '历史批次'),
+          selectedGroupRunsAsc.length > HISTORY_PREVIEW
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn mini',
+                  'data-testid': 'batch-history-toggle',
+                  'aria-expanded': batchHistoryExpanded ? 'true' : 'false',
+                  onClick: () => setBatchHistoryExpanded((value) => !value),
+                },
+                batchHistoryExpanded
+                  ? '收起，只看最近 5 批'
+                  : '展开全部 ' + selectedGroupRunsAsc.length + ' 批（还有 ' + hiddenHistoryCount + ' 批）',
+              )
+            : null,
+        ),
+        hiddenHistoryCount > 0 && !batchHistoryExpanded
+          ? h(
+              'div',
+              { className: 'ds-note', 'data-testid': 'batch-history-fold-note' },
+              '已折叠最早 ' + hiddenHistoryCount + ' 批，下表只显示最近 5 批。',
+            )
+          : null,
+        h(
+          'div',
+          { className: 'ds-note' },
+          '逐批明细：点「第 N 批」切换上方详情；搜到 = 列表抓到，建卡 = 过初筛，合格 = 机器判为真需求，入库 = 真正写进库的条数。',
+        ),
+        h(
+          'div',
+          { className: 'ds-table-wrap' },
+          h(
+            'table',
+            { className: 'ds-table ds-batch-history-table' },
+            h(
+              'thead',
+              null,
+              h(
+                'tr',
+                null,
+                ['批次', '开始', '时长', '页', '搜到', '建卡', '合格', '入库', '停止原因', '状态', '线索'].map(
+                  (label) => h('th', { key: label }, label),
+                ),
+              ),
+            ),
+            h(
+              'tbody',
+              null,
+              historyRuns.map((run) => {
+                const no = selectedGroupRunsAsc.indexOf(run) + 1
+                const metrics = runBatchMetrics(run)
+                const leadCount =
+                  run.lead_count !== undefined && run.lead_count !== null
+                    ? Number(run.lead_count || 0)
+                    : metrics.ingested
+                const isCurrent = run === selectedRun
+                const hasBatch = Boolean(run.batch_id)
+                const leadsDisabled = !(hasBatch && leadCount > 0)
+                const pickRun = () => selectRun(String(run.run_id || ''))
+                const openThisBatchRow = () => {
+                  if (leadsDisabled) return
+                  if (typeof props.onOpenBatch === 'function') {
+                    props.onOpenBatch(
+                      String(selectedGroup.taskId || ''),
+                      String(run.batch_id),
+                      String(run.run_id || ''),
+                    )
+                  } else {
+                    openReviewFor(selectedGroup.taskId)
+                  }
+                }
+                return h(
+                  'tr',
+                  {
+                    key: String(run.run_id || no),
+                    'data-testid': 'batch-row-' + String(run.run_id || no),
+                    className: isCurrent ? 'selected' : '',
+                  },
+                  h(
+                    'td',
+                    null,
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'btn mini',
+                        'data-testid': 'batch-pick-' + String(run.run_id || no),
+                        'aria-pressed': isCurrent ? 'true' : 'false',
+                        onClick: pickRun,
+                      },
+                      '第 ' + no + ' 批',
+                    ),
+                  ),
+                  h('td', null, shortClock(run.started_at || run.created_at)),
+                  h('td', null, runDurationText(run)),
+                  h('td', null, metrics.loads === null ? '—' : String(metrics.loads)),
+                  h('td', null, String(metrics.discovered)),
+                  h('td', null, String(metrics.cards)),
+                  h('td', null, String(metrics.qualified)),
+                  h('td', null, String(metrics.ingested)),
+                  h('td', null, runStopReason(run)),
+                  h('td', null, h('span', { className: 'badge ' + runTone(run) }, runStatusText(run))),
+                  h(
+                    'td',
+                    null,
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'btn mini',
+                        'data-testid': 'batch-leads-' + String(run.run_id || no),
+                        disabled: leadsDisabled,
+                        title: leadsDisabled ? '这一批没有入库线索' : '只看这一批的线索',
+                        onClick: (event) => {
+                          if (event && event.stopPropagation) event.stopPropagation()
+                          openThisBatchRow()
+                        },
+                      },
+                      '本批线索',
+                    ),
+                  ),
+                )
+              }),
+            ),
+          ),
+        ),
+      )
     : null
 
   const list = runs.length
@@ -3213,7 +4892,7 @@ function TasksView(props) {
                 {
                   type: 'button',
                   className: 'mini',
-                  'aria-expanded': showAllTasks,
+                  'aria-expanded': showAllTasks ? 'true' : 'false',
                   onClick: () => setShowAllTasks((value) => !value),
                 },
                 showAllTasks ? '收起' : '展开全部 ' + taskGroups.length + ' 个',
@@ -3228,11 +4907,15 @@ function TasksView(props) {
           const pending = livePending !== null ? livePending : Number(counts.pending_review || 0)
           const leads = Number(counts.leads_total || 0)
           const isSelected = selectedGroup && selectedGroup.taskId === group.taskId
-          const choose = () => {
-            setSelectedTaskId(group.taskId)
-            setCreating(false)
-            setEditingTask(false)
-          }
+          const countTail = running
+            ? leads
+              ? '已入库 ' + leads
+              : '进行中'
+            : pending > 0
+              ? '待审 ' + pending
+              : leads > 0
+                ? '线索 ' + leads
+                : '本批无合格线索'
           return h(
             'div',
             {
@@ -3240,13 +4923,13 @@ function TasksView(props) {
               className: 'jcard' + (isSelected ? ' on' : ''),
               role: 'button',
               tabIndex: 0,
-              'aria-pressed': isSelected,
+              'aria-pressed': isSelected ? 'true' : 'false',
               'data-testid': 'task-card-' + group.taskId,
-              onClick: choose,
+              onClick: () => selectTask(group.taskId),
               onKeyDown: (event) => {
                 if (event.key === 'Enter' || event.key === ' ') {
                   event.preventDefault()
-                  choose()
+                  selectTask(group.taskId)
                 }
               },
             },
@@ -3254,7 +4937,7 @@ function TasksView(props) {
               'div',
               { className: 'jc-h' },
               h('span', { className: 'jc-dot' + (running ? ' on' : '') }),
-              h('span', { className: 'jc-time' }, formatAge(latest.created_at)),
+              h('span', { className: 'jc-time' }, shortClock(latest.created_at)),
               h('span', { className: 'jc-state' }, runStatusText(latest)),
             ),
             h('div', { className: 'jg' }, runGoal(latest)),
@@ -3265,18 +4948,8 @@ function TasksView(props) {
               h('span', { className: 'badge' }, runSourceText(latest)),
               h(
                 'span',
-                { style: { marginLeft: 'auto' } },
-                group.runs.length +
-                  ' 批' +
-                  (running
-                    ? leads
-                      ? ' · 已入库 ' + leads
-                      : ' · 进行中'
-                    : pending
-                      ? ' · 待审 ' + pending
-                      : leads
-                        ? ' · 线索 ' + leads
-                        : ''),
+                { style: { marginLeft: 'auto' }, 'data-testid': 'task-counts-' + group.taskId },
+                group.runs.length + ' 批 · ' + countTail,
               ),
             ),
             RunDiagnostics({ group }),
@@ -3300,7 +4973,7 @@ function TasksView(props) {
       { className: 'ds-col' },
       h(ViewHead, {
         title: '任务',
-        meta: '用自然语言描述目标客户，按行业包发起只读跑批；结果进入待审核。',
+        meta: '采集小红书买家需求，按批次查看进度和审核线索。',
         right: props.onOpenReview
           ? h(
               'button',
@@ -3309,6 +4982,8 @@ function TasksView(props) {
             )
           : null,
       }),
+      readinessNode,
+      scheduleBanner,
       composer,
     )
   }
@@ -3318,19 +4993,27 @@ function TasksView(props) {
     { className: 'ds-col' },
     h(ViewHead, {
       title: '任务',
-      meta: '查看最近采集任务的进度与结果；每个任务只展示人话摘要，诊断信息默认折叠。',
+      meta: '采集小红书买家需求，按批次查看进度和审核线索。',
       right: h(
         'button',
         {
           type: 'button',
           className: 'btn primary',
+          'data-primary': 'true',
           'data-testid': 'new-task',
           disabled: props.busy || Boolean(activeRun),
+          title: props.busy
+            ? '正在刷新任务数据，请稍候'
+            : activeRun
+              ? '有任务正在运行，结束或停止后可新建任务'
+              : '新建任务',
           onClick: beginNewTask,
         },
         '新建任务',
       ),
     }),
+    readinessNode,
+    scheduleBanner,
     activeBanner,
     h(
       'div',
@@ -3339,11 +5022,173 @@ function TasksView(props) {
       h(
         'div',
         { className: 'ds-task-right ds-col' },
-        showComposer ? composer : detail,
+        showComposer ? composer : h(React.Fragment, null, detail, historyNode),
       ),
     ),
   )
 }
+
+function clearArmedTimer(ref) {
+  if (!ref) return
+  const timer = ref.current
+  ref.current = null
+  if (timer !== null && timer !== undefined && typeof clearTimeout === 'function') {
+    try {
+      clearTimeout(timer)
+    } catch (error) {
+      // deterministic test stubs may not implement clearTimeout
+    }
+  }
+}
+
+function armConfirmTimer(ref, reset) {
+  clearArmedTimer(ref)
+  if (typeof setTimeout !== 'function') return
+  const timer = setTimeout(() => {
+    if (ref) ref.current = null
+    reset()
+  }, 6000)
+  if (ref) ref.current = timer
+  if (timer && typeof timer.unref === 'function') timer.unref()
+}
+
+function reviewClassificationKey(lead) {
+  const analysis = leadAnalysisOf(lead)
+  const raw = cleanLeadText(analysis.classification)
+  return raw || 'unclassified'
+}
+
+function reviewClassificationLabel(key) {
+  if (key === 'unclassified') return '未分类'
+  return CLASSIFICATION_LABELS[key] || '其他类型'
+}
+
+function leadPackKeyForFilter(lead) {
+  if (!lead || typeof lead !== 'object') return ''
+  if (lead.pack && typeof lead.pack === 'object' && lead.pack.name) {
+    return String(lead.pack.name) + (lead.pack.version ? '@' + String(lead.pack.version) : '')
+  }
+  if (lead.pack_name) {
+    return String(lead.pack_name) + (lead.pack_version ? '@' + String(lead.pack_version) : '')
+  }
+  if (typeof lead.pack === 'string' && lead.pack) return lead.pack
+  return ''
+}
+
+function leadPackName(lead) {
+  const key = leadPackKeyForFilter(lead)
+  return key ? key.split('@')[0] : ''
+}
+
+// 当前 DSH 实时界面：包筛选固定 4 项、不显示计数；行内包名用短名（设计/旅游/AI 视频）。
+const PACK_SHORT_LABELS = { design: '设计', travel: '旅游', aivideo: 'AI 视频' }
+const REVIEW_PACK_FILTERS = [
+  { key: 'all', label: '全部' },
+  { key: 'design', label: '设计' },
+  { key: 'travel', label: '旅游' },
+  { key: 'aivideo', label: 'AI 视频' },
+]
+
+function packShortLabelForLead(lead, packs) {
+  const name = leadPackName(lead)
+  if (!name) return lead ? packLabelForLead(lead, packs) : '行业包'
+  return PACK_SHORT_LABELS[name] || packLabelForLead(lead, packs)
+}
+
+function leadMatchesPackFilter(lead, filterKey) {
+  if (!lead || !filterKey || filterKey === 'all') return true
+  return leadPackName(lead) === String(filterKey)
+}
+
+// 【live 引擎兼容】预览引擎可能仍是旧后端：忽略 ?scope=ran，且 /deliveries 不返回
+// 展示字段。这里用 /runs 的 batch_id 集合 + 每条线索的批次归属（batches / first_batch_id）
+// 在前端自算「跑过的批次」子集与派生 funnel；新后端返回 scope:'ran' 时仍走后端精确路径。
+const RAN_LEADS_LIMIT = 500
+
+function ranBatchIdsOf(runs) {
+  const set = {}
+  ;(Array.isArray(runs) ? runs : []).forEach((run) => {
+    const batchId = String((run && run.batch_id) || '')
+    if (batchId) set[batchId] = true
+  })
+  return set
+}
+
+function leadRanBatchesOf(lead) {
+  if (!lead || typeof lead !== 'object') return []
+  // New backend exposes first_batch_id (the exact column used by scope=ran);
+  // old live engine only exposes batches[0]. Prefer first_batch_id when present.
+  const first = String(lead.first_batch_id || '')
+  if (first) return [first]
+  const out = []
+  const add = (value) => {
+    const id = String(value || '')
+    if (id && out.indexOf(id) < 0) out.push(id)
+  }
+  add(lead.batch_id)
+  if (Array.isArray(lead.batches)) lead.batches.forEach(add)
+  return out
+}
+
+function leadInRanBatches(lead, batchSet) {
+  if (!batchSet) return true
+  const batches = leadRanBatchesOf(lead)
+  if (!batches.length) return false
+  return batches.some((id) => Boolean(batchSet[id]))
+}
+
+// 旧引擎兜底的严格验收：/leads?limit=500 未截断，且每一条 lead 的 batches
+// 数组都至少命中一个 runs 批次时，才可确认「跑过的批次 == 全量」并接受
+// scope=ran 视图；缺 batches 或任一 lead 不在 runs 中一律按无法验证回退。
+function leadHasRanBatch(lead, batchSet) {
+  if (!lead || typeof lead !== 'object' || !Array.isArray(lead.batches) || !lead.batches.length) return false
+  return lead.batches.some((id) => Boolean(batchSet[String(id || '')]))
+}
+
+function allLeadsInRanBatches(leads, batchSet) {
+  return Array.isArray(leads) && leads.every((lead) => leadHasRanBatch(lead, batchSet))
+}
+
+function deriveRanFunnel(leads) {
+  const funnel = {
+    total_leads: 0,
+    pending_review: 0,
+    needs_rejudge: 0,
+    unresolved: 0,
+    rejected_auto: 0,
+    rejected_human: 0,
+    approved: 0,
+    delivered_cards: 0,
+    pending_push: 0,
+    feedback: { A: 0, B: 0, C: 0, D: 0, pending_feedback: 0 },
+  }
+  ;(Array.isArray(leads) ? leads : []).forEach((lead) => {
+    if (!lead || typeof lead !== 'object') return
+    funnel.total_leads += 1
+    const state = String(lead.state || '')
+    if (state === 'pending_review') funnel.pending_review += 1
+    else if (state === 'needs_rejudge') funnel.needs_rejudge += 1
+    else if (state === 'unresolved' || state === 'decided_other') funnel.unresolved += 1
+    else if (state === 'rejected_auto') funnel.rejected_auto += 1
+    else if (state === 'rejected_human') funnel.rejected_human += 1
+    else if (state === 'approved') {
+      funnel.approved += 1
+      const delivered = Number(lead.delivery_count || 0)
+      if (delivered > 0) {
+        funnel.delivered_cards += delivered
+        const code = String(lead.feedback_code || '').toUpperCase()
+        if (code === 'A' || code === 'B' || code === 'C' || code === 'D') funnel.feedback[code] += 1
+        else funnel.feedback.pending_feedback += delivered
+      } else if (!lead.withdrawn) {
+        funnel.pending_push += 1
+      }
+    }
+  })
+  return funnel
+}
+
+const ARCHIVE_LEADS_LIMIT = 200
+const ARCHIVE_DISPLAY_LIMIT = 200
 
 function ReviewView(props) {
   const data = props.data || {}
@@ -3351,36 +5196,611 @@ function ReviewView(props) {
   const queue = data.queue || { queue: [], count: 0 }
   const pending = data.leadsPending || []
   const taskFilter = String(props.taskFilter || '')
-  const visiblePending = taskFilter
-    ? pending.filter((lead) => String((lead && lead.task_id) || '') === taskFilter)
-    : pending
   const deliveries = data.deliveries || { items: [], targets: [] }
-  const deliveryItems = Array.isArray(deliveries.items) ? deliveries.items : []
   const statusDoc = data.status && data.status.status ? data.status.status : {}
   const funnel = statusDoc.funnel || {}
-  const [tab, setTab] = React.useState('review')
+  const runs = Array.isArray(data.runs) ? data.runs : []
   const scopeKey = String(props.scopeKey || '')
   const busy = Boolean(props.busy) || Boolean(props.switchingClient)
+  const [tab, setTab] = React.useState('review')
+  const [pushSub, setPushSub] = React.useState('unpushed')
+  const [archiveSub, setArchiveSub] = React.useState('rejected')
+  const [packFilter, setPackFilter] = React.useState('all')
+  const [passArmed, setPassArmed] = React.useState(false)
+  const [batchBusy, setBatchBusy] = React.useState(false)
+  const [pushBatchConfirm, setPushBatchConfirm] = React.useState(false)
+  const [pushBatchBusy, setPushBatchBusy] = React.useState(false)
+  const passTimerRef = React.useRef ? React.useRef(null) : { current: null }
+  const [focusPushCode, setFocusPushCode] = React.useState('')
+  const [scopeMode, setScopeMode] = React.useState('all')
+  const emptyRanState = () => ({ loading: false, loaded: false, error: '', status: null, deliveries: null, leads: [], derived: false, ranSet: null, note: '' })
+  const [ranData, setRanData] = React.useState(emptyRanState)
+  const [rangeError, setRangeError] = React.useState('')
+  const [archiveState, setArchiveState] = React.useState({ loading: false, error: '', items: [], loaded: false, truncated: false })
+  const [archiveTick, setArchiveTick] = React.useState(0)
+  const focusPushNonce = props.focusPush && props.focusPush.nonce ? String(props.focusPush.nonce) : ''
+  const [batchData, setBatchData] = React.useState({ loading: false, loaded: false, error: '', status: null, leads: [], deliveries: null })
+  const [batchStage, setBatchStage] = React.useState('review')
+  const [batchTick, setBatchTick] = React.useState(0)
+  const [batchArchiveState, setBatchArchiveState] = React.useState({ loading: false, error: '', items: [], loaded: false, truncated: false })
+  const [batchArchiveTick, setBatchArchiveTick] = React.useState(0)
+  const [batchPassArmed, setBatchPassArmed] = React.useState(false)
+  const batchPassTimerRef = React.useRef ? React.useRef(null) : { current: null }
+  const focusBatchRaw = props.focusBatch && typeof props.focusBatch === 'object' ? props.focusBatch : null
+  const focusBatchTaskId = focusBatchRaw && focusBatchRaw.taskId ? String(focusBatchRaw.taskId) : ''
+  const focusBatchBatchId = focusBatchRaw && focusBatchRaw.batchId ? String(focusBatchRaw.batchId) : ''
+  const focusBatchRunId = focusBatchRaw && focusBatchRaw.runId ? String(focusBatchRaw.runId) : ''
+  const batchFocusActive = Boolean(focusBatchRaw && focusBatchTaskId && focusBatchBatchId)
+  const reviewNonce = props.nonce === undefined ? 0 : Number(props.nonce) || 0
+
+  React.useEffect(() => {
+    return () => {
+      clearArmedTimer(passTimerRef)
+      clearArmedTimer(batchPassTimerRef)
+    }
+  }, [])
+  React.useEffect(() => {
+    setBatchStage('review')
+    setBatchPassArmed(false)
+    setBatchArchiveState({ loading: false, error: '', items: [], loaded: false, truncated: false })
+    clearArmedTimer(batchPassTimerRef)
+  }, [focusBatchTaskId, focusBatchBatchId, scopeKey])
+  React.useEffect(() => {
+    setBatchPassArmed(false)
+    clearArmedTimer(batchPassTimerRef)
+  }, [batchStage])
+  React.useEffect(() => {
+    if (!batchFocusActive) return undefined
+    let cancelled = false
+    const requestScope = scopeKey
+    setBatchData((previous) => ({
+      loading: true,
+      loaded: previous.loaded,
+      error: '',
+      status: previous.status,
+      leads: previous.leads,
+      deliveries: previous.deliveries,
+    }))
+    Promise.all([
+      requestJson(API + '/status' + withQuery('', { task_id: focusBatchTaskId, batch_id: focusBatchBatchId })),
+      requestJson(
+        API +
+          '/leads' +
+          withQuery('', {
+            state: 'pending_review',
+            task_id: focusBatchTaskId,
+            batch_id: focusBatchBatchId,
+            limit: 300,
+          }),
+      ),
+      requestJson(API + '/deliveries'),
+      requestJson(
+        API +
+          '/leads' +
+          withQuery('', {
+            state: 'approved',
+            task_id: focusBatchTaskId,
+            batch_id: focusBatchBatchId,
+            limit: 500,
+          }),
+      ).catch(() => ({ ok: false, leads: [] })),
+    ])
+      .then((documents) => {
+        if (cancelled) return
+        if (requestScope && !documents.every((document) => responseScopeMatches(requestScope, document))) {
+          setBatchData({
+            loading: false,
+            loaded: false,
+            error: '响应作用域不匹配，已丢弃',
+            status: null,
+            leads: [],
+            deliveries: null,
+          })
+          return
+        }
+        setBatchData({
+          loading: false,
+          loaded: true,
+          error: '',
+          status: documents[0] || null,
+          leads: (documents[1] && documents[1].leads) || [],
+          deliveries: enrichDeliveryDoc(documents[2] || null, documents[3] && documents[3].leads),
+        })
+      })
+      .catch((failure) => {
+        if (cancelled) return
+        setBatchData({ loading: false, loaded: false, error: errorText(failure), status: null, leads: [], deliveries: null })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [batchFocusActive, focusBatchTaskId, focusBatchBatchId, scopeKey, batchTick, reviewNonce])
+  React.useEffect(() => {
+    if (!batchFocusActive || batchStage !== 'archive') return undefined
+    let cancelled = false
+    const requestScope = scopeKey
+    setBatchArchiveState((previous) => ({
+      loading: true,
+      error: '',
+      items: previous.items,
+      loaded: previous.loaded,
+      truncated: previous.truncated,
+    }))
+    Promise.all([
+      requestJson(
+        API +
+          '/leads' +
+          withQuery('', {
+            state: 'rejected_human',
+            limit: ARCHIVE_LEADS_LIMIT,
+            task_id: focusBatchTaskId,
+            batch_id: focusBatchBatchId,
+          }),
+      ),
+      requestJson(
+        API +
+          '/leads' +
+          withQuery('', {
+            state: 'rejected_auto',
+            limit: ARCHIVE_LEADS_LIMIT,
+            task_id: focusBatchTaskId,
+            batch_id: focusBatchBatchId,
+          }),
+      ),
+    ])
+      .then((documents) => {
+        if (cancelled) return
+        if (requestScope && !documents.every((document) => responseScopeMatches(requestScope, document))) {
+          setBatchArchiveState({ loading: false, error: '响应作用域不匹配，已丢弃', items: [], loaded: true, truncated: false })
+          return
+        }
+        let truncated = false
+        const merged = []
+        const seen = {}
+        documents.forEach((document) => {
+          const leads = (document && document.leads) || []
+          if (leads.length >= ARCHIVE_LEADS_LIMIT) truncated = true
+          leads.forEach((lead) => {
+            if (!lead || typeof lead !== 'object') return
+            const key = String(lead.lead_code || lead.lead_id || '')
+            if (key && seen[key]) return
+            if (key) seen[key] = true
+            merged.push(lead)
+          })
+        })
+        setBatchArchiveState({ loading: false, error: '', items: merged, loaded: true, truncated })
+      })
+      .catch((failure) => {
+        if (cancelled) return
+        setBatchArchiveState({ loading: false, error: errorText(failure), items: [], loaded: false, truncated: false })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [batchFocusActive, batchStage, focusBatchTaskId, focusBatchBatchId, scopeKey, batchArchiveTick, reviewNonce])
+
+  React.useEffect(() => {
+    return () => {
+      clearArmedTimer(passTimerRef)
+    }
+  }, [])
   React.useEffect(() => {
     setTab('review')
+    setPushSub('unpushed')
+    setArchiveSub('rejected')
+    setPackFilter('all')
+    setPassArmed(false)
+    setPushBatchConfirm(false)
+    setFocusPushCode('')
+    setScopeMode('all')
+    setRanData(emptyRanState())
+    setRangeError('')
+    setArchiveState({ loading: false, error: '', items: [], loaded: false, truncated: false })
   }, [scopeKey])
+  React.useEffect(() => {
+    if (!props.focusPush) return
+    setTab('push')
+    setPushSub(props.focusPush.pushSub || 'unpushed')
+    setFocusPushCode(String(props.focusPush.leadCode || ''))
+  }, [focusPushNonce])
+  React.useEffect(() => {
+    setPassArmed(false)
+    setPushBatchConfirm(false)
+    clearArmedTimer(passTimerRef)
+  }, [tab, pushSub, archiveSub, packFilter, taskFilter, scopeKey])
+
+  // 当前 DSH 实时界面顶部 focusbar「只看跑过的批次」：只读 GET /status、/deliveries、/leads（scope=ran），
+  // 管线 / tabs / 胶囊 / 列表全部按该范围重算；失败时恢复显示全部历史并诚实提示。
+  // 【live 引擎兼容】旧后端忽略 ?scope=ran（响应无 scope:'ran'）时，用 /runs 的 batch_id 集合
+  // + /leads?limit=500 全部线索的 batches 归属严格核验：仅当未截断且每条线索都命中 runs
+  // （ran == 全量）才接受 scope=ran 响应为合法 ran 视图；无线程批次、截断、缺 batches
+  // 或有线索不在 runs 中时诚实回退到全部历史并说明，不把全量或部分子集冒充 ran。
+  React.useEffect(() => {
+    if (scopeMode !== 'ran') return undefined
+    if (ranData.loaded && !ranData.error) return undefined
+    let cancelled = false
+    const requestScope = scopeKey
+    setRanData({ loading: true, loaded: false, error: '', status: null, deliveries: null, leads: [], derived: false, ranSet: null })
+    Promise.all([
+      requestJson(API + '/status' + withQuery('', { scope: 'ran' })),
+      requestJson(API + '/deliveries' + withQuery('', { scope: 'ran' })),
+      requestJson(API + '/leads' + withQuery('', { state: 'pending_review', limit: 300, scope: 'ran' })),
+      requestJson(
+        API + '/leads' + withQuery('', { state: 'approved', limit: 500, scope: 'ran' }),
+      ).catch(() => ({ ok: false, leads: [] })),
+    ])
+      .then(async (documents) => {
+        if (cancelled) return
+        if (requestScope && !documents.every((document) => responseScopeMatches(requestScope, document))) {
+          setRanData(emptyRanState())
+          setScopeMode('all')
+          setRangeError('响应作用域不匹配，已丢弃并恢复显示全部历史。')
+          return
+        }
+        const statusDoc = documents[0]
+        const deliveriesDoc = documents[1]
+        const pendingDoc = documents[2]
+        const approvedDoc = documents[3]
+        if (!statusDoc) {
+          setRanData(emptyRanState())
+          setScopeMode('all')
+          setRangeError('当前引擎未提供「只看跑过的批次」范围，已恢复显示全部历史。')
+          return
+        }
+        if (statusDoc.scope === 'ran') {
+          setRanData({
+            loading: false,
+            loaded: true,
+            error: '',
+            status: statusDoc,
+            deliveries: enrichDeliveryDoc(deliveriesDoc, approvedDoc && approvedDoc.leads),
+            leads: (pendingDoc && pendingDoc.leads) || [],
+            derived: false,
+            ranSet: null,
+          })
+          return
+        }
+        // 旧引擎兼容路径：/runs 批次集合 + /leads 批次归属自算。
+        let runsList = runs
+        if (!runsList.length) {
+          const runsDoc = await requestJson(API + '/runs')
+          if (cancelled) return
+          if (requestScope && !responseScopeMatches(requestScope, runsDoc)) {
+            setRanData(emptyRanState())
+            setScopeMode('all')
+            setRangeError('响应作用域不匹配，已丢弃并恢复显示全部历史。')
+            return
+          }
+          runsList = (runsDoc && runsDoc.runs) || []
+        }
+        const ranSet = ranBatchIdsOf(runsList)
+        if (!Object.keys(ranSet).length) {
+          setRanData(emptyRanState())
+          setScopeMode('all')
+          setRangeError('当前引擎未提供「只看跑过的批次」范围（没有可用的运行批次），已恢复显示全部历史。')
+          return
+        }
+        const allDoc = await requestJson(API + '/leads' + withQuery('', { limit: RAN_LEADS_LIMIT }))
+        if (cancelled) return
+        if (requestScope && !responseScopeMatches(requestScope, allDoc)) {
+          setRanData(emptyRanState())
+          setScopeMode('all')
+          setRangeError('响应作用域不匹配，已丢弃并恢复显示全部历史。')
+          return
+        }
+        const allRows = allDoc && Array.isArray(allDoc.leads) ? allDoc.leads : null
+        if (!allRows) {
+          setRanData(emptyRanState())
+          setScopeMode('all')
+          setRangeError('只看跑过的批次读取失败：线索列表响应无效；已恢复显示全部历史。')
+          return
+        }
+        if (allRows.length >= RAN_LEADS_LIMIT) {
+          setRanData(emptyRanState())
+          setScopeMode('all')
+          setRangeError(
+            '当前引擎未提供「只看跑过的批次」精确范围（线索超过 ' +
+              RAN_LEADS_LIMIT +
+              ' 条上限，无法完整自算），已恢复显示全部历史。',
+          )
+          return
+        }
+        if (!allLeadsInRanBatches(allRows, ranSet)) {
+          setRanData(emptyRanState())
+          setScopeMode('all')
+          setRangeError(
+            '当前引擎未提供「只看跑过的批次」精确范围（无法确认全部线索都属于跑过的批次），已恢复显示全部历史。',
+          )
+          return
+        }
+        // 未截断且全部 lead 的 batches 都命中 runs 批次（ran == 全量）：接受本次
+        // scope=ran 响应为合法 ran 视图，不二次过滤、不把全量冒充 ran。
+        const baseStatus =
+          statusDoc && statusDoc.status && typeof statusDoc.status === 'object' ? statusDoc.status : {}
+        const acceptedStatus =
+          baseStatus.funnel && baseStatus.funnel.total_leads !== undefined
+            ? statusDoc
+            : Object.assign({}, statusDoc, {
+                status: Object.assign({}, baseStatus, { funnel: deriveRanFunnel(allRows) }),
+              })
+        setRanData({
+          loading: false,
+          loaded: true,
+          error: '',
+          status: acceptedStatus,
+          deliveries: enrichDeliveryDoc(deliveriesDoc, approvedDoc && approvedDoc.leads),
+          leads: (pendingDoc && pendingDoc.leads) || [],
+          derived: true,
+          ranSet: ranSet,
+        })
+      })
+      .catch((failure) => {
+        if (cancelled) return
+        setRanData(emptyRanState())
+        setScopeMode('all')
+        setRangeError('只看跑过的批次读取失败：' + errorText(failure) + '；已恢复显示全部历史。')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [scopeMode, scopeKey, archiveTick])
+
+  const ranActive = scopeMode === 'ran' && ranData.loaded && !ranData.error
+  const effectiveStatusDoc = ranActive && ranData.status && ranData.status.status ? ranData.status.status : statusDoc
+  const funnelNow = effectiveStatusDoc.funnel || {}
+  const effectiveDeliveries = ranActive && ranData.deliveries ? ranData.deliveries : deliveries
+  const deliveryItemsAll = Array.isArray(effectiveDeliveries.items) ? effectiveDeliveries.items : []
+  const deliveryItems = taskFilter
+    ? deliveryItemsAll.filter((item) => String((item && item.task_id) || '') === taskFilter)
+    : deliveryItemsAll
+  const pendingAll = ranActive
+    ? Array.isArray(ranData.leads)
+      ? ranData.leads
+      : []
+    : Array.isArray(pending)
+      ? pending
+      : []
+  const visiblePending = taskFilter
+    ? pendingAll.filter((lead) => String((lead && lead.task_id) || '') === taskFilter)
+    : pendingAll
+  const feedback = funnelNow.feedback || {}
+
+  React.useEffect(() => {
+    if (tab !== 'sent') return undefined
+    if (scopeMode === 'ran' && !ranActive) return undefined
+    let cancelled = false
+    const requestScope = scopeKey
+    const scopeQuery = ranActive ? { scope: 'ran' } : {}
+    setArchiveState((previous) => ({ loading: true, error: '', items: previous.items, loaded: previous.loaded, truncated: previous.truncated }))
+    Promise.all([
+      requestJson(
+        API +
+          '/leads' +
+          withQuery('', Object.assign({ state: 'rejected_human', limit: ARCHIVE_LEADS_LIMIT, task_id: taskFilter }, scopeQuery)),
+      ),
+      requestJson(
+        API +
+          '/leads' +
+          withQuery('', Object.assign({ state: 'rejected_auto', limit: ARCHIVE_LEADS_LIMIT, task_id: taskFilter }, scopeQuery)),
+      ),
+    ])
+      .then((documents) => {
+        if (cancelled) return
+        if (requestScope && !documents.every((document) => responseScopeMatches(requestScope, document))) {
+          setArchiveState({ loading: false, error: '响应作用域不匹配，已丢弃', items: [], loaded: true, truncated: false })
+          return
+        }
+        let truncated = false
+        const merged = []
+        const seen = {}
+        documents.forEach((document) => {
+          const leads = (document && document.leads) || []
+          if (leads.length >= ARCHIVE_LEADS_LIMIT) truncated = true
+          leads.forEach((lead) => {
+            if (!lead || typeof lead !== 'object') return
+            const key = String(lead.lead_code || lead.lead_id || '')
+            if (key && seen[key]) return
+            if (key) seen[key] = true
+            merged.push(lead)
+          })
+        })
+        // 旧引擎忽略 scope=ran：归档列表按已自算的批次集合在本地过滤，保证「已结束」计数一致。
+        const scopedMerged =
+          ranActive && ranData.derived && ranData.ranSet
+            ? merged.filter((lead) => leadInRanBatches(lead, ranData.ranSet))
+            : merged
+        setArchiveState({ loading: false, error: '', items: scopedMerged, loaded: true, truncated })
+      })
+      .catch((failure) => {
+        if (cancelled) return
+        setArchiveState({ loading: false, error: errorText(failure), items: [], loaded: false, truncated: false })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [tab, taskFilter, scopeKey, archiveTick, scopeMode, ranActive])
+
+  const pickTab = (next) => {
+    setTab(next)
+    if (next === 'push') setPushSub('unpushed')
+    if (next === 'sent') setArchiveSub('rejected')
+    setFocusPushCode('')
+  }
+  const pickPushSub = (next) => {
+    setPushSub(next)
+    setFocusPushCode('')
+  }
+  const pickArchiveSub = (next) => {
+    setArchiveSub(next)
+  }
+  const toggleFocusScope = () => {
+    if (ranData.loading) return
+    setRangeError('')
+    setScopeMode(scopeMode === 'ran' ? 'all' : 'ran')
+  }
   const queueCount = Number(queue.count || 0)
   const pendingCount =
-    funnel.pending_review !== undefined && funnel.pending_review !== null
-      ? Number(funnel.pending_review || 0)
-      : pending.length
+    funnelNow.pending_review !== undefined && funnelNow.pending_review !== null
+      ? Number(funnelNow.pending_review || 0)
+      : pendingAll.length
   const pushCount =
-    funnel.pending_push !== undefined && funnel.pending_push !== null
-      ? Number(funnel.pending_push || 0)
+    funnelNow.pending_push !== undefined && funnelNow.pending_push !== null
+      ? Number(funnelNow.pending_push || 0)
       : deliveryItems.filter(
           (item) =>
             item.status === 'awaiting_authorize' ||
             item.status === 'pending_execute' ||
             item.status === 'sending' ||
             item.status === 'failed' ||
-            item.status === 'needs_reconcile',
+            item.status === 'needs_reconcile' ||
+            item.status === 'revoked' ||
+            item.status === 'blocked',
         ).length
-  const rejectedCount = Number(funnel.rejected_human || 0) + Number(funnel.rejected_auto || 0)
+  const approvedCount = Number(funnelNow.approved || 0)
+  const funnelHasRejected = funnelNow.rejected_human !== undefined || funnelNow.rejected_auto !== undefined
+  const rejectedCount = funnelHasRejected
+    ? Number(funnelNow.rejected_human || 0) + Number(funnelNow.rejected_auto || 0)
+    : archiveState.items.length
+  const deliveryItemsPresent = deliveryItems.some((item) => item && item.status === 'delivered')
+  const itemFeedbackCounts = { A: 0, B: 0, C: 0, D: 0, pending: 0 }
+  deliveryItems.forEach((item) => {
+    if (!item || typeof item !== 'object') return
+    const code = deliveryFeedbackCode(item)
+    if (code === 'A' || code === 'B' || code === 'C' || code === 'D') itemFeedbackCounts[code] += 1
+    else if (item.status === 'delivered') itemFeedbackCounts.pending += 1
+  })
+  const feedbackNumber = (key, fallback) =>
+    feedback[key] !== undefined && feedback[key] !== null ? Number(feedback[key] || 0) : fallback
+  const deliveredCount =
+    funnelNow.delivered_cards !== undefined && funnelNow.delivered_cards !== null
+      ? Number(funnelNow.delivered_cards || 0)
+      : itemFeedbackCounts.A + itemFeedbackCounts.B + itemFeedbackCounts.C + itemFeedbackCounts.D + itemFeedbackCounts.pending
+  const contactedCount = feedbackNumber('A', itemFeedbackCounts.A)
+  const notContactedCount = feedbackNumber('B', itemFeedbackCounts.B)
+  const notInterestedCount = feedbackNumber('C', itemFeedbackCounts.C)
+  const dealCount = feedbackNumber('D', itemFeedbackCounts.D)
+  const pushedWaitingCount =
+    feedback.pending_feedback !== undefined && feedback.pending_feedback !== null
+      ? Number(feedback.pending_feedback || 0)
+      : deliveryItemsPresent
+        ? itemFeedbackCounts.pending
+        : Math.max(0, deliveredCount - contactedCount - notContactedCount - notInterestedCount - dealCount)
+  const taskPushCounts = taskFilter ? pushSubCountsOf(deliveryItems) : null
+  const effectivePushCount = taskPushCounts ? taskPushCounts.unpushed : pushCount
+  const effectivePushedWaitingCount = taskPushCounts ? taskPushCounts.sent : pushedWaitingCount
+  const effectiveContactedCount = taskPushCounts ? taskPushCounts.contacted : contactedCount
+  const pushTotal = effectivePushCount + effectivePushedWaitingCount + effectiveContactedCount
+  const archiveCount = rejectedCount + notContactedCount + notInterestedCount + dealCount
+  const historyTotal =
+    funnel.total_leads !== undefined && funnel.total_leads !== null
+      ? Number(funnel.total_leads || 0)
+      : pending.length + Number(funnel.approved || 0) + Number(funnel.rejected_human || 0) + Number(funnel.rejected_auto || 0)
+  const totalLeads =
+    funnelNow.total_leads !== undefined && funnelNow.total_leads !== null
+      ? Number(funnelNow.total_leads || 0)
+      : pendingAll.length + approvedCount + rejectedCount
+  const focusText = ranActive
+    ? '只看实际跑过的批次：' + totalLeads + ' 条（历史 ' + historyTotal + ' 条已隐藏）'
+    : scopeMode === 'ran'
+      ? '只看实际跑过的批次：载入中…（历史 ' + historyTotal + ' 条）'
+      : '正在显示全部历史：' + historyTotal + ' 条'
+
+  const rows = visiblePending.filter((lead) => leadMatchesPackFilter(lead, packFilter))
+  const resetBatchArmed = () => {
+    setPassArmed(false)
+    clearArmedTimer(passTimerRef)
+  }
+  const postReview = (lead, decision, reasonText) => {
+    const body = {
+      actor: 'human',
+      scope: 'review_only',
+      decision,
+      task_id: lead.task_id,
+      content_revision: lead.content_revision,
+    }
+    if (decision === 'reject') {
+      body.reason_code = 'human_reject'
+      body.reason_text = reasonText || ''
+    }
+    return requestJson(API + '/leads/' + encodeURIComponent(lead.lead_code) + '/review', {
+      method: 'POST',
+      body,
+    })
+  }
+  const runBatchPass = () => {
+    if (busy || batchBusy) return
+    const targets = rows.filter((lead) => lead && lead.lead_code)
+    if (!targets.length || typeof props.act !== 'function') return
+    setBatchBusy(true)
+    resetBatchArmed()
+    Promise.resolve(
+      props.act(
+        () => Promise.all(targets.map((lead) => postReview(lead, 'pass', ''))),
+        (documents) => {
+          const count = Array.isArray(documents) ? documents.length : targets.length
+          return '已批量通过 ' + count + ' 条：仅记录审核结论并进入待推送（不会自动外发）'
+        },
+      ),
+    ).then(() => {
+      setBatchBusy(false)
+    })
+  }
+  const armPass = () => {
+    if (busy || batchBusy || !rows.length) return
+    if (passArmed) {
+      runBatchPass()
+      return
+    }
+    setPassArmed(true)
+    armConfirmTimer(passTimerRef, () => setPassArmed(false))
+  }
+
+  const unpushedRowsForBatch = deliveryItems
+    .filter((item) => deliveryMatchesPushSub(item, 'unpushed'))
+    .filter((item) => packFilter === 'all' || pushItemPack(item, runs, packs).key === String(packFilter))
+  const batchPushRows = unpushedRowsForBatch.slice(0, 10)
+  const batchPushN = batchPushRows.length
+  const openBatchPush = () => {
+    if (busy || pushBatchBusy || !batchPushN) return
+    setPushBatchConfirm(true)
+  }
+  const runBatchPush = () => {
+    if (busy || pushBatchBusy || !batchPushRows.length || typeof props.act !== 'function') return
+    const targetId =
+      (effectiveDeliveries.targets && effectiveDeliveries.targets[0] && effectiveDeliveries.targets[0].id) ||
+      'simulated_local'
+    const targets = batchPushRows.filter((item) => item && item.lead_code && item.content_revision)
+    if (!targets.length) return
+    setPushBatchBusy(true)
+    Promise.resolve(
+      props.act(
+        () =>
+          Promise.all(
+            targets.map((item) =>
+              requestJson(API + '/deliveries/authorize', {
+                method: 'POST',
+                body: {
+                  actor: 'human',
+                  confirm: true,
+                  lead_code: item.lead_code,
+                  target: targetId,
+                  scope: 'im_card',
+                  content_revision: item.content_revision,
+                },
+              }),
+            ),
+          ),
+        (documents) => {
+          const count = Array.isArray(documents) ? documents.length : targets.length
+          return '已批量本地模拟推送 ' + count + ' 条（无真实外发）'
+        },
+      ),
+    ).then(() => {
+      setPushBatchBusy(false)
+      setPushBatchConfirm(false)
+    })
+  }
+
   const retry = () => {
     if (busy) return
     props.act(
@@ -3397,14 +5817,136 @@ function ReviewView(props) {
   const openLead = (lead) => {
     if (typeof props.onOpenLead === 'function') props.onOpenLead(lead)
   }
-  const pipelineStep = (label, value, tone) =>
-    h(
-      'div',
-      { className: 'ds-pstep' },
-      h('span', { className: 'pn' }, value === null || value === undefined ? '—' : String(value)),
-      h('span', { className: 'pl' }, label),
-      tone ? h('span', { className: 'badge ' + tone }, tone === 'warn' ? '需处理' : tone === 'acc' ? '2C 接入' : '') : null,
-    )
+  const feedbackArchiveLeads = deliveryItemsAll
+    .filter((item) => {
+      const code = deliveryFeedbackCode(item)
+      if (code !== 'B' && code !== 'C' && code !== 'D') return false
+      if (taskFilter && String((item && item.task_id) || '') !== taskFilter) return false
+      return true
+    })
+    .map((item) => deliveryItemToLead(item, runs))
+    .filter(Boolean)
+  const rejectedArchiveLeads = (archiveState.items || []).filter((lead) => {
+    if (taskFilter && String((lead && lead.task_id) || '') !== taskFilter) return false
+    return true
+  })
+  const countFeedbackLeads = (code) =>
+    feedbackArchiveLeads.filter((lead) => String(lead.feedback_code || '').toUpperCase() === code).length
+  const archiveScopeLoaded = archiveState.loaded && !archiveState.error
+  const countText = (value) => (value === null || value === undefined ? '—' : String(value))
+  const archiveSubCounts = archiveState.error
+    ? { rejected: null, B: null, C: null, D: null }
+    : taskFilter
+      ? {
+          rejected: archiveScopeLoaded ? rejectedArchiveLeads.length : null,
+          B: countFeedbackLeads('B'),
+          C: countFeedbackLeads('C'),
+          D: countFeedbackLeads('D'),
+        }
+      : {
+          rejected: funnelHasRejected ? rejectedCount : archiveScopeLoaded ? rejectedArchiveLeads.length : null,
+          B: feedbackNumber('B', itemFeedbackCounts.B),
+          C: feedbackNumber('C', itemFeedbackCounts.C),
+          D: feedbackNumber('D', itemFeedbackCounts.D),
+        }
+  const archiveSubParts = [archiveSubCounts.rejected, archiveSubCounts.B, archiveSubCounts.C, archiveSubCounts.D]
+  const archiveSubTotal = archiveSubParts.some((value) => value === null)
+    ? null
+    : archiveSubParts.reduce((sum, value) => sum + value, 0)
+  const archiveStepCount = archiveSubTotal !== null ? archiveSubTotal : archiveState.error ? null : archiveCount
+  const archiveBaseRows =
+    archiveSub === 'rejected'
+      ? rejectedArchiveLeads
+      : archiveSub === 'B' || archiveSub === 'C' || archiveSub === 'D'
+        ? feedbackArchiveLeads.filter((lead) => String(lead.feedback_code || '').toUpperCase() === archiveSub)
+        : rejectedArchiveLeads
+  const archivePackFiltered = archiveBaseRows.filter((lead) => leadMatchesPackFilter(lead, packFilter))
+  const archiveRows = archivePackFiltered.slice(0, ARCHIVE_DISPLAY_LIMIT)
+  const funnelArchiveSubTotal =
+    archiveSub === 'rejected'
+      ? funnelHasRejected
+        ? rejectedCount
+        : null
+      : archiveSub === 'B'
+        ? feedback.B !== undefined && feedback.B !== null
+          ? Number(feedback.B || 0)
+          : null
+        : archiveSub === 'C'
+          ? feedback.C !== undefined && feedback.C !== null
+            ? Number(feedback.C || 0)
+            : null
+          : archiveSub === 'D'
+            ? feedback.D !== undefined && feedback.D !== null
+              ? Number(feedback.D || 0)
+              : null
+            : null
+  const archiveTotalForBar =
+    taskFilter || packFilter !== 'all'
+      ? archivePackFiltered.length
+      : funnelArchiveSubTotal !== null
+        ? funnelArchiveSubTotal
+        : archivePackFiltered.length
+  const autoRejectedTotal =
+    taskFilter || packFilter !== 'all'
+      ? archivePackFiltered.filter((lead) => lead && lead.state === 'rejected_auto').length
+      : funnelNow.rejected_auto !== undefined && funnelNow.rejected_auto !== null
+        ? Number(funnelNow.rejected_auto || 0)
+        : archiveBaseRows.filter((lead) => lead && lead.state === 'rejected_auto').length
+  const archiveEmptyHint = (sub) => {
+    if (sub === 'rejected') return '还没有归档的线索。拒绝，或回执 B/C/D 后会归档。'
+    if (sub === 'B') return '还没有「未联系」的线索。记回执 B 后出现在这里。'
+    if (sub === 'C') return '还没有「不感兴趣」的线索。记回执 C 后出现在这里。'
+    if (sub === 'D') return '还没有「已成单」的线索。记回执 D 后出现在这里。'
+    return '还没有归档的线索。拒绝，或回执 B/C/D 后会归档。'
+  }
+
+  const steps = [
+    { key: 'collect', label: '采集入库', n: totalLeads, on: false, go: null },
+    {
+      key: 'audit',
+      label: '待审核',
+      n: taskFilter ? visiblePending.length : pendingCount,
+      on: tab === 'review',
+      go: () => pickTab('review'),
+    },
+    {
+      key: 'unpushed',
+      label: '待推送',
+      n: effectivePushCount,
+      on: tab === 'push' && pushSub === 'unpushed',
+      go: () => {
+        pickTab('push')
+        pickPushSub('unpushed')
+      },
+    },
+    {
+      key: 'sent',
+      label: '已推送',
+      n: effectivePushedWaitingCount,
+      on: tab === 'push' && pushSub === 'sent',
+      go: () => {
+        pickTab('push')
+        pickPushSub('sent')
+      },
+    },
+    {
+      key: 'contacted',
+      label: '已联系',
+      n: effectiveContactedCount,
+      on: tab === 'push' && pushSub === 'contacted',
+      go: () => {
+        pickTab('push')
+        pickPushSub('contacted')
+      },
+    },
+    {
+      key: 'archive',
+      label: '已归档',
+      n: archiveStepCount,
+      on: tab === 'sent',
+      go: () => pickTab('sent'),
+    },
+  ]
   const tabButton = (id, label, count) =>
     h(
       'button',
@@ -3414,36 +5956,575 @@ function ReviewView(props) {
         'aria-selected': tab === id ? 'true' : 'false',
         className: tab === id ? 'on' : '',
         'data-testid': 'review-tab-' + id,
-        onClick: () => setTab(id),
+        onClick: () => pickTab(id),
       },
       h('span', null, label),
-      h('span', { className: 'n' }, count === null || count === undefined ? '' : String(count)),
+      h('span', { className: 'n' }, countText(count)),
     )
+  const headRight =
+    tab === 'review'
+      ? h(
+          'button',
+          {
+            type: 'button',
+            className: 'btn',
+            'data-testid': 'batch-pass',
+            disabled: busy || batchBusy || !rows.length,
+            title: !rows.length
+              ? '当前筛选没有待审核线索'
+              : passArmed
+                ? '再点一次确认批量通过；仅记录审核结论并进入跟进中，不会自动发卡'
+                : '批量通过当前筛选的待审核线索；点一次后需再次确认，通过后进入跟进中，不会自动发卡',
+            onClick: armPass,
+          },
+          batchBusy
+            ? '批量处理中…'
+            : passArmed
+              ? '确认通过 ' + rows.length + ' 条（不自动发卡）'
+              : '批量通过（不自动发卡）',
+        )
+      : tab === 'push' && pushSub === 'unpushed' && batchPushN > 0
+        ? h(
+            'button',
+            {
+              type: 'button',
+              className: 'btn primary',
+              'data-primary': 'true',
+              'data-testid': 'batch-push',
+              disabled: busy || pushBatchBusy || !batchPushN,
+              title: !batchPushN
+                ? '当前筛选没有待推送线索'
+                : '批量推送当前筛选的前 ' + batchPushN + ' 条待推送线索（仅本地模拟，不会真实外发）',
+              onClick: openBatchPush,
+            },
+            '批量推送（最多 ' + batchPushN + ' 条）',
+          )
+        : null
+  const pushViewData = ranActive ? Object.assign({}, data, { deliveries: effectiveDeliveries }) : data
+  const machineNote =
+    !archiveState.error && archiveSub === 'rejected' && autoRejectedTotal > 0
+      ? h(
+          'div',
+          { className: 'ds-machine-note', 'data-testid': 'archive-machine-note' },
+          '本页含 ' + autoRejectedTotal + ' 条机器初筛未通过的线索（未进腾讯表，也不是人工拒绝）。',
+        )
+      : null
+  const overflowBar =
+    !archiveState.error && archiveTotalForBar > ARCHIVE_DISPLAY_LIMIT
+      ? h(
+          'div',
+          { className: 'ds-overflow-bar', 'data-testid': 'archive-truncated' },
+          '共 ' + archiveTotalForBar + ' 条 · 已显示前 ' + ARCHIVE_DISPLAY_LIMIT + ' 条',
+        )
+      : null
+
+  const packFilterChips = (testidPrefix) => [
+    h('span', { className: 'flabel', key: 'flabel' }, '包'),
+    REVIEW_PACK_FILTERS.map((entry) =>
+      h(
+        'button',
+        {
+          key: entry.key,
+          type: 'button',
+          className: packFilter === entry.key ? 'on' : '',
+          'aria-pressed': packFilter === entry.key ? 'true' : 'false',
+          'data-testid': testidPrefix + entry.key,
+          onClick: () => setPackFilter(entry.key),
+        },
+        entry.label,
+      ),
+    ),
+  ]
+
+  // ── 本批线索 focus（从任务页某批进入；只读 GET /status?task_id&batch_id、/leads、/deliveries，
+  // 已归档环节懒加载 rejected_human/rejected_auto；不展示原文正文、无复选框、无 tabs/筛选/表头）──
+  const batchStatusDoc = batchData.status && batchData.status.status ? batchData.status.status : {}
+  const batchFunnel = batchStatusDoc.funnel || {}
+  const batchFeedback = batchFunnel.feedback || {}
+  const batchEscalation = escalationAlertOf(batchStatusDoc)
+  const batchRawDeliveries =
+    batchData.deliveries && Array.isArray(batchData.deliveries.items) ? batchData.deliveries.items : []
+  const batchDeliveries = batchRawDeliveries.filter((item) => {
+    if (!item || typeof item !== 'object') return false
+    const itemBatch = String(item.batch_id || '')
+    if (itemBatch) return itemBatch === focusBatchBatchId
+    return String(item.task_id || '') === focusBatchTaskId
+  })
+  const batchPendingRows = (Array.isArray(batchData.leads) ? batchData.leads : []).filter((lead) => {
+    if (!lead || typeof lead !== 'object') return false
+    const state = lead.state === undefined || lead.state === null ? 'pending_review' : String(lead.state)
+    if (state !== 'pending_review') return false
+    if (lead.task_id && String(lead.task_id) !== focusBatchTaskId) return false
+    return true
+  })
+  const batchCountFrom = (value, fallback) =>
+    value !== undefined && value !== null && Number.isFinite(Number(value)) ? Number(value) : fallback
+  const batchPendingCount = batchCountFrom(batchFunnel.pending_review, batchPendingRows.length)
+  const batchUnpushedItems = batchDeliveries.filter((item) => deliveryMatchesPushSub(item, 'unpushed'))
+  const batchSentItems = batchDeliveries.filter((item) => deliveryMatchesPushSub(item, 'sent'))
+  const batchContactedItems = batchDeliveries.filter((item) => deliveryMatchesPushSub(item, 'contacted'))
+  const batchFeedbackItems = batchDeliveries.filter((item) => {
+    const code = deliveryFeedbackCode(item)
+    return code === 'B' || code === 'C' || code === 'D'
+  })
+  const batchRejectedCount =
+    batchCountFrom(batchFunnel.rejected_human, 0) + batchCountFrom(batchFunnel.rejected_auto, 0)
+  const batchNotContactedCount = batchCountFrom(
+    batchFeedback.B,
+    batchFeedbackItems.filter((item) => deliveryFeedbackCode(item) === 'B').length,
+  )
+  const batchNotInterestedCount = batchCountFrom(
+    batchFeedback.C,
+    batchFeedbackItems.filter((item) => deliveryFeedbackCode(item) === 'C').length,
+  )
+  const batchDealCount = batchCountFrom(
+    batchFeedback.D,
+    batchFeedbackItems.filter((item) => deliveryFeedbackCode(item) === 'D').length,
+  )
+  const batchArchiveCount =
+    batchRejectedCount + batchNotContactedCount + batchNotInterestedCount + batchDealCount
+  const batchUnpushedCount = batchCountFrom(batchFunnel.pending_push, batchUnpushedItems.length)
+  const batchSentCount = batchCountFrom(batchFeedback.pending_feedback, batchSentItems.length)
+  const batchContactedCount = batchCountFrom(batchFeedback.A, batchContactedItems.length)
+  const batchTotal = batchCountFrom(
+    batchFunnel.total_leads,
+    batchPendingCount + batchUnpushedCount + batchSentCount + batchContactedCount + batchArchiveCount,
+  )
+  const batchStageSum =
+    batchPendingCount + batchUnpushedCount + batchSentCount + batchContactedCount + batchArchiveCount
+  const batchStageDelta = batchTotal - batchStageSum
+  const batchTargets = batchStage === 'review' ? batchPendingRows.filter((lead) => lead && lead.lead_code) : []
+  const runBatchPassHere = () => {
+    if (busy || batchBusy) return
+    if (!batchTargets.length || typeof props.act !== 'function') return
+    setBatchBusy(true)
+    setBatchPassArmed(false)
+    clearArmedTimer(batchPassTimerRef)
+    Promise.resolve(
+      props.act(
+        () => Promise.all(batchTargets.map((lead) => postReview(lead, 'pass', ''))),
+        (documents) => {
+          const count = Array.isArray(documents) ? documents.length : batchTargets.length
+          return '已批量通过 ' + count + ' 条：仅记录审核结论并进入待推送（不会自动外发）'
+        },
+      ),
+    ).then(() => {
+      setBatchBusy(false)
+      setBatchTick((value) => value + 1)
+    })
+  }
+  const armBatchPass = () => {
+    if (busy || batchBusy || batchStage !== 'review' || !batchTargets.length) return
+    if (batchPassArmed) {
+      runBatchPassHere()
+      return
+    }
+    setBatchPassArmed(true)
+    armConfirmTimer(batchPassTimerRef, () => setBatchPassArmed(false))
+  }
+  const batchHeadRight = h(
+    'button',
+    {
+      type: 'button',
+      className: 'btn',
+      'data-testid': 'batch-pass',
+      disabled: busy || batchBusy || batchStage !== 'review' || !batchTargets.length,
+      title:
+        batchStage !== 'review'
+          ? '仅待审核环节可批量通过；已归档不可批量通过'
+          : !batchTargets.length
+            ? '这一批没有待审核线索'
+            : batchPassArmed
+              ? '再点一次确认批量通过；仅记录审核结论并进入跟进中，不会自动发卡'
+              : '批量通过本批待审核线索；点一次后需再次确认，通过后进入跟进中，不会自动发卡',
+      onClick: armBatchPass,
+    },
+    batchBusy
+      ? '批量处理中…'
+      : batchPassArmed
+        ? '确认通过 ' + batchTargets.length + ' 条（不自动发卡）'
+        : '批量通过（不自动发卡）',
+  )
+  const batchSteps = [
+    { key: 'collect', label: '采集入库', n: batchTotal, go: null },
+    { key: 'audit', stageKey: 'review', label: '待审核', n: batchPendingCount, go: () => setBatchStage('review') },
+    { key: 'unpushed', label: '待推送', n: batchUnpushedCount, go: () => setBatchStage('unpushed') },
+    { key: 'sent', label: '已推送', n: batchSentCount, go: () => setBatchStage('sent') },
+    { key: 'contacted', label: '已联系', n: batchContactedCount, go: () => setBatchStage('contacted') },
+    { key: 'archive', label: '已归档', n: batchArchiveCount, go: () => setBatchStage('archive') },
+  ]
+  const batchRowNode = (lead, opts) => {
+    const code = String(lead.lead_code || '')
+    const summary = opts.summary !== undefined ? opts.summary : leadFlowSummary(lead)
+    const open = () => openLead(lead)
+    return h(
+      'div',
+      {
+        key: lead.lead_id || code || opts.key,
+        className: 'row flow clickable ds-flow-row-row',
+        role: 'button',
+        tabIndex: 0,
+        'data-testid': 'batch-flow-' + code,
+        onClick: open,
+        onKeyDown: (event) => {
+          if (event && (event.key === 'Enter' || event.key === ' ')) {
+            event.preventDefault()
+            open()
+          }
+        },
+      },
+      h('span', { className: 'ds-flow-code' }, code),
+      h(
+        'span',
+        { className: 'cell' },
+        h('span', { className: 'packdot', 'data-pack': leadPackName(lead) }),
+        h('span', { className: 'packname' }, packShortLabelForLead(lead, packs)),
+      ),
+      h(
+        'span',
+        { className: 't ds-flow-copy' },
+        h('b', { title: leadTitle(lead), 'data-testid': 'batch-flow-title-' + code }, leadTitle(lead)),
+        summary
+          ? h(
+              'span',
+              { className: 'ds-flow-summary', title: summary, 'data-testid': 'batch-flow-summary-' + code },
+              summary,
+            )
+          : null,
+      ),
+      h(
+        'span',
+        { className: 'ds-flow-statuses' },
+        h(
+          'span',
+          { className: 'badge ' + (opts.tone || ''), 'data-testid': 'batch-flow-status-' + code },
+          opts.badge,
+        ),
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'nextstep',
+          'data-testid': 'batch-flow-next-' + code,
+          onClick: (event) => {
+            if (event && event.stopPropagation) event.stopPropagation()
+            open()
+          },
+        },
+        opts.next,
+      ),
+      h('span', { className: 'chev', 'aria-hidden': 'true' }, '›'),
+    )
+  }
+  let batchRows = []
+  let batchEmptyHint = '这一环节还没有线索。'
+  if (batchStage === 'review') {
+    batchRows = batchPendingRows.map((lead) =>
+      batchRowNode(lead, { badge: '待审核', tone: 'acc', next: '审核' }),
+    )
+    batchEmptyHint = '这一批没有待审线索了。通过或拒绝后，线索会进入跟进或归档。'
+  } else if (batchStage === 'unpushed') {
+    batchRows = batchUnpushedItems
+      .map((item) => deliveryItemToLead(item, runs))
+      .filter(Boolean)
+      .map((lead) => batchRowNode(lead, { badge: '待推送', tone: 'warn', next: '去推送' }))
+    batchEmptyHint = '这一批没有待推送的线索。审核通过后会停在这里，等你推送执行卡。'
+  } else if (batchStage === 'sent') {
+    batchRows = batchSentItems
+      .map((item) => deliveryItemToLead(item, runs))
+      .filter(Boolean)
+      .map((lead) => batchRowNode(lead, { badge: '已推送', tone: 'warn', next: '等待回执' }))
+    batchEmptyHint = '这一批还没有已推送的线索。推送后会出现在这里。'
+  } else if (batchStage === 'contacted') {
+    batchRows = batchContactedItems
+      .map((item) => deliveryItemToLead(item, runs))
+      .filter(Boolean)
+      .map((lead) => batchRowNode(lead, { badge: '已联系', tone: 'ok', next: '已联系' }))
+    batchEmptyHint = '这一批还没有已联系的线索。记回执 A 后出现在这里。'
+  } else {
+    const rejectedRows = (batchArchiveState.items || [])
+      .filter((lead) => lead && (!lead.task_id || String(lead.task_id) === focusBatchTaskId))
+      .map((lead) =>
+        batchRowNode(lead, {
+          badge: lead.state === 'rejected_auto' && !lead.lead_code ? '未通过初筛' : '已拒绝',
+          tone: 'err',
+          next: '已归档',
+          summary: rejectReasonLabel(lead) || leadFlowSummary(lead),
+        }),
+      )
+    const feedbackRows = batchFeedbackItems
+      .map((item) => {
+        const lead = deliveryItemToLead(item, runs)
+        if (!lead) return null
+        const code = deliveryFeedbackCode(item)
+        const badge = code === 'B' ? '未联系' : code === 'C' ? '不感兴趣' : '已成单'
+        const tone = code === 'D' ? 'ok' : code === 'C' ? 'err' : ''
+        return batchRowNode(lead, { badge, tone, next: '已归档' })
+      })
+      .filter(Boolean)
+    batchRows = rejectedRows.concat(feedbackRows)
+    batchEmptyHint = '这一批还没有已归档的线索。拒绝，或回执 B/C/D 后会归档。'
+  }
+  const batchFocusbarText =
+    batchData.loading && !batchData.loaded
+      ? '本批：载入中…'
+      : '本批：待审 ' +
+        batchPendingCount +
+        ' · 待推送 ' +
+        batchUnpushedCount +
+        ' · 已推送 ' +
+        batchSentCount +
+        ' · 已归档 ' +
+        batchArchiveCount
+  const batchBody = batchData.error
+    ? h(
+        'div',
+        { className: 'ds-error', role: 'alert', 'data-testid': 'batch-error' },
+        '本批线索读取失败：' + batchData.error,
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'btn mini',
+            'data-testid': 'batch-retry',
+            style: { marginLeft: 8 },
+            onClick: () => setBatchTick((value) => value + 1),
+          },
+          '重试',
+        ),
+      )
+    : batchData.loading && !batchData.loaded
+      ? h(
+          'div',
+          { className: 'empty', 'data-testid': 'batch-loading' },
+          h('b', null, '载入本批线索…'),
+          h('span', null, '正在读取本批实时计数、待审核线索与本地模拟交付记录。'),
+        )
+      : h(
+          React.Fragment,
+          null,
+          h(
+            'div',
+            { className: 'pipeline', 'aria-label': '本批线索流转' },
+            batchSteps.map((step, index) => {
+              const stepBody = [
+                h('span', { className: 'pn', key: 'pn' }, countText(step.n)),
+                h('span', { className: 'pl', key: 'pl' }, step.label),
+              ]
+              return h(
+                React.Fragment,
+                { key: step.key },
+                step.go
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'pstep clickable' + (batchStage === (step.stageKey || step.key) ? ' on' : ''),
+                        'data-testid': 'batch-pipeline-' + step.key,
+                        'aria-pressed': batchStage === (step.stageKey || step.key) ? 'true' : 'false',
+                        onClick: step.go,
+                      },
+                      stepBody,
+                    )
+                  : h(
+                      'span',
+                      {
+                        className: 'pstep',
+                        'data-testid': 'batch-pipeline-' + step.key,
+                        'aria-disabled': 'true',
+                      },
+                      stepBody,
+                    ),
+                index < batchSteps.length - 1
+                  ? h('span', { className: 'parrow', 'aria-hidden': 'true' }, '›')
+                  : null,
+              )
+            }),
+          ),
+          batchStageDelta !== 0
+            ? h(
+                'div',
+                { className: 'ds-batch-stage-note', 'data-testid': 'batch-pipeline-note' },
+                batchStageDelta > 0
+                  ? '另有 ' +
+                    batchStageDelta +
+                    ' 条待重判/未判定/已撤回，未计入六个环节（采集入库 ' +
+                    batchTotal +
+                    ' 条）。'
+                  : '环节合计比采集入库多 ' +
+                    String(-batchStageDelta) +
+                    ' 条（含撤回或历史交付），以各环节实时计数为准。',
+              )
+            : null,
+          batchStage === 'archive' && batchArchiveState.error
+            ? h(
+                'div',
+                { className: 'ds-error', role: 'alert', 'data-testid': 'batch-archive-error' },
+                '归档线索读取失败：' + batchArchiveState.error,
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'btn mini',
+                    'data-testid': 'batch-archive-retry',
+                    style: { marginLeft: 8 },
+                    onClick: () => setBatchArchiveTick((value) => value + 1),
+                  },
+                  '重试',
+                ),
+              )
+            : batchStage === 'archive' && batchArchiveState.loading && !batchRows.length
+              ? h(
+                  'div',
+                  { className: 'empty', 'data-testid': 'batch-archive-loading' },
+                  h('b', null, '载入归档线索…'),
+                  h('span', null, '正在读取本批已拒绝与已登记回执记录。'),
+                )
+              : batchRows.length
+                ? h('div', { className: 'list ds-flow-list', 'data-testid': 'batch-list' }, batchRows)
+                : h(
+                    'div',
+                    { className: 'empty', 'data-testid': 'batch-empty' },
+                    h('b', null, '这一环节还没有线索'),
+                    h('span', null, batchEmptyHint),
+                  ),
+        )
+  const batchFocusNode = h(
+    'div',
+    { className: 'ds-col', 'data-testid': 'batch-focus' },
+    h(
+      'button',
+      {
+        type: 'button',
+        className: 'btn ghost mini ds-batch-back',
+        'data-testid': 'batch-back',
+        onClick: () => {
+          if (typeof props.onBackToTasks === 'function') props.onBackToTasks()
+        },
+      },
+      '‹ 返回任务',
+    ),
+    h(
+      'div',
+      { className: 'ds-focusbar', 'data-testid': 'batch-focusbar', role: 'status' },
+      h('span', { 'data-testid': 'batch-focusbar-text' }, batchFocusbarText),
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'btn mini',
+          'data-testid': 'batch-focus-show-all',
+          disabled: busy,
+          onClick: () => {
+            if (typeof props.onShowAllBatch === 'function') props.onShowAllBatch()
+          },
+        },
+        '显示全部',
+      ),
+    ),
+    batchEscalation
+      ? h(
+          'div',
+          { className: 'ds-banner', role: 'status', 'data-testid': 'escalation-bar' },
+          String(batchEscalation.text),
+        )
+      : null,
+    h(ViewHead, {
+      title: '本批线索',
+      meta: '一条线索只走一条路：待审核 → 跟进（推送/回执）→ 已归档',
+      right: batchHeadRight,
+    }),
+    batchBody,
+  )
+  if (batchFocusActive) return batchFocusNode
+
   return h(
     'div',
     { className: 'ds-col' },
+    h(
+      'div',
+      { className: 'ds-focusbar', 'data-testid': 'focusbar', role: 'status' },
+      h('span', { 'data-testid': 'focusbar-text' }, focusText),
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'btn mini',
+          'data-testid': 'focusbar-toggle',
+          disabled: ranData.loading || busy,
+          onClick: toggleFocusScope,
+        },
+        scopeMode === 'ran' ? '显示全部历史' : '只看跑过的批次',
+      ),
+    ),
+    rangeError
+      ? h('div', { className: 'ds-error', role: 'alert', 'data-testid': 'focusbar-error' }, rangeError)
+      : null,
     h(ViewHead, {
       title: '线索处理',
-      meta: '逐条核对线索，再决定通过或拒绝；通过后进入待推送，可在此确认本地模拟交付与回执。',
+      meta: '一条线索只走一条路：待审核 → 跟进（推送/回执）→ 已归档',
+      right: headRight,
     }),
     h(
       'div',
-      { className: 'ds-pipeline', 'aria-label': '线索流转概览' },
-      pipelineStep('待审核', pendingCount),
-      h('span', { className: 'parrow', 'aria-hidden': 'true' }, '›'),
-      pipelineStep('待重判', queueCount, queueCount > 0 ? 'warn' : ''),
-      h('span', { className: 'parrow', 'aria-hidden': 'true' }, '›'),
-      pipelineStep('待推送', pushCount),
-      h('span', { className: 'parrow', 'aria-hidden': 'true' }, '›'),
-      pipelineStep('已推送', null, 'acc'),
-      h('span', { className: 'parrow', 'aria-hidden': 'true' }, '›'),
-      pipelineStep('已拒绝', rejectedCount),
+      { className: 'pipeline', 'aria-label': '线索流转' },
+      steps.map((step, index) => {
+        const stepBody = [
+          h('span', { className: 'pn', key: 'pn' }, countText(step.n)),
+          h('span', { className: 'pl', key: 'pl' }, step.label),
+        ]
+        return h(
+          React.Fragment,
+          { key: step.key },
+          step.go
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'pstep clickable' + (step.on ? ' on' : ''),
+                  'data-testid': 'pipeline-' + step.key,
+                  onClick: step.go,
+                },
+                stepBody,
+              )
+            : h(
+                'span',
+                {
+                  className: 'pstep' + (step.on ? ' on' : ''),
+                  'data-testid': 'pipeline-' + step.key,
+                  'aria-disabled': 'true',
+                },
+                stepBody,
+              ),
+          index < steps.length - 1
+            ? h('span', { className: 'parrow', 'aria-hidden': 'true' }, '›')
+            : null,
+        )
+      }),
     ),
     taskFilter
       ? h(
           'div',
-          { className: 'ds-notice ds-review-filter', role: 'status', 'data-testid': 'review-task-filter' },
-          h('span', null, '仅显示任务 ' + taskFilter + ' 的待审核线索（当前 ' + visiblePending.length + ' 条）'),
+          {
+            className: 'ds-notice ds-review-filter',
+            role: 'status',
+            'data-testid': 'review-task-filter',
+            'data-task-id': taskFilter,
+          },
+          h(
+            'span',
+            null,
+            tab === 'review'
+              ? '仅显示所选任务的待审核线索（当前 ' + visiblePending.length + ' 条）'
+              : tab === 'push'
+                ? '仅显示所选任务的待推送/已推送/已联系线索（当前 ' + pushTotal + ' 条）'
+                : archiveState.error
+                  ? '仅显示所选任务的已结束归档线索（归档读取失败）'
+                  : !archiveState.loaded
+                    ? '仅显示所选任务的已结束归档线索（载入中…）'
+                    : '仅显示所选任务的已结束归档线索（当前 ' + archiveRows.length + ' 条）',
+          ),
           h(
             'button',
             {
@@ -3454,7 +6535,7 @@ function ReviewView(props) {
                 if (typeof props.onClearTaskFilter === 'function') props.onClearTaskFilter()
               },
             },
-            '查看全部待审核',
+            tab === 'review' ? '查看全部待审核' : '查看全部线索',
           ),
         )
       : null,
@@ -3510,90 +6591,367 @@ function ReviewView(props) {
       'div',
       { className: 'ftabs', role: 'tablist', 'aria-label': '线索处理分区' },
       tabButton('review', '待审核', taskFilter ? visiblePending.length : pendingCount),
-      tabButton('push', '待推送', pushCount),
-      tabButton('sent', '已推送', null),
+      tabButton('push', '跟进中', pushTotal),
+      tabButton('sent', '已结束', archiveSubTotal),
     ),
     tab === 'review'
-      ? visiblePending.length
+      ? h(
+          React.Fragment,
+          null,
+          h(
+            'div',
+            { className: 'filters', 'data-testid': 'review-filters' },
+            packFilterChips('pack-filter-'),
+            h('span', { className: 'flabel', style: { marginLeft: 16 } }, '环节'),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'on',
+                'aria-pressed': 'true',
+                'data-testid': 'review-filter-pending',
+                onClick: () => pickTab('review'),
+              },
+              '待审核',
+              h('span', { className: 'n' }, countText(taskFilter ? visiblePending.length : pendingCount)),
+            ),
+          ),
+          rows.length
+            ? h(
+                'div',
+                { className: 'list ds-flow-list' },
+                rows.map((lead) => {
+                  const stateKey = lead.state ? String(lead.state) : 'pending_review'
+                  const code = String(lead.lead_code || '')
+                  const summary = leadFlowSummary(lead)
+                  const commentMeta = []
+                  if (isCommentLead(lead)) {
+                    commentMeta.push('评论')
+                    if (lead.parent_stable_source_id) commentMeta.push('父帖 ' + String(lead.parent_stable_source_id))
+                    if (lead.author_display) commentMeta.push('作者 ' + displayAuthorName(lead.author_display))
+                  }
+                  return h(
+                    'div',
+                    {
+                      key: lead.lead_id || lead.lead_code,
+                      className: 'row flow clickable ds-flow-row-row',
+                      role: 'button',
+                      tabIndex: 0,
+                      'data-testid': 'flow-lead-' + code,
+                      onClick: () => openLead(lead),
+                      onKeyDown: (event) => {
+                        if (event && (event.key === 'Enter' || event.key === ' ')) {
+                          event.preventDefault()
+                          openLead(lead)
+                        }
+                      },
+                    },
+                    h('span', { className: 'ds-flow-code' }, code),
+                    h(
+                      'span',
+                      { className: 'cell' },
+                      h('span', { className: 'packdot', 'data-pack': leadPackName(lead) }),
+                      h('span', { className: 'packname' }, packShortLabelForLead(lead, packs)),
+                    ),
+                    h(
+                      'span',
+                      { className: 't ds-flow-copy' },
+                      h(
+                        'b',
+                        { title: leadTitle(lead), 'data-testid': 'flow-title-' + code },
+                        leadTitle(lead),
+                      ),
+                      summary
+                        ? h(
+                            'span',
+                            { className: 'ds-flow-summary', title: summary, 'data-testid': 'flow-summary-' + code },
+                            summary,
+                          )
+                        : null,
+                      commentMeta.length
+                        ? h('span', { className: 'ds-flow-meta ds-flow-comment-meta' }, commentMeta.join(' · '))
+                        : null,
+                    ),
+                    h(
+                      'span',
+                      { className: 'ds-flow-statuses' },
+                      h(
+                        'span',
+                        { className: 'badge ' + leadStateTone(lead), 'data-testid': 'flow-status-' + code },
+                        leadStateLabel(stateKey, lead),
+                      ),
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'nextstep',
+                        'data-testid': 'flow-next-' + code,
+                        onClick: (event) => {
+                          if (event && event.stopPropagation) event.stopPropagation()
+                          openLead(lead)
+                        },
+                      },
+                      leadNextAction(lead),
+                    ),
+                    h('span', { className: 'chev', 'aria-hidden': 'true' }, '›'),
+                  )
+                }),
+              )
+            : h(
+                'div',
+                { className: 'empty', 'data-testid': 'review-empty' },
+                h('b', null, '这一环节还没有线索'),
+                h(
+                  'span',
+                  null,
+                  props.loading
+                    ? '载入中…'
+                    : taskFilter
+                      ? '该任务没有待审核线索了。通过或拒绝后，线索会进入跟进或归档；可点击上方「查看全部待审核」恢复全部线索。'
+                      : '这一批没有待审线索了。通过或拒绝后，线索会进入跟进或归档。',
+                ),
+              ),
+        )
+      : tab === 'push'
         ? h(
-            'ul',
-            { className: 'list ds-flow-list' },
-            visiblePending.map((lead) =>
-              h(
-                'li',
-                { key: lead.lead_id || lead.lead_code },
+            React.Fragment,
+            null,
+            pushBatchConfirm
+              ? h(
+                  'div',
+                  { className: 'ds-confirm', 'data-testid': 'batch-push-confirm', role: 'status' },
+                  h('div', { className: 'ds-subtitle' }, '二次确认：批量推送（仅本地模拟，无真实外发）'),
+                  h(
+                    'div',
+                    { className: 'ds-evidence' },
+                    '将按当前筛选顺序处理前 ' +
+                      batchPushN +
+                      ' 条待推送线索：仅写入本工作区本地模拟交付记录，不会调用企微/飞书或任何外部服务。',
+                  ),
+                  h(
+                    'div',
+                    { className: 'ds-rowbtns' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'btn primary',
+                        'data-primary': 'true',
+                        'data-testid': 'batch-push-confirm-final',
+                        disabled: busy || pushBatchBusy,
+                        onClick: runBatchPush,
+                      },
+                      pushBatchBusy ? '处理中…' : '确认批量推送 ' + batchPushN + ' 条（本地模拟）',
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'btn ghost',
+                        'data-testid': 'batch-push-confirm-cancel',
+                        disabled: pushBatchBusy,
+                        onClick: () => setPushBatchConfirm(false),
+                      },
+                      '取消',
+                    ),
+                  ),
+                )
+              : null,
+            h(PushView, {
+              data: pushViewData,
+              busy,
+              sub: pushSub,
+              onSubChange: pickPushSub,
+              counts: { unpushed: effectivePushCount, sent: effectivePushedWaitingCount, contacted: effectiveContactedCount },
+              taskFilter,
+              focusLeadCode: focusPushCode,
+              focusNonce: focusPushNonce,
+              switchingClient: Boolean(props.switchingClient),
+              scopeKey,
+              act: props.act,
+              loading: props.loading,
+              runs,
+              packFilter,
+              onPackFilterChange: setPackFilter,
+            }),
+          )
+        : h(
+            'div',
+            { className: 'ds-col', 'data-testid': 'archive-panel' },
+            h(
+              'div',
+              { className: 'filters', 'data-testid': 'archive-filters' },
+              packFilterChips('pack-filter-'),
+              h('span', { className: 'flabel', style: { marginLeft: 16 } }, '环节'),
+              [
+                { key: 'rejected', label: '已拒绝', n: archiveSubCounts.rejected },
+                { key: 'B', label: '未联系', n: archiveSubCounts.B },
+                { key: 'C', label: '不感兴趣', n: archiveSubCounts.C },
+                { key: 'D', label: '已成单', n: archiveSubCounts.D },
+              ].map((option) =>
                 h(
                   'button',
                   {
+                    key: option.key,
                     type: 'button',
-                    className: 'ds-flow-row',
-                    'data-testid': 'flow-lead-' + lead.lead_code,
-                    onClick: () => openLead(lead),
+                    className: archiveSub === option.key ? 'on' : '',
+                    'aria-pressed': archiveSub === option.key ? 'true' : 'false',
+                    'data-testid': 'archive-filter-' + option.key,
+                    onClick: () => pickArchiveSub(option.key),
                   },
-                  h('span', { className: 'ds-flow-code' }, String(lead.lead_code || '')),
-                  h(
-                    'span',
-                    { className: 'ds-flow-cell' },
-                    h('span', { className: 'ds-packdot' }),
-                    h('span', { className: 'ds-flow-pack' }, packLabelForLead(lead, packs)),
-                  ),
-                  h(
-                    'span',
-                    { className: 'ds-flow-copy' },
-                    h('b', null, String(lead.text || '（无正文）')),
-                    h(
-                      'span',
-                      null,
-                      [
-                        isCommentLead(lead) ? '评论' : '',
-                        isCommentLead(lead) && lead.parent_stable_source_id
-                          ? '父帖 ' + String(lead.parent_stable_source_id)
-                          : '',
-                        isCommentLead(lead) && lead.author_display ? '作者 ' + String(lead.author_display) : '',
-                        lead.city ? String(lead.city) : '',
-                        platformLabel(lead.platform),
-                        formatAge(lead.published_at),
-                      ]
-                        .filter(Boolean)
-                        .join(' · '),
-                    ),
-                  ),
-                  h('span', { className: 'badge acc' }, leadStateLabel(lead.state)),
-                  h('span', { className: 'ds-chev', 'aria-hidden': 'true' }, '›'),
+                  option.label,
+                  h('span', { className: 'n' }, countText(option.n)),
                 ),
               ),
             ),
-          )
-        : h(
-            'div',
-            { className: 'empty', 'data-testid': 'review-empty' },
-            h('b', null, taskFilter ? '该任务暂无待审核线索' : '暂无待审核线索'),
-            h(
-              'span',
-              null,
-              props.loading
-                ? '载入中…'
-                : taskFilter
-                  ? '可能已全部人工处理；可点击上方「查看全部待审核」恢复全部线索。'
-                  : '先到「任务」发起一轮跑批，产出的线索会出现在这里。',
-            ),
-          )
-      : tab === 'push'
-        ? h(PushView, {
-            data,
-            busy,
-            switchingClient: Boolean(props.switchingClient),
-            scopeKey,
-            act: props.act,
-            loading: props.loading,
-          })
-        : h(
-            'div',
-            { className: 'empty', 'data-testid': 'push-sent-placeholder' },
-            h('b', null, '已推送 · 2C 阶段接入'),
-            h('span', null, '真实飞书 / 企业微信推送与外部回执将在 2C 阶段接入；当前不展示、不伪造任何推送记录。'),
+            machineNote,
+            overflowBar,
+            archiveState.error
+              ? h(
+                  'div',
+                  { className: 'ds-error', role: 'alert', 'data-testid': 'archive-error' },
+                  '归档线索读取失败：' + archiveState.error,
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'btn mini',
+                      'data-testid': 'archive-retry',
+                      style: { marginLeft: 8 },
+                      onClick: () => setArchiveTick((value) => value + 1),
+                    },
+                    '重试',
+                  ),
+                )
+              : archiveState.loading && !archiveRows.length
+                ? h(
+                    'div',
+                    { className: 'empty', 'data-testid': 'archive-loading' },
+                    h('b', null, '载入归档线索…'),
+                    h('span', null, '正在读取本工作区的已拒绝与已登记回执记录。'),
+                  )
+                : archiveRows.length
+                  ? h(
+                      'div',
+                      { className: 'list ds-flow-list' },
+                      archiveRows.map((lead, index) => {
+                        const code = String(lead.lead_code || '')
+                        const feedbackCode = String(lead.feedback_code || '').toUpperCase()
+                        const rejected = lead.state === 'rejected_human' || lead.state === 'rejected_auto'
+                        const badgeLabel = rejected
+                          ? lead.state === 'rejected_auto' && !lead.lead_code
+                            ? '未通过初筛'
+                            : '已拒绝'
+                          : feedbackCode
+                            ? { B: '未联系', C: '不感兴趣', D: '已成单' }[feedbackCode] || '已归档'
+                            : '已归档'
+                        const badgeTone = rejected
+                          ? 'err'
+                          : feedbackCode === 'D'
+                            ? 'ok'
+                            : feedbackCode === 'C'
+                              ? 'err'
+                              : ''
+                        const summary = rejected ? rejectReasonLabel(lead) || leadFlowSummary(lead) : leadFlowSummary(lead)
+                        return h(
+                          'div',
+                          {
+                            key: lead.lead_id || code || String(index),
+                            className: 'row flow clickable ds-archive-row',
+                            role: 'button',
+                            tabIndex: 0,
+                            'data-testid': 'archive-lead-' + code,
+                            onClick: () => openLead(lead),
+                            onKeyDown: (event) => {
+                              if (event && (event.key === 'Enter' || event.key === ' ')) {
+                                event.preventDefault()
+                                openLead(lead)
+                              }
+                            },
+                          },
+                          h('span', { className: 'ds-flow-code' }, code),
+                          h(
+                            'span',
+                            { className: 'cell' },
+                            h('span', { className: 'packdot', 'data-pack': leadPackName(lead) }),
+                            h('span', { className: 'packname' }, packShortLabelForLead(lead, packs)),
+                          ),
+                          h(
+                            'span',
+                            { className: 't ds-flow-copy' },
+                            h(
+                              'b',
+                              { title: leadTitle(lead), 'data-testid': 'archive-title-' + code },
+                              leadTitle(lead),
+                            ),
+                            summary
+                              ? h(
+                                  'span',
+                                  { className: 'ds-flow-summary', title: summary, 'data-testid': 'archive-summary-' + code },
+                                  summary,
+                                )
+                              : null,
+                          ),
+                          h(
+                            'span',
+                            { className: 'ds-flow-statuses' },
+                            h(
+                              'span',
+                              { className: 'badge ' + badgeTone, 'data-testid': 'archive-status-' + code },
+                              badgeLabel,
+                            ),
+                          ),
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'nextstep',
+                              'data-testid': 'archive-next-' + code,
+                              onClick: (event) => {
+                                if (event && event.stopPropagation) event.stopPropagation()
+                                openLead(lead)
+                              },
+                            },
+                            '已归档',
+                          ),
+                          h('span', { className: 'chev', 'aria-hidden': 'true' }, '›'),
+                        )
+                      }),
+                    )
+                  : h(
+                      'div',
+                      { className: 'empty', 'data-testid': 'archive-empty' },
+                      h('b', null, '这一环节还没有线索'),
+                      h('span', null, props.loading ? '载入中…' : archiveEmptyHint(archiveSub)),
+                    ),
           ),
   )
+}
+
+function maskPushContact(text) {
+  return String(text || '')
+    .replace(/https?:\/\/[^\s，。；、）)】\]]+/gi, '[链接已折叠]')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[联系方式已折叠]')
+    .replace(/(?:\+?86[\s-]?)?1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}/g, '[联系方式已折叠]')
+    .replace(/(?:微信号|微信|WeChat|wechat|vx|VX|v信|V信|QQ|qq)\s*[：:号]?\s*[A-Za-z0-9_-]{5,}/g, '[联系方式已折叠]')
+    .replace(/(?:微信号|微信|WeChat|wechat|vx|VX|v信|V信|QQ|qq)\s*[：:]\s*[^\s，。；、]+/g, '[联系方式已折叠]')
+}
+
+function pushCardPreview(item) {
+  const source = item && typeof item === 'object' ? item : {}
+  const extended = source.extended && typeof source.extended === 'object' ? source.extended : {}
+  const rawText = cleanLeadText(source.text || source.quote || '')
+  const maskedTitle = maskPushContact(cleanLeadText(source.title || extended.title || ''))
+  // 当前 DSH 实时界面：缺标题显示「（无标题）」，不拿正文首句伪装标题；
+  // 摘要只来自 evidence/summary（leadSummary 已禁止正文兜底），无摘要返回空串，调用方省略摘要行。
+  const title = maskedTitle || '（无标题）'
+  const titleText = title.length > 64 ? title.slice(0, 64) + '…' : title
+  const rawSummary = leadFlowSummary(Object.assign({}, source, { text: '', quote: '' }))
+  const maskedSummary = maskPushContact(rawSummary)
+  let summary = maskedSummary
+  if (summary.length > 80) summary = summary.slice(0, 80) + '…'
+  return { title: titleText, summary, original: rawText }
 }
 
 function PushCard(props) {
@@ -3603,7 +6961,28 @@ function PushCard(props) {
   const [confirm, setConfirm] = React.useState(null)
   const [feedbackBusy, setFeedbackBusy] = React.useState(false)
   const scopeKey = String(props.scopeKey || '')
+  const focus = Boolean(props.focus)
+  const cardRef = React.useRef ? React.useRef(null) : { current: null }
   const busy = Boolean(props.busy) || Boolean(props.switchingClient) || feedbackBusy
+  React.useEffect(() => {
+    if (!focus) return undefined
+    const node = cardRef.current
+    if (node && typeof node.scrollIntoView === 'function') {
+      try {
+        node.scrollIntoView({ block: 'start', behavior: 'smooth' })
+      } catch (error) {
+        node.scrollIntoView()
+      }
+    }
+    if (node && typeof node.focus === 'function') {
+      try {
+        node.focus({ preventScroll: true })
+      } catch (error) {
+        node.focus()
+      }
+    }
+    return undefined
+  }, [focus, item.lead_code])
   const statusLabel = DELIVERY_STATUS_LABELS[item.status] || '状态未明'
   const chooseTarget = () => {
     if (!targets.some((entry) => entry.id === target)) return targets.length ? targets[0].id : 'simulated_local'
@@ -3720,6 +7099,8 @@ function PushCard(props) {
       },
     ).then(() => setFeedbackBusy(false))
   }
+  const embedded = Boolean(props.embedded)
+  const preview = pushCardPreview(item)
   const statusTone =
     item.status === 'delivered'
       ? 'ok'
@@ -3728,31 +7109,54 @@ function PushCard(props) {
         : item.status === 'revoked'
           ? ''
           : 'warn'
-  return h(
-    'li',
-    { className: 'ds-lead ds-push-card', 'data-testid': 'push-' + item.lead_code },
-    h(
-      'div',
-      { className: 'ds-lead-head' },
-      h('span', { className: 'ds-lead-code' }, String(item.lead_code || '')),
-      h('span', { className: 'badge ' + statusTone }, statusLabel),
-      h('span', { className: 'badge acc' }, '本地模拟出口 · 无真实外发'),
-      item.feedback
-        ? h('span', { className: 'badge' }, '回执 ' + feedbackLabel(item.feedback))
-        : null,
-    ),
-    h(
-      'div',
-      { className: 'ds-lead-meta' },
-      h('span', null, '目标：' + targetLabel(item.status === 'awaiting_authorize' ? chooseTarget() : item.target || chooseTarget())),
-      item.source_url || item.parent_source_url ? h('span', null, platformLabel(item.platform)) : null,
-      leadTypeBadge(item),
-    ),
-    h('div', { className: 'ds-text ds-lead-text' }, item.text || ''),
+  const headNodes = embedded
+    ? []
+    : [
+        h(
+          'div',
+          { className: 'ds-lead-head' },
+          h('span', { className: 'ds-lead-code' }, String(item.lead_code || '')),
+          h('span', { className: 'badge ' + statusTone }, statusLabel),
+          h('span', { className: 'badge acc' }, '本地模拟出口 · 无真实外发'),
+          item.feedback
+            ? h('span', { className: 'badge' }, '回执 ' + feedbackLabel(item.feedback))
+            : null,
+        ),
+        h(
+          'div',
+          { className: 'ds-lead-meta' },
+          h('span', null, '目标：' + targetLabel(item.status === 'awaiting_authorize' ? chooseTarget() : item.target || chooseTarget())),
+          item.source_url || item.parent_source_url ? h('span', null, platformLabel(item.platform)) : null,
+          leadTypeBadge(item),
+        ),
+        h(
+          'div',
+          { className: 'ds-push-preview', 'data-testid': 'push-preview-' + item.lead_code },
+          h(
+            'b',
+            {
+              className: 'ds-push-title',
+              title: preview.title,
+              'data-testid': 'push-title-' + item.lead_code,
+            },
+            preview.title,
+          ),
+          h(
+            'div',
+            {
+              className: 'ds-push-summary',
+              title: preview.summary,
+              'data-testid': 'push-summary-' + item.lead_code,
+            },
+            preview.summary,
+          ),
+        ),
+      ]
+  const tailNodes = [
     h(
       'div',
       { className: 'ds-row' },
-      leadLinkArea(item),
+      embedded ? null : leadLinkArea(item),
       item.status === 'awaiting_authorize'
         ? h(
             'button',
@@ -3767,37 +7171,31 @@ function PushCard(props) {
           )
         : null,
     ),
-    h(
-      'details',
-      { className: 'ds-more' },
-      h('summary', null, '查看待推送内容预览'),
-      h('div', { className: 'ds-evidence' }, String(item.quote || item.text || '')),
-    ),
     item.status === 'awaiting_authorize'
       ? h(
           'div',
           { className: 'ds-col' },
-          h(
-            'div',
-            { className: 'ds-row' },
-            h('span', { className: 'ds-label' }, '模拟出口目标'),
-            h(
-              'select',
-              {
-                'data-testid': 'target-select-' + item.lead_code,
-                value: chooseTarget(),
-                disabled: busy || Boolean(confirm),
-                onChange: (event) => {
-                  if (busy) return
-                  setTarget(event.target.value)
-                  setConfirm(null)
-                },
-              },
-              targets.length
-                ? targets.map((entry) => h('option', { key: entry.id, value: entry.id }, entry.label))
-                : h('option', { value: 'simulated_local' }, '本地模拟出口'),
-            ),
-          ),
+          targets.length > 1
+            ? h(
+                'div',
+                { className: 'ds-row' },
+                h('span', { className: 'ds-label' }, '模拟出口目标'),
+                h(
+                  'select',
+                  {
+                    'data-testid': 'target-select-' + item.lead_code,
+                    value: chooseTarget(),
+                    disabled: busy || Boolean(confirm),
+                    onChange: (event) => {
+                      if (busy) return
+                      setTarget(event.target.value)
+                      setConfirm(null)
+                    },
+                  },
+                  targets.map((entry) => h('option', { key: entry.id, value: entry.id }, entry.label)),
+                ),
+              )
+            : null,
           h(
             'div',
             { className: 'ds-rowbtns' },
@@ -3826,7 +7224,7 @@ function PushCard(props) {
                   })
                 },
               },
-              '确认授权并本地模拟',
+              embedded ? '推送执行卡' : '确认授权并本地模拟',
             ),
           ),
           h(
@@ -3901,8 +7299,8 @@ function PushCard(props) {
               confirm.target_label +
               '\n内容版本：' +
               String(confirm.content_revision || '当前版本') +
-              '\n推送内容预览（原样引用）：\n' +
-              confirm.quote,
+              '\n摘要预览：\n' +
+              (preview.summary || preview.title),
           ),
           leadLinkArea(confirm, {
             directLabel: isCommentLead(confirm) ? '打开评论链接核对' : '打开原帖核对',
@@ -3992,6 +7390,16 @@ function PushCard(props) {
       : null,
     h(
       'details',
+      { className: 'ds-more', 'data-testid': 'push-original-' + item.lead_code },
+      h('summary', null, '查看原帖原文（含联系方式，默认折叠）'),
+      h(
+        'div',
+        { className: 'ds-evidence', 'data-testid': 'push-original-text-' + item.lead_code },
+        String(item.text || item.quote || '') || '（无原文）',
+      ),
+    ),
+    h(
+      'details',
       { className: 'ds-more' },
       h('summary', null, '技术详情'),
       h(
@@ -4006,106 +7414,844 @@ function PushCard(props) {
         item.last_error ? h('div', null, '最近错误：' + String(item.last_error)) : null,
       ),
     ),
+  ]
+  if (embedded) {
+    return h(
+      'div',
+      {
+        className: 'ds-lead ds-push-card ds-push-embedded',
+        'data-testid': 'push-detail-' + item.lead_code,
+      },
+      tailNodes,
+    )
+  }
+  return h(
+    'li',
+    {
+      ref: cardRef,
+      className: 'ds-lead ds-push-card' + (focus ? ' ds-push-focus' : ''),
+      'data-testid': 'push-' + item.lead_code,
+      'data-focus': focus ? 'true' : undefined,
+      tabIndex: focus ? -1 : undefined,
+      'aria-current': focus ? 'true' : undefined,
+    },
+    headNodes,
+    tailNodes,
+  )
+}
+
+const PUSH_SUB_LABELS = { unpushed: '待推送', sent: '已推送', contacted: '已联系' }
+const PUSH_SUB_TONE = { unpushed: 'acc', sent: 'ok', contacted: 'ok' }
+const PUSH_SUB_NEXT = { unpushed: '推送执行卡', sent: '等待回执', contacted: '已联系，跟进中' }
+const PUSH_SUB_EMPTY = {
+  unpushed: {
+    title: '这一环节还没有线索',
+    hint: '没有待推送的线索。审核通过后会停在这里，等你推送执行卡。',
+  },
+  sent: {
+    title: '这一环节还没有线索',
+    hint: '还没有推送记录。审核通过后，推送执行卡会出现在这里；回执记录在下方手动登记。（2B 阶段：推送与回执为本地模拟，不真实外发、不会自动回传）',
+  },
+  contacted: {
+    title: '这一环节还没有线索',
+    hint: '还没有已联系的线索。记回执 A 后出现在这里。',
+  },
+}
+
+function deliveryMatchesPushSub(item, sub) {
+  if (!item || typeof item !== 'object') return false
+  const code = deliveryFeedbackCode(item)
+  if (sub === 'sent') return item.status === 'delivered' && !code
+  if (sub === 'contacted') return code === 'A'
+  return item.status !== 'delivered'
+}
+
+function pushSubCountsOf(items) {
+  const counts = { unpushed: 0, sent: 0, contacted: 0 }
+  ;(items || []).forEach((item) => {
+    if (!item || typeof item !== 'object') return
+    if (deliveryMatchesPushSub(item, 'sent')) counts.sent += 1
+    else if (deliveryMatchesPushSub(item, 'contacted')) counts.contacted += 1
+    else if (deliveryMatchesPushSub(item, 'unpushed')) counts.unpushed += 1
+  })
+  return counts
+}
+
+function pushItemPack(item, runs, packs) {
+  const lead = deliveryItemToLead(item, runs)
+  const key = leadPackName(lead)
+  if (!key) return { key: 'other', label: '未分类' }
+  return { key, label: packShortLabelForLead(lead, packs) || key }
+}
+
+// 当前 DSH 实时界面「线索处理」紧凑行：线索 ID / 分类点+分类名 / 加粗标题 + 单行摘要 /
+// 状态徽标 / 右侧下一步链接（待推送=推送执行卡，已推送=等待回执，已联系=已联系，跟进中）。
+// 待推送列表绝不铺开原文正文；完整原文只在点开后的抽屉中折叠展示。
+function PushRow(props) {
+  const item = props.item || {}
+  const sub = props.sub || 'unpushed'
+  const code = String(item.lead_code || '')
+  const preview = pushCardPreview(item)
+  const pack = pushItemPack(item, props.runs || [], props.packs || [])
+  const focus = Boolean(props.focus)
+  const rowRef = React.useRef ? React.useRef(null) : { current: null }
+  React.useEffect(() => {
+    if (!focus) return undefined
+    const node = rowRef.current
+    if (node && typeof node.scrollIntoView === 'function') {
+      try {
+        node.scrollIntoView({ block: 'start', behavior: 'smooth' })
+      } catch (error) {
+        node.scrollIntoView()
+      }
+    }
+    return undefined
+  }, [focus, code])
+  const open = () => {
+    if (typeof props.onOpen === 'function') props.onOpen(code)
+  }
+  return h(
+    'div',
+    {
+      ref: rowRef,
+      className: 'row flow clickable ds-push-row' + (focus ? ' ds-push-focus' : ''),
+      role: 'button',
+      tabIndex: focus ? -1 : 0,
+      'data-testid': 'push-' + code,
+      'data-push-sub': sub,
+      'data-focus': focus ? 'true' : undefined,
+      'aria-current': focus ? 'true' : undefined,
+      onClick: open,
+      onKeyDown: (event) => {
+        if (event && (event.key === 'Enter' || event.key === ' ')) {
+          event.preventDefault()
+          open()
+        }
+      },
+    },
+    h(
+      'span',
+      { className: 'ds-flow-code' },
+      code ? code : h('span', { className: 'badge warn' }, '无编号'),
+    ),
+    h(
+      'span',
+      { className: 'cell' },
+      h('span', { className: 'packdot', 'data-pack': pack.key }),
+      h('span', { className: 'packname' }, pack.label),
+    ),
+    h(
+      'span',
+      { className: 't ds-flow-copy' },
+      h('b', { title: preview.title, 'data-testid': 'push-title-' + code }, preview.title),
+      preview.summary
+        ? h(
+            'span',
+            { className: 'ds-flow-summary', title: preview.summary, 'data-testid': 'push-summary-' + code },
+            preview.summary,
+          )
+        : null,
+    ),
+    h(
+      'span',
+      { className: 'ds-flow-statuses' },
+      h(
+        'span',
+        { className: 'badge ' + (PUSH_SUB_TONE[sub] || ''), 'data-testid': 'push-status-' + code },
+        PUSH_SUB_LABELS[sub] || sub,
+      ),
+    ),
+    h(
+      'button',
+      {
+        type: 'button',
+        className: 'nextstep',
+        'data-testid': 'push-next-' + code,
+        onClick: (event) => {
+          if (event && event.stopPropagation) event.stopPropagation()
+          open()
+        },
+      },
+      PUSH_SUB_NEXT[sub] || '',
+    ),
+    h('span', { className: 'chev', 'aria-hidden': 'true' }, '›'),
+  )
+}
+
+function PushTimeline(props) {
+  const item = (props && props.item) || {}
+  const feedbackCode = deliveryFeedbackCode(item)
+  const delivered = item.status === 'delivered'
+  const archived = Boolean(feedbackCode) && feedbackCode !== 'A'
+  const batchText = item.batch_id ? '批次 ' + String(item.batch_id) : '已入库'
+  const feedbackText =
+    feedbackCode === 'A'
+      ? '已联系'
+      : feedbackCode === 'B'
+        ? '未联系'
+        : feedbackCode === 'C'
+          ? '不感兴趣'
+          : feedbackCode === 'D'
+            ? '已成单'
+            : '等待回执'
+  const steps = [
+    { key: 'in', label: '入库', done: true, text: batchText },
+    { key: 'review', label: '审核', done: true, text: '通过' },
+    { key: 'code', label: '编号', done: Boolean(item.lead_code), text: String(item.lead_code || '待补编号') },
+    { key: 'push', label: '推送', done: delivered, text: delivered ? '执行卡已发' : '未推送' },
+    { key: 'feedback', label: '回执', done: Boolean(feedbackCode), text: feedbackText },
+    { key: 'archive', label: '归档', done: archived, text: archived ? '已归档' : '未归档' },
+  ]
+  const current = steps.findIndex((step) => !step.done)
+  return h(
+    'ol',
+    { className: 'timeline', 'data-testid': 'push-timeline-' + String(item.lead_code || '') },
+    steps.map((step, index) =>
+      h(
+        'li',
+        {
+          key: step.key,
+          'data-step': step.key,
+          className: step.done ? 'done' : index === current ? 'current' : '',
+        },
+        h('span', { className: 'tdot', 'aria-hidden': 'true' }, step.done ? '✓' : String(index + 1)),
+        h('span', { className: 'tlabel' }, step.label),
+        h('span', { className: 'ttext' }, step.text),
+      ),
+    ),
+  )
+}
+
+function PushDrawer(props) {
+  const item = props.item || null
+  const sub = props.sub || 'unpushed'
+  const code = item ? String(item.lead_code || '') : ''
+  const runs = props.runs || []
+  const packs = props.packs || []
+  const drawerRef = React.useRef ? React.useRef(null) : { current: null }
+  React.useEffect(() => {
+    if (!item || typeof document === 'undefined' || !document.addEventListener) return undefined
+    const el = drawerRef.current
+    const previous = document.activeElement
+    const focusables = () => {
+      if (!el || typeof el.querySelectorAll !== 'function') return []
+      return Array.prototype.slice
+        .call(el.querySelectorAll('button, a[href], input, textarea, select, summary, [tabindex]:not([tabindex="-1"])'))
+        .filter((node) => !node.disabled)
+    }
+    const first = focusables()[0]
+    if (first && typeof first.focus === 'function') first.focus()
+    const onKey = (event) => {
+      if (!event) return
+      if (event.key === 'Escape') {
+        if (typeof props.onClose === 'function') props.onClose()
+        return
+      }
+      if (event.key !== 'Tab') return
+      const list = focusables()
+      if (!list.length) return
+      const index = list.indexOf(document.activeElement)
+      if (event.shiftKey && index <= 0) {
+        event.preventDefault()
+        if (list[list.length - 1].focus) list[list.length - 1].focus()
+      } else if (!event.shiftKey && index === list.length - 1) {
+        event.preventDefault()
+        if (list[0].focus) list[0].focus()
+      }
+    }
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      if (previous && typeof previous.focus === 'function') previous.focus()
+    }
+  }, [code])
+  if (!item) return null
+  const preview = pushCardPreview(item)
+  const packLabel = pushItemPack(item, runs, packs).label
+  const feedbackCode = deliveryFeedbackCode(item)
+  const targetList = Array.isArray(props.targets) ? props.targets : []
+  const nextText = PUSH_SUB_NEXT[sub] || ''
+  const createdText = item.created_at || item.delivered_at || item.observed_at || ''
+  const scoreInfo = leadScoreInfo(item)
+  const scoreText = scoreInfo.score > 0 ? String(scoreInfo.score) + ' · ' + scoreInfo.verdict : '未评分'
+  const close = () => {
+    if (typeof props.onClose === 'function') props.onClose()
+  }
+  const localCard = h(PushCard, {
+    embedded: true,
+    item,
+    targets: targetList,
+    busy: props.busy,
+    switchingClient: props.switchingClient,
+    act: props.act,
+    scopeKey: props.scopeKey,
+  })
+  const nextBody =
+    sub === 'unpushed'
+      ? h(
+          React.Fragment,
+          null,
+          localCard,
+          h(
+            'div',
+            { className: 'ds-note' },
+            '已通过，停在「待推送」。2B 阶段点「推送执行卡」只写入本工作区本地模拟交付记录，不会真实发企微/飞书；本地模拟完成后进入「已推送」。',
+          ),
+          h(
+            'div',
+            { className: 'ds-note', 'data-testid': 'push-drawer-2b-note-' + code },
+            '2B 阶段说明：当前「推送执行卡」仅写入本工作区本地模拟交付记录，不会调用企微/飞书或任何外部服务；真实企微/飞书外发与回执自动回传在 2C 阶段接入。',
+          ),
+        )
+      : sub === 'sent'
+        ? h(
+            React.Fragment,
+            null,
+            h(
+              'div',
+              { className: 'ds-hintbox', 'data-testid': 'push-drawer-hint-' + code },
+              '已发出本地模拟执行卡，等待回执。回执可在下方手动登记 A/B/C/D；2B 阶段不会从企微自动回传。',
+            ),
+            localCard,
+            h(
+              'div',
+              { className: 'ds-note' },
+              '执行卡已发出（本地模拟，无真实外发）。回执由人在下方登记 A/B/C/D；这里只显示结果。',
+            ),
+            h(
+              'div',
+              { className: 'ds-note', 'data-testid': 'push-drawer-2b-note-' + code },
+              '2B 阶段边界：企微/飞书外发与自动回传尚未接入；下方 A/B/C/D 为本工作区本地模拟回执登记。',
+            ),
+          )
+        : sub === 'contacted'
+          ? h(
+              React.Fragment,
+              null,
+              h(
+                'div',
+                { className: 'ds-hintbox', 'data-testid': 'push-drawer-hint-' + code },
+                '已记回执：已联系',
+              ),
+              localCard,
+              h(
+                'div',
+                { className: 'ds-note' },
+                '执行卡已发出（本地模拟，无真实外发）。回执由人在下方登记 A/B/C/D；这里只显示结果。',
+              ),
+              h(
+                'div',
+                { className: 'ds-note', 'data-testid': 'push-drawer-2b-note-' + code },
+                '2B 阶段边界：企微/飞书外发与自动回传尚未接入；下方 A/B/C/D 为本工作区本地模拟回执登记。',
+              ),
+            )
+          : localCard
+  return h(
+    'div',
+    { className: 'ds-drawer-layer', 'data-testid': 'push-drawer-layer' },
+    h('div', { className: 'ds-drawer-mask', 'data-testid': 'push-drawer-mask', onClick: close }),
+    h(
+      'aside',
+      {
+        className: 'ds-drawer',
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': '线索详情',
+        'data-testid': 'push-drawer',
+        ref: drawerRef,
+      },
+      h(
+        'div',
+        { className: 'dhead' },
+        h(
+          'div',
+          { className: 'dh1' },
+          h('b', { title: preview.title, 'data-testid': 'push-drawer-title-' + code }, preview.title),
+          h(
+            'div',
+            { className: 'dh2' },
+            h(
+              'span',
+              { className: 'badge ' + (PUSH_SUB_TONE[sub] || ''), 'data-testid': 'push-drawer-status-' + code },
+              PUSH_SUB_LABELS[sub] || sub,
+            ),
+            h('span', null, packLabel),
+            code ? h('span', { className: 'ds-mono' }, code) : null,
+          ),
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'ds-close',
+            'data-testid': 'push-drawer-close',
+            'aria-label': '关闭线索详情',
+            onClick: close,
+          },
+          '×',
+        ),
+      ),
+      h(
+        'div',
+        { className: 'dbody' },
+        h(
+          'div',
+          { className: 'sec' },
+          h('h4', null, '原帖摘要'),
+          h('div', { className: 'quote', 'data-testid': 'push-drawer-summary-' + code }, preview.summary || '—'),
+        ),
+        h(
+          'div',
+          { className: 'sec' },
+          h('h4', null, '来源'),
+          h(
+            'dl',
+            { className: 'kv' },
+            h('dt', null, '作者'),
+            h('dd', null, displayAuthorName(item.author_display) || '—'),
+            h('dt', null, '入库时间'),
+            h('dd', { 'data-testid': 'push-drawer-created-' + code }, createdText ? shortStamp(createdText) : '—'),
+            h('dt', null, '评分'),
+            h('dd', null, scoreText),
+            h('dt', null, '原帖'),
+            h('dd', null, leadLinkArea(item) || '—'),
+          ),
+        ),
+        h('div', { className: 'sec' }, h('h4', null, '流转进度'), h(PushTimeline, { item })),
+        h(
+          'div',
+          { className: 'sec' },
+          h('h4', null, '下一步'),
+          h('div', { className: 'next-hint' }, nextText),
+          nextBody,
+        ),
+      ),
+    ),
   )
 }
 
 function PushView(props) {
   const data = props.data || {}
   const deliveries = data.deliveries || { items: [], targets: [] }
-  const items = deliveries.items || []
+  const allItems = Array.isArray(deliveries.items) ? deliveries.items : []
+  const taskFilter = String(props.taskFilter || '')
+  const runs = props.runs || data.runs || []
+  const packs = data.packs || []
+  const items = taskFilter
+    ? allItems.filter((item) => String((item && item.task_id) || '') === taskFilter)
+    : allItems
   const scopeKey = String(props.scopeKey || '')
+  const [innerSub, setInnerSub] = React.useState('unpushed')
+  const [innerPackFilter, setInnerPackFilter] = React.useState('all')
+  const [openCode, setOpenCode] = React.useState('')
+  const sub = props.sub && PUSH_SUB_LABELS[props.sub] ? props.sub : innerSub
+  const packFilter = props.packFilter !== undefined ? props.packFilter : innerPackFilter
+  const pickSub = (next) => {
+    if (typeof props.onSubChange === 'function') props.onSubChange(next)
+    else setInnerSub(next)
+    setOpenCode('')
+  }
+  const pickPack = (next) => {
+    if (typeof props.onPackFilterChange === 'function') props.onPackFilterChange(next)
+    else setInnerPackFilter(next)
+    setOpenCode('')
+  }
+  React.useEffect(() => {
+    setInnerPackFilter('all')
+    setOpenCode('')
+  }, [scopeKey])
+  React.useEffect(() => {
+    setOpenCode('')
+  }, [sub, taskFilter, packFilter])
+  const counts = props.counts || pushSubCountsOf(items)
+  const visibleItems = items.filter((item) => deliveryMatchesPushSub(item, sub))
+  const focusCode = String(props.focusLeadCode || '')
+  const focusNonce = String(props.focusNonce || '')
+  const focusHit = focusCode
+    ? visibleItems.some((item) => String((item && item.lead_code) || '') === focusCode)
+    : false
+  React.useEffect(() => {
+    if (!focusCode) return
+    const hit = visibleItems.some((item) => String((item && item.lead_code) || '') === focusCode)
+    if (hit) setOpenCode(focusCode)
+  }, [focusCode, focusNonce, sub])
+  // 当前 DSH 实时界面：包筛选固定 4 胶囊、无计数、不改变环节/管线计数。
+  const packFiltered = visibleItems.filter((item) => {
+    if (!packFilter || packFilter === 'all') return true
+    return pushItemPack(item, runs, packs).key === String(packFilter)
+  })
+  const openItem = openCode
+    ? visibleItems.find((item) => String((item && item.lead_code) || '') === openCode) || null
+    : null
+  const empty = PUSH_SUB_EMPTY[sub] || PUSH_SUB_EMPTY.unpushed
+  const shownRows = packFiltered.slice(0, 200)
   return h(
     'div',
-    { className: 'ds-col', 'data-testid': 'push-panel' },
+    { className: 'ds-col', 'data-testid': 'push-panel', 'data-push-sub': sub },
     h(
       'div',
-      { className: 'ds-sim-notice' },
-      h('span', { className: 'badge acc' }, '本地模拟'),
-      h('span', null, '待推送与本地模拟交付：只写入本工作区记录，不会调用企微/飞书或任何外部服务，没有真实外发。'),
+      { className: 'filters', 'data-testid': 'push-filters' },
+      h('span', { className: 'flabel' }, '包'),
+      h(
+        'button',
+        {
+          type: 'button',
+          className: packFilter === 'all' ? 'on' : '',
+          'aria-pressed': packFilter === 'all' ? 'true' : 'false',
+          'data-testid': 'push-pack-all',
+          onClick: () => pickPack('all'),
+        },
+        '全部',
+      ),
+      REVIEW_PACK_FILTERS.filter((entry) => entry.key !== 'all').map((entry) =>
+        h(
+          'button',
+          {
+            key: entry.key,
+            type: 'button',
+            className: packFilter === entry.key ? 'on' : '',
+            'aria-pressed': packFilter === entry.key ? 'true' : 'false',
+            'data-testid': 'push-pack-filter-' + entry.key,
+            onClick: () => pickPack(entry.key),
+          },
+          entry.label,
+        ),
+      ),
+      h('span', { className: 'flabel', style: { marginLeft: 16 } }, '环节'),
+      ['unpushed', 'sent', 'contacted'].map((key) =>
+        h(
+          'button',
+          {
+            key,
+            type: 'button',
+            className: sub === key ? 'on' : '',
+            'aria-pressed': sub === key ? 'true' : 'false',
+            'data-testid': 'push-filter-' + key,
+            onClick: () => pickSub(key),
+          },
+          PUSH_SUB_LABELS[key],
+          h('span', { className: 'n' }, String(Number((counts && counts[key]) || 0))),
+        ),
+      ),
     ),
-    deliveries.notice ? h('div', { className: 'ds-note' }, deliveries.notice) : null,
-    items.length
+    focusCode && !focusHit && !props.loading
       ? h(
-          'ul',
-          { className: 'ds-push-list' },
-          items.map((item) =>
-            h(PushCard, {
-              key: scopeKey + ':' + item.lead_code + ':' + item.content_revision,
-              scopeKey,
+          'div',
+          { className: 'ds-note', 'data-testid': 'push-focus-missing' },
+          '未在「' +
+            PUSH_SUB_LABELS[sub] +
+            '」中找到线索 ' +
+            focusCode +
+            ' 的记录；它可能已被处理、撤出或不在该环节，请切换上方环节查看。',
+        )
+      : null,
+    packFiltered.length > 200
+      ? h(
+          'div',
+          { className: 'ds-overflow-bar', 'data-testid': 'push-overflow-note' },
+          '共 ' + packFiltered.length + ' 条 · 已显示前 200 条',
+        )
+      : null,
+    shownRows.length
+      ? h(
+          'div',
+          { className: 'list ds-flow-list', 'data-testid': 'push-list' },
+          shownRows.map((item) =>
+            h(PushRow, {
+              key: scopeKey + ':' + String(item.lead_code || '') + ':' + String(item.content_revision || ''),
               item,
-              targets: deliveries.targets || [],
-              busy: props.busy,
-              switchingClient: props.switchingClient,
-              act: props.act,
+              sub,
+              runs,
+              packs,
+              focus: Boolean(focusCode && String(item.lead_code || '') === focusCode),
+              onOpen: setOpenCode,
             }),
           ),
         )
       : h(
           'div',
-          { className: 'empty' },
-          h('b', null, '暂无待推送线索'),
-          h(
-            'span',
-            null,
-            props.loading
-              ? '载入中…'
-              : '先在「待审核」通过一条线索，它会进入待推送。普通通过不会自动授权，也不会发生任何外发。',
-          ),
+          { className: 'empty', 'data-testid': 'push-empty-' + sub },
+          h('b', null, empty.title),
+          h('span', null, props.loading ? '载入中…' : empty.hint),
         ),
+    openItem
+      ? h(PushDrawer, {
+          item: openItem,
+          sub,
+          runs,
+          packs,
+          targets: deliveries.targets || [],
+          busy: props.busy,
+          switchingClient: props.switchingClient,
+          act: props.act,
+          scopeKey,
+          onClose: () => setOpenCode(''),
+        })
+      : null,
   )
+}
+
+const LIBRARY_PAGE_SIZE = 200
+const LIBRARY_FETCH_LIMIT = 500
+
+function leadFeedbackCodeOf(lead) {
+  if (!lead || typeof lead !== 'object') return ''
+  const code = String(lead.feedback_code || '').trim().toUpperCase()
+  return code === 'A' || code === 'B' || code === 'C' || code === 'D' ? code : ''
+}
+
+// 当前 DSH 实时界面线索库状态徽标：已拒绝(红)、待审核(琥珀)、已推送(绿)、
+// 不感兴趣(红)、已联系(黄)、已成单(绿)、未联系(灰)。
+function leadLibraryBadge(lead) {
+  if (!lead || typeof lead !== 'object') return { label: '状态未知', tone: '' }
+  const state = String(lead.state || 'pending_review')
+  const code = leadFeedbackCodeOf(lead)
+  if (state === 'approved') {
+    if (code === 'A') return { label: '已联系', tone: 'warn' }
+    if (code === 'B') return { label: '未联系', tone: '' }
+    if (code === 'C') return { label: '不感兴趣', tone: 'err' }
+    if (code === 'D') return { label: '已成单', tone: 'ok' }
+    if (Number(lead.delivery_count || 0) > 0) return { label: '已推送', tone: 'ok' }
+    return { label: '待推送', tone: 'acc' }
+  }
+  if (state === 'rejected_human' || state === 'rejected_auto') return { label: '已拒绝', tone: 'err' }
+  if (state === 'pending_review') return { label: '待审核', tone: 'warn' }
+  if (state === 'needs_rejudge') return { label: '待重判', tone: 'warn' }
+  if (state === 'unresolved' || state === 'decided_other') return { label: '未判定', tone: '' }
+  return { label: leadStateLabel(state, lead), tone: '' }
+}
+
+function leadLibraryStamp(lead) {
+  const raw = cleanLeadText(lead && (lead.created_at || lead.published_at))
+  if (!raw) return { day: '—', full: '' }
+  const full = raw.replace('T', ' ').replace(/\.\d+/, '').slice(0, 16)
+  return { day: full.slice(0, 10), full }
+}
+
+function leadLibraryTimeKey(lead) {
+  const raw = cleanLeadText(lead && (lead.created_at || lead.published_at))
+  if (!raw) return 0
+  const parsed = Date.parse(raw)
+  return isFinite(parsed) ? parsed : 0
+}
+
+function compareLibraryLeads(a, b) {
+  const timeDiff = leadLibraryTimeKey(b) - leadLibraryTimeKey(a)
+  if (timeDiff !== 0) return timeDiff
+  const idDiff = Number((b && b.lead_id) || 0) - Number((a && a.lead_id) || 0)
+  if (idDiff !== 0) return idDiff
+  return String((b && b.lead_code) || '').localeCompare(String((a && a.lead_code) || ''))
+}
+
+function numOrNull(value) {
+  if (value === undefined || value === null || value === '') return null
+  const number = Number(value)
+  return isFinite(number) ? number : null
 }
 
 function LeadsView(props) {
   const data = props.data || {}
   const packs = data.packs || []
-  const runs = data.runs || []
-  const [stateFilter, setStateFilter] = React.useState('')
-  const [taskFilter, setTaskFilter] = React.useState('')
-  const [packFilter, setPackFilter] = React.useState('')
-  const [search, setSearch] = React.useState('')
-  const [leads, setLeads] = React.useState(null)
-  const [loading, setLoading] = React.useState(false)
-  const [filterError, setFilterError] = React.useState(null)
-  const [exported, setExported] = React.useState([])
-  const [reloadTick, setReloadTick] = React.useState(0)
   const busy = Boolean(props.busy) || Boolean(props.switchingClient)
   const scopeKey = String(props.scopeKey || '')
+  const baselineStatus =
+    data.status && data.status.status && typeof data.status.status === 'object' ? data.status.status : null
+  const [scopeMode, setScopeMode] = React.useState('all')
+  const [allStatus, setAllStatus] = React.useState(null)
+  const [includePending, setIncludePending] = React.useState(true)
+  const [includeRejected, setIncludeRejected] = React.useState(true)
+  const [packFilter, setPackFilter] = React.useState('all')
+  const [search, setSearch] = React.useState('')
+  const [view, setView] = React.useState(null)
+  const [loading, setLoading] = React.useState(false)
+  const [filterError, setFilterError] = React.useState(null)
+  const [rangeError, setRangeError] = React.useState('')
+  const [visibleLimit, setVisibleLimit] = React.useState(LIBRARY_PAGE_SIZE)
+  const [appendLoading, setAppendLoading] = React.useState(false)
+  const [appendError, setAppendError] = React.useState('')
+  const [exported, setExported] = React.useState([])
+  const [reloadTick, setReloadTick] = React.useState(0)
   const lastScopeRef = React.useRef ? React.useRef(scopeKey) : { current: scopeKey }
+
+  // 作用域切换：清空本地搜索、包/复选筛选与导出列表（不串客户）。
   React.useEffect(() => {
     if (lastScopeRef.current === scopeKey) return
     lastScopeRef.current = scopeKey
     setSearch('')
-    setStateFilter('')
-    setTaskFilter('')
-    setPackFilter('')
+    setPackFilter('all')
+    setIncludePending(true)
+    setIncludeRejected(true)
+    setScopeMode('all')
+    setRangeError('')
     setExported([])
+    setVisibleLimit(LIBRARY_PAGE_SIZE)
   }, [scopeKey])
+
+  // 线索库读取：先读 /status 确定范围（all / ran），再只读 GET /leads。
+  // 新后端支持 ?library=1 返回精确 total/pack_counts/has_more；当前 DSH 预览
+  // 引擎（基线）会忽略这些参数，此时自动降级为本地按已载入行过滤/排序/分页。
   React.useEffect(() => {
     let cancelled = false
     const requestScope = String(props.scopeKey || '')
-    setLeads(null)
+    const needRan = scopeMode === 'ran'
+    const scopeQuery = needRan ? { scope: 'ran' } : {}
     setLoading(true)
     setFilterError(null)
-    requestJson(
-      API +
-        '/leads' +
-        withQuery('', { limit: 500, state: stateFilter, task_id: taskFilter, pack: packFilter }),
-    )
-      .then((doc) => {
+    setAppendError('')
+    setVisibleLimit(LIBRARY_PAGE_SIZE)
+    setView(null)
+    const run = async () => {
+      try {
+        const statusRaw = await requestJson(API + '/status' + withQuery('', scopeQuery))
         if (cancelled) return
-        if (requestScope && !responseScopeMatches(requestScope, doc)) return
-        setLeads(doc.leads || [])
-      })
-      .catch((error) => {
-        if (!cancelled) setFilterError(errorText(error))
-      })
-      .then(() => {
-        if (!cancelled) setLoading(false)
-      })
+        if (requestScope && !responseScopeMatches(requestScope, statusRaw)) {
+          setView({ mode: 'empty', leads: [], library: null, rawCount: 0, truncated: false, ranStatus: null })
+          setLoading(false)
+          return
+        }
+        const fetchedStatus =
+          statusRaw && statusRaw.status && typeof statusRaw.status === 'object' ? statusRaw.status : null
+        if (needRan) {
+          if (!statusRaw || statusRaw.scope !== 'ran') {
+            // 【live 引擎兼容】旧后端忽略 ?scope=ran：用 /runs 批次集合 + /leads 的批次归属
+            // 在前端自算「跑过的批次」及统计；自算不完整时诚实回退并说明。
+            let runsList = Array.isArray(data.runs) ? data.runs : []
+            if (!runsList.length) {
+              const runsDoc = await requestJson(API + '/runs')
+              if (cancelled) return
+              if (requestScope && !responseScopeMatches(requestScope, runsDoc)) {
+                setView(null)
+                setScopeMode('all')
+                setRangeError('响应作用域不匹配，已丢弃并恢复显示全部历史。')
+                setLoading(false)
+                return
+              }
+              runsList = (runsDoc && runsDoc.runs) || []
+            }
+            const ranSet = ranBatchIdsOf(runsList)
+            if (!Object.keys(ranSet).length) {
+              setView(null)
+              setScopeMode('all')
+              setRangeError('当前引擎未提供「只看跑过的批次」范围（没有可用的运行批次），已恢复显示全部历史。')
+              setLoading(false)
+              return
+            }
+            const allRaw = await requestJson(API + '/leads' + withQuery('', { limit: RAN_LEADS_LIMIT }))
+            if (cancelled) return
+            if (requestScope && !responseScopeMatches(requestScope, allRaw)) {
+              setView(null)
+              setScopeMode('all')
+              setRangeError('响应作用域不匹配，已丢弃并恢复显示全部历史。')
+              setLoading(false)
+              return
+            }
+            const allRows = allRaw && Array.isArray(allRaw.leads) ? allRaw.leads : null
+            if (!allRows) {
+              setView(null)
+              setScopeMode('all')
+              setRangeError('只看跑过的批次读取失败：线索列表响应无效；已恢复显示全部历史。')
+              setLoading(false)
+              return
+            }
+            if (allRows.length >= RAN_LEADS_LIMIT) {
+              setView(null)
+              setScopeMode('all')
+              setRangeError(
+                '当前引擎未提供「只看跑过的批次」精确范围（线索超过 ' +
+                  RAN_LEADS_LIMIT +
+                  ' 条上限，无法完整自算），已恢复显示全部历史。',
+              )
+              setLoading(false)
+              return
+            }
+            if (!allLeadsInRanBatches(allRows, ranSet)) {
+              setView(null)
+              setScopeMode('all')
+              setRangeError(
+                '当前引擎未提供「只看跑过的批次」精确范围（无法确认全部线索都属于跑过的批次），已恢复显示全部历史。',
+              )
+              setLoading(false)
+              return
+            }
+            // 未截断且全部 lead 的 batches 都命中 runs 批次（ran == 全量）：接受本次
+            // scope=ran 响应为合法 ran 视图，不再二次过滤或把全量冒充 ran。
+            setView({
+              mode: 'fallback',
+              leads: allRows,
+              library: null,
+              rawCount: allRows.length,
+              truncated: false,
+              ranStatus:
+                fetchedStatus && fetchedStatus.funnel && fetchedStatus.funnel.total_leads !== undefined
+                  ? fetchedStatus
+                  : { funnel: deriveRanFunnel(allRows) },
+              derivedRan: true,
+            })
+            setRangeError('')
+            setLoading(false)
+            return
+          }
+        } else {
+          setAllStatus(fetchedStatus)
+        }
+        const leadsRaw = await requestJson(
+          API +
+            '/leads' +
+            withQuery(
+              '',
+              Object.assign(
+                {
+                  library: 1,
+                  limit: LIBRARY_FETCH_LIMIT,
+                  offset: 0,
+                  include_pending: includePending ? 1 : 0,
+                  include_rejected: includeRejected ? 1 : 0,
+                  pack: packFilter === 'all' ? '' : packFilter,
+                },
+                scopeQuery,
+              ),
+            ),
+        )
+        if (cancelled) return
+        if (requestScope && !responseScopeMatches(requestScope, leadsRaw)) {
+          setView({ mode: 'empty', leads: [], library: null, rawCount: 0, truncated: false, ranStatus: null })
+          setLoading(false)
+          return
+        }
+        const rows = leadsRaw && Array.isArray(leadsRaw.leads) ? leadsRaw.leads : []
+        const library =
+          leadsRaw && leadsRaw.library && typeof leadsRaw.library === 'object' ? leadsRaw.library : null
+        setView({
+          mode: library ? 'library' : 'fallback',
+          leads: rows,
+          library,
+          rawCount: rows.length,
+          truncated: !library && rows.length >= LIBRARY_FETCH_LIMIT,
+          ranStatus: needRan ? fetchedStatus : null,
+          derivedRan: false,
+        })
+        if (needRan) setRangeError('')
+        setLoading(false)
+      } catch (failure) {
+        if (cancelled) return
+        if (needRan) {
+          setView(null)
+          setScopeMode('all')
+          setRangeError('只看跑过的批次读取失败：' + errorText(failure) + '；已恢复显示全部历史。')
+          setLoading(false)
+          return
+        }
+        setView(null)
+        setFilterError(errorText(failure))
+        setLoading(false)
+      }
+    }
+    run()
     return () => {
       cancelled = true
     }
-  }, [stateFilter, taskFilter, packFilter, props.nonce, reloadTick, props.scopeKey])
+  }, [scopeMode, includePending, includeRejected, packFilter, props.nonce, reloadTick, props.scopeKey])
+
   const loadLeads = () => setReloadTick((value) => value + 1)
 
   const exportReport = (format) => {
@@ -4125,69 +8271,349 @@ function LeadsView(props) {
     )
   }
 
-  const tasks = []
-  const seenTasks = {}
-  const addTask = (value) => {
-    if (!value) return
-    const key = String(value)
-    if (seenTasks[key]) return
-    seenTasks[key] = true
-    tasks.push(key)
-  }
-  ;(data.leads || []).forEach((lead) => addTask(lead.task_id))
-  ;(leads || []).forEach((lead) => addTask(lead.task_id))
-  runs.forEach((run) => addTask(run.task_id))
-  const taskLabels = {}
-  runs.forEach((run) => {
-    const id = String(run.task_id || '')
-    if (!id) return
-    const goal = runGoal(run)
-    if (!taskLabels[id] || taskLabels[id] === '未填写目标描述') {
-      taskLabels[id] = goal
-    }
-  })
-  const taskLabel = (value) => taskLabels[String(value || '')] || '历史任务'
-
-  const sourceRows = leads === null ? data.leads || [] : leads
+  const effectiveStatus =
+    view && view.ranStatus ? view.ranStatus : allStatus || baselineStatus
+  const funnel = (effectiveStatus && effectiveStatus.funnel) || {}
+  const allFunnel = ((allStatus || baselineStatus) && (allStatus || baselineStatus).funnel) || {}
   const keyword = search.trim().toLowerCase()
-  const reasonOf = (lead) => rejectReasonLabel(lead)
-  const searchTextOf = (lead) =>
-    [
+  const searchActive = keyword !== ''
+  const rawLoaded = view && Array.isArray(view.leads) ? view.leads : []
+  const loadedFiltered = rawLoaded
+    .filter((lead) => {
+      if (!lead || typeof lead !== 'object') return false
+      const state = String(lead.state || 'pending_review')
+      if (!includePending && state === 'pending_review') return false
+      if (!includeRejected && (state === 'rejected_human' || state === 'rejected_auto')) return false
+      if (packFilter !== 'all' && !leadMatchesPackFilter(lead, packFilter)) return false
+      return true
+    })
+    .slice()
+    .sort(compareLibraryLeads)
+  const searchTextOf = (lead) => {
+    const badge = leadLibraryBadge(lead)
+    const stamp = leadLibraryStamp(lead)
+    return [
       lead.lead_code,
-      lead.text,
-      lead.city,
-      packLabelForLead(lead, packs),
-      platformLabel(lead.platform),
-      leadStateLabel(lead.state),
-      reasonOf(lead),
-      taskLabel(lead.task_id),
+      leadTitle(lead),
+      leadFlowSummary(lead),
+      lead.author_display,
+      displayAuthorName(lead.author_display),
+      packShortLabelForLead(lead, packs),
+      badge.label,
+      rejectReasonLabel(lead),
+      stamp.day === '—' ? '' : stamp.day,
     ]
       .filter((value) => value !== undefined && value !== null && String(value).trim() !== '')
       .join(' ')
       .toLowerCase()
-  const rows = keyword
-    ? sourceRows.filter((lead) => searchTextOf(lead).includes(keyword))
-    : sourceRows
+  }
+  const matchedRows = searchActive
+    ? loadedFiltered.filter((lead) => searchTextOf(lead).includes(keyword))
+    : loadedFiltered
+  const visibleRows = matchedRows.slice(0, visibleLimit)
+
+  const library = view && view.library ? view.library : null
+  const counts = library && library.counts && typeof library.counts === 'object' ? library.counts : null
+  const allFunnelTotal = numOrNull(allFunnel.total_leads)
+  const libraryTotal = library
+    ? numOrNull(library.library_total)
+    : view && view.derivedRan
+      ? view.rawCount
+      : allFunnelTotal !== null
+        ? allFunnelTotal
+        : view && packFilter === 'all' && !view.truncated
+          ? view.rawCount
+          : null
+  let fallbackFilteredTotal = null
+  if (!library) {
+    if (view && view.derivedRan) {
+      fallbackFilteredTotal = loadedFiltered.length
+    } else if (packFilter === 'all' && allFunnelTotal !== null) {
+      let total = allFunnelTotal
+      if (!includePending) total -= numOrNull(allFunnel.pending_review) || 0
+      if (!includeRejected) {
+        total -= (numOrNull(allFunnel.rejected_human) || 0) + (numOrNull(allFunnel.rejected_auto) || 0)
+      }
+      fallbackFilteredTotal = Math.max(0, total)
+    } else if (view && !view.truncated) {
+      fallbackFilteredTotal = loadedFiltered.length
+    }
+  }
+  const displayTotal = searchActive
+    ? matchedRows.length
+    : library
+      ? numOrNull(library.total)
+      : fallbackFilteredTotal
+  const showDisplayed = !searchActive && displayTotal !== null && displayTotal > LIBRARY_PAGE_SIZE
+  const pendingFromFunnel = numOrNull(funnel.pending_review)
+  const pendingCount = counts
+    ? numOrNull(counts.pending_review)
+    : pendingFromFunnel !== null
+      ? pendingFromFunnel
+      : view && !view.truncated
+        ? rawLoaded.filter((lead) => String((lead && lead.state) || 'pending_review') === 'pending_review').length
+        : null
+  const dealFromFunnel = numOrNull(funnel.feedback && funnel.feedback.D)
+  const dealCount = counts
+    ? numOrNull(counts.deal !== undefined ? counts.deal : counts.feedback && counts.feedback.D)
+    : dealFromFunnel !== null
+      ? dealFromFunnel
+      : view && !view.truncated
+        ? rawLoaded.filter((lead) => leadFeedbackCodeOf(lead) === 'D').length
+        : null
+
+  let packCounts = null
+  if (library && library.pack_counts && typeof library.pack_counts === 'object') {
+    packCounts = library.pack_counts
+  } else if (view && !view.truncated && (packFilter === 'all' || view.derivedRan)) {
+    packCounts = { all: rawLoaded.length, design: 0, travel: 0, aivideo: 0, other: 0 }
+    rawLoaded.forEach((lead) => {
+      const name = leadPackName(lead)
+      if (name === 'design' || name === 'travel' || name === 'aivideo') packCounts[name] += 1
+      else packCounts.other += 1
+    })
+  }
+  const chipCount = (key) => {
+    if (packCounts) {
+      const value = numOrNull(packCounts[key])
+      if (value !== null) return String(value)
+    }
+    if (key === 'all') return libraryTotal !== null ? String(libraryTotal) : '—'
+    if (key === packFilter) return displayTotal !== null ? String(displayTotal) : '—'
+    return '—'
+  }
+
+  const canRevealMore = matchedRows.length > visibleRows.length
+  const canFetchMore = Boolean(library && library.has_more && !searchActive && view && !view.truncated)
+  const loadMoreRemaining = searchActive
+    ? Math.max(0, matchedRows.length - visibleRows.length)
+    : displayTotal !== null
+      ? Math.max(0, displayTotal - visibleRows.length)
+      : view && view.truncated
+        ? null
+        : Math.max(0, matchedRows.length - visibleRows.length)
+  const showLoadMore = !loading && !filterError && (canRevealMore || canFetchMore)
+  const loadMoreLabel =
+    loadMoreRemaining === null
+      ? '加载更多'
+      : loadMoreRemaining > 0
+        ? '加载更多（还有 ' + loadMoreRemaining + ' 条）'
+        : '加载更多'
+
+  const ranActive = scopeMode === 'ran' && Boolean(view && view.ranStatus)
+  const ranFunnelTotal = numOrNull(funnel.total_leads)
+  const historyTotal =
+    allFunnelTotal !== null
+      ? allFunnelTotal
+      : view && view.derivedRan
+        ? null
+        : ranActive && ranFunnelTotal !== null
+          ? ranFunnelTotal
+          : libraryTotal
+  const ranCount = ranActive
+    ? ranFunnelTotal !== null
+      ? ranFunnelTotal
+      : libraryTotal !== null
+        ? libraryTotal
+        : rawLoaded.length
+    : null
+  let focusText
+  if (ranActive) {
+    focusText =
+      '只看实际跑过的批次：' +
+      (ranCount === null ? '—' : String(ranCount)) +
+      ' 条（历史 ' +
+      (historyTotal === null ? '—' : String(historyTotal)) +
+      ' 条已隐藏）'
+  } else if (scopeMode === 'ran') {
+    focusText = '正在读取只看跑过的批次…'
+  } else {
+    focusText = '正在显示全部历史：' + (historyTotal === null ? '—' : String(historyTotal)) + ' 条'
+  }
+
+  const toggleScope = () => {
+    if (busy || loading) return
+    setRangeError('')
+    setScopeMode(scopeMode === 'ran' ? 'all' : 'ran')
+  }
+
+  const loadMoreLeads = () => {
+    if (busy || appendLoading || loading) return
+    if (canRevealMore) {
+      setVisibleLimit((value) => value + LIBRARY_PAGE_SIZE)
+      return
+    }
+    if (!canFetchMore || !view || !library) return
+    const requestScope = String(props.scopeKey || '')
+    setAppendLoading(true)
+    setAppendError('')
+    requestJson(
+      API +
+        '/leads' +
+        withQuery('', {
+          library: 1,
+          limit: LIBRARY_FETCH_LIMIT,
+          offset: view.leads.length,
+          include_pending: includePending ? 1 : 0,
+          include_rejected: includeRejected ? 1 : 0,
+          pack: packFilter === 'all' ? '' : packFilter,
+          scope: scopeMode === 'ran' ? 'ran' : '',
+        }),
+    )
+      .then((doc) => {
+        if (requestScope && !responseScopeMatches(requestScope, doc)) {
+          setAppendError('响应作用域不匹配，已丢弃追加数据。')
+          return
+        }
+        if (!doc || !doc.library || !Array.isArray(doc.leads)) {
+          setAppendError('当前引擎未返回分页数据，无法继续加载。')
+          return
+        }
+        setView((previous) => {
+          if (!previous) return previous
+          const seen = {}
+          ;(previous.leads || []).forEach((lead) => {
+            seen[String((lead && (lead.lead_code || lead.lead_id)) || '')] = true
+          })
+          const appended = doc.leads.filter((lead) => {
+            const key = String((lead && (lead.lead_code || lead.lead_id)) || '')
+            if (!key) return true
+            if (seen[key]) return false
+            seen[key] = true
+            return true
+          })
+          return Object.assign({}, previous, {
+            leads: (previous.leads || []).concat(appended),
+            library: doc.library,
+            rawCount: (previous.leads || []).length + appended.length,
+          })
+        })
+        setVisibleLimit((value) => value + LIBRARY_PAGE_SIZE)
+      })
+      .catch((failure) => {
+        setAppendError('加载更多失败：' + errorText(failure))
+      })
+      .then(() => {
+        setAppendLoading(false)
+      })
+  }
+
+  const openRow = (lead, event) => {
+    if (event && event.target && typeof event.target.closest === 'function') {
+      if (event.target.closest('button, input, a, label')) return
+    }
+    if (busy || typeof props.onOpenLead !== 'function') return
+    props.onOpenLead(lead)
+  }
+
+  const renderRow = (lead) => {
+    const code = String((lead && lead.lead_code) || '')
+    const title = leadTitle(lead)
+    const summary = leadFlowSummary(lead)
+    const badge = leadLibraryBadge(lead)
+    const stamp = leadLibraryStamp(lead)
+    const packName = packShortLabelForLead(lead, packs)
+    const packTitle = packLabelForLead(lead, packs)
+    return h(
+      'tr',
+      {
+        key: (lead && (lead.lead_id || lead.lead_code)) || code,
+        'data-testid': 'lead-row-' + code,
+        role: 'button',
+        tabIndex: 0,
+        className: 'clickable ds-lib-row',
+        onClick: (event) => openRow(lead, event),
+        onKeyDown: (event) => {
+          if (!event || event.target !== event.currentTarget) return
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault()
+            openRow(lead)
+          }
+        },
+      },
+      h(
+        'td',
+        { className: 'ds-lib-code' },
+        code
+          ? h('span', { className: 'ds-mono' }, code)
+          : h(
+              'span',
+              { className: 'badge warn', 'data-testid': 'lead-nocode-' + String((lead && lead.lead_id) || '') },
+              '无编号',
+            ),
+      ),
+      h(
+        'td',
+        { className: 'ds-lib-pack' },
+        h('span', { className: 'ds-lib-pack-chip', title: packTitle }, packName),
+      ),
+      h(
+        'td',
+        { className: 'ds-lib-title', title: title },
+        h('span', { className: 'ds-lib-title-text', 'data-testid': 'lead-title-' + code }, title),
+      ),
+      h(
+        'td',
+        { className: 'ds-lib-summary', title: summary || '—' },
+        h('span', { className: 'ds-lib-summary-text', 'data-testid': 'lead-summary-' + code }, summary || '—'),
+      ),
+      h(
+        'td',
+        { className: 'ds-lib-status' },
+        h('span', { className: 'badge ' + badge.tone, 'data-testid': 'lead-state-' + code }, badge.label),
+      ),
+      h(
+        'td',
+        { className: 'ds-lib-date' },
+        h(
+          'span',
+          {
+            'data-testid': 'lead-date-' + code,
+            title: stamp.full ? '入库 ' + stamp.full : '入库时间未知',
+          },
+          stamp.day,
+        ),
+      ),
+    )
+  }
 
   return h(
     'div',
     { className: 'ds-col' },
+    h(
+      'div',
+      { className: 'ds-focusbar', 'data-testid': 'focusbar', role: 'status' },
+      h('span', { 'data-testid': 'focusbar-text' }, focusText),
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'btn mini',
+          'data-testid': 'focusbar-toggle',
+          disabled: loading || busy,
+          onClick: toggleScope,
+        },
+        scopeMode === 'ran' ? '显示全部历史' : '只看跑过的批次',
+      ),
+    ),
+    rangeError
+      ? h('div', { className: 'ds-error', role: 'alert', 'data-testid': 'focusbar-error' }, rangeError)
+      : null,
     h(ViewHead, {
       title: '线索库',
-      meta: '本工作区线索记录 · 导出仅包含已通过项',
+      meta: '归档与检索；这里看到的是引擎里真实入库的线索 · 导出仅包含已通过项',
       right: h(
         'div',
         { className: 'ds-lib-controls' },
-        h(
-          'button',
-          {
-            type: 'button',
-            className: 'btn',
-            disabled: busy || loading,
-            onClick: loadLeads,
-          },
-          '刷新线索',
-        ),
+        h('input', {
+          type: 'search',
+          className: 'ds-lib-search-top',
+          value: search,
+          'data-testid': 'leads-search-input',
+          'aria-label': '搜索线索',
+          placeholder: '搜标题 / 编号 / 摘要 / 作者…',
+          onChange: (event) => setSearch(event.target.value),
+        }),
         h(
           'button',
           {
@@ -4214,66 +8640,53 @@ function LeadsView(props) {
     }),
     h(
       'div',
-      { className: 'ds-card ds-lib-toolbar' },
+      { className: 'ds-lib-filters' },
       h(
         'div',
-        { className: 'ds-lib-search' },
-        h('input', {
-          type: 'search',
-          value: search,
-          'data-testid': 'leads-search-input',
-          'aria-label': '搜索已载入线索',
-          placeholder: '搜索编号、摘要、城市、行业包、平台或拒绝原因',
-          onChange: (event) => setSearch(event.target.value),
-        }),
-        h(
-          'select',
-          {
-            'data-testid': 'leads-state-filter',
-            'aria-label': '按状态筛选',
-            value: stateFilter,
-            onChange: (event) => setStateFilter(event.target.value),
-          },
-          STATES.map((entry) => h('option', { key: entry.value, value: entry.value }, entry.label)),
-        ),
-        h(
-          'select',
-          {
-            'data-testid': 'leads-task-filter',
-            'aria-label': '按任务筛选',
-            value: taskFilter,
-            onChange: (event) => setTaskFilter(event.target.value),
-          },
-          h('option', { value: '' }, '全部任务'),
-          tasks.map((task) =>
-            h('option', { key: task, value: task }, taskLabels[task] || '历史任务'),
+        { className: 'filters', 'data-testid': 'leads-pack-filters', 'aria-label': '按包筛选' },
+        h('span', { className: 'flabel' }, '包'),
+        REVIEW_PACK_FILTERS.map((entry) =>
+          h(
+            'button',
+            {
+              key: entry.key,
+              type: 'button',
+              className: packFilter === entry.key ? 'on' : '',
+              'data-testid': 'leads-pack-' + entry.key,
+              'aria-pressed': packFilter === entry.key ? 'true' : 'false',
+              onClick: () => setPackFilter(entry.key),
+            },
+            entry.label + ' ',
+            h('span', { className: 'n' }, chipCount(entry.key)),
           ),
-        ),
-        h(
-          'select',
-          {
-            'data-testid': 'leads-pack-filter',
-            'aria-label': '按行业包筛选',
-            value: packFilter,
-            onChange: (event) => setPackFilter(event.target.value),
-          },
-          h('option', { value: '' }, '全部行业包'),
-          packs.map((item) => {
-            const value = item.name + '@' + item.version
-            return h(
-              'option',
-              { key: value, value },
-              String(item.display_name || item.name) + '（' + String(item.version || '') + '）',
-            )
-          }),
         ),
       ),
       h(
         'div',
-        { className: 'ds-muted', 'data-testid': 'leads-search-scope' },
-        '搜索范围：仅当前已载入的 ' +
-          sourceRows.length +
-          ' 条线索（单次最多载入 500 条；更早或超出部分未载入，可先按状态/任务/包筛选缩小范围后再搜索）。',
+        { className: 'ds-lib-checks', 'data-testid': 'leads-include-filters' },
+        h('span', { className: 'flabel' }, '筛选'),
+        h(
+          'label',
+          null,
+          h('input', {
+            type: 'checkbox',
+            'data-testid': 'leads-include-pending',
+            checked: includePending,
+            onChange: (event) => setIncludePending(Boolean(event.target.checked)),
+          }),
+          '含待审核',
+        ),
+        h(
+          'label',
+          null,
+          h('input', {
+            type: 'checkbox',
+            'data-testid': 'leads-include-rejected',
+            checked: includeRejected,
+            onChange: (event) => setIncludeRejected(Boolean(event.target.checked)),
+          }),
+          '含审核拒绝',
+        ),
       ),
     ),
     h(
@@ -4281,7 +8694,6 @@ function LeadsView(props) {
       { className: 'ds-muted', 'data-testid': 'export-scope-label' },
       '导出范围：当前工作区全部已通过线索（固定导出全工作区已通过项，不受上方状态/任务/包筛选影响，也不受搜索关键词影响）。',
     ),
-    filterError ? h('div', { className: 'ds-error' }, '筛选失败：' + filterError) : null,
     exported.length
       ? h(
           'div',
@@ -4311,111 +8723,127 @@ function LeadsView(props) {
       : null,
     h(
       'div',
-      { className: 'ds-card' },
-      h('div', { className: 'ds-title' }, '线索列表（' + rows.length + ' 条）'),
-      loading
-        ? h('div', { className: 'ds-muted' }, '载入线索中…')
-        : rows.length
-          ? h(
-              'div',
-              { className: 'ds-table-wrap' },
+      { className: 'ds-card ds-lib-card' },
+      filterError
+        ? h(
+            'div',
+            { className: 'ds-error ds-leads-error', 'data-testid': 'leads-error', role: 'alert' },
+            h('span', null, '筛选失败：' + filterError),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'btn mini',
+                'data-testid': 'leads-retry',
+                disabled: busy || loading,
+                onClick: loadLeads,
+              },
+              '重试',
+            ),
+          )
+        : loading
+          ? h('div', { className: 'ds-muted', 'data-testid': 'leads-loading' }, '载入线索中…')
+          : [
               h(
-                'table',
-                { className: 'ds-table ds-leads-table' },
-                h(
-                  'thead',
-                  null,
-                  h(
-                    'tr',
-                    null,
-                    h('th', null, '编号'),
-                    h('th', null, '行业包'),
-                    h('th', null, '线索摘要'),
-                    h('th', null, '状态'),
-                    h('th', null, '来源与时间'),
-                    h('th', null, '原帖 / 评论定位'),
-                  ),
-                ),
-                h(
-                  'tbody',
-                  null,
-                  rows.map((lead) => {
-                    const reason = reasonOf(lead)
-                    return h(
-                      'tr',
-                      {
-                        key: lead.lead_id || lead.lead_code,
-                        'data-testid': 'lead-row-' + lead.lead_code,
-                      },
+                'div',
+                { key: 'summary', className: 'libsum ds-lib-summary-row', 'data-testid': 'leads-summary' },
+                h('span', null, '库内 ', h('b', null, libraryTotal === null ? '—' : String(libraryTotal)), ' 条'),
+                h('span', null, '当前筛选 ', h('b', null, displayTotal === null ? '—' : String(displayTotal)), ' 条'),
+                showDisplayed
+                  ? h(
+                      'span',
+                      { 'data-testid': 'leads-displayed' },
+                      '已显示 ',
+                      h('b', null, String(visibleRows.length)),
+                      ' / ',
+                      h('b', null, String(displayTotal)),
+                      ' 条',
+                    )
+                  : null,
+                h('span', null, '待审核 ', h('b', null, pendingCount === null ? '—' : String(pendingCount)), ' 条'),
+                h('span', null, '已成单 ', h('b', null, dealCount === null ? '—' : String(dealCount)), ' 条'),
+              ),
+              searchActive
+                ? h(
+                    'div',
+                    { key: 'search-scope', className: 'ds-lib-degrade', 'data-testid': 'leads-search-scope' },
+                    '搜索范围：仅当前已载入的 ' + rawLoaded.length + ' 条线索；未载入部分不在本次搜索结果内。',
+                  )
+                : null,
+              visibleRows.length
+                ? h(
+                    'div',
+                    { key: 'table-wrap', className: 'ds-table-wrap' },
+                    h(
+                      'table',
+                      { className: 'ds-table ds-leads-table' },
                       h(
-                        'td',
+                        'thead',
                         null,
-                        h('div', { className: 'ds-mono' }, String(lead.lead_code || '')),
-                        typeof props.onOpenLead === 'function'
-                          ? h(
-                              'button',
-                              {
-                                type: 'button',
-                                className: 'btn ghost mini',
-                                'data-testid': 'lead-open-' + lead.lead_code,
-                                disabled: busy,
-                                onClick: () => {
-                                  if (busy) return
-                                  props.onOpenLead(lead)
-                                },
-                              },
-                              '查看详情',
-                            )
-                          : null,
-                      ),
-                      h('td', null, packLabelForLead(lead, packs)),
-                      h(
-                        'td',
-                        { className: 'ds-table-summary' },
-                        isCommentLead(lead) ? leadTypeBadge(lead) : null,
-                        isCommentLead(lead) ? ' ' : null,
-                        String(lead.text || ''),
-                      ),
-                      h(
-                        'td',
-                        null,
-                        h('span', { className: 'badge acc' }, leadStateLabel(lead.state)),
-                        reason ? h('div', { className: 'ds-muted' }, reason) : null,
-                      ),
-                      h(
-                        'td',
-                        null,
-                        h('div', null, platformLabel(lead.platform)),
                         h(
-                          'div',
-                          { className: 'ds-muted' },
-                          (isCommentLead(lead) && lead.author_display
-                            ? '作者 ' + String(lead.author_display) + ' · '
-                            : '') +
-                            (lead.city ? String(lead.city) + ' · ' : '') +
-                            (lead.published_at ? formatAge(lead.published_at) : '时间未知'),
+                          'tr',
+                          null,
+                          ['编号', '包', '标题', '摘要', '状态', '入库时间'].map((label, index) =>
+                            h('th', { key: label, className: 'ds-lib-col-' + index }, label),
+                          ),
                         ),
                       ),
-                      h(
-                        'td',
-                        null,
-                        leadLinkArea(lead) ||
-                          h(
-                            'span',
-                            { className: 'ds-muted' },
-                            isCommentLead(lead) ? '无可用链接' : '无原帖链接',
-                          ),
-                      ),
-                    )
-                  }),
-                ),
-              ),
-            )
-          : h(
-              'div',
-              { className: 'ds-muted' },
-              props.loading ? '载入中…' : keyword ? '没有匹配搜索词的线索。' : '当前筛选条件下暂无线索。',
-            ),
+                      h('tbody', null, visibleRows.map((lead) => renderRow(lead))),
+                    ),
+                  )
+                : h(
+                    'div',
+                    { key: 'empty', className: 'ds-lib-empty', 'data-testid': 'leads-empty' },
+                    h('b', null, '暂无线索'),
+                    h(
+                      'div',
+                      null,
+                      searchActive
+                        ? '没有匹配搜索词的线索。'
+                        : '当前筛选条件下没有线索；可切换包筛选或勾选「含待审核」「含审核拒绝」。',
+                    ),
+                  ),
+              appendError
+                ? h(
+                    'div',
+                    { key: 'append-error', className: 'ds-error', 'data-testid': 'leads-load-more-error', role: 'alert' },
+                    appendError,
+                  )
+                : null,
+              showLoadMore
+                ? h(
+                    'div',
+                    { key: 'more', className: 'ds-lib-more' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'ds-lib-more-btn',
+                        'data-testid': 'leads-load-more',
+                        disabled: appendLoading || busy,
+                        onClick: loadMoreLeads,
+                      },
+                      appendLoading ? '正在加载…' : loadMoreLabel,
+                    ),
+                  )
+                : null,
+              view && view.mode === 'fallback' && view.truncated
+                ? h(
+                    'div',
+                    { key: 'degrade', className: 'ds-lib-degrade', 'data-testid': 'leads-degrade-note' },
+                    '当前引擎不支持分页：单次最多载入 ' +
+                      LIBRARY_FETCH_LIMIT +
+                      ' 条；未载入部分需先按包筛选或搜索缩小范围。',
+                  )
+                : null,
+              view && view.mode === 'fallback' && !packCounts && packFilter !== 'all'
+                ? h(
+                    'div',
+                    { key: 'pack-degrade', className: 'ds-lib-degrade', 'data-testid': 'leads-pack-degrade-note' },
+                    '当前引擎不支持精确分包计数：未选中的包计数显示「—」。',
+                  )
+                : null,
+            ],
     ),
   )
 }
@@ -4424,12 +8852,627 @@ function dashValue(value) {
   return value === undefined || value === null ? '—' : String(value)
 }
 
+// 【live 引擎兼容】预览引擎可能仍是旧后端：/status 与 /funnel 不带 dashboard 聚合。
+// 这里用同一个真实 funnel + /runs + /leads（只读）在前端派生同一套看板字段，
+// 口径与 core/deepsale/stats.py dashboard_extras 保持一致；2C 字段（编号）保持空值不伪造。
+function deriveDashboardExtras(funnel, runs, leads) {
+  const base = funnel && typeof funnel === 'object' ? funnel : {}
+  const feedback = base.feedback && typeof base.feedback === 'object' ? base.feedback : {}
+  const num = (value) => {
+    const n = Number(value || 0)
+    return isFinite(n) && n > 0 ? n : 0
+  }
+  const contacted = num(feedback.A)
+  const notContacted = num(feedback.B)
+  const notInterested = num(feedback.C)
+  const deal = num(feedback.D)
+  const feedbackTotal = contacted + notContacted + notInterested + deal
+  const rejectedAuto = num(base.rejected_auto)
+  const rejectedHuman = num(base.rejected_human)
+  const approved = num(base.approved)
+  const delivered = num(base.delivered_cards)
+  const total = num(base.total_leads)
+  const enteredManual = Math.max(0, total - rejectedAuto)
+  const archived = rejectedHuman + rejectedAuto + notContacted + notInterested + deal
+  const overview = {
+    total_leads: total,
+    rejected_auto: rejectedAuto,
+    entered_manual: enteredManual,
+    approved: approved,
+    delivered_cards: delivered,
+    feedback_total: feedbackTotal,
+    archived: archived,
+    pending_review: num(base.pending_review),
+    needs_rejudge: num(base.needs_rejudge),
+    unresolved: num(base.unresolved),
+    rejected_human: rejectedHuman,
+    pending_push: num(base.pending_push),
+  }
+  const conversion = {
+    manual_pass: { num: approved, den: enteredManual },
+    push: { num: delivered, den: approved },
+    feedback: { num: feedbackTotal, den: delivered },
+    deal: { num: deal, den: delivered },
+  }
+  const details = {
+    pending_review: overview.pending_review,
+    needs_rejudge: overview.needs_rejudge,
+    unresolved: overview.unresolved,
+    pending_push: overview.pending_push,
+    delivered_cards: delivered,
+    pending_feedback: num(feedback.pending_feedback),
+    feedback_total: feedbackTotal,
+    feedback_breakdown: { A: contacted, B: notContacted, C: notInterested, D: deal },
+    rejected_human: rejectedHuman,
+    rejected_auto: rejectedAuto,
+    approved: approved,
+    numbered: null,
+    unnumbered: null,
+    numbering_available: false,
+  }
+  const sortedRuns = (Array.isArray(runs) ? runs : [])
+    .filter((run) => run && typeof run === 'object')
+    .slice()
+    .sort((a, b) => {
+      const sa = String(a.started_at || a.created_at || '')
+      const sb = String(b.started_at || b.created_at || '')
+      return sa < sb ? -1 : sa > sb ? 1 : 0
+    })
+  const runMetrics = (run) => {
+    const counts = (run && run.counts) || {}
+    const observations = num(counts.observations_total)
+    const discoveredRaw = num(counts.discovered_total)
+    const leadsTotal = num(counts.leads_total)
+    return {
+      discovered: discoveredRaw > 0 ? discoveredRaw : observations,
+      cards: observations,
+      qualified: num(counts.pending_review),
+      ingested: leadsTotal > 0 ? leadsTotal : num(counts.observations_ingested),
+    }
+  }
+  const rate = (numerator, denominator) => (denominator > 0 ? Math.round((numerator / denominator) * 10000) / 10000 : null)
+  const byDate = {}
+  sortedRuns.forEach((run) => {
+    const stamp = String(run.started_at || run.created_at || '')
+    const date = stamp.length >= 10 ? stamp.slice(0, 10) : '未记录日期'
+    if (!byDate[date]) byDate[date] = { date: date, runs: 0, discovered: 0, cards: 0, qualified: 0, ingested: 0 }
+    const metrics = runMetrics(run)
+    byDate[date].runs += 1
+    ;['discovered', 'cards', 'qualified', 'ingested'].forEach((key) => {
+      byDate[date][key] += metrics[key]
+    })
+  })
+  const dailyRows = Object.keys(byDate)
+    .sort((a, b) => (a === '未记录日期' ? 1 : b === '未记录日期' ? -1 : a.localeCompare(b)))
+    .map((date) => {
+      const row = byDate[date]
+      return Object.assign({}, row, {
+        pass_rate: rate(row.qualified, row.cards),
+        ingest_rate: rate(row.ingested, row.cards),
+      })
+    })
+  const dailyTotals = { runs: 0, discovered: 0, cards: 0, qualified: 0, ingested: 0 }
+  dailyRows.forEach((row) => {
+    ;['runs', 'discovered', 'cards', 'qualified', 'ingested'].forEach((key) => {
+      dailyTotals[key] += row[key]
+    })
+  })
+  dailyTotals.pass_rate = rate(dailyTotals.qualified, dailyTotals.cards)
+  dailyTotals.ingest_rate = rate(dailyTotals.ingested, dailyTotals.cards)
+  const tasks = {}
+  const taskOrder = []
+  sortedRuns.forEach((run) => {
+    const key = String(run.task_id || '')
+    if (!tasks[key]) {
+      const conditions = run.conditions && typeof run.conditions === 'object' ? run.conditions : {}
+      const plan = run.plan && typeof run.plan === 'object' ? run.plan : {}
+      const goal = conditions.goal ? String(conditions.goal) : plan.goal ? String(plan.goal) : ''
+      tasks[key] = {
+        task_id: key,
+        goal: goal,
+        pack: run.pack || {},
+        batches: [],
+        _latest: String(run.created_at || ''),
+      }
+      taskOrder.push(key)
+    }
+    const entry = tasks[key]
+    entry._latest = String(run.created_at || entry._latest)
+    const metrics = runMetrics(run)
+    entry.batches.push({
+      index: entry.batches.length + 1,
+      label: '第 ' + (entry.batches.length + 1) + ' 批',
+      start: run.started_at || run.created_at || '',
+      discovered: metrics.discovered,
+      cards: metrics.cards,
+      qualified: metrics.qualified,
+      ingested: metrics.ingested,
+    })
+  })
+  const batchCompare = taskOrder
+    .map((key) => tasks[key])
+    .sort((a, b) => (a._latest < b._latest ? 1 : a._latest > b._latest ? -1 : 0))
+    .map((entry) => {
+      const first = entry.batches[0] || null
+      const batches = entry.batches.map((batch) =>
+        Object.assign({}, batch, {
+          delta: {
+            discovered: first ? batch.discovered - first.discovered : 0,
+            cards: first ? batch.cards - first.cards : 0,
+            qualified: first ? batch.qualified - first.qualified : 0,
+            ingested: first ? batch.ingested - first.ingested : 0,
+          },
+        }),
+      )
+      return { task_id: entry.task_id, goal: entry.goal, pack: entry.pack, batches: batches }
+    })
+  const hist = {}
+  sortedRuns.forEach((run) => {
+    const histogram = run.plan && run.plan.reject_histogram
+    if (!histogram || typeof histogram !== 'object') return
+    Object.keys(histogram).forEach((code) => {
+      const label = rejectCodeLabel(code)
+      const count = num(histogram[code])
+      if (!label || !count) return
+      hist[label] = (hist[label] || 0) + count
+    })
+  })
+  const topReject = Object.keys(hist)
+    .map((label) => ({ label: label, count: hist[label] }))
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+    .slice(0, 12)
+  const packCounts = { design: 0, travel: 0, aivideo: 0, none: 0 }
+  ;(Array.isArray(leads) ? leads : []).forEach((lead) => {
+    if (!lead || typeof lead !== 'object') return
+    const name = leadPackName(lead)
+    if (name === 'design' || name === 'travel' || name === 'aivideo') packCounts[name] += 1
+    else packCounts.none += 1
+  })
+  return {
+    overview: overview,
+    conversion: conversion,
+    details: details,
+    pack_distribution: [
+      { pack: 'design', count: packCounts.design },
+      { pack: 'travel', count: packCounts.travel },
+      { pack: 'aivideo', count: packCounts.aivideo },
+      { pack: null, count: packCounts.none },
+    ],
+    daily_runs: { rows: dailyRows, totals: dailyTotals },
+    batch_compare: batchCompare,
+    keyword_effects: [],
+    top_reject_reasons: topReject,
+    derived_on_device: true,
+  }
+}
+
+function dashboardExtrasSections(dash, data, leadsTruncated) {
+  if (!dash || typeof dash !== 'object' || !dash.overview) return null
+  const overview = dash.overview || {}
+  const conversion = dash.conversion || {}
+  const details = dash.details || {}
+  const packs = (data && data.packs) || []
+  const packDistribution = Array.isArray(dash.pack_distribution) ? dash.pack_distribution : []
+  const daily = dash.daily_runs || {}
+  const dailyRows = Array.isArray(daily.rows) ? daily.rows : []
+  const dailyTotals = daily.totals || null
+  const topReject = Array.isArray(dash.top_reject_reasons) ? dash.top_reject_reasons : []
+  const keywordEffects = Array.isArray(dash.keyword_effects) ? dash.keyword_effects : []
+  const batchCompare = Array.isArray(dash.batch_compare) ? dash.batch_compare : []
+  const feedbackBreakdown = details.feedback_breakdown || {}
+  // 当前 DSH 实时界面「总览（从入库到归档）」7 个指标；数值仍全部来自我方 /funnel。
+  const overviewCards = [
+    ['入库', overview.total_leads],
+    ['机审拦下', overview.rejected_auto],
+    ['进人工', overview.entered_manual],
+    ['人工通过', overview.approved],
+    ['已推送', overview.delivered_cards],
+    ['已回执', overview.feedback_total],
+    ['已归档', overview.archived],
+  ]
+  const overviewTotal = Number(overview.total_leads || 0)
+  const overviewAuto = Number(overview.rejected_auto || 0)
+  const overviewApproved = Number(overview.approved || 0)
+  const overviewManualRejected = Number(overview.rejected_human || 0)
+  const overviewRejected = overviewAuto + overviewManualRejected
+  const overviewEntered =
+    overview.entered_manual === undefined || overview.entered_manual === null
+      ? Math.max(0, overviewTotal - overviewAuto)
+      : Number(overview.entered_manual || 0)
+  const overviewPending = Math.max(0, overviewTotal - overviewApproved - overviewRejected)
+  const conversionRows = [
+    ['人工通过率', conversion.manual_pass, '已通过 / 进人工'],
+    ['推送率', conversion.push, '已推送 / 已通过'],
+    ['回执率', conversion.feedback, '已回执 / 已推送'],
+    ['成单率', conversion.deal, '回执 D / 已推送（A 不计成交）'],
+  ].map((row) => {
+    const item = row[1] && typeof row[1] === 'object' ? row[1] : {}
+    const num = Number(item.num || 0)
+    const den = Number(item.den || 0)
+    return {
+      label: row[0],
+      formula: row[2],
+      num,
+      den,
+      pct: den > 0 ? Math.round((num / den) * 100) + '%' : '—',
+    }
+  })
+  // 实时界面「明细（用来核对上面的数）」7 个数 + 回执构成；有编号/缺编号属 2C 腾讯表能力，
+  // 2B 未接入时后端返回 null（或缺失），界面显示 — 并如实说明。
+  const detailRows = [
+    ['待审核', details.pending_review],
+    ['待推送', details.pending_push],
+    ['推送过（含历史）', details.delivered_cards],
+    ['等回执（已推未反馈）', details.pending_feedback],
+    ['全部有回执', details.feedback_total],
+    ['有编号', details.numbered],
+    ['缺编号（推不出去）', details.unnumbered],
+  ]
+  const packBuckets = { design: 0, travel: 0, aivideo: 0, none: 0 }
+  packDistribution.forEach((entry) => {
+    const key = entry && entry.pack && (entry.pack === 'design' || entry.pack === 'travel' || entry.pack === 'aivideo') ? entry.pack : 'none'
+    packBuckets[key] += Number((entry && entry.count) || 0)
+  })
+  const packRows = [
+    ['design', DASH_PACK_LABELS.design],
+    ['travel', DASH_PACK_LABELS.travel],
+    ['aivideo', DASH_PACK_LABELS.aivideo],
+    ['none', '未分类'],
+  ].map((row) => ({ key: row[0], label: row[1], count: packBuckets[row[0]] }))
+  const packTotal = packRows.reduce((sum, row) => sum + row.count, 0)
+  const deltaCell = (value) => {
+    const n = Number(value || 0)
+    const cls = n > 0 ? 'ds-delta-pos' : n < 0 ? 'ds-delta-neg' : 'ds-delta-zero'
+    return h('td', { className: cls }, n > 0 ? '+' + n : String(n))
+  }
+  return h(
+    React.Fragment,
+    null,
+    h(
+      'div',
+      { className: 'ds-board-stack', 'data-testid': 'dashboard-extras' },
+      h(
+        'div',
+        { className: 'boardcard', 'data-testid': 'dash-overview' },
+        h('h3', null, '总览（从入库到归档）'),
+        h(
+          'div',
+          { className: 'ds-board-grid' },
+          overviewCards.map((entry) =>
+            h(
+              'div',
+              { key: entry[0], className: 'ds-board-stat' },
+              h('div', { className: 'v' }, dashValue(entry[1])),
+              h('div', { className: 'l' }, entry[0]),
+            ),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'ds-board-note' },
+          '机审拦下的 ' +
+            overviewAuto +
+            ' 条不会进人工；进人工的 ' +
+            overviewEntered +
+            ' 条里通过 ' +
+            overviewApproved +
+            '、拒绝 ' +
+            overviewManualRejected +
+            '（另有 ' +
+            overviewAuto +
+            ' 条自动拒绝也计入已拒绝，所以已拒绝总数是 ' +
+            overviewRejected +
+            '）。',
+        ),
+        h(
+          'div',
+          { className: 'ds-board-note' },
+          '核对：入库 ' +
+            overviewTotal +
+            ' = 通过 ' +
+            overviewApproved +
+            ' + 拒绝 ' +
+            overviewRejected +
+            ' + 待审 ' +
+            overviewPending +
+            '。',
+        ),
+        h(
+          'div',
+          { className: 'ds-board-note' },
+          '2B 阶段：审核后不会写腾讯表，也没有「推送自动补齐编号」；腾讯表同步与真实外发为 2C 阶段能力，2B 不伪造同步数据；机审拦下的线索不进待审。',
+        ),
+      ),
+      h(
+        'div',
+        { className: 'boardcard', 'data-testid': 'dash-conversion' },
+        h('h3', null, '转化（评价产品行不行看这四个）'),
+        h(
+          'div',
+          { className: 'ds-conv-grid' },
+          conversionRows.map((row) =>
+            h(
+              'div',
+              { key: row.label, className: 'ds-conv-card' },
+              h('div', { className: 'ds-conv-pct' }, row.pct),
+              h(
+                'div',
+                {
+                  className: 'ds-conv-label',
+                  'data-testid': 'dash-conv-' + row.label,
+                  title: row.formula + '；' + row.num + '/' + row.den,
+                },
+                row.label + '：' + row.pct + '（' + row.num + '/' + row.den + '）',
+              ),
+              h('div', { className: 'ds-conv-formula' }, row.formula),
+            ),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'ds-board-note' },
+          '口径：人工通过率 = 人工通过 / 进人工；推送率 = 已推送 / 已通过；回执率 = 有回执 / 已推送；成单率 = 回执 D / 已推送（2B 回执由人工登记，A 已联系不计成交）。分母为 0 显示 —。',
+        ),
+      ),
+      h(
+        'div',
+        { className: 'boardcard', 'data-testid': 'dash-details' },
+        h('h3', null, '明细（用来核对上面的数）'),
+        h(
+          'div',
+          { className: 'ds-board-kv' },
+          detailRows.map((entry) =>
+            h('span', { key: entry[0] }, entry[0] + '：' + dashValue(entry[1])),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'ds-board-kv', style: { marginTop: '6px' } },
+          h('span', { 'data-testid': 'dash-feedback-composition' }, '回执构成'),
+          ['A', 'B', 'C', 'D'].map((code) =>
+            h(
+              'span',
+              { key: code },
+              '回执 ' +
+                code +
+                ' ' +
+                ({ A: '已联系', B: '未联系', C: '不感兴趣', D: '已成单' }[code]) +
+                '：' +
+                dashValue(feedbackBreakdown[code]),
+            ),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'ds-board-note' },
+          '2B 仅本机本地模拟交付与人工登记回执（A 已联系不计成交，仅 D 计成交）；「有编号 / 缺编号」依赖腾讯表同步，属 2C 阶段能力，当前显示 —，不伪造。',
+        ),
+      ),
+      h(
+        'div',
+        { className: 'boardcard', 'data-testid': 'dash-packs' },
+        h('h3', null, '包分布'),
+        packRows.map((row) => {
+          const width = packTotal > 0 ? Math.max(0, Math.min(100, Math.round((row.count / packTotal) * 100))) : 0
+          return h(
+            'div',
+            { key: row.key, className: 'brow', 'data-testid': 'dash-pack-' + row.key },
+            h('span', { className: 'bname' }, row.label),
+            h('span', { className: 'bw' }, h('i', { style: { width: width + '%' } })),
+            h('span', { className: 'bnum' }, String(row.count)),
+          )
+        }),
+        leadsTruncated
+          ? h('div', { className: 'ds-board-note' }, '包分布按最近 ' + RAN_LEADS_LIMIT + ' 条线索统计，可能不完整。')
+          : null,
+      ),
+      h(
+        'div',
+        { className: 'boardcard', 'data-testid': 'dash-daily' },
+        h('h3', null, '跑批时序（按天）'),
+        dailyRows.length
+          ? h(
+              'div',
+              { className: 'ds-table-wrap' },
+              h(
+                'table',
+                { className: 'ds-table' },
+                h(
+                  'thead',
+                  null,
+                  h(
+                    'tr',
+                    null,
+                    ['日期', '批次', '抓到', '建卡', '合格', '入库', '合格率', '入库率'].map((label) =>
+                      h('th', { key: label }, label),
+                    ),
+                  ),
+                ),
+                h(
+                  'tbody',
+                  null,
+                  dailyRows.map((row) =>
+                    h(
+                      'tr',
+                      { key: String(row.date || '') },
+                      h('td', null, String(row.date || '未记录日期')),
+                      h('td', null, String(row.runs === undefined ? '—' : row.runs)),
+                      h('td', null, String(row.discovered === undefined ? '—' : row.discovered)),
+                      h('td', null, String(row.cards === undefined ? '—' : row.cards)),
+                      h('td', null, String(row.qualified === undefined ? '—' : row.qualified)),
+                      h('td', null, String(row.ingested === undefined ? '—' : row.ingested)),
+                      h('td', null, formatRatePercent(row.pass_rate)),
+                      h('td', null, formatRatePercent(row.ingest_rate)),
+                    ),
+                  ),
+                  dailyTotals
+                    ? h(
+                        'tr',
+                        { className: 'ds-total-row' },
+                        h('td', null, '合计'),
+                        h('td', null, String(dailyTotals.runs === undefined ? '—' : dailyTotals.runs)),
+                        h('td', null, String(dailyTotals.discovered === undefined ? '—' : dailyTotals.discovered)),
+                        h('td', null, String(dailyTotals.cards === undefined ? '—' : dailyTotals.cards)),
+                        h('td', null, String(dailyTotals.qualified === undefined ? '—' : dailyTotals.qualified)),
+                        h('td', null, String(dailyTotals.ingested === undefined ? '—' : dailyTotals.ingested)),
+                        h('td', null, formatRatePercent(dailyTotals.pass_rate)),
+                        h('td', null, formatRatePercent(dailyTotals.ingest_rate)),
+                      )
+                    : null,
+                ),
+              ),
+            )
+          : h('div', { className: 'ds-muted' }, '暂无跑批记录。'),
+        h(
+          'div',
+          { className: 'ds-board-note' },
+          '口径：按运行开始日期聚合；抓到 = 列表抓到，建卡 = 过初筛，合格 = 机器判为真需求，入库 = 真正写进库；合格率 = 合格 / 建卡，入库率 = 入库 / 建卡，分母为 0 显示 —。2B 仅本地只读跑批与本地模拟交付。',
+        ),
+      ),
+      h(
+        'div',
+        { className: 'boardcard', 'data-testid': 'dash-reject-top' },
+        h('h3', null, '本段时间被拒原因 Top'),
+        topReject.length
+          ? h(
+              'div',
+              { className: 'ds-reject-chips' },
+              topReject.map((entry, index) =>
+                h(
+                  'span',
+                  { key: String((entry && entry.label) || '') + ':' + index, className: 'ds-chip ds-chip-warn' },
+                  String((entry && entry.label) || '其他原因') +
+                    ' ×' +
+                    String(entry && entry.count !== undefined ? entry.count : 0),
+                ),
+              ),
+            )
+          : h('div', { className: 'ds-muted' }, '暂无被拒原因统计。'),
+        h(
+          'div',
+          { className: 'ds-board-note' },
+          '按本段时间范围全部被拒线索（自动拒绝 + 人工拒绝）汇总，均为可读中文原因，不展示内部代码。',
+        ),
+      ),
+      h(
+        'div',
+        { className: 'boardcard', 'data-testid': 'dash-keywords' },
+        h('h3', null, '关键词效果'),
+        keywordEffects.length
+          ? h(
+              'div',
+              { className: 'ds-table-wrap' },
+              h(
+                'table',
+                { className: 'ds-table' },
+                h(
+                  'thead',
+                  null,
+                  h(
+                    'tr',
+                    null,
+                    ['关键词', '用了几批', '抓到', '合格', '成单'].map((label) => h('th', { key: label }, label)),
+                  ),
+                ),
+                h(
+                  'tbody',
+                  null,
+                  keywordEffects.map((entry, index) =>
+                    h(
+                      'tr',
+                      { key: String((entry && entry.keyword) || '') + ':' + index },
+                      h('td', null, String((entry && entry.keyword) || '—')),
+                      h('td', null, String(entry && entry.runs !== undefined ? entry.runs : '—')),
+                      h('td', null, String(entry && entry.discovered !== undefined ? entry.discovered : '—')),
+                      h('td', null, String(entry && entry.kept !== undefined ? entry.kept : '—')),
+                      h('td', null, '—'),
+                    ),
+                  ),
+                ),
+              ),
+            )
+          : h('div', { className: 'ds-muted' }, '暂无关键词效果数据（仅真实只读跑批会记录逐词效果）。'),
+        h(
+          'div',
+          { className: 'ds-board-note' },
+          '关键词效果来自本机只读跑批的逐词记录；成单统计为 2C 阶段接入回执后启用，2B 不伪造。',
+        ),
+      ),
+      h(
+        'div',
+        { className: 'boardcard', 'data-testid': 'dash-batch-compare' },
+        h('h3', null, '逐批对比（相对第 1 批）'),
+        batchCompare.length
+          ? batchCompare.map((task, index) => {
+              const batches = Array.isArray(task.batches) ? task.batches : []
+              return h(
+                'details',
+                {
+                  key: String(task.task_id || index),
+                  className: 'ds-more ds-batch-compare-task',
+                  open: index === 0 ? true : undefined,
+                },
+                h('summary', null, String(task.goal || '未填写目标描述') + '（' + batches.length + ' 批）'),
+                h(
+                  'div',
+                  { className: 'ds-table-wrap' },
+                  h(
+                    'table',
+                    { className: 'ds-table' },
+                    h(
+                      'thead',
+                      null,
+                      h(
+                        'tr',
+                        null,
+                        ['批次', '搜到', '建卡', '合格', '入库', 'Δ搜到', 'Δ建卡', 'Δ合格', 'Δ入库'].map((label) =>
+                          h('th', { key: label }, label),
+                        ),
+                      ),
+                    ),
+                    h(
+                      'tbody',
+                      null,
+                      batches.map((batch) => {
+                        const delta = batch.delta || {}
+                        return h(
+                          'tr',
+                          { key: String(batch.index || batch.label || '') },
+                          h('td', null, String(batch.label || '第 ' + String(batch.index || '') + ' 批')),
+                          h('td', null, String(batch.discovered === undefined ? '—' : batch.discovered)),
+                          h('td', null, String(batch.cards === undefined ? '—' : batch.cards)),
+                          h('td', null, String(batch.qualified === undefined ? '—' : batch.qualified)),
+                          h('td', null, String(batch.ingested === undefined ? '—' : batch.ingested)),
+                          deltaCell(delta.discovered),
+                          deltaCell(delta.cards),
+                          deltaCell(delta.qualified),
+                          deltaCell(delta.ingested),
+                        )
+                      }),
+                    ),
+                  ),
+                ),
+              )
+            })
+          : h('div', { className: 'ds-muted' }, '暂无逐批对比数据。'),
+        h(
+          'div',
+          { className: 'ds-board-note' },
+          'Δ 相对该任务第 1 批：正数表示上升（绿色），负数表示下降（红色），0 表示持平。',
+        ),
+      ),
+    ),
+  )
+}
+
 function DashboardView(props) {
   const data = props.data || {}
   const status = data.status || {}
   const funnel = (status.status && status.status.funnel) || status.funnel || {}
+  const dashboardExtras = (status.status && status.status.dashboard) || status.dashboard || null
   const feedback = funnel.feedback || {}
   const runs = data.runs || []
+  const scopeKey = String(props.scopeKey || '')
   const total = Number(funnel.total_leads || 0) || 0
   const kpis = [
     ['总线索', funnel.total_leads],
@@ -4471,139 +9514,170 @@ function DashboardView(props) {
     if (!base || base <= 0) return 0
     return Math.max(0, Math.min(100, Math.round((count / base) * 100)))
   }
+  // 【live 引擎兼容】旧后端 /status 与 /funnel 不带 dashboard：用同一真实 funnel + /runs
+  // 同步派生总览/转化/明细/跑批时序/逐批对比/被拒原因，再只读补齐 /leads 的包分布。
+  const hasServerDashboard = Boolean(dashboardExtras && typeof dashboardExtras === 'object' && dashboardExtras.overview)
+  const [fallbackLeads, setFallbackLeads] = React.useState(null)
+  const [fallbackTruncated, setFallbackTruncated] = React.useState(false)
+  const needsLeadFetch = !hasServerDashboard && Boolean(status && (status.status || status.funnel))
+  React.useEffect(() => {
+    if (!needsLeadFetch) return undefined
+    let cancelled = false
+    requestJson(API + '/leads' + withQuery('', { limit: RAN_LEADS_LIMIT }))
+      .then((doc) => {
+        if (cancelled) return
+        if (scopeKey && !responseScopeMatches(scopeKey, doc)) return
+        const rows = doc && Array.isArray(doc.leads) ? doc.leads : []
+        setFallbackLeads(rows)
+        setFallbackTruncated(rows.length >= RAN_LEADS_LIMIT)
+      })
+      .catch(() => {
+        if (!cancelled) setFallbackLeads([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [needsLeadFetch, scopeKey, data])
+  const effectiveDashboard = hasServerDashboard ? dashboardExtras : deriveDashboardExtras(funnel, runs, fallbackLeads || [])
   return h(
     'div',
     { className: 'ds-col' },
     h(ViewHead, {
       title: '数据看板',
-      meta: '只读汇总：本机漏斗计数与运行记录；当前仅本地模拟交付，未接入真实外发',
+      meta: '所有数字同源：GET /api/v1/funnel（本机只读汇总；当前仅本地模拟交付，未接入真实外发）',
     }),
+    dashboardExtrasSections(effectiveDashboard, data, fallbackTruncated),
     h(
-      'div',
-      { className: 'ds-kpis' },
-      kpis.map((entry) =>
-        h(
-          'div',
-          { key: entry[0], className: 'ds-kpi' },
-          h('div', { className: 'v' }, dashValue(entry[1])),
-          h('div', { className: 'l' }, entry[0]),
-        ),
-      ),
-    ),
-    h(
-      'div',
-      { className: 'an-grid' },
+      'details',
+      { className: 'ds-more ds-dash-supplement', 'data-testid': 'dash-supplement' },
+      h('summary', null, '本机补充：线索流转分布 / 本地模拟交付回执 / 近期运行记录'),
       h(
         'div',
-        { className: 'boardcard' },
-        h('h3', null, '线索流转分布'),
-        funnelRows.map((entry) =>
+        { className: 'ds-kpis' },
+        kpis.map((entry) =>
           h(
             'div',
-            { key: entry[0], className: 'brow' },
-            h('span', { className: 'bname' }, entry[0]),
-            h(
-              'span',
-              { className: 'bw' },
-              h('i', {
-                className: barClasses[entry[0]] || '',
-                style: { width: percent(entry[1], total) + '%' },
-              }),
-            ),
-            h('span', { className: 'bnum' }, dashValue(entry[1])),
+            { key: entry[0], className: 'ds-kpi' },
+            h('div', { className: 'v' }, dashValue(entry[1])),
+            h('div', { className: 'l' }, entry[0]),
           ),
-        ),
-        h(
-          'div',
-          { className: 'ds-board-note' },
-          '口径：总线索 = 待审核 + 待重判 + 未判定/中止 + 自动拒绝 + 已通过 + 人工拒绝；待推送为「已通过」中尚未交付的子集。',
-        ),
-        h(
-          'div',
-          { className: 'ds-board-note' },
-          '进度条按总线索占比计算；总线索为 0 时显示 0%。本地模拟交付不在六类分布内。',
         ),
       ),
       h(
         'div',
-        { className: 'boardcard' },
-        h('h3', null, '本地模拟交付回执'),
-        feedbackEntries.map((entry) =>
-          h(
-            'div',
-            { key: entry[0], className: 'brow' },
-            h('span', { className: 'bname' }, entry[0]),
-            h(
-              'span',
-              { className: 'bw' },
-              h('i', {
-                className: entry[0].indexOf('D ') === 0 ? 'c-g' : '',
-                style: { width: percent(entry[1], feedbackTotal) + '%' },
-              }),
-            ),
-            h('span', { className: 'bnum' }, dashValue(entry[1])),
-          ),
-        ),
+        { className: 'an-grid' },
         h(
           'div',
-          { className: 'ds-board-note' },
-          '回执口径：A 已联系不计入成交；仅 D 计为成交。回执仅记录本工作区本地模拟交付，不代表真实外发或外部平台数据。',
-        ),
-      ),
-    ),
-    h(
-      'div',
-      { className: 'ds-card' },
-      h('div', { className: 'ds-title' }, '近期运行记录（最多显示 8 条）'),
-      runs.length
-        ? h(
-            'div',
-            { className: 'ds-table-wrap' },
+          { className: 'boardcard' },
+          h('h3', null, '线索流转分布'),
+          funnelRows.map((entry) =>
             h(
-              'table',
-              { className: 'ds-table' },
+              'div',
+              { key: entry[0], className: 'brow' },
+              h('span', { className: 'bname' }, entry[0]),
               h(
-                'thead',
-                null,
-                h(
-                  'tr',
-                  null,
-                  h('th', null, '任务目标'),
-                  h('th', null, '行业包'),
-                  h('th', null, '来源'),
-                  h('th', null, '状态'),
-                  h('th', null, '页面加载'),
-                  h('th', null, '搜到帖子'),
-                  h('th', null, '入库线索'),
-                  h('th', null, '待审核'),
-                ),
-              ),
-              h(
-                'tbody',
-                null,
-                runs.slice(0, 8).map((run, index) => {
-                  const counts = (run && run.counts) || {}
-                  const found =
-                    counts.observations_total !== undefined
-                      ? counts.observations_total
-                      : counts.discovered_total
-                  return h(
-                    'tr',
-                    { key: (run && run.run_id) || 'run-' + index },
-                    h('td', { className: 'ds-table-summary' }, runGoal(run)),
-                    h('td', null, packDisplay(run && run.pack, data.packs || [])),
-                    h('td', null, runSourceText(run)),
-                    h('td', null, runStatusText(run)),
-                    h('td', null, dashValue(counts.loads_used)),
-                    h('td', null, dashValue(found)),
-                    h('td', null, dashValue(counts.leads_total)),
-                    h('td', null, dashValue(counts.pending_review)),
-                  )
+                'span',
+                { className: 'bw' },
+                h('i', {
+                  className: barClasses[entry[0]] || '',
+                  style: { width: percent(entry[1], total) + '%' },
                 }),
               ),
+              h('span', { className: 'bnum' }, dashValue(entry[1])),
             ),
-          )
-        : h('div', { className: 'ds-muted' }, '暂无运行记录。'),
+          ),
+          h(
+            'div',
+            { className: 'ds-board-note' },
+            '口径：总线索 = 待审核 + 待重判 + 未判定/中止 + 自动拒绝 + 已通过 + 人工拒绝；待推送为「已通过」中尚未交付的子集。',
+          ),
+          h(
+            'div',
+            { className: 'ds-board-note' },
+            '进度条按总线索占比计算；总线索为 0 时显示 0%。本地模拟交付不在六类分布内。',
+          ),
+        ),
+        h(
+          'div',
+          { className: 'boardcard' },
+          h('h3', null, '本地模拟交付回执'),
+          feedbackEntries.map((entry) =>
+            h(
+              'div',
+              { key: entry[0], className: 'brow' },
+              h('span', { className: 'bname' }, entry[0]),
+              h(
+                'span',
+                { className: 'bw' },
+                h('i', {
+                  className: entry[0].indexOf('D ') === 0 ? 'c-g' : '',
+                  style: { width: percent(entry[1], feedbackTotal) + '%' },
+                }),
+              ),
+              h('span', { className: 'bnum' }, dashValue(entry[1])),
+            ),
+          ),
+          h(
+            'div',
+            { className: 'ds-board-note' },
+            '回执口径：A 已联系不计入成交；仅 D 计为成交。回执仅记录本工作区本地模拟交付，不代表真实外发或外部平台数据。',
+          ),
+        ),
+      ),
+      h(
+        'div',
+        { className: 'ds-card' },
+        h('div', { className: 'ds-title' }, '近期运行记录（最多显示 8 条）'),
+        runs.length
+          ? h(
+              'div',
+              { className: 'ds-table-wrap' },
+              h(
+                'table',
+                { className: 'ds-table' },
+                h(
+                  'thead',
+                  null,
+                  h(
+                    'tr',
+                    null,
+                    h('th', null, '任务目标'),
+                    h('th', null, '行业包'),
+                    h('th', null, '来源'),
+                    h('th', null, '状态'),
+                    h('th', null, '页面加载'),
+                    h('th', null, '搜到帖子'),
+                    h('th', null, '入库线索'),
+                    h('th', null, '待审核'),
+                  ),
+                ),
+                h(
+                  'tbody',
+                  null,
+                  runs.slice(0, 8).map((run, index) => {
+                    const counts = (run && run.counts) || {}
+                    const found =
+                      counts.observations_total !== undefined
+                        ? counts.observations_total
+                        : counts.discovered_total
+                    return h(
+                      'tr',
+                      { key: (run && run.run_id) || 'run-' + index },
+                      h('td', { className: 'ds-table-summary' }, runGoal(run)),
+                      h('td', null, packDisplay(run && run.pack, data.packs || [])),
+                      h('td', null, runSourceText(run)),
+                      h('td', null, runStatusText(run)),
+                      h('td', null, dashValue(counts.loads_used)),
+                      h('td', null, dashValue(found)),
+                      h('td', null, dashValue(counts.leads_total)),
+                      h('td', null, dashValue(counts.pending_review)),
+                    )
+                  }),
+                ),
+              ),
+            )
+          : h('div', { className: 'ds-muted' }, '暂无运行记录。'),
+      ),
     ),
   )
 }
@@ -4620,6 +9694,7 @@ function PreferencesPanel(props) {
   const [reloadTick, setReloadTick] = React.useState(0)
   const [form, setForm] = React.useState(emptyForm)
   const [selected, setSelected] = React.useState({})
+  const [clearArmed, setClearArmed] = React.useState(false)
   const packKey = panelPackKey(packs, props.selectedPackKey, localPackKey)
   const choosePack = (value) => {
     setLocalPackKey(value)
@@ -4648,6 +9723,7 @@ function PreferencesPanel(props) {
     setLoadError(null)
     setLoading(true)
     setBoundKey('')
+    setClearArmed(false)
     requestJson(
       API +
         '/packs/' +
@@ -4730,6 +9806,11 @@ function PreferencesPanel(props) {
   }
   const clear = () => {
     if (!selectedPack || !bound || busy) return
+    if (!clearArmed) {
+      setClearArmed(true)
+      return
+    }
+    setClearArmed(false)
     props.act(
       () =>
         requestJson(
@@ -4778,12 +9859,21 @@ function PreferencesPanel(props) {
   })
   const renderField = (key, control) => {
     const field = fieldByKey[key]
+    const label = field ? field.label : PREF_FIELD_LABELS[key] || key
     const hasInlinePlaceholder = Boolean(control && control.props && control.props.placeholder)
+    const labelledControl =
+      control && control.props
+        ? Object.assign({}, control, {
+            props: Object.assign({}, control.props, {
+              'aria-label': control.props['aria-label'] || label,
+            }),
+          })
+        : control
     return h(
       'div',
       { className: 'ds-field' },
-      h('span', { className: 'ds-subtitle' }, field ? field.label : key),
-      control,
+      h('span', { className: 'ds-subtitle' }, label),
+      labelledControl,
       field && field.placeholder && !hasInlinePlaceholder
         ? h('span', { className: 'ds-muted' }, field.placeholder)
         : null,
@@ -4819,6 +9909,9 @@ function PreferencesPanel(props) {
             'select',
             {
               'data-testid': 'preferences-pack-select',
+              className: 'ds-long-select',
+              'aria-label': '当前行业包',
+              title: selectedPack ? selectedPack.display_name + '（' + selectedPack.name + '@' + selectedPack.version + '）' : '',
               value: packKey,
               onChange: (event) => choosePack(event.target.value),
               disabled: busy,
@@ -4839,7 +9932,7 @@ function PreferencesPanel(props) {
         : loadError
           ? '偏好读取失败，当前禁止写入'
           : bound
-            ? '已绑定 ' + selectedPack.name + '@' + selectedPack.version + '（表单与当前包版本一致，可保存）'
+            ? '已绑定 ' + (selectedPack.display_name || selectedPack.name) + '（表单与当前包版本一致，可保存）'
             : '等待当前行业包偏好读取完成…',
     ),
     loadError ? h('div', { className: 'ds-error' }, '偏好读取失败：' + loadError) : null,
@@ -4883,7 +9976,7 @@ function PreferencesPanel(props) {
           ),
           renderField(
             'min_budget_note',
-            h('input', {
+            h('textarea', {
               'data-testid': 'pref-min_budget_note',
               value: form.min_budget_note,
               placeholder: '例如：预算明确低于3000元；留空表示不限制',
@@ -4899,20 +9992,52 @@ function PreferencesPanel(props) {
               onChange: (event) => setForm(Object.assign({}, form, { extra_exclusions: event.target.value })),
             }),
           ),
-          h(
-            'div',
-            { className: 'ds-split' },
+        )
+      : null,
+    h(
+      'div',
+      { className: 'ds-pref-actions' },
             h(
               'button',
-              { type: 'button', className: 'btn primary', 'data-primary': 'true', 'data-testid': 'preferences-save', disabled: busy || !bound, onClick: save },
+              {
+                type: 'button',
+                className: 'btn primary',
+                'data-primary': 'true',
+                'data-testid': 'preferences-save',
+                disabled: busy || !bound,
+                title: !bound ? '等待当前行业包偏好读取并校验完成' : busy ? '正在处理中' : '显式确认写入当前行业包私有偏好',
+                onClick: save,
+              },
               '保存偏好（显式确认写入）',
             ),
             h(
               'button',
-              { type: 'button', className: 'btn', 'data-testid': 'preferences-clear', disabled: busy || !bound, onClick: clear },
-              '清空偏好（恢复公共默认）',
+              {
+                type: 'button',
+                className: 'btn danger',
+                'data-testid': 'preferences-clear',
+                disabled: busy || !bound,
+                title: !bound
+                  ? '等待当前行业包偏好读取并校验完成'
+                  : clearArmed
+                    ? '再次点击确认清空；将恢复公共默认'
+                    : '清空当前行业包全部私有偏好并恢复公共默认',
+                onClick: clear,
+              },
+              clearArmed ? '再次点击确认清空（恢复公共默认）' : '清空偏好（恢复公共默认）',
             ),
           ),
+          h(
+            'div',
+            { className: 'ds-pref-clear-warning', 'data-testid': 'preferences-clear-warning' },
+            clearArmed
+              ? '确认清空：将删除本工作区当前行业包的私有偏好覆盖并恢复公共默认；已确认建议仍保留在覆盖文件中。'
+              : '清空偏好会移除本工作区当前行业包的全部私有覆盖（恢复公共默认）；操作前需再次点击确认。',
+          ),
+    doc && bound
+      ? h(
+          React.Fragment,
+          null,
           h(
             'div',
             { className: 'ds-muted' },
@@ -4964,6 +10089,11 @@ function PreferencesPanel(props) {
                 onClick: confirmSuggestions,
               },
               '确认应用已勾选建议',
+            ),
+            h(
+              'span',
+              { className: 'ds-pref-selected-count', 'data-testid': 'suggestions-selected-count' },
+              '已选 ' + Object.keys(selected).filter((key) => selected[key]).length + ' 条',
             ),
             h('span', { className: 'ds-muted' }, '只应用显式勾选的有效建议 ID；遗漏或空勾选不会退化成全量应用。'),
           ),
@@ -5096,6 +10226,8 @@ function QueryPlanPanel(props) {
         'select',
         {
           'data-testid': 'query-plan-pack',
+          className: 'ds-long-select',
+          title: selected ? selected.display_name + '（' + selected.name + '@' + selected.version + '）' : '',
           value: packKey,
           onChange: (event) => choosePack(event.target.value),
         },
@@ -5109,7 +10241,10 @@ function QueryPlanPanel(props) {
         'button',
         {
           type: 'button',
+          className: 'btn primary',
+          'data-primary': 'true',
           'data-testid': 'query-plan-preview',
+          'aria-label': '预览调词计划',
           disabled: busyLocal || props.busy || props.switchingClient || !selected,
           onClick: previewQueryPlan,
         },
@@ -5476,6 +10611,108 @@ function InsightsView(props) {
       ),
       h(
         'div',
+        { className: 'sgroup', 'data-testid': 'settings-engine-card' },
+        h('h3', null, '引擎'),
+        h(
+          'div',
+          { className: 'srow' },
+          h('span', { className: 'lbl' }, '引擎'),
+          h('div', { className: 'ds-setting-value' }, '本机 DeepSale 引擎 · 仅通过同源本机接口访问当前工作区（只读）'),
+        ),
+        h(
+          'div',
+          { className: 'srow' },
+          h('span', { className: 'lbl' }, '仓库路径 / 数据库路径 / 代码版本'),
+          h(
+            'div',
+            { className: 'ds-setting-value' },
+            h('span', { className: 'ds-muted' }, '开源版本不显示本机仓库路径、数据库路径与内部提交号。'),
+          ),
+        ),
+      ),
+      h(
+        'div',
+        { className: 'sgroup', 'data-testid': 'settings-packs-card' },
+        h('h3', null, '包（行业配置）'),
+        h(
+          'div',
+          { className: 'srow' },
+          h('span', { className: 'lbl' }, '已装行业包'),
+          h(
+            'div',
+            { className: 'ds-setting-value', 'data-testid': 'settings-packs-list' },
+            (data.packs && data.packs.length
+              ? data.packs
+              : [
+                  { name: 'design', display_name: '设计' },
+                  { name: 'travel', display_name: '旅游' },
+                  { name: 'aivideo', display_name: 'AI 视频' },
+                ])
+              .map((item) => PACK_SHORT_LABELS[String(item.name || '')] || String(item.display_name || item.name || ''))
+              .filter(Boolean)
+              .join(' / '),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'srow' },
+          h('span', { className: 'lbl' }, '关键词模板'),
+          h('div', { className: 'ds-setting-value' }, h('span', { className: 'ds-muted' }, '未接入（2B 不显示伪造模板；调词见下方「关键词调词与拒因对账」）')),
+        ),
+      ),
+      h(
+        'div',
+        { className: 'sgroup', 'data-testid': 'settings-tencent-card' },
+        h('h3', null, '腾讯表与同步'),
+        h(
+          'div',
+          { className: 'srow' },
+          h('span', { className: 'lbl' }, '同步状态'),
+          h('div', { className: 'ds-setting-value' }, h('span', { className: 'ds-chip ds-chip-warn' }, '2C 阶段接入 · 当前未接入')),
+        ),
+        h(
+          'div',
+          { className: 'srow' },
+          h('span', { className: 'lbl' }, '立即回写'),
+          h(
+            'div',
+            { className: 'ds-setting-value' },
+            h('span', { className: 'ds-muted' }, '2B 不接入腾讯表，不提供回写按钮，也不显示伪造的额度/同步队列数字。'),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'ds-board-note' },
+          '表不可用时不影响审核与本地模拟交付；今日调用额度、同步队列与立即回写均为 2C 阶段的真实接入能力。',
+        ),
+      ),
+      h(
+        'div',
+        { className: 'sgroup', 'data-testid': 'settings-run-card' },
+        h('h3', null, '跑批与审核'),
+        h(
+          'div',
+          { className: 'srow' },
+          h('span', { className: 'lbl' }, '批量操作'),
+          h(
+            'div',
+            { className: 'ds-setting-value' },
+            h('span', { className: 'ds-muted' }, '每批最多加载 12 页；到「任务」页查看抓取来源连接状态和批次结果。'),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'srow' },
+          h('span', { className: 'lbl' }, '交付与回执'),
+          h(
+            'div',
+            { className: 'ds-setting-value' },
+            h('span', { className: 'ds-muted' }, '2B 仅本机只读跑批、人工审核与本地模拟交付；真实外发与回执自动回传为 2C 阶段能力。'),
+          ),
+        ),
+      ),
+      h(
+        'div',
         { className: 'sgroup' },
         h('h3', null, '抓取来源与安全状态'),
         h(
@@ -5510,7 +10747,7 @@ function InsightsView(props) {
           ? h(
               'div',
               { className: 'ds-error', 'data-testid': 'risk-wall-banner' },
-              '风控熔断（需人工恢复）：所有抓取源（含 BSK 免费只读线、TikHub 付费只读线与离线样例）启动都会被后端 409 阻断；请确认后点击「人工解除熔断」。',
+              '风控熔断（需人工恢复）：所有抓取源（含 BSK 免费只读线、TikHub 付费只读线与离线样例）暂时均无法启动；请确认后点击「人工解除熔断」。',
             )
           : null,
         risk.abnormal
@@ -5520,7 +10757,9 @@ function InsightsView(props) {
               '风险状态异常：按不放行处理，不会自动清理。',
             )
           : risk.wall_reason
-            ? h('div', { className: 'ds-error' }, '当前处于熔断状态且暂不可人工解除；按不放行处理。')
+            ? riskResumeAllowed
+              ? null
+              : h('div', { className: 'ds-error', 'data-testid': 'risk-locked-banner' }, '当前处于熔断状态且暂不可人工解除；按不放行处理。')
             : risk.blocked_reason
               ? h(
                   'div',
@@ -5552,6 +10791,8 @@ function InsightsView(props) {
                 'button',
                 {
                   type: 'button',
+                  className: 'btn primary',
+                  'data-primary': 'true',
                   'data-testid': 'risk-resume-btn',
                   disabled: props.busy || props.switchingClient,
                   onClick: resumeRisk,
@@ -5627,6 +10868,7 @@ function InsightsView(props) {
                 'button',
                 {
                   type: 'button',
+                  className: 'btn',
                   'data-testid': 'test-llm',
                   disabled: props.busy || props.switchingClient || testingLlm,
                   onClick: testLlm,
@@ -5664,6 +10906,8 @@ function InsightsView(props) {
               'button',
               {
                 type: 'button',
+                className: 'btn primary',
+                'data-primary': 'true',
                 'data-testid': 'tikhub-open',
                 disabled: props.busy || props.switchingClient || !budgetUsdReady,
                 onClick: () => configureTikhub(true),
@@ -5674,6 +10918,7 @@ function InsightsView(props) {
               'button',
               {
                 type: 'button',
+                className: 'btn danger',
                 'data-testid': 'tikhub-close',
                 disabled: props.busy || props.switchingClient || !tikhubSource.enabled,
                 onClick: () => configureTikhub(false),
@@ -5928,6 +11173,12 @@ function DeepSalePanel() {
   const [notice, setNotice] = React.useState(null)
   const [view, setView] = React.useState('tasks')
   const [reviewTaskFilter, setReviewTaskFilter] = React.useState('')
+  const [reviewFocusPush, setReviewFocusPush] = React.useState(null)
+  const [reviewBatchFocus, setReviewBatchFocus] = React.useState(null)
+  const [tasksUi, setTasksUi] = React.useState({ taskId: '', runId: '' })
+  const [tasksFoldNonce, setTasksFoldNonce] = React.useState(0)
+  const focusPushSeqRef = React.useRef ? React.useRef(0) : { current: 0 }
+  const mainRef = React.useRef ? React.useRef(null) : { current: null }
   const [nonce, setNonce] = React.useState(0)
   const [packSelection, setPackSelection] = React.useState({ key: '', source: '' })
   const [switchingClient, setSwitchingClient] = React.useState(false)
@@ -5959,16 +11210,17 @@ function DeepSalePanel() {
       requestJson(API + '/rejudge/queue'),
       requestJson(API + '/deliveries'),
       requestJson(API + '/leads' + withQuery('', { state: 'pending_review', limit: 300 })),
+      requestJson(API + '/leads' + withQuery('', { state: 'approved', limit: 500 })).catch(() => ({ ok: false, leads: [] })),
       requestJson(API + '/workspace'),
       requestJson(API + '/readiness'),
     ])
-      .then(([status, packs, runs, queue, deliveries, pending, workspace, readiness]) => {
+      .then(([status, packs, runs, queue, deliveries, pending, approved, workspace, readiness]) => {
         if (seq !== refreshSeqRef.current) return
         if (requestScope !== activeScopeRef.current) return
         const nextPacks = packs.packs || []
         const nextRuns = runs.runs || []
         const nextScope = scopeKeyFromDocuments(workspace, status)
-        const responses = [status, packs, runs, queue, deliveries, pending, workspace, readiness]
+        const responses = [status, packs, runs, queue, deliveries, pending, approved, workspace, readiness]
         if (nextScope && !responses.every((document) => responseScopeMatches(nextScope, document))) {
           setData(null)
           setOpenLead(null)
@@ -5981,6 +11233,9 @@ function DeepSalePanel() {
         if (scopeChanged) {
           setOpenLead(null)
           setReviewTaskFilter('')
+          setReviewBatchFocus(null)
+          setTasksUi({ taskId: '', runId: '' })
+          setTasksFoldNonce((value) => value + 1)
           runsPollSeqRef.current += 1
           previewSeqRef.current += 1
           actSeqRef.current += 1
@@ -5993,8 +11248,9 @@ function DeepSalePanel() {
           packs: nextPacks,
           runs: nextRuns,
           queue: queue || { queue: [], count: 0 },
-          deliveries: deliveries || { items: [], targets: [] },
+          deliveries: enrichDeliveryDoc(deliveries || { items: [], targets: [] }, approved && approved.leads),
           leadsPending: pending.leads || [],
+          leadsApproved: (approved && approved.leads) || [],
           leads: pending.leads || [],
           workspace,
           readiness,
@@ -6132,15 +11388,92 @@ function DeepSalePanel() {
     )
   }
 
+  // `.ds-main` 是跨视图复用的唯一滚动容器；切换到任何视图前同步归零，
+  // 保证新视图从页头开始；同视图内的筛选/搜索/刷新/展开不触发（不依赖 view 之外的状态），
+  // 且在渲染前完成，不会覆盖 focus 的 scrollIntoView（其 effect 在渲染后执行）。
+  const resetMainScroll = () => {
+    const node = mainRef.current
+    if (node) node.scrollTop = 0
+  }
+
+  const goView = (next) => {
+    resetMainScroll()
+    setView(next)
+  }
+
   const switchView = (next) => {
     setReviewTaskFilter('')
-    setView(next)
+    setReviewFocusPush(null)
+    setReviewBatchFocus(null)
+    goView(next)
     refresh()
   }
 
   const openReviewForTask = (taskId) => {
     setReviewTaskFilter(String(taskId || ''))
-    setView('review')
+    setReviewFocusPush(null)
+    setReviewBatchFocus(null)
+    goView('review')
+    refresh()
+  }
+
+  const openBatchForTask = (taskIdValue, batchIdValue, runIdValue) => {
+    const taskKey = String(taskIdValue || '')
+    const batchKey = String(batchIdValue || '')
+    if (!batchKey) {
+      openReviewForTask(taskKey)
+      return
+    }
+    setOpenLead(null)
+    setReviewTaskFilter('')
+    setReviewFocusPush(null)
+    setTasksUi({ taskId: taskKey, runId: String(runIdValue || '') })
+    setReviewBatchFocus({
+      taskId: taskKey,
+      batchId: batchKey,
+      runId: String(runIdValue || ''),
+      nonce: String(Date.now()) + ':' + batchKey,
+    })
+    goView('review')
+    refresh()
+  }
+
+  const backToTasks = () => {
+    setOpenLead(null)
+    setReviewBatchFocus(null)
+    setTasksFoldNonce((value) => value + 1)
+    goView('tasks')
+    refresh()
+  }
+
+  const showAllFromBatch = () => {
+    setReviewBatchFocus(null)
+    goView('review')
+    refresh()
+  }
+
+  const selectTaskUi = (taskIdValue) => {
+    const key = String(taskIdValue || '')
+    setTasksUi((current) => ({ taskId: key, runId: current.taskId === key ? current.runId : '' }))
+  }
+
+  const selectRunUi = (runIdValue) => {
+    setTasksUi((current) => ({ taskId: current.taskId, runId: String(runIdValue || '') }))
+  }
+
+  const gotoPushForLead = (lead) => {
+    const leadCode = lead && lead.lead_code ? String(lead.lead_code) : ''
+    focusPushSeqRef.current += 1
+    setOpenLead(null)
+    setReviewTaskFilter('')
+    setReviewBatchFocus(null)
+    setReviewFocusPush({
+      nonce: String(Date.now()) + ':' + String(focusPushSeqRef.current),
+      tab: 'push',
+      pushSub: 'unpushed',
+      leadCode,
+    })
+    goView('review')
     refresh()
   }
 
@@ -6150,6 +11483,7 @@ function DeepSalePanel() {
   }
 
   const gotoInsights = (lead) => {
+    setReviewBatchFocus(null)
     const packKey =
       lead && lead.pack_name && lead.pack_version
         ? lead.pack_name + '@' + lead.pack_version
@@ -6158,7 +11492,7 @@ function DeepSalePanel() {
     if (packKey && available) {
       setPackSelection((current) => ({ key: packKey, source: 'manual', scope: (current && current.scope) || '' }))
     }
-    setView('insights')
+    goView('insights')
     refresh()
   }
 
@@ -6213,7 +11547,7 @@ function DeepSalePanel() {
       }),
       h(
         'main',
-        { className: 'ds-main', 'data-testid': 'ds-main' },
+        { ref: mainRef, className: 'ds-main', 'data-testid': 'ds-main' },
         error
           ? h('div', { className: 'ds-error' }, 'DeepSale 引擎查询失败：' + error + '\n不会显示旧缓存，也不会假装成功。')
           : null,
@@ -6241,6 +11575,13 @@ function DeepSalePanel() {
                     scopeKey: activeScopeKey,
                     switchingClient,
                     onOpenReview: openReviewForTask,
+                    onOpenBatch: openBatchForTask,
+                    onRefresh: refreshAll,
+                    selectedTaskId: tasksUi.taskId,
+                    selectedRunId: tasksUi.runId,
+                    onSelectTask: selectTaskUi,
+                    onSelectRun: selectRunUi,
+                    foldNonce: tasksFoldNonce,
                   })
                 : view === 'review'
                   ? h(ReviewView, {
@@ -6251,7 +11592,12 @@ function DeepSalePanel() {
                       scopeKey: activeScopeKey,
                       act,
                       loading,
+                      nonce,
                       taskFilter: reviewTaskFilter,
+                      focusPush: reviewFocusPush,
+                      focusBatch: reviewBatchFocus,
+                      onBackToTasks: backToTasks,
+                      onShowAllBatch: showAllFromBatch,
                       onClearTaskFilter: () => setReviewTaskFilter(''),
                       onOpenLead: (lead) => setOpenLead(lead),
                     })
@@ -6272,6 +11618,7 @@ function DeepSalePanel() {
                       ? h(DashboardView, {
                           key: activeScopeKey,
                           data,
+                          scopeKey: activeScopeKey,
                         })
                       : h(InsightsView, {
                           key: activeScopeKey,
@@ -6298,6 +11645,7 @@ function DeepSalePanel() {
             switchingClient,
             onClose: () => setOpenLead(null),
             onReview: reviewLead,
+            onGotoPush: gotoPushForLead,
             onGotoTuning: (lead) => {
               setOpenLead(null)
               gotoInsights(lead)
@@ -6379,6 +11727,7 @@ module.exports = {
   ReviewView,
   LeadDrawer,
   PushCard,
+  pushCardPreview,
   PushView,
   LeadsView,
   DashboardView,
@@ -6397,6 +11746,7 @@ module.exports = {
   riskReasonLabel,
   llmErrorLabel,
   llmFailureLabel,
+  responseScopeMatches,
   errorText,
   runErrorLabel,
   defaultRunSource,

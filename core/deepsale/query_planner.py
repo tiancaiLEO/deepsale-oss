@@ -16,6 +16,7 @@ import secrets
 from datetime import datetime
 
 from . import llm_judge
+from .demand import service_focus
 from .feedback_profile import build_feedback_profile
 from .prompt_builder import _escape_untrusted
 
@@ -237,6 +238,17 @@ def _pack_vocabulary(pack) -> list[str]:
         for item in values:
             if isinstance(item, str):
                 vocabulary.append(item)
+    service_seeds = getattr(pack, "service_search_seeds", None)
+    if hasattr(service_seeds, "values"):
+        try:
+            for values in service_seeds.values():
+                if isinstance(values, str):
+                    values = (values,)
+                for item in values:
+                    if isinstance(item, str):
+                        vocabulary.append(item)
+        except Exception:
+            pass
     return [
         token.strip().casefold()
         for token in vocabulary
@@ -534,6 +546,40 @@ def digest_goal_with_llm(
             )
             if rendered:
                 rendered_seeds.append(rendered)
+        focus = service_focus(pack, raw_goal)
+        focus_seeds: list[str] = []
+        for seed in focus.seed_terms:
+            rendered = _render_seed(
+                seed,
+                target_city,
+                default_city=default_city,
+                city_terms=city_terms,
+            )
+            if rendered and rendered not in focus_seeds:
+                focus_seeds.append(rendered)
+        focus_block = ""
+        if focus.categories:
+            focus_note_lines = "".join(
+                "- 细分方向判定说明：%s\n" % _escape_untrusted(note)
+                for note in focus.notes
+            )
+            focus_block = (
+                "\n【用户具体需求对齐（最高优先级）】\n"
+                "- 命中的服务分类：%s\n"
+                "- 用户明确命中的方向词：%s\n"
+                "- 该细分方向同义/相关判定词：%s\n"
+                "- 该细分方向优先检索种子（已按城市渲染）：%s\n"
+                "%s"
+                "- 生成要求：当用户明确指定细分方向时，至少一半检索词必须围绕该具体方向"
+                "（包含方向词或其同义/上下游形态），不得输出同包内与该具体方向无关的其他服务方向。\n"
+                % (
+                    _escape_untrusted("、".join(focus.categories)),
+                    _escape_untrusted("、".join(focus.matched_terms)),
+                    _escape_untrusted("、".join(focus.category_terms[:30])),
+                    _escape_untrusted("、".join(focus_seeds)) or "（无）",
+                    focus_note_lines,
+                )
+            )
         histogram_text = "、".join(_digest_histogram_top(histogram)) or "（无）"
         try:
             max_count = max(1, min(10, int(max_queries)))
@@ -560,6 +606,7 @@ def digest_goal_with_llm(
             "- 行业包默认示例城市：%s\n"
             "- 本工作区高频拒因码（Top 6）：%s\n"
             "- 本批首批最多使用条数：%d\n"
+            "%s"
             "\n"
             "【不可信用户自然语言需求】\n"
             "<untrusted_source_data>\n%s\n</untrusted_source_data>\n"
@@ -592,6 +639,7 @@ def digest_goal_with_llm(
                 _escape_untrusted(default_city) if default_city else "（未声明）",
                 _escape_untrusted(histogram_text),
                 max_count,
+                focus_block,
                 _escape_untrusted(raw_goal.strip()),
             )
         )
@@ -602,7 +650,7 @@ def digest_goal_with_llm(
         parsed, error_code = llm_judge.complete_json(
             llm_config,
             messages,
-            max_tokens=384,
+            max_tokens=768,
             timeout_s=timeout_s,
             opener=opener,
         )
@@ -650,6 +698,25 @@ def build_base_queries(pack, task: dict, *, max_queries: int = DEFAULT_MAX_QUERI
     city = explicit_city or default_city
     candidates: list[str] = []
     raw_goal = task.get("goal") or ""
+    focus = service_focus(pack, raw_goal)
+    if focus.seeded:
+        mapping = getattr(pack, "service_search_seeds", {}) or {}
+        focused_seeds: list[str] = []
+        for category in focus.seeded_categories:
+            raw_seeds = mapping.get(category, ())
+            if isinstance(raw_seeds, str):
+                raw_seeds = (raw_seeds,)
+            for seed in raw_seeds:
+                rendered = _render_seed(
+                    seed,
+                    explicit_city or city,
+                    default_city=default_city,
+                    city_terms=city_terms,
+                )
+                if rendered:
+                    focused_seeds.append(rendered)
+        if focused_seeds:
+            return _dedupe(focused_seeds, max_queries)
     if isinstance(raw_goal, str) and "「" in raw_goal and "」" in raw_goal:
         quoted = _clean_text(raw_goal.split("「", 1)[1].split("」", 1)[0])
         goal_terms = [quoted] if quoted else split_terms(raw_goal)
@@ -1081,6 +1148,7 @@ def build_plan(
         max_queries=pool_limit,
         min_tuning_count=min_tuning_count,
     )
+    focus = service_focus(pack, (task or {}).get("goal") if isinstance(task, dict) else None)
     clean_digested: list[str] = []
     if isinstance(digested_queries, (list, tuple)):
         seen_digested: set[str] = set()
@@ -1088,15 +1156,26 @@ def build_plan(
             cleaned = _clean_text(item)
             if not cleaned:
                 continue
+            if focus.seeded and not focus.matches_query(cleaned):
+                continue
             folded = cleaned.casefold()
             if folded in seen_digested:
                 continue
             seen_digested.add(folded)
             clean_digested.append(cleaned)
-    candidate_queries = _dedupe(list(clean_digested) + list(tuned))
+    if focus.seeded:
+        # Keep every declared focus seed in the rotation pool so persisted query
+        # stats can advance through the curated list instead of retrying only
+        # the first ``max_queries`` entries forever.
+        candidate_queries = _dedupe(list(base_pool) + list(clean_digested) + list(tuned))
+    else:
+        candidate_queries = _dedupe(list(clean_digested) + list(tuned))
     active, audit = _reconcile_queries(
         candidate_queries, state, chosen_max, rotate_untried=rotate_untried
     )
+    early_stop = dict(DEFAULT_EARLY_STOP)
+    if focus.seeded:
+        early_stop["max_empty_searches"] = max(1, min(chosen_max, 3))
     return {
         "pack": {"name": pack.name, "version": pack.version},
         "goal": (task or {}).get("goal") if isinstance(task, dict) else None,
@@ -1107,7 +1186,7 @@ def build_plan(
         "reject_histogram": hist,
         "min_tuning_count": int(min_tuning_count),
         "word_audit": audit,
-        "early_stop": dict(DEFAULT_EARLY_STOP),
+        "early_stop": early_stop,
         "max_queries": chosen_max,
         "planner_mode": (
             planner_mode if isinstance(planner_mode, str) and planner_mode else "rule_only"

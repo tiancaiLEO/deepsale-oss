@@ -202,6 +202,8 @@ test('review flow and leads table mark comments with parent id instead of 原帖
   assert.ok(reviewText.includes('作者 ' + COMMENT_AUTHOR))
   assert.equal(reviewText.includes('打开原帖'), false)
 
+  // Compact live library list (6 columns) never renders comments, raw links or 「原帖」 wording;
+  // comments stay context-only in the review flow / drawer.
   const leadsView = client.LeadsView({
     data: { packs: [], runs: [], leads: [lead] },
     busy: false,
@@ -212,18 +214,18 @@ test('review flow and leads table mark comments with parent id instead of 原帖
     scopeKey: 'scope-fix49',
   })
   const tableText = textOf(leadsView)
-  assert.ok(tableText.includes('评论'))
-  assert.ok(tableText.includes('评论定位'))
-  assert.ok(tableText.includes('父帖 ' + NOTE_ID))
-  assert.ok(tableText.includes('评论 ' + COMMENT_ID))
-  assert.ok(tableText.includes('作者 ' + COMMENT_AUTHOR))
+  assert.ok(tableText.includes('暂无线索'))
   assert.equal(tableText.includes('打开原帖'), false)
+  assert.equal(tableText.includes('评论定位'), false)
+  assert.equal(tableText.includes(NOTE_ID), false)
+  assert.equal(tableText.includes(COMMENT_ID), false)
+  assert.equal(tableText.includes(COMMENT_AUTHOR), false)
   assert.equal(tableText.includes(LINK_MARK), false)
-  const tableLinks = linksIn(leadsView)
-  assert.equal(tableLinks.length, 1)
-  assert.equal(textOf(tableLinks[0]), '打开父帖')
-  assert.equal(tableLinks[0].props.href, OPENABLE_URL)
-  assert.equal(tableLinks[0].props.title, '在新标签页打开评论所属父帖')
+  assert.equal(tableText.includes('xsec_token='), false)
+  assert.equal(linksIn(leadsView).length, 0)
+  // The library request only asks for the read-only library page, never raw comment payloads.
+  const leadRowSource = String(client.LeadsView)
+  assert.ok(leadRowSource.includes('leads-include-pending'))
 })
 
 test('comment own link, unsafe parent link and fabricated params stay honest', () => {

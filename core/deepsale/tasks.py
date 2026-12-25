@@ -39,6 +39,7 @@ class TaskSpec:
     exclude_signals: tuple[str, ...]
     review_required: bool
     now: datetime
+    strict_time_window: bool = False
 
 
 def _optional_str(value, name: str) -> str | None:
@@ -72,6 +73,7 @@ def effective_rules_fingerprint(
     time_window_days: int,
     exclude_signals: tuple[str, ...],
     review_required: bool,
+    strict_time_window: bool = False,
 ) -> str:
     """Fingerprint the pack rules *and* the task conditions they run under.
 
@@ -91,6 +93,7 @@ def effective_rules_fingerprint(
         "urgency_hours": int(pack.urgency_hours),
         "exclude_signals": list(exclude_signals),
         "review_required": bool(review_required),
+        "strict_time_window": bool(strict_time_window),
     }
     payload = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -129,6 +132,7 @@ def extract_task_spec(task: dict, pack: IndustryPack, *, clock: datetime) -> Tas
     declared_exclusions = _optional_tokens(task.get("exclude_signals"), "exclude_signals")
     exclude_signals = pack.exclude_signals if declared_exclusions is None else declared_exclusions
     review_required = bool(task.get("review_required", False))
+    strict_time_window = bool(task.get("strict_time_window", False))
     return TaskSpec(
         task_id=task_id,
         workspace_id=wsid,
@@ -146,6 +150,7 @@ def extract_task_spec(task: dict, pack: IndustryPack, *, clock: datetime) -> Tas
             time_window_days=window,
             exclude_signals=exclude_signals,
             review_required=review_required,
+            strict_time_window=strict_time_window,
         ),
         city=city,
         time_window_days=window,
@@ -154,4 +159,5 @@ def extract_task_spec(task: dict, pack: IndustryPack, *, clock: datetime) -> Tas
         exclude_signals=exclude_signals,
         review_required=review_required,
         now=clock,
+        strict_time_window=strict_time_window,
     )
